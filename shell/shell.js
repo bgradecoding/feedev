@@ -1,0 +1,1267 @@
+// 설계 검토 화면 동작.
+// 화면 시연본(iframe)은 같은 출처라서 문서를 직접 읽는다. 사용자가 적은 글은 모두 텍스트로만 넣는다.
+import { DOC_OF_TARGET, buildDocs, buildTrace, composeDocs } from './docs-model.js';
+import { inlineTokens, parseProse } from './prose-model.js';
+
+const $ = (id) => document.getElementById(id);
+const h = (tag, props, ...children) => {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props ?? {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el) el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c);
+  return el;
+};
+// 이 화면이 놓인 주소. 프로젝트별 주소(/p/<프로젝트>/)로 띄운 서버에서는 그 앞부분이고, 한 프로젝트만 띄운 서버에서는 비어 있다.
+const BASE = location.pathname.replace(/\/+$/, '');
+const api = async (method, url, body) => {
+  const res = await fetch(BASE + url, method === 'GET' ? undefined : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? '요청을 처리하지 못했습니다');
+  return data;
+};
+// 데스크톱 앱에 끼워 넣었을 때(주소에 ?embed). 앱은 가운데 영역(화면 시연, 문서, 시스템 단계)만 이 화면으로 보이고 양옆 패널은 앱이 그린다.
+// 그래서 양옆과 위쪽을 감추고, 고르기는 앱이 시키는 대로 하며(window.__feedev.cmd), 화면에서 일어난 일은 앱에 알린다(tell).
+// 브라우저로 열었을 때는 아무것도 달라지지 않는다.
+const QUERY = new URLSearchParams(location.search);
+const EMBED = QUERY.has('embed');
+document.documentElement.classList.toggle('embed', EMBED);
+const tell = (message) => {
+  if (!EMBED) return;
+  try {
+    window.ipc.postMessage(JSON.stringify(message));
+  } catch {
+    // 앱 밖에서 이 주소를 열었으면 알릴 곳이 없다.
+  }
+};
+const when = (iso) => new Date(iso).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const cls = (s) => String(s).replaceAll(' ', '-');
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+const DEVICES = { phone: { w: 390, h: 780, label: '휴대폰' }, pc: { w: 1280, h: 800, label: 'PC' } };
+const STATUS_LABEL = { open: '진행 중', shared: '확정 · 공유됨', discarded: '폐기' };
+const KINDS = ['의견', '합의', '결정 필요', '질문'];
+const SPEAKERS = ['고객', '우리'];
+const TYPE_LABEL = { element: '화면 항목', screen: '화면', step: '프로세스 단계', function: '기능', rule: '동작 조건', interface: '인터페이스', service: '서비스', resource: '구성 요소', 'flow-step': '호출 단계', requirement: '요구사항', section: '문서 항목', general: '전체' };
+
+const S = {
+  versions: [],
+  sessions: [],
+  versionId: null,
+  model: null,
+  ix: null,
+  session: null,
+  mode: 'demo',
+  view: 'external',
+  screenId: null,
+  docId: null, // 문서 보기에서 열어 둔 문서. null 이면 화면 시연을 보고 있다
+  stepId: null, // 가운데에 펼친 화면 없는 프로세스 단계(시스템이 하는 처리)
+  docs: [],
+  width: 'phone',
+  widthByApp: {},
+  scale: 1,
+  target: null,
+  draft: { kind: '의견', speaker: '고객', internal: false, text: '' },
+  editing: null,
+  scope: 'screen',
+  focusId: null,
+  rightTab: 'comments',
+  flow: { log: [], current: null, timer: null },
+  // 접속한 사람: 이 PC의 담당자(owner) 또는 Tailscale로 들어온 구성원(member). 팀 모드가 아니면 늘 owner
+  viewer: { role: 'owner', name: null, login: null },
+};
+const isOwner = () => S.viewer.role === 'owner';
+// 구성원은 자기가 단 코멘트만 고치고 지운다(서버도 같은 규칙으로 막는다)
+const canEdit = (c) => isOwner() || (c.author?.login != null && c.author.login === S.viewer.login);
+const prefs = (() => {
+  try {
+    return JSON.parse(localStorage.getItem('rv-prefs')) ?? {};
+  } catch {
+    return {};
+  }
+})();
+const savePrefs = () => {
+  if (EMBED) return; // 앱이 고른 것을 따른다
+  try {
+    localStorage.setItem('rv-prefs', JSON.stringify({ versionId: S.versionId, sessionId: S.session?.id ?? null, owner: prefs.owner ?? '' }));
+  } catch {
+    // 저장이 막혀도 동작에는 지장이 없다.
+  }
+};
+
+let toastTimer = null;
+const toast = (text) => {
+  const el = $('toast');
+  el.textContent = text;
+  el.hidden = false;
+  tell({ type: 'toast', text });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (el.hidden = true), 2600);
+};
+const guard = (fn) => async (...args) => {
+  try {
+    await fn(...args);
+  } catch (err) {
+    toast(err.message);
+  }
+};
+const confirmBox = ({ title, text, ok = '확인', input = null }) =>
+  new Promise((done) => {
+    const dlg = $('dlg-confirm');
+    $('cf-title').textContent = title;
+    $('cf-text').textContent = text;
+    $('cf-ok').textContent = ok;
+    $('cf-input-wrap').hidden = !input;
+    $('cf-input-label').textContent = input ?? '';
+    $('cf-input').value = '';
+    const onSubmit = () => finish({ ok: true, value: $('cf-input').value });
+    const onClose = () => finish({ ok: false });
+    const finish = (result) => {
+      $('form-confirm').removeEventListener('submit', onSubmit);
+      dlg.removeEventListener('close', onClose);
+      if (dlg.open) dlg.close();
+      done(result);
+    };
+    $('form-confirm').addEventListener('submit', onSubmit);
+    dlg.addEventListener('close', onClose);
+    dlg.showModal();
+  });
+
+// ---- 설계 원본 색인 ------------------------------------------------------
+const buildIndex = (m) => {
+  const ix = { screens: new Map(), elements: new Map(), functions: new Map(), rules: new Map(), interfaces: new Map(), actions: new Map(), nodes: new Map(), steps: new Map(), requirements: new Map() };
+  for (const s of m.screens) {
+    ix.screens.set(s.id, s);
+    for (const e of s.elements) ix.elements.set(e.id, { ...e, screen: s.id });
+  }
+  for (const f of m.functions) ix.functions.set(f.id, f);
+  for (const r of m.rules) ix.rules.set(r.id, r);
+  for (const i of m.interfaces) ix.interfaces.set(i.id, i);
+  for (const a of m.actions) ix.actions.set(a.id, a);
+  for (const r of m.requirements) ix.requirements.set(r.id, r);
+  for (const r of m.resources) ix.nodes.set(r.id, { ...r, type: 'resource' });
+  for (const s of m.services) ix.nodes.set(`svc:${s.id}`, { id: `svc:${s.id}`, label: s.id, sub: s.label, desc: s.desc, type: 'service' });
+  for (const p of m.processes) for (const st of p.steps) ix.steps.set(st.id, { ...st, process: p });
+  return ix;
+};
+const isOpen = () => S.session?.status === 'open';
+const comments = () => (S.session?.comments ?? []).filter((c) => S.view === 'internal' || !c.internal);
+const countFor = (test) => comments().filter(test).length;
+
+// ---- 화면(iframe) --------------------------------------------------------
+const frame = $('screen');
+const frameDoc = () => {
+  try {
+    return frame.contentDocument;
+  } catch {
+    return null;
+  }
+};
+const currentState = () => frameDoc()?.querySelector('.state[data-state]:not([hidden])')?.dataset.state ?? '';
+const findVisible = (rid) => [...(frameDoc()?.querySelectorAll(`[data-rid="${rid}"]`) ?? [])].find((el) => el.getClientRects().length > 0);
+const screen = () => S.ix?.screens.get(S.screenId);
+
+const go = (screenId, state) => {
+  const sc = S.ix.screens.get(screenId);
+  if (!sc) return;
+  if (S.docId || S.stepId) {
+    S.docId = null;
+    S.stepId = null;
+    showStage();
+    renderNav();
+  }
+  S.screenId = screenId;
+  const widths = S.model.apps.find((a) => a.id === sc.app).widths;
+  S.width = widths.includes(S.widthByApp[sc.app]) ? S.widthByApp[sc.app] : widths[0]; // 폭은 앱별로 기억한다
+  frame.src = `${BASE}/v/${S.versionId}/${sc.file}${state ? `#${state}` : ''}`; // 상태를 지정하면 첫 상태라도 주소에 적는다(화면이 진행 상황에 맞춰 바꾸지 않게)
+  renderStageBar();
+  fit();
+};
+const setState = (state) => {
+  const win = frame.contentWindow;
+  if (win) win.location.hash = state === screen()?.states[0].id ? '' : `#${state}`;
+};
+const fit = () => {
+  const d = DEVICES[S.width];
+  const area = $('stage-area');
+  const pad = S.width === 'phone' ? 64 : 40;
+  const availW = Math.max(200, area.clientWidth - pad);
+  const availH = Math.max(200, area.clientHeight - pad);
+  let height = d.h;
+  if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
+  else {
+    S.scale = Math.min(1, availW / d.w);
+    height = Math.max(600, Math.round(availH / S.scale)); // PC 폭은 세로를 남는 높이에 맞춘다
+  }
+  const fr = $('frame');
+  fr.classList.toggle('phone', S.width === 'phone');
+  fr.style.width = `${d.w}px`;
+  fr.style.height = `${height}px`;
+  fr.style.transform = `scale(${S.scale})`;
+  $('frame-box').style.width = `${d.w * S.scale}px`;
+  $('frame-box').style.height = `${height * S.scale}px`;
+  lastPins = '';
+};
+
+const targetOfElement = (rid) => {
+  const e = S.ix.elements.get(rid);
+  return { type: 'element', id: rid, label: e?.label ?? '', screen: S.screenId, state: currentState() };
+};
+const targetOfScreen = () => ({ type: 'screen', id: S.screenId, label: screen()?.title ?? '', screen: S.screenId, state: currentState() });
+
+const showHover = (rid) => {
+  const box = $('hover-box');
+  const el = rid && findVisible(rid);
+  if (!el) return (box.hidden = true);
+  const r = el.getBoundingClientRect();
+  box.hidden = false;
+  Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+  box.classList.toggle('flip', r.top < 30 / S.scale);
+  const label = $('hover-label');
+  label.textContent = `${rid} ${S.ix.elements.get(rid)?.label ?? ''}`;
+  label.style.transform = `scale(${1 / S.scale})`;
+};
+const onFrameMove = (e) => {
+  if (S.mode !== 'comment') return;
+  showHover(e.target.closest?.('[data-rid]')?.dataset.rid ?? null);
+};
+const blockInComment = (e) => {
+  if (S.mode !== 'comment') return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.type !== 'click') return;
+  const rid = e.target.closest?.('[data-rid]')?.dataset.rid;
+  setTarget(rid ? targetOfElement(rid) : targetOfScreen());
+};
+const onKey = (e) => {
+  const typing = e.target.closest?.('input, textarea, select, [contenteditable]');
+  if (EMBED) {
+    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && ['1', '2', '[', ']', 'Escape'].includes(e.key)) tell({ type: 'key', key: e.key });
+    return;
+  }
+  if (e.key === 'Escape' && S.target && !document.querySelector('dialog[open]')) return setTarget(null);
+  if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === '1') setMode('demo');
+  if (e.key === '2') setMode('comment');
+  if (e.key === '[') $('toggle-left').click();
+  if (e.key === ']') $('toggle-right').click();
+};
+frame.addEventListener('load', () => {
+  const doc = frameDoc();
+  if (!doc?.body) return;
+  S.screenId = doc.body.dataset.screen ?? S.screenId;
+  for (const type of ['click', 'mousedown', 'pointerdown']) doc.addEventListener(type, blockInComment, true);
+  doc.addEventListener('mousemove', onFrameMove);
+  doc.addEventListener('mouseleave', () => showHover(null));
+  doc.addEventListener('keydown', onKey);
+  const style = doc.createElement('style');
+  style.textContent = 'html.rv-comment, html.rv-comment * { cursor: crosshair !important; }';
+  doc.head.append(style);
+  doc.documentElement.classList.toggle('rv-comment', S.mode === 'comment');
+  showHover(null);
+  renderStageBar();
+  renderNav();
+  renderComments();
+  renderItems();
+});
+
+// ---- 코멘트 핀 -----------------------------------------------------------
+let lastPins = '';
+const layoutPins = () => {
+  const doc = frameDoc();
+  if (!doc?.body) return;
+  const fr = $('frame');
+  const groups = new Map();
+  for (const c of comments()) {
+    if (c.target.type !== 'element' || c.target.screen !== S.screenId) continue;
+    if (!groups.has(c.target.id)) groups.set(c.target.id, 0);
+    groups.set(c.target.id, groups.get(c.target.id) + 1);
+  }
+  const wanted = [];
+  for (const [rid, count] of groups) {
+    const el = findVisible(rid);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.bottom < 0 || r.top > fr.clientHeight) continue;
+    wanted.push({ rid, count, x: Math.round(clamp(r.right - 4, 16, fr.clientWidth - 16)), y: Math.round(clamp(r.top + 2, 16, fr.clientHeight - 16)) });
+  }
+  const sig = JSON.stringify([wanted, S.focusId, S.scale]);
+  if (sig !== lastPins) {
+    lastPins = sig;
+    $('pins').replaceChildren(
+      ...wanted.map((p) =>
+        h('button', { type: 'button', class: `pin${S.focusId === p.rid ? ' is-selected' : ''}`, style: `left:${p.x}px;top:${p.y}px;transform:scale(${1 / S.scale})`, title: `${p.rid} 코멘트 ${p.count}건`, onclick: () => focusTarget(targetOfElement(p.rid)) }, String(p.count)),
+      ),
+    );
+  }
+  const st = currentState();
+  if ($('sel-state').value !== st && st) $('sel-state').value = st;
+};
+setInterval(layoutPins, 250);
+
+// ---- 모드, 대상 선택 ------------------------------------------------------
+const setMode = (mode) => {
+  if (mode === 'comment' && !isOpen()) {
+    toast(S.session ? '확정했거나 폐기한 세션에는 코멘트를 달 수 없습니다' : '피드백 세션을 시작하면 코멘트를 달 수 있습니다');
+    mode = 'demo';
+  }
+  S.mode = mode;
+  $('mode-demo').setAttribute('aria-pressed', String(mode === 'demo'));
+  $('mode-comment').setAttribute('aria-pressed', String(mode === 'comment'));
+  $('body').classList.toggle('is-comment', mode === 'comment');
+  frameDoc()?.documentElement.classList.toggle('rv-comment', mode === 'comment');
+  $('mode-hint').textContent = mode !== 'comment' ? '' : S.stepId ? '코멘트 모드 · [이 단계에 코멘트]나 처리 흐름 단계의 [코멘트]를 누르면 그 항목에 코멘트' : S.docId ? '코멘트 모드 · 표의 행이나 문단을 누르면 그 항목에 코멘트' : '코멘트 모드 · 요소를 누르면 그 요소에, 빈 곳을 누르면 화면 전체에 코멘트';
+  if (mode === 'demo') showHover(null);
+  tell({ type: 'mode', mode });
+};
+const setTarget = (target) => {
+  if (target && !isOpen()) return toast('피드백 세션을 시작하면 코멘트를 달 수 있습니다');
+  if (EMBED) {
+    // 코멘트는 앱의 오른쪽 패널에서 쓴다. 여기서는 고른 대상을 알리고 강조만 한다
+    S.focusId = target?.id ?? null;
+    tell({ type: 'target', target });
+    return renderComments();
+  }
+  S.target = target;
+  S.editing = null;
+  S.focusId = target?.id ?? null;
+  if (target) setRightTab('comments');
+  renderComposer();
+  renderComments();
+  if (target) $('composer').querySelector('textarea')?.focus();
+};
+const focusTarget = (t) => {
+  tell({ type: 'focus', target: t });
+  S.focusId = t.id;
+  setRightTab('comments');
+  if (t.type === 'step' && S.ix.steps.get(t.id) && !S.ix.steps.get(t.id).screen) {
+    openStep(t.id);
+    document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return;
+  }
+  // 화면에 묶이지 않은 대상(요구사항·기능·동작 조건·인터페이스)과, 문서를 보던 중에 고른 대상은 문서에서 보여 준다.
+  const inOpenDoc = Boolean(S.docId) && currentDoc().sections.some((s) => s.rows.some((r) => r.target.id === t.id));
+  // 글 문서의 항목은 번호 앞머리(D01-…)로 문서를 찾는다.
+  const proseDoc = t.type === 'section' ? S.docs.find((d) => d.prose && t.id.startsWith(`${d.proseId ?? d.id}-`))?.id : null;
+  const docId = inOpenDoc ? S.docId : (proseDoc ?? (!t.screen || S.docId ? DOC_OF_TARGET[t.type] : null));
+  if (docId) {
+    openDoc(docId, t.id);
+    document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return;
+  }
+  if (t.screen && t.screen !== S.screenId) go(t.screen, t.state);
+  else if (t.state && t.state !== currentState()) setState(t.state);
+  if (t.type === 'element') setTimeout(() => showHover(t.id), 350);
+  setTimeout(() => S.mode !== 'comment' && showHover(null), 1800);
+  if (!t.screen) S.scope = 'all';
+  renderComments();
+  document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+};
+// target 은 값이거나, 누르는 시점의 화면 상태를 읽어야 할 때는 함수다.
+const commentButton = (target, label = '코멘트') => h('button', { type: 'button', class: 'tb mini', title: '이 항목에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget(typeof target === 'function' ? target() : target)) }, label);
+
+// ---- 왼쪽: 프로세스, 화면 --------------------------------------------------
+const renderNav = () => {
+  if (!S.model) return;
+  $('nav-process').replaceChildren(
+    ...S.model.processes.flatMap((p) => [
+      h('div', { class: 'nav-group' }, `${p.id} ${p.name}`),
+      ...p.steps.map((st) => {
+        const n = countFor((c) => c.target.id === st.id || (st.screen && c.target.screen === st.screen));
+        // 화면이 없는 단계(시스템이 하는 처리)는 누르면 가운데에 그 처리의 설명과 호출 흐름을 보인다
+        const current = st.screen ? !S.stepId && st.screen === S.screenId : S.stepId === st.id;
+        return h(
+          'button',
+          { type: 'button', class: `nav-item${st.screen ? '' : ' is-system'}${current ? ' is-current' : ''}`, onclick: st.screen ? () => go(st.screen) : () => openStep(st.id) },
+          h('span', { class: `actor ${st.actor}` }, st.actor),
+          h('span', {}, h('span', { class: 't' }, st.text, st.branch ? h('span', { class: 'branch' }, ` · ${st.branch}`) : null), h('span', { class: 's' }, `${st.id}${st.screen ? ` · ${st.screen}` : ''}`)),
+          h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, isOpen() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 단계에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget({ type: 'step', id: st.id, label: st.text, screen: st.screen ?? '', state: '' })) }, '＋') : null),
+        );
+      }),
+    ]),
+  );
+  $('nav-screens').replaceChildren(
+    ...S.model.apps.flatMap((app) => [
+      h('div', { class: 'nav-group' }, `${app.label} 화면`),
+      ...S.model.screens
+        .filter((sc) => sc.app === app.id)
+        .map((sc) => {
+          const n = countFor((c) => c.target.screen === sc.id);
+          return h('button', { type: 'button', class: `nav-item${sc.id === S.screenId ? ' is-current' : ''}`, onclick: () => go(sc.id) }, h('span', {}), h('span', {}, h('span', { class: 't' }, sc.title), h('span', { class: 's' }, sc.id)), n ? h('span', { class: 'count' }, String(n)) : h('span', {}));
+        }),
+      ...(S.model.planned ?? [])
+        .filter((sc) => sc.app === app.id)
+        .map((sc) => {
+          const n = countFor((c) => c.target.id === sc.id);
+          const target = { type: 'screen', id: sc.id, label: sc.title, context: `화면 목록 · ${sc.status}`, screen: '', state: '' };
+          return h(
+            'div',
+            { class: 'nav-item is-static is-planned', title: sc.status === '보류' ? `${sc.desc}\n협의 필요: ${sc.ask ?? ''}` : sc.desc },
+            h('span', {}),
+            h('span', {}, h('span', { class: 't' }, sc.title), h('span', { class: 's' }, sc.id), h('span', { class: 's plan-desc' }, sc.desc)),
+            h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, h('span', { class: `plan-tag ${sc.status === '보류' ? 'is-hold' : ''}` }, sc.status), isOpen() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 화면에 코멘트', onclick: () => setTarget(target) }, '＋') : null),
+          );
+        }),
+    ]),
+  );
+  $('nav-docs').replaceChildren(
+    h('div', { class: 'nav-group' }, '설계 문서'),
+    ...S.docs.map((doc) => {
+      const ids = new Set(doc.sections.flatMap((s) => s.rows.map((r) => r.target.id)));
+      const n = countFor((c) => ids.has(c.target.id));
+      const size = doc.prose ? `${doc.sections.filter((s) => s.number !== '0').length}절` : `${doc.sections.reduce((sum, s) => sum + s.rows.length, 0)}항목`;
+      return h('button', { type: 'button', class: `nav-item${doc.id === S.docId ? ' is-current' : ''}`, onclick: () => openDoc(doc.id) }, h('span', { class: 'doc-no' }, doc.no), h('span', {}, h('span', { class: 't' }, doc.title), h('span', { class: 's' }, size)), h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null));
+    }),
+    h('div', { class: 'nav-summary' }, '표의 행과 문단마다 코멘트를 달 수 있음. 02~05, 08의 목록 표는 설계 원본에서 뽑은 것. 11은 문서들의 연결을 모은 표'),
+  );
+  const built = S.model.screens.length;
+  const planned = (S.model.planned ?? []).filter((sc) => sc.status === '예정').length;
+  const hold = (S.model.planned ?? []).filter((sc) => sc.status === '보류').length;
+  $('nav-screens').prepend(h('div', { class: 'nav-summary' }, `화면 ${built + planned}개 중 ${built}개 작성${hold ? ` · 보류 ${hold}개` : ''}`));
+};
+
+// ---- 가운데: 문서 보기 ----------------------------------------------------
+// 설계 원본에서 뽑은 문서(요구사항·기능·프로세스·화면·인터페이스)는 표로, 글로 쓴 문서(개요·아키텍처 등)는 글 그대로 보인다.
+// 표의 행, 문단, 목록 항목, 그림, 절 제목마다 코멘트를 달 수 있다.
+const currentDoc = () => S.docs.find((d) => d.id === S.docId);
+const showStage = () => {
+  const doc = Boolean(S.docId || S.stepId);
+  $('doc-area').hidden = !doc;
+  $('stage-area').hidden = doc;
+  $('width-seg').hidden = doc;
+  $('sel-state').parentElement.hidden = doc;
+  $('body').classList.toggle('is-doc', doc);
+  if (!doc) fit();
+};
+const openDoc = (docId, focusId) => {
+  if (!S.docs.some((d) => d.id === docId)) return;
+  S.stepId = null;
+  S.docId = docId;
+  S.scope = 'all'; // 문서의 코멘트는 화면에 묶이지 않으므로 전체 범위로 본다
+  if (focusId) S.focusId = focusId;
+  showStage();
+  showHover(null);
+  renderNav();
+  renderStageBar();
+  renderDoc();
+  renderComments();
+  if (focusId) $('doc').querySelector(`[data-target="${CSS.escape(focusId)}"]`)?.scrollIntoView({ block: 'center' });
+  else $('doc-area').scrollTop = 0;
+};
+// ---- 가운데: 시스템 단계 --------------------------------------------------
+// 화면이 없는 프로세스 단계(메일 발송, 주기 실행, 외부에서 오는 결과 반영)를 누르면 그 처리가 무엇인지 보인다.
+// 원본의 단계에 적은 actions(그 처리가 들어 있는 호출 흐름)를 그대로 펼치고, 화면 버튼 안에서 일어나는 처리면 그 버튼으로 가는 길을 준다.
+const callersOf = (actionId) =>
+  S.model.screens.flatMap((sc) => sc.elements.filter((e) => e.action === actionId).map((e) => ({ screen: sc, element: e })));
+const openStep = (stepId) => {
+  if (!S.ix.steps.get(stepId)) return;
+  S.docId = null;
+  S.stepId = stepId;
+  S.scope = 'all'; // 화면에 묶이지 않은 단계이므로 전체 코멘트에서 이 단계의 것을 강조한다
+  S.focusId = stepId;
+  showStage();
+  showHover(null);
+  renderNav();
+  renderStageBar();
+  renderStep();
+  renderComments();
+  $('doc-area').scrollTop = 0;
+};
+const renderStep = () => {
+  const st = S.ix.steps.get(S.stepId);
+  if (!st) return;
+  const target = { type: 'step', id: st.id, label: st.text, screen: '', state: '' };
+  const n = countFor((c) => c.target.id === st.id);
+  const fnRows = (st.functions ?? []).map((id) => S.ix.functions.get(id)).filter(Boolean);
+  const acts = (st.actions ?? []).map((id) => S.ix.actions.get(id)).filter(Boolean);
+  // 처리 흐름이 없는 단계(화면 안에서 하는 처리)는 그 기능을 보이는 화면 항목으로 안내한다
+  const shown = acts.length ? [] : [...S.ix.elements.values()].filter((e) => (st.functions ?? []).includes(e.function));
+  const openScreen = (screenId, label) => h('button', { type: 'button', class: 'tb mini', onclick: () => go(screenId) }, label);
+  $('doc').classList.remove('is-prose');
+  const parts = [
+    h('h1', {}, `${st.id} ${st.text}`),
+    h('p', { class: 'doc-intro' }, `${st.process.id} ${st.process.name} · ${st.actor}${st.branch ? ` · ${st.branch}` : ''} · 화면이 없는 단계`),
+    h(
+      'div',
+      { class: 'row' },
+      isOpen() ? commentButton(target, '이 단계에 코멘트') : h('span', { class: 'meta' }, '피드백 세션을 고르면 이 단계에 코멘트를 달 수 있습니다'),
+      n ? h('button', { type: 'button', class: 'count', title: '이 단계의 코멘트 보기', onclick: () => focusTarget(target) }, String(n)) : null,
+    ),
+    h('h2', {}, '관련 기능'),
+    h(
+      'ul',
+      {},
+      fnRows.map((f) =>
+        h('li', {}, h('span', { class: 'mono' }, f.id), ` ${f.name}`, (f.requirements ?? []).length ? h('div', { class: 'meta' }, f.requirements.map((r) => `${r} ${S.ix.requirements.get(r)?.text ?? ''}`).join(' · ')) : null),
+      ),
+    ),
+    acts.length ? h('h2', {}, '처리 흐름') : null,
+    ...acts.map((a) => {
+      const callers = callersOf(a.id);
+      return h(
+        'section',
+        { class: 'step-flow' },
+        h(
+          'p',
+          { class: 'doc-note' },
+          a.system
+            ? `일어나는 때: ${a.trigger}`
+            : ['화면에서 이 버튼을 누를 때 함께 일어남: ', ...callers.map((c) => h('span', {}, `${c.screen.id} ${c.screen.title} > ${c.element.label} `, openScreen(c.screen.id, '화면 열기'), ' '))],
+        ),
+        actionCard(a),
+        h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini', onclick: () => (setRightTab('flow'), showAction(a, true), tell({ type: 'action', id: a.id, screen: null, picked: true })) }, '호출 흐름 그림으로 보기')),
+      );
+    }),
+    shown.length ? h('h2', {}, '화면에서 보는 곳') : null,
+    shown.length
+      ? h(
+          'ul',
+          {},
+          shown.map((e) => h('li', {}, h('span', { class: 'mono' }, e.id), ` ${S.ix.screens.get(e.screen)?.title ?? ''} > ${e.label} `, openScreen(e.screen, '화면 열기'))),
+        )
+      : null,
+  ];
+  $('doc').replaceChildren(...parts.filter(Boolean));
+  // 가운데의 처리 흐름은 움직이지 않는 설명이므로 모든 단계를 밝게 보인다(오른쪽 호출 흐름은 차례로 밝아짐)
+  for (const row of $('doc').querySelectorAll('.steps .step')) row.classList.add('shown');
+};
+
+// 글 안의 굵게·코드 표시를 요소로 바꾼다. 글자는 텍스트로만 넣는다.
+const inline = (text) => inlineTokens(text).map((tk) => (tk.t === 'b' ? h('strong', {}, tk.v) : tk.t === 'code' ? h('code', {}, tk.v) : tk.v));
+const unitActions = (target, open) => {
+  const n = countFor((c) => c.target.id === target.id);
+  return h('span', { class: 'prose-act' }, n ? h('button', { type: 'button', class: 'count', title: '이 항목의 코멘트 보기', onclick: (e) => (e.stopPropagation(), focusTarget(target)) }, String(n)) : null, open ? commentButton(target) : null);
+};
+const unit = (tag, target, cls, open, ...children) =>
+  h(tag, { 'data-target': target.id, class: `prose-unit ${cls}${S.focusId === target.id ? ' is-selected' : ''}`, onclick: (e) => S.mode === 'comment' && (e.stopPropagation(), setTarget(target)) }, h('span', { class: 'prose-body' }, ...children), unitActions(target, open));
+const proseBlock = (block, open) => {
+  if (block.kind === 'internal') return h('div', { class: 'inner prose-internal' }, block.text);
+  if (block.kind === 'p') return unit('div', block.target, 'prose-p', open, inline(block.text));
+  if (block.kind === 'figure') return unit('figure', block.target, 'prose-figure', open, h('img', { src: `${BASE}/v/${S.versionId}/assets/${block.src}`, alt: block.alt }), h('figcaption', {}, block.alt));
+  if (block.kind === 'list') return h(block.ordered ? 'ol' : 'ul', { class: 'prose-list' }, ...block.items.map((item) => unit('li', item.target, `prose-item${item.depth ? ' is-sub' : ''}`, open, inline(item.text))));
+  return h(
+    'table',
+    { class: 'doc-table' },
+    h('thead', {}, h('tr', {}, ...block.columns.map((c) => h('th', { scope: 'col' }, c)), h('th', { scope: 'col', class: 'doc-act' }, '코멘트'))),
+    h(
+      'tbody',
+      {},
+      ...block.rows.map((row) =>
+        h(
+          'tr',
+          { 'data-target': row.target.id, class: S.focusId === row.target.id ? 'is-selected' : '', onclick: () => S.mode === 'comment' && setTarget(row.target) },
+          // 원본에서 뽑은 표는 글자를 그대로 넣는다(번호는 한 덩어리로). 내부용 보기에서는 둘째 칸 아래에 내부 메모를 붙인다.
+          ...row.cells.map((text, i) =>
+            block.generated
+              ? h('td', { class: i === 0 && !block.plain ? 'mono' : '' }, withIds(text), i === 1 && S.view === 'internal' && row.internal ? h('div', { class: 'inner' }, row.internal) : null)
+              : h('td', { class: text.length <= 8 ? 'nw' : '' }, inline(text)),
+          ),
+          h('td', { class: 'doc-act' }, unitActions(row.target, open)),
+        ),
+      ),
+    ),
+  );
+};
+const renderProse = (doc, open) => [
+  h('h1', {}, `${doc.no} ${doc.title}`),
+  ...doc.sections.flatMap((section) => [
+    section.number === '0' ? null : unit(section.level === 2 ? 'h2' : 'h3', section.target, 'prose-heading', open, section.title, section.screen ? h('button', { type: 'button', class: 'tb mini', onclick: (e) => (e.stopPropagation(), go(section.screen)) }, '화면 열기') : null),
+    ...section.blocks.map((block) => proseBlock(block, open)),
+  ]),
+];
+// 표 안의 번호(RQ-BK-01 등)는 줄 중간에서 끊기지 않게 한 덩어리로 넣는다. 글자는 그대로 두고 감싸기만 한다.
+const ID_IN_TEXT = /\b(?:RQ|FN|RL|PR|IF|UI|ACT)-[A-Z]{2}-\d{2,3}(?:-\d{2})?\b/g;
+const withIds = (value) => {
+  const text = String(value ?? '');
+  const parts = [];
+  let last = 0;
+  for (const m of text.matchAll(ID_IN_TEXT)) {
+    if (m.index > last) parts.push(text.slice(last, m.index));
+    parts.push(h('span', { class: 'nb' }, m[0]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) parts.push(text.slice(last));
+  return parts;
+};
+const renderDoc = () => {
+  const doc = currentDoc();
+  if (!doc) return;
+  const open = isOpen();
+  const keep = $('doc-area').scrollTop;
+  $('doc').classList.toggle('is-prose', Boolean(doc.prose));
+  if (doc.prose) {
+    $('doc').replaceChildren(...renderProse(doc, open).filter(Boolean));
+    $('doc-area').scrollTop = keep;
+    return;
+  }
+  $('doc').replaceChildren(
+    h('h1', {}, `${doc.no} ${doc.title}`),
+    h('p', { class: 'doc-intro' }, doc.intro),
+    ...doc.sections.flatMap((section) => [
+      h('h2', { id: `doc-${section.id}` }, section.title, section.screen ? h('button', { type: 'button', class: 'tb mini', onclick: () => go(section.screen) }, '화면 열기') : null),
+      section.note ? h('p', { class: 'doc-note' }, section.note) : null,
+      h(
+        'table',
+        { class: 'doc-table' },
+        h('thead', {}, h('tr', {}, ...section.columns.map((c) => h('th', { scope: 'col' }, c)), h('th', { scope: 'col', class: 'doc-act' }, '코멘트'))),
+        h(
+          'tbody',
+          {},
+          ...section.rows.map((row) => {
+            const n = countFor((c) => c.target.id === row.target.id);
+            return h(
+              'tr',
+              { 'data-target': row.target.id, class: S.focusId === row.target.id ? 'is-selected' : '', onclick: () => S.mode === 'comment' && setTarget(row.target) },
+              ...row.cells.map((text, i) => h('td', { class: i === 0 && !section.plain ? 'mono' : '' }, withIds(text), i === 1 && S.view === 'internal' && row.internal ? h('div', { class: 'inner' }, row.internal) : null)),
+              h('td', { class: 'doc-act' }, n ? h('button', { type: 'button', class: 'count', title: '이 항목의 코멘트 보기', onclick: (e) => (e.stopPropagation(), focusTarget(row.target)) }, String(n)) : null, open ? commentButton(row.target) : null),
+            );
+          }),
+        ),
+      ),
+    ]),
+  );
+  $('doc-area').scrollTop = keep;
+};
+
+const renderStageBar = () => {
+  if (S.stepId) {
+    const st = S.ix.steps.get(S.stepId);
+    $('screen-id').textContent = '시스템 단계';
+    $('screen-title').textContent = st ? `${st.id} ${st.text}` : '';
+    return;
+  }
+  if (S.docId) {
+    $('screen-id').textContent = '문서';
+    $('screen-title').textContent = currentDoc() ? `${currentDoc().no} ${currentDoc().title}` : '';
+    return;
+  }
+  const sc = screen();
+  if (!sc) return;
+  $('screen-id').textContent = sc.id;
+  $('screen-title').textContent = sc.title;
+  const widths = S.model.apps.find((a) => a.id === sc.app).widths;
+  $('width-seg').replaceChildren(...widths.map((w) => h('button', { type: 'button', 'aria-pressed': String(S.width === w), onclick: () => ((S.width = w), (S.widthByApp[sc.app] = w), renderStageBar(), fit()) }, DEVICES[w].label)));
+  $('sel-state').replaceChildren(...sc.states.map((st) => h('option', { value: st.id }, st.label)));
+  $('sel-state').value = currentState() || sc.states[0].id;
+};
+
+// ---- 오른쪽: 코멘트 -------------------------------------------------------
+const setRightTab = (tab) => {
+  S.rightTab = tab;
+  for (const b of document.querySelectorAll('[data-right]')) b.setAttribute('aria-pressed', String(b.dataset.right === tab));
+  for (const name of ['comments', 'flow', 'items']) $(`pane-${name}`).hidden = name !== tab;
+};
+const targetLine = (t, clickable) =>
+  h(clickable ? 'button' : 'span', { type: clickable ? 'button' : null, class: 'target', onclick: clickable ? () => focusTarget(t) : null }, h('span', { class: 'mono' }, t.id), h('span', {}, [TYPE_LABEL[t.type], t.label, t.state && t.type !== 'step' ? `상태 ${screenStateLabel(t)}` : ''].filter(Boolean).join(' · ')));
+const screenStateLabel = (t) => S.ix.screens.get(t.screen)?.states.find((s) => s.id === t.state)?.label ?? t.state;
+const picker = (options, value, onPick) => h('span', { class: 'pick', role: 'group' }, options.map((o) => h('button', { type: 'button', 'aria-pressed': String(o === value), onclick: () => onPick(o) }, o)));
+
+const renderComposer = () => {
+  const host = $('composer');
+  if (!S.session) return host.replaceChildren(h('div', { class: 'card empty' }, '피드백 세션을 선택하거나 새로 시작하면 코멘트를 달 수 있습니다.', h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb primary', onclick: openNewSession }, '새 세션'))));
+  if (!isOpen()) return host.replaceChildren(h('div', { class: 'card empty' }, S.session.status === 'shared' ? '확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다.' : '폐기한 세션입니다. 코멘트는 읽기만 할 수 있습니다.'));
+  if (!S.target) return host.replaceChildren(h('div', { class: 'card empty' }, '코멘트 모드에서 화면 요소를 누르거나, 프로세스 · 호출 흐름 · 화면 항목의 [코멘트]를 누르십시오.', h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget(targetOfScreen()) }, '이 화면 전체에 코멘트'), h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget({ type: 'general', id: 'GENERAL', label: '화면에 속하지 않는 의견', screen: '', state: '' }) }, '전체 의견'))));
+
+  const d = S.draft;
+  const el = S.target.type === 'element' ? S.ix.elements.get(S.target.id) : null;
+  const text = h('textarea', { placeholder: '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 환자 정보는 적지 않습니다.', value: d.text, oninput: (e) => (d.text = e.target.value), onkeydown: (e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && submit() });
+  const submit = guard(async () => {
+    if (!d.text.trim()) return toast('내용을 적어 주십시오');
+    const body = { kind: d.kind, speaker: d.speaker, internal: d.internal, text: d.text };
+    if (S.editing) await api('PATCH', `/api/sessions/${S.session.id}/comments/${S.editing}`, body);
+    else await api('POST', `/api/sessions/${S.session.id}/comments`, { ...body, target: S.target });
+    Object.assign(d, { text: '', kind: '의견', internal: false });
+    const keep = S.target.id;
+    S.target = null;
+    S.editing = null;
+    await reloadSession();
+    S.focusId = keep;
+    renderComments();
+  });
+  host.replaceChildren(
+    h(
+      'div',
+      { class: 'card composer' },
+      h('div', { class: 'row' }, h('strong', {}, S.editing ? `${S.editing} 수정` : '새 코멘트'), targetLine(S.target, false)),
+      el ? h('p', { class: 'note' }, el.desc) : S.target.context ? h('p', { class: 'note' }, S.target.context) : null,
+      h('div', { class: 'row' }, picker(KINDS, d.kind, (v) => ((d.kind = v), renderComposer())), picker(SPEAKERS, d.speaker, (v) => ((d.speaker = v), renderComposer()))),
+      text,
+      h('div', { class: 'row' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모(회의용 보기에서 숨김)'), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb', onclick: () => setTarget(null) }, '취소'), h('button', { type: 'button', class: 'tb primary', onclick: submit }, S.editing ? '저장' : '등록')),
+    ),
+  );
+};
+
+const renderComments = () => {
+  const all = comments();
+  $('n-comments').textContent = all.length ? String(all.length) : '';
+  for (const b of document.querySelectorAll('[data-scope]')) b.setAttribute('aria-pressed', String(b.dataset.scope === S.scope));
+  const list = S.scope === 'screen' ? all.filter((c) => c.target.screen === S.screenId) : all;
+  const responses = S.session?.responses?.items ?? {};
+  $('comment-list').replaceChildren(
+    ...(list.length
+      ? list.map((c) => {
+          const reply = responses[c.id];
+          return h(
+            'article',
+            { class: `card${S.focusId === c.target.id ? ' is-selected' : ''}`, 'data-target': c.target.id },
+            h('div', { class: 'row' }, h('span', { class: 'mono' }, c.id), h('span', { class: `chip ${cls(c.kind)}` }, c.kind), h('span', { class: 'chip' }, c.speaker), c.author?.name ? h('span', { class: 'meta' }, c.author.name) : null, c.internal ? h('span', { class: 'chip 내부' }, '내부') : null, c.include === false ? h('span', { class: 'chip' }, '공유 제외') : null, h('span', { class: 'spacer' }), h('span', { class: 'meta' }, when(c.updatedAt ?? c.createdAt))),
+            targetLine(c.target, true),
+            h('p', { class: 'text' }, c.text),
+            reply ? h('div', { class: 'reply' }, h('div', { class: 'row' }, h('span', { class: `chip ${cls(reply.status)}` }, reply.status), reply.version ? h('span', { class: 'meta' }, `반영 버전 ${reply.version}`) : null), reply.note ? h('p', { class: 'text' }, reply.note) : null) : null,
+            isOpen() && canEdit(c)
+              ? h(
+                  'div',
+                  { class: 'row' },
+                  h('button', { type: 'button', class: 'tb mini', onclick: () => editComment(c) }, '수정'),
+                  h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => ((await confirmBox({ title: '코멘트 삭제', text: `${c.id} 코멘트를 지웁니다.`, ok: '삭제' })).ok ? (await api('DELETE', `/api/sessions/${S.session.id}/comments/${c.id}`), await reloadSession()) : null)) }, '삭제'),
+                )
+              : null,
+          );
+        })
+      : [h('div', { class: 'card empty' }, S.session ? (S.scope === 'screen' ? '이 화면에는 아직 코멘트가 없습니다.' : '아직 코멘트가 없습니다.') : '세션을 선택하면 코멘트가 보입니다.')]),
+  );
+  if (S.docId) renderDoc();
+  if (S.stepId) renderStep();
+};
+const editComment = (c) => {
+  S.target = c.target;
+  S.editing = c.id;
+  S.draft = { kind: c.kind, speaker: c.speaker, internal: Boolean(c.internal), text: c.text };
+  renderComposer();
+  $('composer').querySelector('textarea')?.focus();
+};
+
+// ---- 오른쪽: 호출 흐름 -----------------------------------------------------
+const DIAGRAM = [
+  ['사용자', ['browser']],
+  ['진입', ['cdn', 'cognito', 'apigw']],
+  ['전달', ['alb']],
+  ['서비스 (ECS Fargate)', ['svc:directory', 'svc:visit', 'svc:clinical', 'svc:payments']],
+  [null, ['svc:payment-webhook', 'svc:account-admin', 'svc:audit', 'svc:pdf-worker']],
+  ['데이터 · 연계', ['rds', 's3', 'ses', 'chime']],
+  [null, ['sqs', 'events', 'pg']],
+];
+// 구성도의 줄. 위에 정해 둔 배치가 이 원본의 구성 요소를 다 담으면 그대로 쓰고, 아니면 원본에서 줄을 만든다:
+// 구성 요소의 묶음(group)과 서비스를, 호출 흐름에서 처음 나오는 차례가 이른 것부터 놓는다(어느 흐름에도 나오지 않는 묶음은 뒤에 원본의 차례대로).
+const diagramRows = () => {
+  const fixed = DIAGRAM.map(([label, ids]) => [label, ids.filter((id) => S.ix.nodes.has(id))]).filter(([, ids]) => ids.length);
+  const placed = new Set(fixed.flatMap(([, ids]) => ids));
+  if ([...S.ix.nodes.keys()].every((id) => placed.has(id))) return fixed;
+  const rows = [];
+  for (const r of S.model.resources) {
+    const row = rows.find(([group]) => group === (r.group ?? ''));
+    if (row) row[1].push(r.id);
+    else rows.push([r.group ?? '', [r.id]]);
+  }
+  if (S.model.services.length) rows.push(['서비스', S.model.services.map((sv) => `svc:${sv.id}`)]);
+  const position = (ids) => {
+    const firsts = S.model.actions.map((a) => a.steps.findIndex((st) => ids.includes(st.node) || (st.with ?? []).some((w) => ids.includes(w)))).filter((i) => i >= 0);
+    return firsts.length ? firsts.reduce((sum, i) => sum + i, 0) / firsts.length : Infinity;
+  };
+  return rows
+    .map((row, i) => [position(row[1]), i, row])
+    .sort((x, y) => x[0] - y[0] || x[1] - y[1])
+    .map(([, , row]) => row);
+};
+const renderDiagram = () => {
+  $('diagram').replaceChildren(
+    h(
+      'div',
+      { class: 'diagram' },
+      diagramRows().flatMap(([label, ids]) => [
+        label ? h('div', { class: 'd-label' }, label) : null,
+        h(
+          'div',
+          { class: 'd-row' },
+          ids.map((id) => {
+            const n = S.ix.nodes.get(id);
+            return h('button', { type: 'button', class: 'd-node', 'data-node': id, title: `${n.desc ?? n.sub ?? ''}${isOpen() ? ' (누르면 코멘트)' : ''}`, onclick: () => setTarget({ type: n.type, id, label: `${n.label} ${n.sub ?? ''}`.trim(), screen: '', state: '' }) }, n.label, n.sub ? h('small', {}, n.sub) : null);
+          }),
+        ),
+      ]),
+    ),
+  );
+};
+const actionCard = (a) => {
+  const fn = S.ix.functions.get(a.function);
+  const itf = S.ix.interfaces.get(a.interface);
+  const chips = (ids) => (ids ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id)?.status ?? '')}`, title: S.ix.rules.get(id)?.text ?? '' }, id));
+  return h(
+    'div',
+    { class: 'card' },
+    h('div', { class: 'row' }, h('strong', {}, a.label), h('span', { class: 'meta' }, a.trigger)),
+    h('dl', { class: 'kv' }, a.access ? h('dt', {}, '권한') : null, a.access ? h('dd', {}, a.access) : null, h('dt', {}, '기능'), h('dd', { class: 'row' }, h('span', { class: 'mono' }, fn.id), fn.name, commentButton({ type: 'function', id: fn.id, label: fn.name, screen: '', state: '' })), itf ? h('dt', {}, '인터페이스') : null, itf ? h('dd', { class: 'row' }, h('span', { class: 'mono' }, itf.id), itf.name, commentButton({ type: 'interface', id: itf.id, label: `${itf.method} ${itf.path}`, screen: '', state: '' })) : null),
+    itf ? h('div', { class: 'api' }, h('b', {}, itf.method), ` ${itf.path}`) : h('div', { class: 'api' }, '화면이 부르지 않는 처리(시스템)'),
+    h(
+      'ol',
+      { class: 'steps' },
+      a.steps.map((st, i) => {
+        const node = S.ix.nodes.get(st.node);
+        const inner = S.view === 'internal' && st.internal ? h('div', { class: 'inner' }, [st.internal.data ? `데이터: ${st.internal.data.join(', ')}` : null, st.internal.audit ? `감사 기록: ${st.internal.audit}` : null, st.internal.note].filter(Boolean).map((line) => h('div', {}, line))) : null;
+        return h(
+          'li',
+          { class: 'step', 'data-step': String(i) },
+          h('span', { class: 'n' }, String(i + 1)),
+          h('div', {}, h('div', { class: 'where' }, `${node.type === 'service' ? `${node.label} · ${node.sub}` : node.label}${st.with ? ` + ${st.with.map((w) => S.ix.nodes.get(w).label).join(', ')}` : ''}${st.after ? ' (응답 후 처리)' : ''}`), h('div', { class: 'what' }, st.text), st.rules ? h('div', { class: 'row' }, chips(st.rules)) : null, inner),
+          commentButton({ type: 'flow-step', id: `${a.id}#${i + 1}`, label: `${a.label} ${i + 1}단계 ${node.label}`, context: st.text, screen: '', state: '' }),
+        );
+      }),
+    ),
+    h('p', { class: 'note' }, `결과: ${a.result}`),
+  );
+};
+const markFlow = (a, upto) => {
+  for (const n of document.querySelectorAll('.d-node')) {
+    n.classList.remove('on', 'done');
+    n.querySelector('i')?.remove();
+  }
+  a.steps.forEach((st, i) => {
+    const row = document.querySelector(`#flow-current [data-step="${i}"]`);
+    row?.classList.toggle('shown', i <= upto);
+    row?.classList.toggle('on', i === upto);
+    if (i > upto) return;
+    for (const id of [st.node, ...(st.with ?? [])]) {
+      const n = document.querySelector(`.d-node[data-node="${id}"]`);
+      if (!n) continue;
+      n.classList.add(i === upto ? 'on' : 'done');
+      if (!n.querySelector('i')) n.append(h('i', {}, String(i + 1)));
+    }
+  });
+};
+const showAction = (a, animate) => {
+  clearInterval(S.flow.timer);
+  S.flow.current = a;
+  $('flow-current').replaceChildren(actionCard(a));
+  if (!animate) return markFlow(a, a.steps.length);
+  let i = 0;
+  markFlow(a, 0);
+  S.flow.timer = setInterval(() => {
+    i += 1;
+    markFlow(a, i);
+    if (i >= a.steps.length) clearInterval(S.flow.timer);
+  }, 480);
+};
+const renderFlowLog = () => {
+  $('flow-log').replaceChildren(
+    S.flow.log.length > 1 ? h('div', { class: 'sec' }, '앞선 동작') : null,
+    ...S.flow.log.slice(1, 12).map((entry) => h('button', { type: 'button', class: 'item', onclick: () => showAction(entry.action, false) }, h('span', {}, h('span', { class: 'mono' }, `${entry.screen} `), entry.action.label), h('span', { class: 'meta' }, entry.at))),
+  );
+};
+const playAction = (id, screenId) => {
+  const a = S.ix?.actions.get(id);
+  if (!a) return;
+  S.flow.log.unshift({ action: a, screen: screenId ?? S.screenId, at: new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) });
+  if ($('follow-flow').checked && S.mode === 'demo' && !S.target) setRightTab('flow');
+  showAction(a, true);
+  renderFlowLog();
+  tell({ type: 'action', id, screen: screenId ?? S.screenId });
+};
+window.addEventListener('message', (e) => {
+  if (e.origin !== location.origin || !['isos-demo', 'feedev-demo'].includes(e.data?.source) || e.data.type !== 'action') return;
+  playAction(String(e.data.id), typeof e.data.screen === 'string' ? e.data.screen : null);
+});
+
+// ---- 오른쪽: 화면 항목 -----------------------------------------------------
+const renderItems = () => {
+  const sc = screen();
+  if (!sc) return;
+  const ruleIds = [...new Set(sc.elements.flatMap((e) => e.rules ?? []))];
+  const fnIds = [...new Set(sc.elements.map((e) => e.function).filter(Boolean))];
+  const reqIds = [...new Set(fnIds.flatMap((id) => S.ix.functions.get(id)?.requirements ?? []))];
+  const ruleRow = (id) => {
+    const r = S.ix.rules.get(id);
+    return h('div', { class: 'rule' }, h('span', { class: `chip ${cls(r.status)}`, title: r.status === '기본안' ? `협의 필요: ${r.ask ?? ''}` : '' }, r.status), h('span', {}, h('span', { class: 'mono' }, `${r.id} `), h('strong', {}, r.name), h('div', {}, r.text)), commentButton({ type: 'rule', id: r.id, label: r.name, context: r.text, screen: S.screenId, state: '' }));
+  };
+  $('items').replaceChildren(
+    h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'mono' }, sc.id), h('strong', {}, sc.title), h('span', { class: 'spacer' }), commentButton(targetOfScreen)), h('p', { class: 'note' }, sc.desc), h('div', { class: 'row' }, sc.states.map((st) => h('button', { type: 'button', class: 'tb mini', onclick: () => setState(st.id) }, st.label)))),
+    h('div', { class: 'sec' }, '화면 항목'),
+    ...sc.elements.map((e) =>
+      h(
+        'div',
+        { class: 'item', onmouseenter: () => showHover(e.id), onmouseleave: () => S.mode !== 'comment' && showHover(null) },
+        h('div', {}, h('div', { class: 'row' }, h('span', { class: 'mono' }, e.id), h('strong', {}, e.label), h('span', { class: 'chip' }, e.type)), h('div', { class: 'desc' }, e.desc), S.view === 'internal' && e.internal?.note ? h('div', { class: 'inner' }, e.internal.note) : null, h('div', { class: 'row' }, e.function ? h('span', { class: 'chip', title: S.ix.functions.get(e.function)?.name }, e.function) : null, (e.rules ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id).status)}`, title: S.ix.rules.get(id).text }, id)))),
+        commentButton(() => targetOfElement(e.id)),
+      ),
+    ),
+    ruleIds.length ? h('div', { class: 'sec' }, '동작 조건') : null,
+    ruleIds.length ? h('div', { class: 'card' }, ruleIds.map(ruleRow)) : null,
+    reqIds.length ? h('div', { class: 'sec' }, '관련 요구사항') : null,
+    reqIds.length ? h('div', { class: 'card' }, reqIds.map((id) => h('div', { class: 'rule' }, h('span', { class: 'mono' }, id), h('span', {}, S.ix.requirements.get(id).text), commentButton({ type: 'requirement', id, label: S.ix.requirements.get(id).text.slice(0, 40), screen: '', state: '' })))) : null,
+  );
+};
+
+// ---- 버전, 세션 ----------------------------------------------------------
+const renderSelectors = () => {
+  $('sel-version').replaceChildren(...S.versions.map((v) => h('option', { value: v.id }, `${v.id} · ${v.title}${v.basedOn ? ` (기준 ${v.basedOn})` : ''}`)));
+  $('sel-version').value = S.versionId;
+  // 세션은 버전에 묶이므로 고른 버전의 세션만 보인다. 회의 세션(담당자가 연 세션)에는 표시를 붙인다
+  const ofVersion = S.sessions.filter((s) => s.versionId === S.versionId);
+  $('sel-session').replaceChildren(
+    h('option', { value: '' }, ofVersion.length ? `세션 고르기 (이 버전 ${ofVersion.length}개)` : '이 버전의 세션 없음'),
+    ...ofVersion.map((s) => h('option', { value: s.id }, `${s.id === S.meetingSession ? '● 회의 세션 · ' : ''}${s.id} · ${s.title} · ${STATUS_LABEL[s.status]}`)),
+  );
+  $('sel-session').value = S.session?.id ?? '';
+  $('btn-meeting').hidden = !isOwner() || !isOpen() || S.session?.id === S.meetingSession;
+  const pill = $('session-status');
+  pill.hidden = !S.session;
+  if (S.session) {
+    pill.className = `pill ${S.session.status}`;
+    pill.textContent = `${STATUS_LABEL[S.session.status]} · 코멘트 ${S.session.comments.length}`;
+  }
+  $('btn-review').disabled = !S.session;
+  $('btn-review').hidden = !isOwner();
+  $('btn-new-session').hidden = !isOwner();
+  $('viewer').hidden = isOwner();
+  $('viewer').textContent = `접속: ${S.viewer.name ?? ''}`;
+};
+const renderAll = () => {
+  renderSelectors();
+  renderNav();
+  renderStageBar();
+  renderComposer();
+  renderComments();
+  renderItems();
+  renderDoc();
+  lastPins = '';
+};
+const loadModel = async () => {
+  S.model = await api('GET', `/api/versions/${S.versionId}/model?view=${S.view}`);
+  S.ix = buildIndex(S.model);
+  // 설계 문서 10종: 원본에서 뽑는 문서와 글로 쓴 문서를 번호 순으로 함께 둔다.
+  const prose = await api('GET', `/api/versions/${S.versionId}/prose?view=${S.view}`);
+  const proseDocs = prose.map((p) => parseProse(p.text, { no: p.no }));
+  // 11 요구사항 추적표는 위 문서들의 연결을 다시 모은 표다. 글 문서가 있는 버전에서만 보인다.
+  // 원본에서 뽑는 문서에 같은 번호의 글이 있으면 한 문서로 합쳐 보인다(글의 '@표' 자리에 뽑은 표가 들어간다).
+  S.docs = [...composeDocs(buildDocs(S.model), proseDocs), ...(proseDocs.length ? [buildTrace(S.model, proseDocs)] : [])].sort((a, b) => a.no.localeCompare(b.no));
+  if (S.docId && !S.docs.some((d) => d.id === S.docId)) S.docId = null; // 이 버전에 없는 문서를 보고 있었으면 화면 시연으로 돌아간다
+  if (S.stepId && (!S.ix.steps.get(S.stepId) || S.ix.steps.get(S.stepId).screen)) S.stepId = null; // 이 버전에 없는 단계도 같다
+  showStage();
+  $('project').textContent = `${S.model.meta.project} · ${S.model.meta.scope}`;
+  renderDiagram();
+  if (S.flow.current) showAction(S.ix.actions.get(S.flow.current.id) ?? S.flow.current, false);
+  // 문서 목록은 여기서 만든 것이 기준이다. 앱은 이 목록으로 왼쪽의 문서 탭을 그린다(문서마다 코멘트를 달 수 있는 대상의 번호까지)
+  tell({
+    type: 'docs',
+    version: S.versionId,
+    view: S.view,
+    docs: S.docs.map((d) => ({
+      id: d.id,
+      no: d.no,
+      title: d.title,
+      size: d.prose ? `${d.sections.filter((sec) => sec.number !== '0').length}절` : `${d.sections.reduce((sum, sec) => sum + sec.rows.length, 0)}항목`,
+      targets: [...new Set(d.sections.flatMap((sec) => sec.rows.map((r) => r.target.id)))],
+    })),
+  });
+};
+const selectVersion = async (id, keepScreen = true) => {
+  S.versionId = id;
+  await loadModel();
+  if (S.session && S.session.versionId !== id) S.session = null;
+  S.target = null;
+  // 화면을 아직 하나도 그리지 않은 원본이면 문서만 볼 수 있다
+  const first = keepScreen && S.ix.screens.has(S.screenId) ? S.screenId : S.model.screens[0]?.id;
+  if (first) go(first);
+  else S.screenId = null;
+  if (!isOpen()) setMode('demo');
+  renderAll();
+  savePrefs();
+};
+const refreshState = async () => {
+  const state = await api('GET', '/api/state');
+  S.versions = state.versions;
+  S.sessions = state.sessions;
+  // 회의용으로 띄운 서버: 보기 전환을 숨기고 회의용 보기로 고정한다(서버도 내부용 내용을 내보내지 않는다).
+  S.meeting = Boolean(state.meeting);
+  $('view-internal').parentElement.hidden = S.meeting;
+  if (S.meeting) S.view = 'external';
+  const wasOwner = S.viewer.role === 'owner';
+  S.viewer = state.viewer ?? { role: 'owner', name: null, login: null };
+  S.meetingSession = state.meetingSession ?? null;
+  // 구성원은 우리 쪽 사람이므로 새 코멘트의 발언자 기본값을 '우리'로(고를 수는 있음)
+  if (wasOwner && !isOwner() && !S.draft.text) S.draft.speaker = '우리';
+};
+// 여럿이 함께 코멘트를 다는 동안 다른 사람의 코멘트를 10초마다 받아 온다. 바뀐 것이 있을 때만 목록을 다시 그린다(작성 중인 글은 그대로).
+const signature = (s) => (s ? `${s.status}|${s.comments.map((c) => `${c.id}:${c.updatedAt ?? ''}`).join(',')}` : '');
+setInterval(async () => {
+  if (document.hidden) return;
+  try {
+    const before = S.meetingSession;
+    await refreshState();
+    if (S.meetingSession !== before) {
+      if (!EMBED && S.meetingSession && !isOwner() && S.session?.id !== S.meetingSession && !S.target && !S.draft.text) {
+        await selectSession(S.meetingSession);
+        toast('담당자가 연 회의 세션으로 바꿨습니다');
+        return;
+      }
+      renderSelectors();
+    }
+  } catch {
+    // 잠깐 끊겨도 다음 차례에 다시 받는다
+  }
+  if (!S.session) return;
+  try {
+    const fresh = await api('GET', `/api/sessions/${S.session.id}`);
+    if (!S.session || fresh.id !== S.session.id || signature(fresh) === signature(S.session)) return;
+    S.session = fresh;
+    renderSelectors();
+    renderComments();
+  } catch {
+    // 잠깐 끊겨도 다음 차례에 다시 받는다
+  }
+}, 10_000);
+const reloadSession = async () => {
+  await refreshState();
+  if (S.session) S.session = await api('GET', `/api/sessions/${S.session.id}`);
+  renderAll();
+};
+const selectSession = async (id) => {
+  S.session = id ? await api('GET', `/api/sessions/${id}`) : null;
+  S.target = null;
+  S.focusId = null;
+  if (S.session && S.session.versionId !== S.versionId) await selectVersion(S.session.versionId);
+  if (!isOpen()) setMode('demo');
+  renderAll();
+  savePrefs();
+};
+const setView = async (view) => {
+  S.view = view;
+  $('view-external').setAttribute('aria-pressed', String(view === 'external'));
+  $('view-internal').setAttribute('aria-pressed', String(view === 'internal'));
+  await loadModel();
+  renderAll();
+  if ($('dlg-review').open) renderReview();
+};
+
+const openNewSession = () => {
+  const v = S.versions.find((x) => x.id === S.versionId);
+  if (v?.work) return toast('작업본으로는 세션을 시작할 수 없습니다. 버전을 고르십시오');
+  $('ns-version').value = `${v.id} · ${v.title}`;
+  const d = new Date();
+  $('ns-date').value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  $('ns-owner').value = prefs.owner ?? '';
+  $('ns-error').hidden = true;
+  $('dlg-session').showModal();
+  $('ns-title').focus();
+};
+$('form-session').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const s = await api('POST', '/api/sessions', { versionId: S.versionId, title: $('ns-title').value, date: $('ns-date').value, attendees: $('ns-attendees').value, owner: $('ns-owner').value });
+    prefs.owner = $('ns-owner').value;
+    $('dlg-session').close();
+    $('ns-title').value = '';
+    $('ns-attendees').value = '';
+    await refreshState();
+    await selectSession(s.id);
+    setMode('comment');
+    toast(`${s.id} 세션을 시작했습니다. 구성원 화면도 이 세션으로 열립니다`);
+  } catch (err) {
+    $('ns-error').textContent = err.message;
+    $('ns-error').hidden = false;
+  }
+});
+
+// ---- 검토 · 확정 ----------------------------------------------------------
+const patchComment = guard(async (c, body) => {
+  await api('PATCH', `/api/sessions/${S.session.id}/comments/${c.id}`, body);
+  await reloadSession();
+  renderReview();
+});
+const renderReview = () => {
+  const s = S.session;
+  if (!s) return;
+  const open = s.status === 'open';
+  $('rv-title').textContent = `${s.id} · ${s.title}`;
+  $('rv-meta').textContent = `기준 버전 ${s.versionId} · 회의 일자 ${s.date} · 참석 ${s.attendees || '(적지 않음)'} · 검토·확정 담당 ${s.owner}`;
+  const included = s.comments.filter((c) => c.include !== false).length;
+  $('rv-count').textContent = `코멘트 ${s.comments.length}건 · 공유 대상 ${included}건 · 제외 ${s.comments.length - included}건`;
+  $('rv-share').hidden = !open || S.meeting;
+  $('rv-share').disabled = !included;
+  $('rv-unshare').hidden = s.status !== 'shared' || Boolean(s.responses) || S.meeting;
+  $('rv-discard').hidden = s.status === 'discarded' || S.meeting;
+  const banner = s.status === 'shared' ? h('div', { class: 'banner' }, `${when(s.sharedAt)}에 확정해 공유한 세션입니다. 공유한 내용은 고칠 수 없습니다.`, s.responses ? h('div', {}, `반영 작업: ${s.responses.plan ?? '진행 중'}${s.responses.resultVersion ? ` · 결과 버전 ${s.responses.resultVersion}` : ''}`) : h('div', {}, '반영 작업을 시작하기 전이라면 [공유 취소]로 되돌릴 수 있습니다.')) : s.status === 'discarded' ? h('div', { class: 'banner warn' }, `폐기한 세션입니다.${s.discardReason ? ` 사유: ${s.discardReason}` : ''}`) : h('div', { class: 'banner' }, '회의에서 적은 코멘트를 검토합니다. 내용을 고치거나 공유에서 제외한 뒤 [피드백 확정 및 공유]를 누르면 이 버전 기준의 확정본이 전달됩니다. 그 전에는 전달되지 않습니다.');
+  const rows = s.comments.filter((c) => S.view === 'internal' || !c.internal);
+  const hiddenCount = s.comments.length - rows.length;
+  const select = (options, value, onChange) => h('select', { disabled: !open, onchange: (e) => onChange(e.target.value) }, options.map((o) => h('option', { value: o, selected: o === value }, o)));
+  $('rv-body').replaceChildren(
+    S.meeting ? h('div', { class: 'banner warn' }, `회의용으로 띄운 서버입니다. 검토와 확정은 회의가 끝난 뒤 다시 띄워서 하십시오.${s.hiddenInternal ? ` 내부 메모 ${s.hiddenInternal}건은 지금 보이지 않습니다.` : ''}`) : null,
+    banner,
+    hiddenCount ? h('div', { class: 'banner warn' }, `내부 메모 ${hiddenCount}건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.`) : null,
+    rows.length
+      ? h(
+          'table',
+          { class: 'rv-table' },
+          h('thead', {}, h('tr', {}, ['공유', '번호', '대상', '종류', '발언', '내용', ''].map((t) => h('th', {}, t)))),
+          h(
+            'tbody',
+            {},
+            rows.map((c) =>
+              h(
+                'tr',
+                { class: c.include === false ? 'is-excluded' : '' },
+                h('td', {}, h('input', { type: 'checkbox', checked: c.include !== false, disabled: !open, 'aria-label': `${c.id} 공유에 포함`, onchange: (e) => patchComment(c, { include: e.target.checked }) })),
+                h('td', {}, h('span', { class: 'mono' }, c.id), c.author?.name ? h('div', { class: 'meta' }, c.author.name) : null, c.internal ? h('div', {}, h('span', { class: 'chip 내부' }, '내부')) : null),
+                h('td', { style: 'min-width:200px' }, targetLine(c.target, false)),
+                h('td', {}, select(KINDS, c.kind, (v) => patchComment(c, { kind: v }))),
+                h('td', {}, select(SPEAKERS, c.speaker, (v) => patchComment(c, { speaker: v }))),
+                h('td', { style: 'width:42%' }, open ? h('textarea', { value: c.text, onchange: (e) => (e.target.value.trim() ? patchComment(c, { text: e.target.value }) : (e.target.value = c.text)) }) : h('p', { class: 'text' }, c.text)),
+                h('td', {}, open ? h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => (await api('DELETE', `/api/sessions/${s.id}/comments/${c.id}`), await reloadSession(), renderReview())) }, '삭제') : null),
+              ),
+            ),
+          ),
+        )
+      : h('div', { class: 'card empty' }, '이 세션에는 코멘트가 없습니다.'),
+  );
+};
+$('btn-review').addEventListener('click', () => {
+  if (!S.session) return;
+  renderReview();
+  $('dlg-review').showModal();
+});
+$('rv-share').addEventListener(
+  'click',
+  guard(async () => {
+    const s = S.session;
+    const included = s.comments.filter((c) => c.include !== false).length;
+    const answer = await confirmBox({ title: '피드백 확정 및 공유', text: `기준 버전 ${s.versionId} · 코멘트 ${s.comments.length}건 중 ${included}건을 확정해 공유합니다. 공유한 뒤에는 이 세션의 코멘트를 고칠 수 없습니다.`, ok: '확정 및 공유' });
+    if (!answer.ok) return;
+    await api('POST', `/api/sessions/${s.id}/share`);
+    await reloadSession();
+    setMode('demo');
+    renderReview();
+    toast('피드백을 확정해 공유했습니다');
+  }),
+);
+$('rv-unshare').addEventListener(
+  'click',
+  guard(async () => {
+    const answer = await confirmBox({ title: '공유 취소', text: '공유를 취소하고 세션을 다시 엽니다. 코멘트를 고친 뒤 다시 확정할 수 있습니다.', ok: '공유 취소' });
+    if (!answer.ok) return;
+    await api('POST', `/api/sessions/${S.session.id}/unshare`);
+    await reloadSession();
+    renderReview();
+  }),
+);
+$('rv-discard').addEventListener(
+  'click',
+  guard(async () => {
+    const answer = await confirmBox({ title: '세션 폐기', text: '이 세션의 피드백을 없던 것으로 합니다. 코멘트 기록은 남지만 반영 대상에서 빠집니다. 되돌릴 수 없습니다.', ok: '세션 폐기', input: '사유' });
+    if (!answer.ok) return;
+    await api('POST', `/api/sessions/${S.session.id}/discard`, { reason: answer.value });
+    await reloadSession();
+    setMode('demo');
+    renderReview();
+  }),
+);
+
+// ---- 이벤트 연결, 시작 ------------------------------------------------------
+for (const dlg of document.querySelectorAll('dialog')) dlg.addEventListener('click', (e) => e.target.closest('[data-close]') && dlg.close());
+$('sel-version').addEventListener('change', guard((e) => selectVersion(e.target.value)));
+$('sel-session').addEventListener('change', guard((e) => selectSession(e.target.value)));
+$('btn-new-session').addEventListener('click', openNewSession);
+// 담당자: 고른 세션을 회의 세션으로(구성원 화면이 10초 안에 이 세션으로 바뀐다)
+$('btn-meeting').addEventListener(
+  'click',
+  guard(async () => {
+    await api('POST', '/api/meeting-session', { sessionId: S.session.id });
+    await refreshState();
+    renderSelectors();
+    toast(`${S.session.id}을 회의 세션으로 정했습니다. 구성원 화면도 이 세션으로 바뀝니다`);
+  }),
+);
+$('mode-demo').addEventListener('click', () => setMode('demo'));
+$('mode-comment').addEventListener('click', () => setMode('comment'));
+$('view-external').addEventListener('click', guard(() => setView('external')));
+$('view-internal').addEventListener('click', guard(() => setView('internal')));
+$('sel-state').addEventListener('change', (e) => setState(e.target.value));
+$('toggle-left').addEventListener('click', () => ($('body').classList.toggle('no-left'), fit()));
+$('toggle-right').addEventListener('click', () => ($('body').classList.toggle('no-right'), fit()));
+$('btn-reset-demo').addEventListener('click', () => {
+  try {
+    for (const key of Object.keys(sessionStorage)) if (/^(isos|feedev)-demo/.test(key)) sessionStorage.removeItem(key);
+  } catch {
+    // 저장소를 못 쓰는 환경이면 화면만 처음으로 돌린다.
+  }
+  S.flow.log = [];
+  renderFlowLog();
+  if (S.model.screens[0]) go(S.model.screens[0].id);
+  toast('시연 데이터를 처음 상태로 돌렸습니다');
+});
+for (const b of document.querySelectorAll('[data-left]'))
+  b.addEventListener('click', () => {
+    for (const x of document.querySelectorAll('[data-left]')) x.setAttribute('aria-pressed', String(x === b));
+    $('nav-process').hidden = b.dataset.left !== 'process';
+    $('nav-screens').hidden = b.dataset.left !== 'screens';
+    $('nav-docs').hidden = b.dataset.left !== 'docs';
+  });
+for (const b of document.querySelectorAll('[data-right]')) b.addEventListener('click', () => setRightTab(b.dataset.right));
+for (const b of document.querySelectorAll('[data-scope]')) b.addEventListener('click', () => ((S.scope = b.dataset.scope), renderComments()));
+document.addEventListener('keydown', onKey);
+new ResizeObserver(fit).observe($('stage-area'));
+
+// ---- 데스크톱 앱이 시키는 일 --------------------------------------------------
+// 앱이 window.__feedev.cmd({ type, … }) 로 부른다. 받은 번호는 여기서 원본과 맞춰 본 뒤에 쓴다(없는 화면·문서·단계는 아무 일도 하지 않는다).
+if (EMBED) {
+  const commands = {
+    version: (c) => S.versions.some((v) => v.id === c.id) && selectVersion(c.id),
+    session: (c) => selectSession(c.id || null),
+    view: (c) => ['external', 'internal'].includes(c.view) && !(S.meeting && c.view === 'internal') && setView(c.view),
+    mode: (c) => ['demo', 'comment'].includes(c.mode) && setMode(c.mode),
+    screen: (c) => go(String(c.id), c.state ? String(c.state) : undefined),
+    state: (c) => screen()?.states.some((st) => st.id === c.state) && setState(c.state),
+    doc: (c) => openDoc(String(c.id), c.focus ? String(c.focus) : undefined),
+    step: (c) => openStep(String(c.id)),
+    width: (c) => {
+      const sc = screen();
+      if (!sc || !S.model.apps.find((a) => a.id === sc.app)?.widths.includes(c.width)) return;
+      S.width = c.width;
+      S.widthByApp[sc.app] = c.width;
+      renderStageBar();
+      fit();
+    },
+    hover: (c) => showHover(c.id ? String(c.id) : null),
+    // 앱의 코멘트 목록에서 대상을 눌렀을 때: 그 대상이 있는 화면·문서·단계로 간다
+    focus: (c) => c.target && typeof c.target.id === 'string' && focusTarget(c.target),
+    // 앱이 코멘트 쓰기를 닫았을 때 강조를 지운다(id 를 주면 그 대상을 강조한다)
+    select: (c) => ((S.focusId = c.id ? String(c.id) : null), renderComments()),
+    // 앱에서 코멘트나 세션이 바뀌었을 때 다시 받는다
+    refresh: () => reloadSession(),
+    reset: () => $('btn-reset-demo').click(),
+  };
+  window.__feedev = { cmd: (c) => guard(async () => commands[c?.type]?.(c))() };
+  // 지금 무엇을 보고 있는지 바뀔 때마다 알린다(화면 안의 버튼으로 다른 화면이나 상태로 간 것도 여기서 잡힌다)
+  let lastView = '';
+  setInterval(() => {
+    if (!S.model) return;
+    const shown = !(S.docId || S.stepId);
+    const view = { type: 'view', version: S.versionId, session: S.session?.id ?? null, screen: S.screenId, state: shown ? currentState() : '', doc: S.docId, step: S.stepId, width: S.width, mode: S.mode, view: S.view };
+    const sig = JSON.stringify(view);
+    if (sig === lastView) return;
+    lastView = sig;
+    tell(view);
+  }, 200);
+}
+
+guard(async () => {
+  await refreshState();
+  if (!S.versions.length) {
+    tell({ type: 'ready', empty: true });
+    return toast('설계 버전이 없습니다. 버전을 먼저 만드십시오');
+  }
+  const fixed = S.versions.filter((v) => !v.work);
+  // 끼워 넣었을 때는 앱이 주소에 적어 준 버전·세션·보기로 연다
+  const wanted = EMBED ? QUERY.get('v') : prefs.versionId;
+  if (EMBED && QUERY.get('view') === 'internal' && !S.meeting) S.view = 'internal';
+  const versionId = S.versions.some((v) => v.id === wanted) ? wanted : (fixed.at(-1) ?? S.versions.at(-1)).id;
+  await selectVersion(versionId, false);
+  if (EMBED) {
+    if (QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
+    return tell({ type: 'ready', empty: false });
+  }
+  if (S.meetingSession) await selectSession(S.meetingSession);
+  else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
+})();

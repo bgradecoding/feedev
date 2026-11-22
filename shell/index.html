@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FEEDEV 설계 검토</title>
+    <link rel="stylesheet" href="app/shell.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="top-brand"><strong>FEEDEV</strong><span id="project"></span></div>
+      <label class="top-field">버전 <select id="sel-version"></select></label>
+      <label class="top-field">피드백 세션 <select id="sel-session"></select></label>
+      <button type="button" class="tb" id="btn-new-session" title="고른 버전으로 새 피드백 세션을 만들고 회의 세션으로 엽니다">새 세션</button>
+      <button type="button" class="tb" id="btn-meeting" hidden title="구성원 화면이 이 세션을 기본으로 엽니다">모두에게 이 세션 열기</button>
+      <span class="pill" id="session-status" hidden></span>
+      <div class="spacer"></div>
+      <div class="seg" role="group" aria-label="모드">
+        <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
+        <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
+      </div>
+      <div class="seg" role="group" aria-label="보기">
+        <button type="button" id="view-external" aria-pressed="true">회의용</button>
+        <button type="button" id="view-internal" aria-pressed="false">내부용</button>
+      </div>
+      <button type="button" class="tb primary" id="btn-review">검토 · 확정</button>
+      <span class="pill" id="viewer" hidden></span>
+    </header>
+
+    <div class="body" id="body">
+      <nav class="left" aria-label="프로세스와 화면">
+        <div class="tabs2" role="group">
+          <button type="button" data-left="process" aria-pressed="true">프로세스</button>
+          <button type="button" data-left="screens" aria-pressed="false">화면</button>
+          <button type="button" data-left="docs" aria-pressed="false">문서</button>
+        </div>
+        <div class="left-scroll">
+          <div id="nav-process"></div>
+          <div id="nav-screens" hidden></div>
+          <div id="nav-docs" hidden></div>
+        </div>
+        <div class="left-foot"><button type="button" class="tb ghost" id="btn-reset-demo">시연 데이터 처음으로</button></div>
+      </nav>
+
+      <main class="stage">
+        <div class="stage-bar">
+          <button type="button" class="tb ghost icon" id="toggle-left" title="왼쪽 패널 접기·펴기" aria-label="왼쪽 패널 접기·펴기">◧</button>
+          <span class="mono" id="screen-id"></span>
+          <strong id="screen-title"></strong>
+          <div class="seg small" id="width-seg" role="group" aria-label="화면 폭"></div>
+          <label class="top-field dark">상태 <select id="sel-state"></select></label>
+          <div class="spacer"></div>
+          <span class="hint" id="mode-hint"></span>
+          <button type="button" class="tb ghost icon" id="toggle-right" title="오른쪽 패널 접기·펴기" aria-label="오른쪽 패널 접기·펴기">◨</button>
+        </div>
+        <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
+        <div class="stage-area" id="stage-area">
+          <div class="frame-box" id="frame-box">
+            <div class="frame" id="frame">
+              <iframe id="screen" title="화면 시연"></iframe>
+              <div class="hover-box" id="hover-box" hidden><span id="hover-label"></span></div>
+              <div class="pins" id="pins"></div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <aside class="right" aria-label="코멘트와 설계 정보">
+        <div class="tabs2" role="group">
+          <button type="button" data-right="comments" aria-pressed="true">코멘트 <b id="n-comments"></b></button>
+          <button type="button" data-right="flow" aria-pressed="false">호출 흐름</button>
+          <button type="button" data-right="items" aria-pressed="false">화면 항목</button>
+        </div>
+        <section class="pane" id="pane-comments">
+          <div id="composer"></div>
+          <div class="pane-bar">
+            <div class="seg small" role="group" aria-label="코멘트 범위">
+              <button type="button" data-scope="screen" aria-pressed="true">이 화면</button>
+              <button type="button" data-scope="all" aria-pressed="false">전체</button>
+            </div>
+          </div>
+          <div id="comment-list"></div>
+        </section>
+        <section class="pane" id="pane-flow" hidden>
+          <p class="note">화면 동작에 맞춰 설계 기준의 호출 순서를 표시함. 실제 서버 실행 기록이 아님.</p>
+          <label class="check"><input type="checkbox" id="follow-flow" checked /> 동작이 일어나면 이 탭으로 이동</label>
+          <div id="diagram"></div>
+          <div id="flow-current"></div>
+          <div id="flow-log"></div>
+        </section>
+        <section class="pane" id="pane-items" hidden>
+          <div id="items"></div>
+        </section>
+      </aside>
+    </div>
+
+    <dialog id="dlg-session">
+      <form method="dialog" id="form-session">
+        <h2>새 피드백 세션</h2>
+        <p class="note">세션은 선택한 설계 버전을 기준으로 엽니다. 회의 중에는 기록만 하고, 검토를 마친 뒤 확정해 공유합니다.</p>
+        <label>기준 버전 <input id="ns-version" readonly /></label>
+        <label>세션 이름 <input id="ns-title" maxlength="100" required placeholder="예: 화면 협의 1차" /></label>
+        <label>회의 일자 <input id="ns-date" type="date" required /></label>
+        <label>참석자 <input id="ns-attendees" maxlength="300" placeholder="소속과 이름" /></label>
+        <label>검토·확정 담당자 <input id="ns-owner" maxlength="60" required /></label>
+        <p class="error" id="ns-error" hidden></p>
+        <div class="dlg-actions">
+          <button type="button" class="tb" data-close>닫기</button>
+          <button type="submit" class="tb primary">세션 시작</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-review" class="wide">
+      <div class="review">
+        <header class="review-head">
+          <div>
+            <h2 id="rv-title"></h2>
+            <p class="note" id="rv-meta"></p>
+          </div>
+          <button type="button" class="tb" data-close>닫기</button>
+        </header>
+        <div class="review-body" id="rv-body"></div>
+        <footer class="review-foot">
+          <span id="rv-count"></span>
+          <div class="spacer"></div>
+          <button type="button" class="tb danger" id="rv-discard">세션 폐기</button>
+          <button type="button" class="tb" id="rv-unshare" hidden>공유 취소</button>
+          <button type="button" class="tb primary" id="rv-share">피드백 확정 및 공유</button>
+        </footer>
+      </div>
+    </dialog>
+
+    <dialog id="dlg-confirm">
+      <form method="dialog" id="form-confirm">
+        <h2 id="cf-title"></h2>
+        <p id="cf-text"></p>
+        <label id="cf-input-wrap" hidden><span id="cf-input-label"></span> <input id="cf-input" maxlength="300" /></label>
+        <div class="dlg-actions">
+          <button type="button" class="tb" data-close>닫기</button>
+          <button type="submit" class="tb primary" id="cf-ok">확인</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" hidden></div>
+    <script type="module" src="app/shell.js"></script>
+  </body>
+</html>

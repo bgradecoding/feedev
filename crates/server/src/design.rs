@@ -1,0 +1,533 @@
+//! 설계 작업: 작업본 검사, 버전 만들기와 되돌리기, 새 프로젝트의 설계 원본 만들기, 처리 결과 적기.
+//! 기존 도구에서는 작업자가 저장소에서 `tools/check.mjs`, `tools/version.mjs`를 돌려 하던 일이다.
+//! 서버 컴퓨터의 폴더로 등록한 프로젝트에서만 한다. 설계 원본을 Git 저장소에서 받는 프로젝트는 저장소에서 작업하고
+//! 병합한 것을 받아 온다(받아 온 사본을 서버가 고치지 않는다).
+
+use std::{
+    fs, io,
+    path::{Path as FsPath, PathBuf},
+};
+
+use axum::{
+    Json,
+    extract::{Path, Query, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use feedev_core::{
+    CheckResult, CheckoutRequest, CreateDesignPr, DesignStatus, FigureReport, Responses, SubmitWorkPr, WorkSubmission,
+    design::{browser, check, export, figures, html, review_gate, version},
+    perm,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::OwnedRwLockWriteGuard;
+
+use crate::{
+    error::{AppError, AppResult},
+    gitapi,
+    state::{AuthUser, ProjectCtx, Shared, project_ctx},
+    web::rv_of,
+};
+
+/// 새 프로젝트에 놓는 설계 원본: 쓰는 규칙, 프로젝트 검사 설정, 예시 화면 하나, 화면이 함께 쓰는 파일.
+/// 검사를 통과하는 가장 작은 한 벌이다. 실제 내용을 쓸 때 예시를 지운다.
+const TEMPLATE: &[(&str, &str)] = &[
+    ("AGENTS.md", include_str!("../template/AGENTS.md")),
+    ("design/model.json", include_str!("../template/design/model.json")),
+    ("design/feedev.json", include_str!("../template/design/feedev.json")),
+    ("design/screens/ex-010.html", include_str!("../template/design/screens/ex-010.html")),
+    ("design/assets/base.css", include_str!("../template/design/assets/base.css")),
+    ("design/assets/proto.js", include_str!("../template/design/assets/proto.js")),
+    ("design/assets/mock.js", include_str!("../template/design/assets/mock.js")),
+];
+
+/// 프로젝트 폴더에 설계 원본을 처음 놓는다. `design/` 은 옆에 다 만든 뒤 이름을 바꿔 놓고, 이미 있는 규칙 파일은 건드리지 않는다.
+pub fn scaffold(root: &FsPath, project_name: &str) -> io::Result<Vec<String>> {
+    if root.join("design").exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "design/ 이 이미 있습니다"));
+    }
+    let fresh = root.join(format!(".design-new-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&fresh);
+    let name = serde_json::to_string(project_name).map_err(io::Error::other)?;
+    let mut written = Vec::new();
+    let made = (|| -> io::Result<()> {
+        for (path, text) in TEMPLATE {
+            let Some(rel) = path.strip_prefix("design/") else { continue };
+            let target = fresh.join(rel);
+            fs::create_dir_all(target.parent().expect("폴더"))?;
+            let body = if *path == "design/model.json" { text.replace("\"__PROJECT__\"", &name) } else { text.to_string() };
+            fs::write(target, body)?;
+            written.push(path.to_string());
+        }
+        fs::rename(&fresh, root.join("design"))
+    })();
+    if let Err(err) = made {
+        let _ = fs::remove_dir_all(&fresh);
+        return Err(err);
+    }
+    for (path, text) in TEMPLATE.iter().filter(|(p, _)| !p.starts_with("design/")) {
+        if !root.join(path).exists() {
+            fs::write(root.join(path), text)?;
+            written.push(path.to_string());
+        }
+    }
+    for dir in ["versions", "data"] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    Ok(written)
+}
+
+fn now() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// 이 서버가 작업본을 다루는 폴더. 권한과 프로젝트의 종류를 함께 본다
+fn work_root(ctx: &ProjectCtx) -> AppResult<PathBuf> {
+    ctx.require(perm::DESIGN_WORK, "설계 작업")?;
+    match (ctx.design_source, &ctx.folder) {
+        ("folder", Some(folder)) => Ok(PathBuf::from(folder)),
+        ("git", _) => Err(AppError::conflict("설계 원본을 Git 저장소에서 받는 프로젝트입니다. 작업은 저장소에서 하고, 병합한 뒤 [저장소]에서 다시 받으면 여기에 나타납니다")),
+        _ => Err(AppError::conflict("이 프로젝트에는 설계 폴더가 없습니다. 시스템 관리자가 [프로젝트 설정]에서 폴더를 정해야 합니다")),
+    }
+}
+
+async fn status_of(state: &Shared, ctx: &ProjectCtx) -> AppResult<DesignStatus> {
+    let folder = if ctx.design_source == "folder" { ctx.folder.clone() } else { None };
+    let (has_design, same_as, versions) = match (&folder, &ctx.design) {
+        (Some(root), _) => {
+            let st = version::status(FsPath::new(root))?;
+            (st.has_design, st.same_as, st.versions)
+        }
+        (None, Some(design)) => (design.root.join("design").join("model.json").is_file(), None, version::manifests(&design.root)),
+        _ => (false, None, Vec::new()),
+    };
+    let design_repo = if ctx.design_source == "git" { gitapi::design_repo_summary(&state.db, ctx.id).await? } else { None };
+    let can_init = folder.as_ref().is_some_and(|root| FsPath::new(root).is_dir() && !FsPath::new(root).join("design").exists()) && ctx.can(perm::PROJECT_SETTINGS);
+    Ok(DesignStatus { source: ctx.design_source.into(), can_work: folder.is_some(), folder, design_repo, has_design, same_as, versions, show_work: ctx.settings.show_work, can_init })
+}
+
+/// 작업본을 바꾸는 요청. 프로젝트마다 한 번에 하나씩 한다(검토 화면이 반쯤 바뀐 파일을 읽지 않게)
+async fn locked(state: &Shared, user: &AuthUser, slug: &str) -> AppResult<(ProjectCtx, PathBuf, OwnedRwLockWriteGuard<()>)> {
+    let ctx = project_ctx(state, user, slug).await?;
+    work_root(&ctx)?;
+    let guard = state.project_lock(ctx.id).write_owned().await;
+    let ctx = project_ctx(state, user, slug).await?;
+    let root = work_root(&ctx)?;
+    Ok((ctx, root, guard))
+}
+
+fn need_design(root: &FsPath) -> AppResult<()> {
+    if root.join("design").join("model.json").is_file() { Ok(()) } else { Err(AppError::conflict("작업본(design/model.json)이 없습니다. 먼저 설계 원본을 만드십시오")) }
+}
+
+pub async fn status(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<DesignStatus>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_WORK, "설계 작업")?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    Ok(Json(status_of(&state, &ctx).await?))
+}
+
+pub async fn init(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<(StatusCode, Json<DesignStatus>)> {
+    let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
+    ctx.require(perm::PROJECT_SETTINGS, "설계 원본 만들기")?;
+    if !root.is_dir() {
+        return Err(AppError::conflict("프로젝트 폴더가 없습니다. 폴더를 만든 뒤 다시 하십시오"));
+    }
+    if root.join("design").exists() {
+        return Err(AppError::conflict("이미 설계 원본(design/)이 있습니다"));
+    }
+    let written = scaffold(&root, &ctx.summary.name)?;
+    // 아직 버전이 없으므로 작업본을 내부용 보기에 보여야 화면이 보인다. 고객에게는 보이지 않는다
+    sqlx::query("update projects set settings = settings || $2 where id = $1").bind(ctx.id).bind(json!({ "showWork": true })).execute(&state.db).await?;
+    state.audit(Some(user.id), Some(ctx.id), "design.init", json!({ "files": written.len() })).await;
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    Ok((StatusCode::CREATED, Json(status_of(&state, &ctx).await?)))
+}
+
+pub async fn run_check(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<CheckResult>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let root = work_root(&ctx)?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    need_design(&root)?;
+    let report = check::check(&root.join("design"), check::Options { work: true });
+    Ok(Json(CheckResult { passed: report.passed(), summary: report.summary(), errors: report.errors }))
+}
+
+pub async fn regenerate_figures(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<FigureReport>> {
+    let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
+    need_design(&root)?;
+    let report = figures::sync(&root.join("design"), false).map_err(AppError::bad)?;
+    state.audit(Some(user.id), Some(ctx.id), "design.figures", json!({ "generated": report.generated.len() })).await;
+    Ok(Json(report))
+}
+
+fn version_error(err: version::Error) -> AppError {
+    match err {
+        version::Error::Invalid(m) => AppError::bad(m),
+        version::Error::Conflict(m) => AppError::conflict(m),
+        version::Error::Check(report) => AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("검사를 통과하지 못해 버전을 만들지 않았습니다({}건). [검사]로 내용을 확인하십시오", report.errors.len())),
+        version::Error::Io(err) => err.into(),
+    }
+}
+
+pub async fn snapshot(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<version::NewVersion>) -> AppResult<(StatusCode, Json<version::Manifest>)> {
+    let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
+    need_design(&root)?;
+    let manifest = version::snapshot(&root, &body, &now()).map_err(version_error)?;
+    state.audit(Some(user.id), Some(ctx.id), "design.snapshot", json!({ "version": manifest.id, "basedOn": manifest.based_on, "sessions": manifest.sessions })).await;
+    Ok((StatusCode::CREATED, Json(manifest)))
+}
+
+pub async fn checkout(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<CheckoutRequest>) -> AppResult<Json<DesignStatus>> {
+    let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
+    version::checkout(&root, &body.id, body.force).map_err(version_error)?;
+    state.audit(Some(user.id), Some(ctx.id), "design.checkout", json!({ "version": body.id, "force": body.force })).await;
+    Ok(Json(status_of(&state, &ctx).await?))
+}
+
+pub async fn verify(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_WORK, "설계 작업")?;
+    let design = ctx.design.as_ref().ok_or_else(|| AppError::conflict("이 프로젝트에는 아직 설계 원본이 없습니다"))?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let changed = version::verify(&design.root)?;
+    Ok(Json(json!({ "versions": version::manifests(&design.root).len(), "changed": changed })))
+}
+
+pub async fn write_responses(State(state): State<Shared>, user: AuthUser, Path((slug, session)): Path<(String, String)>, Json(body): Json<Responses>) -> AppResult<Json<Value>> {
+    let (ctx, _root, _guard) = locked(&state, &user, &slug).await?;
+    let saved = rv_of(&ctx, &user)?.write_responses(&session, &body)?;
+    state.audit(Some(user.id), Some(ctx.id), "responses.write", json!({ "session": session, "items": body.items.len() })).await;
+    Ok(Json(saved))
+}
+
+pub async fn submit_pr(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<SubmitWorkPr>) -> AppResult<Json<WorkSubmission>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    Ok(Json(gitapi::submit_design_work(&state, &user, &ctx, body).await?))
+}
+
+pub async fn create_pr(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<CreateDesignPr>) -> AppResult<Json<WorkSubmission>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    Ok(Json(gitapi::create_design_pr(&state, &user, &ctx, body).await?))
+}
+
+#[derive(Deserialize)]
+pub struct ExportQuery {
+    #[serde(default)]
+    view: String,
+}
+
+/// 설계 문서를 Markdown 으로 내보낸다. 그림은 글자(SVG)로 함께 준다. 내부용은 내부용 보기 권한이 있어야 한다
+pub async fn export_docs(State(state): State<Shared>, user: AuthUser, Path((slug, version)): Path<(String, String)>, Query(q): Query<ExportQuery>) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let rv = rv_of(&ctx, &user)?;
+    let internal = q.view == "internal";
+    if internal && !ctx.can(perm::DESIGN_INTERNAL) {
+        return Err(AppError::forbidden("내부용 보기 권한이 없습니다"));
+    }
+    let base = rv.version_dir(&version)?;
+    let exported = export::markdown(&base, internal).map_err(|m| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    // 그림은 글자로 읽히는 것(SVG)만 싣는다
+    let figures: Vec<Value> = exported.figures.iter().filter_map(|src| fs::read_to_string(base.join("assets").join(src)).ok().map(|text| json!({ "name": src, "text": text }))).collect();
+    Ok(Json(json!({ "files": exported.files, "figures": figures })))
+}
+
+/// 설계 문서를 읽기용 한 파일 HTML 로 내보낸다
+pub async fn export_html(State(state): State<Shared>, user: AuthUser, Path((slug, version)): Path<(String, String)>, Query(q): Query<ExportQuery>) -> AppResult<Response> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let rv = rv_of(&ctx, &user)?;
+    let internal = q.view == "internal";
+    if internal && !ctx.can(perm::DESIGN_INTERNAL) {
+        return Err(AppError::forbidden("내부용 보기 권한이 없습니다"));
+    }
+    let base = rv.version_dir(&version)?;
+    let label = if version == "work" { "작업본" } else { version.as_str() };
+    let date = Utc::now().format("%Y-%m-%d").to_string();
+    let page = html::render_folder(&base, label, &date, internal, None).map_err(|m| AppError::new(StatusCode::UNPROCESSABLE_ENTITY, m))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        ],
+        page,
+    )
+        .into_response())
+}
+
+// ---- 명령 줄 도구 ---------------------------------------------------------------
+
+/// 서버 없이 폴더에 대고 쓰는 설계 도구. 코드 에이전트가 작업 중에 검사를 돌릴 때 쓴다
+#[derive(clap::Subcommand)]
+pub enum DesignCommand {
+    /// 작업본(design/)을 검사한다. --version 을 주면 그 버전을 검사한다
+    Check {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// 버전 목록
+    List {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 만든 뒤 내용이 바뀐 버전이 있는지 본다
+    Verify {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 작업본을 새 버전으로 남긴다(검사를 통과해야 한다)
+    Snapshot {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        based_on: Option<String>,
+        /// 반영한 피드백 세션(쉼표로 이음)
+        #[arg(long, default_value = "")]
+        sessions: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 작업본을 그 버전으로 되돌린다
+    Checkout {
+        id: String,
+        /// 버전으로 남기지 않은 변경을 버린다
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 설계 문서를 Markdown 폴더(--out) 또는 읽기용 한 파일 HTML(--html)로 내보낸다
+    Docs {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// --html 일 때 이 컴퓨터의 크롬으로 화면 기본 상태 그림을 찍어 넣는다
+        #[arg(long)]
+        shots: bool,
+        #[arg(long)]
+        version: Option<String>,
+        /// 내부 메모를 붙인다(밖으로 내보내지 않는다)
+        #[arg(long)]
+        internal: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 원본(model.json)에서 모델 기반 구성도(screens.svg, flow-*.svg)를 만들거나 낡은 그림을 찾는다
+    Figures {
+        #[arg(long)]
+        check: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 이 컴퓨터의 헤드리스 크롬으로 모든 화면의 폭·상태 전환·콘솔 오류를 검증한다
+    VerifyScreens {
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 독립 리뷰 묶음을 모아 외부 전송 전 개인정보·비밀값 판정 결과를 보인다
+    ReviewScan {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 빈 폴더에 설계 원본을 처음 놓는다
+    Init {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+}
+
+fn print_report(report: &check::Report) -> bool {
+    if report.passed() {
+        println!("{}", report.summary());
+    } else {
+        eprintln!("{}", report.summary());
+        for e in &report.errors {
+            eprintln!(" - {e}");
+        }
+    }
+    report.passed()
+}
+
+/// 끝난 값이 참이면 성공이다
+pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
+    use anyhow::{Context, bail};
+    let folder = |root: &FsPath, version: &Option<String>| -> anyhow::Result<PathBuf> {
+        match version {
+            Some(v) if version::valid_id(v) => Ok(root.join("versions").join(v)),
+            Some(v) => bail!("버전 이름이 맞지 않습니다: {v}"),
+            None => Ok(root.join("design")),
+        }
+    };
+    Ok(match command {
+        DesignCommand::Check { root, version } => print_report(&check::check(&folder(&root, &version)?, check::Options { work: version.is_none() })),
+        DesignCommand::List { root } => {
+            let st = version::status(&root).context("폴더를 읽지 못했습니다")?;
+            for m in &st.versions {
+                let same = if st.same_as.as_deref() == Some(m.id.as_str()) { "\t(작업본과 같음)" } else { "" };
+                println!("{}\t{}\t기준 {}\t{}{same}", m.id, m.created_at.get(..16).unwrap_or(&m.created_at), m.based_on.as_deref().unwrap_or("-"), m.title);
+            }
+            if st.has_design && st.same_as.is_none() {
+                println!("작업본에 버전으로 남기지 않은 변경이 있음");
+            }
+            true
+        }
+        DesignCommand::Verify { root } => {
+            let changed = version::verify(&root).context("버전을 읽지 못했습니다")?;
+            if changed.is_empty() {
+                println!("버전 {}개 모두 만들 때와 같음", version::manifests(&root).len());
+            } else {
+                eprintln!("만든 뒤 내용이 바뀐 버전: {}", changed.join(", "));
+            }
+            changed.is_empty()
+        }
+        DesignCommand::Snapshot { id, title, based_on, sessions, note, root } => {
+            let new = version::NewVersion { id, title, based_on, sessions: sessions.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(), note };
+            match version::snapshot(&root, &new, &now()) {
+                Ok(m) => {
+                    println!("버전 {} 을 만들었습니다 ({})", m.id, &m.tree_hash[..12]);
+                    true
+                }
+                Err(version::Error::Check(report)) => {
+                    print_report(&report);
+                    eprintln!("검사를 통과하지 못해 버전을 만들지 않았습니다");
+                    false
+                }
+                Err(err) => bail!("{err}"),
+            }
+        }
+        DesignCommand::Checkout { id, force, root } => match version::checkout(&root, &id, force) {
+            Ok(()) => {
+                println!("작업본을 {id} 로 되돌렸습니다");
+                true
+            }
+            Err(err) => bail!("{err}"),
+        },
+        DesignCommand::Docs { out, html: html_out, shots, version, internal, root } => {
+            if out.is_none() && html_out.is_none() {
+                bail!("--out <폴더> 또는 --html <파일> 이 필요합니다");
+            }
+            let base = folder(&root, &version)?;
+            if let Some(out) = out {
+                let exported = export::markdown(&base, internal).map_err(|m| anyhow::anyhow!(m))?;
+                export::write_to(&base, &exported, &out).with_context(|| format!("내보낼 폴더에 쓰지 못했습니다: {}", out.display()))?;
+                println!("{}에서 문서 {}종을 내보냈습니다{}: {}", version.as_deref().unwrap_or("작업본"), exported.files.len(), if internal { "(내부용 — 밖으로 내보내지 않는다)" } else { "" }, out.display());
+                for f in &exported.files {
+                    println!("  {}  {}", f.name, f.size);
+                }
+            }
+            if let Some(file) = html_out {
+                let date = Utc::now().format("%Y-%m-%d").to_string();
+                let captured = if shots { Some(browser::capture_shots(&base).map_err(|m| anyhow::anyhow!(m))?) } else { None };
+                let page = html::render_folder(&base, version.as_deref().unwrap_or("작업본"), &date, internal, captured.as_ref()).map_err(|m| anyhow::anyhow!(m))?;
+                if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&file, &page)?;
+                println!("읽기용 HTML 을 만들었습니다: {} ({} KB)", file.display(), page.len() / 1024);
+            }
+            true
+        }
+        DesignCommand::Figures { check, root } => {
+            let report = figures::sync(&root.join("design"), check).map_err(|m| anyhow::anyhow!(m))?;
+            if check {
+                if report.stale.is_empty() {
+                    println!("모델 기반 구성도가 최신입니다");
+                    true
+                } else {
+                    eprintln!("낡았거나 없는 구성도: {}", report.stale.join(", "));
+                    false
+                }
+            } else {
+                println!("구성도 {}개를 갱신했습니다: {}", report.generated.len(), report.generated.join(", "));
+                true
+            }
+        }
+        DesignCommand::VerifyScreens { version, root } => {
+            let base = folder(&root, &version)?;
+            let report = browser::verify_screens(&base).map_err(|m| anyhow::anyhow!(m))?;
+            println!("{}", report.summary);
+            for r in &report.results {
+                if !r.passed {
+                    eprintln!(" - {} ({}): {:?} {:?} {:?}", r.screen_id, r.width, r.console_errors, r.state_errors, r.layout_issues);
+                }
+            }
+            report.chrome_found && report.passed
+        }
+        DesignCommand::ReviewScan { root } => {
+            let bundle = review_gate::collect_bundle(&root).map_err(|m| anyhow::anyhow!(m))?;
+            let report = review_gate::scan_outgoing(&bundle);
+            println!("리뷰 묶음: 파일 {}개 · {} KB · sha256 {}", report.files.len(), report.total_bytes / 1024, &report.digest[..16]);
+            for w in &report.warnings {
+                println!(" 주의: {w}");
+            }
+            for b in &report.blocks {
+                eprintln!(" 차단: {}:{} — {}", b.file, b.line, b.reason);
+            }
+            !report.blocked
+        }
+        DesignCommand::Init { name, root } => {
+            fs::create_dir_all(&root)?;
+            let written = scaffold(&root, &name).context("설계 원본을 놓지 못했습니다")?;
+            println!("설계 원본을 놓았습니다: {} ({}개 파일)", root.display(), written.len());
+            true
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_starter_design_passes_the_check_and_becomes_a_version() {
+        let root = std::env::temp_dir().join(format!("feedev-scaffold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // 프로젝트 이름에 따옴표가 있어도 원본이 깨지지 않는다
+        let written = scaffold(&root, "시험 \"프로젝트\"").unwrap();
+        assert!(written.contains(&"AGENTS.md".to_string()) && written.contains(&"design/model.json".to_string()));
+        let report = check::check(&root.join("design"), check::Options { work: true });
+        assert!(report.passed(), "{:#?}", report.errors);
+        assert_eq!(report.summary(), "검사 통과: 화면 1 (목록에만 있는 화면 1) · 화면 항목 3 · 기능 2 · 동작 조건 2 · 인터페이스 1 · 동작 2");
+        let model: Value = serde_json::from_str(&fs::read_to_string(root.join("design/model.json")).unwrap()).unwrap();
+        assert_eq!(model["meta"]["project"], "시험 \"프로젝트\"");
+
+        // 두 번 놓지 않는다. 있던 규칙 파일은 그대로 둔다
+        assert!(scaffold(&root, "다시").is_err());
+        fs::write(root.join("AGENTS.md"), "고친 규칙").unwrap();
+        fs::remove_dir_all(root.join("design")).unwrap();
+        scaffold(&root, "다시").unwrap();
+        assert_eq!(fs::read_to_string(root.join("AGENTS.md")).unwrap(), "고친 규칙");
+
+        let m = version::snapshot(&root, &version::NewVersion { id: "v0.1".into(), title: "첫 버전".into(), ..Default::default() }, "2026-11-22T00:00:00.000Z").unwrap();
+        assert_eq!(version::tree_hash(&root.join("versions/v0.1")).unwrap(), m.tree_hash);
+        let st = version::status(&root).unwrap();
+        assert_eq!(st.same_as.as_deref(), Some("v0.1"));
+        // 작업본을 고치면 '남기지 않은 변경'이 되고, 되돌리기는 물어본 뒤에만 한다
+        fs::write(root.join("design/assets/base.css"), "body{}").unwrap();
+        assert_eq!(version::status(&root).unwrap().same_as, None);
+        assert!(matches!(version::checkout(&root, "v0.1", false), Err(version::Error::Conflict(_))));
+        version::checkout(&root, "v0.1", true).unwrap();
+        assert_eq!(version::status(&root).unwrap().same_as.as_deref(), Some("v0.1"));
+        assert!(!root.join("design/manifest.json").exists());
+        assert!(version::verify(&root).unwrap().is_empty());
+        // 내보낸 문서는 다섯 종(글 문서가 없으므로 추적표는 없다)
+        let exported = export::markdown(&root.join("versions/v0.1"), false).unwrap();
+        assert_eq!(exported.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["02-요구사항-정의서.md", "03-기능-정의서.md", "04-프로세스-정의서.md", "05-화면-정의서.md", "08-인터페이스-정의서.md"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

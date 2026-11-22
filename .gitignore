@@ -1,0 +1,10 @@
+target/
+# 서버가 쓰는 폴더: 받아 온 저장소, 검토 기록, Git 토큰을 암호화하는 열쇠 — 저장소에 올리지 않는다
+.feedev-data/
+# 만든 앱 묶음과 아이콘
+dist/
+# 잠금 파일은 맨 위의 Cargo.lock 하나만 쓴다(작업 공간의 구성원 폴더에 생긴 것은 쓰이지 않는다)
+/crates/*/Cargo.lock
+__pycache__/
+*.pyc
+.DS_Store

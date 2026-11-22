@@ -1,0 +1,59 @@
+{
+  "meta": {"project":"__PROJECT__","scope":"예시 화면","notice":"설계 문서 초안임. 화면의 이름과 값은 모두 예시임."},
+  "apps": [
+    {"id":"web","label":"사용자","widths":["pc","phone"]}
+  ],
+  "requirements": [
+    {"id":"RQ-EX-01","text":"공지 목록을 보고 읽을 공지를 고름","source":"예시(계약이 정해지면 조 번호로 바꿈)"}
+  ],
+  "functions": [
+    {"id":"FN-EX-01","name":"공지 목록 조회","actor":"사용자","requirements":["RQ-EX-01"]},
+    {"id":"FN-EX-02","name":"새 공지 알림 메일 발송","actor":"시스템","requirements":["RQ-EX-01"]}
+  ],
+  "rules": [
+    {"id":"RL-EX-01","name":"목록 정렬","text":"올린 날이 늦은 공지부터 보임","status":"설계 기준"},
+    {"id":"RL-EX-02","name":"한 번에 보이는 건수","text":"한 번에 3건을 보이고 더 보기로 이어서 불러옴","status":"기본안","ask":"한 번에 보일 건수"}
+  ],
+  "processes": [
+    {"id":"PR-EX-01","name":"공지 확인","steps":[
+      {"id":"PR-EX-01-01","actor":"사용자","text":"공지 목록에서 읽을 공지를 고름","screen":"UI-EX-010","functions":["FN-EX-01"]},
+      {"id":"PR-EX-01-02","actor":"시스템","text":"새 공지가 올라오면 알림 메일 발송","functions":["FN-EX-02"],"actions":["ACT-EX-02"]}
+    ]}
+  ],
+  "interfaces": [
+    {"id":"IF-EX-01","name":"공지 목록","method":"GET","path":"/notices","service":"api","function":"FN-EX-01"}
+  ],
+  "services": [
+    {"id":"api","label":"업무 서비스","desc":"화면이 부르는 업무 처리"}
+  ],
+  "resources": [
+    {"id":"browser","label":"사용자 브라우저","group":"사용자"},
+    {"id":"gateway","label":"요청 진입점","sub":"로그인 확인","group":"진입"},
+    {"id":"db","label":"데이터베이스","group":"데이터"},
+    {"id":"mail","label":"메일 발송","group":"연계"}
+  ],
+  "screens": [
+    {"id":"UI-EX-010","app":"web","title":"공지 목록","file":"screens/ex-010.html","desc":"로그인한 사용자가 공지를 올린 날 순으로 보고 읽을 공지를 고르는 화면","states":[{"id":"normal","label":"기본"},{"id":"empty","label":"공지 없음"},{"id":"loading","label":"불러오는 중"},{"id":"error","label":"오류"}],"onLoad":"ACT-EX-01","elements":[
+      {"id":"UI-EX-010-01","label":"공지 목록","type":"목록","desc":"공지를 올린 날이 늦은 것부터 나열. 제목을 누르면 내용을 펼치고 다시 누르면 접음","function":"FN-EX-01","rules":["RL-EX-01"]},
+      {"id":"UI-EX-010-02","label":"더 보기","type":"버튼","desc":"다음 공지를 이어서 불러옴. 더 불러올 공지가 없으면 비활성으로 바뀌고 까닭을 글자로 보임","function":"FN-EX-01","rules":["RL-EX-02"],"action":"ACT-EX-01"},
+      {"id":"UI-EX-010-03","label":"다시 시도","type":"버튼","desc":"오류 상태에서 목록을 다시 불러옴. 받아 오면 기본 상태로 돌아감","function":"FN-EX-01","action":"ACT-EX-01"}
+    ]}
+  ],
+  "planned": [
+    {"id":"UI-EX-020","app":"web","title":"공지 내용","desc":"공지 한 건의 내용을 따로 보는 화면. 목록에서 펼쳐 보는 것으로 충분한지 정한 뒤 만듦","status":"보류","ask":"공지 내용을 따로 화면으로 둘지"}
+  ],
+  "actions": [
+    {"id":"ACT-EX-01","label":"공지 목록 조회","trigger":"화면 진입, 더 보기, 다시 시도","function":"FN-EX-01","interface":"IF-EX-01","access":"로그인한 사용자","steps":[
+      {"node":"browser","text":"공지 목록 요청"},
+      {"node":"gateway","text":"로그인 확인 후 요청 전달"},
+      {"node":"svc:api","text":"공지를 올린 날 순으로 조회","rules":["RL-EX-01","RL-EX-02"]},
+      {"node":"db","text":"공지 읽기","internal":{"data":["공지"],"audit":"없음(개인정보 아님)"}},
+      {"node":"browser","text":"받은 목록 표시"}
+    ],"result":"공지 목록 표시"},
+    {"id":"ACT-EX-02","label":"새 공지 알림 메일 발송","trigger":"공지가 등록된 직후","system":true,"function":"FN-EX-02","access":"시스템(공지 등록 처리에서 이어짐)","steps":[
+      {"node":"svc:api","text":"알림을 받기로 한 사용자 조회"},
+      {"node":"db","text":"사용자 메일 주소 읽기","internal":{"data":["사용자 메일 주소"],"audit":"발송 기록"}},
+      {"node":"mail","text":"알림 메일 발송"}
+    ],"result":"알림 메일 발송"}
+  ]
+}

@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/server", "crates/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+# 배포용 빌드: 디버그 정보는 뺀다(묶음이 작아진다)
+[profile.release]
+strip = "debuginfo"

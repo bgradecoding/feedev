@@ -1,0 +1,17 @@
+{
+  "leakMode": "custom",
+  "leaks": [
+    "PR ?#",
+    "(?-u:\\b)ADR-[0-9]",
+    "(?-u:\\b)PRD(?-u:\\b)",
+    "스파이크",
+    "선투입",
+    "(?-u:\\b)AI(?-u:\\b)",
+    "Claude",
+    "GPT",
+    "Codex",
+    "LLM",
+    "에이전트"
+  ],
+  "extraExportLeaks": []
+}

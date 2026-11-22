@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FEEDEV</title>
+    <link rel="stylesheet" href="/portal.css" />
+  </head>
+  <body>
+    <main>
+      <h1>FEEDEV</h1>
+      <form id="login" hidden>
+        <p class="lead">설계 검토에 들어가려면 로그인하십시오.</p>
+        <label>이메일 <input id="email" type="email" autocomplete="username" required /></label>
+        <label>비밀번호 <input id="password" type="password" autocomplete="current-password" required /></label>
+        <p id="error" class="error" role="alert" hidden></p>
+        <button type="submit">로그인</button>
+      </form>
+      <section id="home" hidden>
+        <div class="who"><span id="who"></span><button type="button" id="logout" class="plain">로그아웃</button></div>
+        <h2>프로젝트</h2>
+        <ul id="projects"></ul>
+        <p id="empty" class="lead" hidden>참여 중인 프로젝트가 없습니다. 프로젝트 관리자에게 등록을 요청하십시오.</p>
+      </section>
+    </main>
+    <script type="module" src="/portal.js"></script>
+  </body>
+</html>

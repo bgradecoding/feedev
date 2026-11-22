@@ -1,0 +1,279 @@
+//! 왼쪽 패널: 버전과 세션, 그리고 프로세스 · 화면 · 문서 목록.
+
+use gpui_kit::component::input::Input;
+
+use super::*;
+use crate::ui::{chip, field};
+
+/// 목록의 한 줄. 지금 보는 것은 바탕색으로 알린다
+fn nav_row(id: (&'static str, usize), current: bool, cx: &App) -> Stateful<Div> {
+    let accent = cx.theme().accent;
+    h_flex().id(id).gap_2().px_2().py_1().rounded(px(4.)).items_start().cursor_pointer().when(current, |d| d.bg(accent)).hover(move |s| s.bg(accent))
+}
+
+fn count_badge(n: usize, cx: &App) -> Option<Div> {
+    (n > 0).then(|| div().flex_shrink_0().px_1().rounded(px(999.)).border_1().border_color(cx.theme().border).text_xs().child(n.to_string()))
+}
+
+impl ReviewView {
+    pub(super) fn left(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let tab = |id: &'static str, label: &'static str, which: LeftTab, cx: &mut Context<Self>| {
+            Button::new(id).small().label(label).selected(self.left_tab == which).on_click(cx.listener(move |this, _, _, cx| {
+                this.left_tab = which;
+                cx.notify();
+            }))
+        };
+        let list = match self.left_tab {
+            LeftTab::Process => self.process_list(cx),
+            LeftTab::Screens => self.screen_list(cx),
+            LeftTab::Docs => self.doc_list(cx),
+        };
+        v_flex()
+            .w(px(LEFT_W))
+            .h_full()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border)
+            .child(self.version_box(cx))
+            .child(self.session_picker(cx))
+            .child(h_flex().gap_1().px_2().py_2().border_b_1().border_color(border).child(tab("left-process", "프로세스", LeftTab::Process, cx)).child(tab("left-screens", "화면", LeftTab::Screens, cx)).child(tab("left-docs", "문서", LeftTab::Docs, cx)))
+            .child(div().id("left-list").flex_1().min_h_0().overflow_y_scroll().p_2().child(list))
+            .child(div().p_2().border_t_1().border_color(border).child(Button::new("reset-demo").xsmall().ghost().label("시연 데이터 처음으로").on_click(cx.listener(|this, _, _, cx| this.reset_demo(cx)))))
+    }
+
+    fn version_box(&self, cx: &mut Context<Self>) -> Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
+        let versions = self.state.as_ref().map(|s| s.versions.as_slice()).unwrap_or(&[]);
+        let current = self.version.as_ref().and_then(|id| versions.iter().find(|v| &v.id == id));
+        let mut b = v_flex().p_3().gap_1().border_b_1().border_color(border).child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().text_xs().text_color(muted).child("버전"))
+                .child(div().font_semibold().child(self.version.clone().unwrap_or_else(|| "없음".into())))
+                .child(div().flex_1())
+                .child(Button::new("toggle-versions").xsmall().ghost().label(if self.show_versions { "접기" } else { "바꾸기" }).on_click(cx.listener(|this, _, _, cx| {
+                    this.show_versions = !this.show_versions;
+                    cx.notify();
+                }))),
+        );
+        if let Some(v) = current {
+            let based = v.based_on.as_ref().map(|b| format!(" (기준 {b})")).unwrap_or_default();
+            b = b.child(div().text_xs().text_color(muted).child(format!("{}{based}", v.title)));
+        }
+        if self.show_versions {
+            let rows = versions.iter().rev().enumerate().map(|(ix, v)| {
+                let id = v.id.clone();
+                let is_current = self.version.as_ref() == Some(&v.id);
+                div()
+                    .id(("version", ix))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(is_current, |d| d.bg(accent))
+                    .hover(move |s| s.bg(accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_version(id.clone(), cx)))
+                    .child(div().text_sm().child(v.id.clone()))
+                    .child(div().text_xs().text_color(muted).child(v.title.clone()))
+            });
+            b = b.child(div().id("versions").max_h(px(240.)).overflow_y_scroll().children(rows));
+        }
+        b
+    }
+
+    fn session_picker(&self, cx: &mut Context<Self>) -> Div {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let accent = cx.theme().accent;
+        let state = self.state.as_ref();
+        let meeting = state.and_then(|s| s.meeting_session.clone());
+        let label = self.session.as_ref().map(|s| format!("{} · {}", s.id, s.title)).unwrap_or_else(|| "세션 없이 보기".into());
+        let mut b = v_flex().p_3().gap_1().border_b_1().border_color(border).child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().text_xs().text_color(muted).child("피드백 세션"))
+                .child(div().flex_1())
+                .child(Button::new("toggle-sessions").xsmall().ghost().label(if self.show_sessions { "접기" } else { "바꾸기" }).on_click(cx.listener(|this, _, _, cx| {
+                    this.show_sessions = !this.show_sessions;
+                    cx.notify();
+                }))),
+        );
+        b = b.child(div().text_sm().child(label));
+        if let Some(s) = &self.session {
+            let count = self.comments().count();
+            b = b.child(ui::row().child(chip(format!("{} · 코멘트 {count}", status_label(&s.status)), cx)).children((meeting.as_ref() == Some(&s.id)).then(|| chip("회의 세션", cx))));
+        }
+        if self.show_sessions {
+            // 세션은 버전에 묶이므로 고른 버전의 세션만 보인다. 회의 세션에는 표시를 붙인다
+            let of_version = state.map(|s| s.sessions.as_slice()).unwrap_or(&[]).iter().filter(|s| Some(&s.version_id) == self.version.as_ref());
+            let rows = of_version.enumerate().map(|(ix, s)| {
+                let id = s.id.clone();
+                let mark = if meeting.as_ref() == Some(&s.id) { "● " } else { "" };
+                div()
+                    .id(("session", ix))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(accent))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_session(Some(id.clone()), cx)))
+                    .child(div().text_sm().child(format!("{mark}{} · {}", s.id, s.title)))
+                    .child(div().text_xs().text_color(muted).child(format!("{} · 코멘트 {}건", status_label(&s.status), s.count)))
+            });
+            b = b.child(
+                div()
+                    .id("sessions")
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .child(div().id("session-none").px_2().py_1().rounded(px(4.)).cursor_pointer().hover(move |st| st.bg(accent)).text_sm().child("세션 없이 보기").on_click(cx.listener(|this, _, _, cx| this.select_session(None, cx))))
+                    .children(rows),
+            );
+        }
+        if self.can(perm::SESSION_MANAGE) && self.version.is_some() {
+            let is_work = self.version.as_deref() == Some("work");
+            let mut row = ui::row().flex_wrap();
+            if !is_work {
+                row = row.child(Button::new("new-session").xsmall().label(if self.new_session.is_some() { "닫기" } else { "새 세션" }).on_click(cx.listener(|this, _, window, cx| this.toggle_new_session(window, cx))));
+            }
+            if self.session_open() && self.session.as_ref().map(|s| &s.id) != meeting.as_ref() {
+                row = row.child(Button::new("meeting").xsmall().label("모두에게 이 세션 열기").on_click(cx.listener(|this, _, _, cx| this.make_meeting_session(cx))));
+            }
+            b = b.child(row);
+            if is_work {
+                b = b.child(note("작업본으로는 세션을 시작할 수 없습니다. 버전을 먼저 만드십시오", cx));
+            }
+        }
+        if let Some(form) = &self.new_session {
+            b = b
+                .child(field("세션 이름", Input::new(&form.title), cx))
+                .child(field("회의 일자", Input::new(&form.date), cx))
+                .child(field("참석자", Input::new(&form.attendees), cx))
+                .child(field("검토·확정 담당자", Input::new(&form.owner), cx))
+                .child(note("고른 버전을 기준으로 세션을 열고 회의 세션으로 정합니다. 회의 중에는 기록만 하고, 검토를 마친 뒤 확정해 공유합니다", cx))
+                .children(self.error.as_ref().map(|e| ui::error_banner(e, cx)))
+                .child(ui::row().child(Button::new("create-session").small().primary().label("세션 시작").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_session_from_form(cx)))));
+        }
+        b
+    }
+
+    fn process_list(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mut list = v_flex().gap_1();
+        let Some(model) = &self.model else { return list };
+        let can_comment = self.can_comment();
+        let mut ix = 0usize;
+        for p in &model.processes {
+            list = list.child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child(format!("{} {}", p.id, p.name)));
+            for st in &p.steps {
+                let system = st.screen.is_empty();
+                // 화면이 없는 단계(시스템이 하는 처리)는 누르면 가운데에 그 처리의 설명과 호출 흐름을 보인다
+                let current = if system { self.step.as_ref() == Some(&st.id) } else { self.showing_screen() && self.screen.as_ref() == Some(&st.screen) };
+                let n = self.count(|c| c.target.id == st.id || (!system && c.target.screen == st.screen));
+                let (id, screen) = (st.id.clone(), st.screen.clone());
+                let place = if system { format!("{} · 화면 없음", st.id) } else { format!("{} · {}", st.id, st.screen) };
+                let text = if st.branch.is_empty() { st.text.clone() } else { format!("{} · {}", st.text, st.branch) };
+                let mut row = nav_row(("step", ix), current, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| if screen.is_empty() { this.open_step(id.clone(), cx) } else { this.go_screen(screen.clone(), String::new(), cx) }))
+                    .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(border).text_xs().child(st.actor.clone()))
+                    .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(text)).child(div().text_xs().text_color(muted).child(place)))
+                    .children(count_badge(n, cx));
+                if can_comment {
+                    let target = Target { screen: st.screen.clone(), ..self.target_of("step", st.id.clone(), st.text.clone(), "") };
+                    row = row.child(Button::new(("step-add", ix)).xsmall().ghost().label("＋").tooltip("이 단계에 코멘트").on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.set_target(target.clone(), cx);
+                    })));
+                }
+                list = list.child(row);
+                ix += 1;
+            }
+        }
+        if model.processes.is_empty() {
+            list = list.child(div().p_2().child(note("이 버전에는 프로세스가 없습니다", cx)));
+        }
+        list
+    }
+
+    fn screen_list(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mut list = v_flex().gap_1();
+        let Some(model) = &self.model else { return list };
+        let built = model.screens.len();
+        let planned = model.planned.iter().filter(|p| p.status == "예정").count();
+        let hold = model.planned.iter().filter(|p| p.status == "보류").count();
+        let hold_text = if hold > 0 { format!(" · 보류 {hold}개") } else { String::new() };
+        list = list.child(div().px_2().py_1().child(note(format!("화면 {}개 중 {built}개 작성{hold_text}", built + planned), cx)));
+        let can_comment = self.can_comment();
+        let (mut ix, mut px_ix) = (0usize, 0usize);
+        for app in &model.apps {
+            list = list.child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child(format!("{} 화면", app.label)));
+            for screen in model.screens.iter().filter(|s| s.app == app.id) {
+                let id = screen.id.clone();
+                let current = self.showing_screen() && self.screen.as_ref() == Some(&screen.id);
+                let n = self.count(|c| c.target.screen == screen.id);
+                list = list.child(
+                    nav_row(("screen", ix), current, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| this.go_screen(id.clone(), String::new(), cx)))
+                        .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(screen.title.clone())).child(div().text_xs().text_color(muted).child(screen.id.clone())))
+                        .children(count_badge(n, cx)),
+                );
+                ix += 1;
+            }
+            // 아직 만들지 않은 화면(화면 목록에만 있다). 누를 수는 없고 코멘트는 달 수 있다
+            for screen in model.planned.iter().filter(|s| s.app == app.id) {
+                let n = self.count(|c| c.target.id == screen.id);
+                let ask = if screen.status == "보류" && !screen.ask.is_empty() { format!(" 협의 필요: {}", screen.ask) } else { String::new() };
+                let mut row = h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().text_color(muted).child(screen.title.clone()))
+                            .child(div().text_xs().text_color(muted).child(screen.id.clone()))
+                            .child(div().text_xs().text_color(muted).child(format!("{}{ask}", screen.desc))),
+                    )
+                    .children(count_badge(n, cx))
+                    .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(border).text_xs().child(screen.status.clone()));
+                if can_comment {
+                    let target = self.target_of("screen", screen.id.clone(), screen.title.clone(), format!("화면 목록 · {}", screen.status));
+                    row = row.child(Button::new(("planned-add", px_ix)).xsmall().ghost().label("＋").tooltip("이 화면에 코멘트").on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx))));
+                }
+                list = list.child(row);
+                px_ix += 1;
+            }
+        }
+        list
+    }
+
+    fn doc_list(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let mut list = v_flex().gap_1().child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child("설계 문서"));
+        if self.docs.is_empty() {
+            return list.child(div().p_2().child(note(if self.page_ready { "이 버전에는 문서가 없습니다" } else { "문서 목록을 불러오는 중" }, cx)));
+        }
+        for (ix, doc) in self.docs.iter().enumerate() {
+            let id = doc.id.clone();
+            let current = self.doc.as_ref() == Some(&doc.id);
+            let n = self.count(|c| doc.targets.contains(&c.target.id));
+            list = list.child(
+                nav_row(("doc", ix), current, cx)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_doc(id.clone(), cx)))
+                    .child(div().flex_shrink_0().text_xs().font_semibold().text_color(muted).child(doc.no.clone()))
+                    .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(doc.title.clone())).child(div().text_xs().text_color(muted).child(doc.size.clone())))
+                    .children(count_badge(n, cx)),
+            );
+        }
+        list.child(div().p_2().child(note("표의 행과 문단마다 코멘트를 달 수 있습니다. 02~05, 08의 목록 표는 설계 원본에서 뽑은 것이고, 11은 문서들의 연결을 모은 표입니다", cx)))
+    }
+}

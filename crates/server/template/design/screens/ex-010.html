@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>공지 목록</title>
+    <link rel="stylesheet" href="../assets/base.css" />
+  </head>
+  <body data-screen="UI-EX-010">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <header class="appbar">
+      <strong class="brand">예시 서비스</strong>
+      <span class="muted">예시 사용자 님</span>
+    </header>
+    <main class="page" id="main" tabindex="-1">
+      <h1 class="page-title">공지</h1>
+      <section class="state" data-state="normal" aria-label="기본">
+        <ul class="list" id="notices" data-rid="UI-EX-010-01"></ul>
+        <div class="row end">
+          <span class="muted" id="more-why" role="status"></span>
+          <button type="button" class="btn" id="more" data-rid="UI-EX-010-02">더 보기</button>
+        </div>
+      </section>
+      <section class="state" data-state="empty" aria-label="공지 없음" hidden>
+        <div class="empty">
+          <strong>올라온 공지가 없습니다</strong>
+          <p class="muted">새 공지가 올라오면 메일로 알려 드립니다.</p>
+        </div>
+      </section>
+      <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+        <div class="empty" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>공지를 불러오는 중입니다</p>
+        </div>
+      </section>
+      <section class="state" data-state="error" aria-label="오류" hidden>
+        <div class="empty" role="alert">
+          <strong data-focus>공지를 불러오지 못했습니다</strong>
+          <p class="muted">잠시 뒤에 다시 시도해 주십시오.</p>
+          <button type="button" class="btn primary" id="retry" data-state-link="normal" data-rid="UI-EX-010-03">다시 시도</button>
+        </div>
+      </section>
+    </main>
+    <div class="toast demo-toast" role="status"></div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      const list = document.getElementById('notices');
+      const more = document.getElementById('more');
+      const why = document.getElementById('more-why');
+      // 글자는 모두 텍스트로만 넣는다
+      const row = (n) => {
+        const item = document.createElement('li');
+        const head = document.createElement('button');
+        head.type = 'button';
+        head.className = 'list-head';
+        head.setAttribute('aria-expanded', 'false');
+        const title = document.createElement('strong');
+        title.textContent = n.title;
+        const date = document.createElement('span');
+        date.className = 'muted';
+        date.textContent = n.date;
+        head.append(title, date);
+        const body = document.createElement('p');
+        body.className = 'list-body';
+        body.hidden = true;
+        body.textContent = n.body;
+        head.addEventListener('click', () => {
+          body.hidden = !body.hidden;
+          head.setAttribute('aria-expanded', String(!body.hidden));
+        });
+        item.append(head, body);
+        return item;
+      };
+      const draw = () => {
+        const shown = Demo.notices.slice(0, Demo.state().shown);
+        list.replaceChildren(...shown.map(row));
+        const left = Demo.notices.length - shown.length;
+        more.disabled = left === 0;
+        why.textContent = left === 0 ? '마지막 공지까지 보았습니다' : `남은 공지 ${left}건`;
+      };
+      more.addEventListener('click', () => {
+        Demo.save({ shown: Demo.state().shown + Demo.PAGE });
+        Demo.emit('ACT-EX-01');
+        draw();
+      });
+      document.getElementById('retry').addEventListener('click', () => Demo.emit('ACT-EX-01'));
+      draw();
+      Demo.emit('ACT-EX-01');
+    </script>
+  </body>
+</html>
