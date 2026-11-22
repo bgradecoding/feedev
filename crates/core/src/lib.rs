@@ -100,9 +100,10 @@ const PROJECT_MENU: &[MenuDef] = &[
     MenuDef { id: "work", label: "설계 작업", section: "설계", any_of: &[perm::DESIGN_WORK], stage: "ready" },
     MenuDef { id: "files", label: "자료실", section: "설계", any_of: &[perm::FILES_READ], stage: "ready" },
     MenuDef { id: "repos", label: "저장소", section: "개발", any_of: &[perm::REPO_VIEW], stage: "ready" },
-    MenuDef { id: "analysis", label: "분석 · 설계", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "planned" },
-    MenuDef { id: "infra", label: "인프라", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "planned" },
-    MenuDef { id: "devenv", label: "개발환경", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "planned" },
+    MenuDef { id: "analysis", label: "분석 · 설계", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "develop", label: "구현 · 추적", section: "개발", any_of: &[perm::DESIGN_WORK], stage: "ready" },
+    MenuDef { id: "infra", label: "인프라", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "devenv", label: "개발환경", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
     MenuDef { id: "members", label: "구성원", section: "관리", any_of: &[perm::MEMBER_MANAGE], stage: "ready" },
     MenuDef { id: "settings", label: "프로젝트 설정", section: "관리", any_of: &[perm::PROJECT_SETTINGS], stage: "ready" },
 ];
@@ -776,3 +777,141 @@ pub struct ApiError {
 
 /// 형식이 정해지지 않은 응답을 그대로 넘길 때
 pub type Json = Value;
+
+// ---- Phase 2 & 3: 분석·초안, 구현 태스크 DAG, 검증 실행, 양방향 추적 ---------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAnalysisRequest {
+    /// 분석할 자료실 파일 ID 목록(비어 있으면 자료실 전체의 텍스트/YAML/JSON 파일)
+    #[serde(default)]
+    pub file_ids: Vec<String>,
+    /// 분석할 AS-IS 저장소 ID 목록(비어 있으면 준비된 AS-IS 저장소 전체)
+    #[serde(default)]
+    pub repo_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisReportRecord {
+    pub id: String,
+    pub summary: String,
+    pub as_is: design::analyze::AsIsReport,
+    pub extracted: design::analyze::DocExtractResult,
+    pub user_name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApplyDraftRequest {
+    /// 적용할 분석 리포트 ID (비우면 가장 최근 리포트 사용)
+    #[serde(default)]
+    pub analysis_id: String,
+    /// `true` 이면 폴더 프로젝트의 `design/` 에 바로 기록(기존 design/ 없을 때만 또는 force 시)
+    #[serde(default)]
+    pub write_to_folder: bool,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffAndTasksResponse {
+    pub diff: design::diff::SemanticDiff,
+    pub tasks: Vec<design::diff::ImplTaskDraft>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImplTaskRecord {
+    pub id: String,
+    pub task_key: String,
+    pub from_version: String,
+    pub to_version: String,
+    /// `db` · `backend` · `frontend` · `infra` · `test`
+    pub layer: String,
+    pub title: String,
+    pub description: String,
+    pub depends_on: Vec<String>,
+    pub refs: Vec<String>,
+    pub context_slice: Value,
+    /// `todo` · `running` · `review` · `done` · `blocked`
+    pub status: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub pr_url: String,
+    #[serde(default)]
+    pub note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateTasksRequest {
+    #[serde(default)]
+    pub from_version: String,
+    /// 비우면 `work` 또는 최신 버전
+    #[serde(default)]
+    pub to_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateImplTask {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TestRunRecord {
+    pub id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    pub duration_ms: i64,
+    pub summary: String,
+    pub linked_refs: Vec<String>,
+    pub output_tail: String,
+    pub user_name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTestRun {
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub command: String,
+    pub passed: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub duration_ms: i64,
+    pub summary: String,
+    #[serde(default)]
+    pub linked_refs: Vec<String>,
+    #[serde(default)]
+    pub output_tail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTraceRequest {
+    #[serde(default)]
+    pub version: String,
+    /// 지정하지 않으면 연결된 `code` 저장소 중 첫 준비된 저장소 사용
+    #[serde(default)]
+    pub repo_id: String,
+}

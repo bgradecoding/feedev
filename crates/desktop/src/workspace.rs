@@ -150,6 +150,9 @@ fn copy_dir_clean(from: &Path, to: &Path) -> Result<(), String> {
 
 /// 서버에서 받은 설계 저장소 묶음을 로컬 작업 공간에 풀고 기준 지문(`.feedev/base-manifest.json`)을 남긴다
 pub fn materialize_from_bundle(bundle: &RepoBundle, dest: &Path) -> Result<(PathBuf, usize), String> {
+    if bundle.role == "design" && bundle.skipped > 0 {
+        return Err(format!("설계 저장소 묶음에서 {}개 파일이 생략되어 작업 공간을 만들지 않았습니다. 불필요한 대용량 파일을 정리한 뒤 다시 시도하십시오", bundle.skipped));
+    }
     fs::create_dir_all(dest).map_err(|e| format!("작업 폴더를 만들지 못했습니다: {e}"))?;
     let has_design = bundle.files.iter().any(|f| f.path.starts_with("design/"));
     if has_design && dest.join("design").exists() {
@@ -191,7 +194,8 @@ pub fn load_base_manifest(root: &Path) -> Option<BaseManifest> {
 // ---- 확정된 피드백 동기화 · 참고 자료(자료실 + AS-IS) 스테이징 -------------------
 
 /// 서버에 확정된 피드백 세션을 로컬 작업 폴더의 `data/inbox/<세션>.md` · `.json` 으로 맞춰 둔다.
-/// Git 저장소에 아직 병합되지 않은 확정본도 에이전트가 바로 읽을 수 있게 한다.
+/// Git 저장소에 아직 병합되지 않은 확정본도 에이전트가 바로 읽을 수 있게 하며,
+/// 공유에서 제외된 코멘트(`include == false`)는 절대 로컬 확정본 JSON 에 쓰지 않는다.
 pub fn sync_inbox_session(api: &Api, slug: &str, session_id: &str, root: &Path) -> Result<(), String> {
     if !version::valid_id(session_id) {
         return Err("세션 번호 형식이 맞지 않습니다".into());
@@ -200,19 +204,34 @@ pub fn sync_inbox_session(api: &Api, slug: &str, session_id: &str, root: &Path) 
     fs::create_dir_all(&inbox_dir).map_err(|e| format!("data/inbox 폴더 생성 실패: {e}"))?;
     let md_path = inbox_dir.join(format!("{session_id}.md"));
     let json_path = inbox_dir.join(format!("{session_id}.json"));
-    if md_path.is_file() && json_path.is_file() {
-        return Ok(());
-    }
     let inbox = api.inbox(slug)?;
-    if let Some(item) = inbox.iter().find(|i| i.session_id == session_id && !i.withdrawn) {
-        if !item.markdown.is_empty() {
-            fs::write(&md_path, &item.markdown).map_err(|e| format!("확정본 마크다운 저장 실패: {e}"))?;
+    let Some(item) = inbox.iter().find(|i| i.session_id == session_id && !i.withdrawn) else {
+        if md_path.is_file() && json_path.is_file() {
+            return Ok(());
         }
+        return Err(format!("확정된 피드백 세션({session_id})을 서버에서 찾지 못했습니다"));
+    };
+    if !item.markdown.is_empty() {
+        fs::write(&md_path, &item.markdown).map_err(|e| format!("확정본 마크다운 저장 실패: {e}"))?;
     }
-    if let Ok(session) = api.session(slug, session_id) {
-        let text = serde_json::to_string_pretty(&session).unwrap_or_default();
-        fs::write(&json_path, text).map_err(|e| format!("확정본 JSON 저장 실패: {e}"))?;
-    }
+    let session = api.session(slug, session_id)?;
+    let included: Vec<_> = session.comments.iter().filter(|c| c.include).collect();
+    let excluded = session.comments.len().saturating_sub(included.len());
+    let confirmed_json = serde_json::json!({
+        "session": {
+            "id": session.id,
+            "versionId": session.version_id,
+            "title": session.title,
+            "date": session.date,
+            "owner": session.owner,
+            "status": session.status,
+            "sharedAt": session.shared_at,
+        },
+        "excluded": excluded,
+        "comments": included,
+    });
+    let text = serde_json::to_string_pretty(&confirmed_json).unwrap_or_default();
+    fs::write(&json_path, format!("{text}\n")).map_err(|e| format!("확정본 JSON 저장 실패: {e}"))?;
     Ok(())
 }
 
@@ -236,7 +255,8 @@ pub fn stage_context(api: &Api, slug: &str, root: &Path, files: &[FileEntry], as
         fs::create_dir_all(&files_dir).map_err(|e| e.to_string())?;
         for f in files {
             let bytes = api.download(slug, &f.id)?;
-            let fname = format!("{}-{}", f.category, safe_name(&f.name));
+            let short_id: String = f.id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+            let fname = format!("{}-{short_id}-{}", f.category, safe_name(&f.name));
             fs::write(files_dir.join(&fname), &bytes).map_err(|e| format!("자료 저장 실패({}): {e}", f.name))?;
             index_lines.push(format!("- `.feedev/context/files/{fname}` ({} · {} bytes)", f.category, bytes.len()));
             count += 1;
@@ -353,18 +373,28 @@ pub fn rollback_checkpoint(root: &Path) -> Result<(), String> {
 
 // ---- 로컬 처리 결과 저장 · PR 제출 묶음 수집 -----------------------------------
 
-/// 로컬 작업 공간의 `data/responses/<세션>.json` 에 처리 결과를 쓴다(내부 표기 검사 포함)
+/// 로컬 작업 공간의 `data/responses/<세션>.json` 에 처리 결과를 쓴다(구분·내용·내부 표기 검사 포함)
 pub fn write_local_responses(root: &Path, session_id: &str, body: &Responses) -> Result<(), String> {
     if !version::valid_id(session_id) {
         return Err("세션 번호 형식이 맞지 않습니다".into());
     }
+    if body.items.is_empty() {
+        return Err("처리 결과 항목이 하나 이상 있어야 합니다".into());
+    }
     let policy = CheckPolicy::load(&root.join("design"));
-    if let Some(hit) = policy.find_leak(&body.plan) {
+    if let Some(hit) = policy.leak_in(&body.plan) {
         return Err(format!("작업 요약에 내부 표기 '{hit}' 가 들어 있습니다. 고객에게 보이는 글이라 뺄 수 있어야 합니다"));
     }
     for (cid, item) in &body.items {
-        let note = item.get("note").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(hit) = policy.find_leak(note) {
+        let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !matches!(status, "반영" | "보류" | "범위 검토") {
+            return Err(format!("{cid} 의 처리 구분은 '반영', '보류', '범위 검토' 중 하나여야 합니다"));
+        }
+        let note = item.get("note").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if note.is_empty() {
+            return Err(format!("{cid} 의 처리 결과 설명이 비어 있습니다"));
+        }
+        if let Some(hit) = policy.leak_in(note) {
             return Err(format!("{cid} 의 처리 결과에 내부 표기 '{hit}' 가 들어 있습니다"));
         }
     }
@@ -485,6 +515,13 @@ pub fn run_independent_review(target: ReviewTarget, files: &[BundleFile], digest
     if external && approval.is_empty() {
         return Err("외부 모델로 설계 묶음을 보내려면 승인자·승인 내용을 적어야 합니다".into());
     }
+    let check_scan = review_gate::scan_outgoing(files);
+    if check_scan.blocked {
+        return Err(format!("전송 판정에서 차단된 항목({}건)이 있어 리뷰를 실행하지 않았습니다", check_scan.blocks.len()));
+    }
+    if check_scan.digest != digest {
+        return Err("전송 판정 이후 설계 묶음이 바뀌었습니다. 다시 [전송 판정 실행]을 누르십시오".into());
+    }
     match target {
         ReviewTarget::Llm { conn, key } => {
             let max_chars = if conn.context_window > 0 { ((conn.context_window as usize).saturating_mul(2)).clamp(32_000, 320_000) } else { 180_000 };
@@ -511,7 +548,7 @@ pub fn run_independent_review(target: ReviewTarget, files: &[BundleFile], digest
             // 저장소 밖의 격리된 임시 폴더에 설계 묶음만 풀어 놓는다(`data/`, `versions/`, `.git/` 차단)
             let mut nonce = [0u8; 8];
             getrandom::fill(&mut nonce).map_err(|_| "임시 폴더 이름을 만들지 못했습니다".to_string())?;
-            let stage_dir = app_dir().join("review-stage").join(nonce.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let stage_dir = std::env::temp_dir().join("feedev-review-stage").join(nonce.iter().map(|b| format!("{b:02x}")).collect::<String>());
             review_gate::stage_isolated_bundle(files, &stage_dir)?;
             let run_out = agents::run(&program, &plan.args, &plan.env, &stage_dir, &agents::search_dirs(), Duration::from_secs(600));
             let _ = fs::remove_dir_all(&stage_dir);
@@ -617,7 +654,7 @@ mod tests {
     fn local_responses_enforces_project_leak_policy() {
         let dir = fresh("resp");
         fs::create_dir_all(dir.join("design")).unwrap();
-        fs::write(dir.join("design/feedev.json"), r#"{"check":{"leaks":["INTERNAL_ONLY"]}}"#).unwrap();
+        fs::write(dir.join("design/feedev.json"), r#"{"leakMode":"custom","leaks":["INTERNAL_ONLY"]}"#).unwrap();
         let mut items = serde_json::Map::new();
         items.insert("C-001".into(), json!({ "status": "반영", "note": "INTERNAL_ONLY 근거로 수정" }));
         let err = write_local_responses(&dir, "S-1", &Responses { plan: "요약".into(), items, ..Default::default() }).unwrap_err();

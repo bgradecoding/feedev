@@ -1,26 +1,38 @@
-//! 설계 작업. 확정된 피드백을 받아 설계를 고치고, 새 버전으로 남기고, 코멘트별 처리 결과를 적는 곳이다.
-//! 기존 도구에서는 작업자가 저장소에서 코드 에이전트를 띄우고 `tools/check.mjs`, `tools/version.mjs`를 돌려 하던 일이다.
+//! 설계 작업. 확정된 피드백을 받아 설계를 고치고, 검증·독립 리뷰를 거친 뒤 새 버전이나 PR 로 남기고, 코멘트별 처리 결과를 적는 곳이다.
 //!
-//!   1. 작업본: 지금 상태(어느 버전과 같은지), 검사
-//!   2. 에이전트에게 맡기기: 확정된 피드백 세션을 반영하게 하거나 직접 지시한다. 이 컴퓨터의 코드 에이전트가 프로젝트 폴더에서 돈다
-//!   3. 버전: 화면을 확인한 뒤 사람이 만든다. 이전 버전으로 되돌릴 수도 있다
-//!   4. 처리 결과: 코멘트마다 반영 · 보류 · 범위 검토와 그 글. 고객에게 그대로 보인다
-//!   5. 문서 내보내기
-//!
-//! 에이전트는 사용자가 [실행]을 눌렀을 때만 돌고, 프로젝트 폴더 안의 파일만 고친다. 검사는 에이전트가 아니라 앱(서버)이 돌린다.
-//! 새 버전은 에이전트가 만들지 않는다. 사람이 [설계 검토]에서 작업본을 확인한 뒤 여기서 만든다.
+//!   1. 작업본: 지금 상태(폴더 · Git 로컬 작업 공간), 검사, 구성도 다시 만들기, 헤드리스 브라우저 검증, Diff · 체크포인트 롤백
+//!   2. 에이전트에게 맡기기: 확정된 피드백 세션 반영 또는 직접 지시. 자료실·AS-IS 저장소 컨텍스트 스테이징, 실행 이력(DB) 기록
+//!   3. 교차 모델 독립 리뷰: 전송 전 민감정보 스캔 · SHA-256 지문 · 명시적 승인 · 격리 읽기 전용 CLI 또는 LLM API 리뷰 · 1-click 수정
+//!   4. 버전 · 문서 내보내기: 새 버전 만들기, 되돌리기, Markdown 및 단일 파일 HTML(--shots) 내보내기
+//!   5. 처리 결과: 코멘트마다 반영 · 보류 · 범위 검토와 그 글. 고객에게 그대로 보인다
+//!   6. Git 저장소 PR 올리기(Git 프로젝트): 서버 재검사 후 새 가지 푸시 및 PR/MR 생성
+//!   7. 실행 · 리뷰 이력: DB 에 저장된 최근 실행과 독립 리뷰 감사 이력
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use feedev_core::{CheckResult, DesignStatus, InboxItem, ProjectDetail, RESPONSE_STATUSES, Responses, design::version::NewVersion, perm, review::Session};
+use chrono::Utc;
+use feedev_core::{
+    AgentRun, CheckResult, CreateAgentRun, CreateDesignReview, DesignReviewRecord, DesignStatus, FigureReport, FileEntry, FinishAgentRun, InboxItem, ProjectDetail, ProjectRepo, RESPONSE_STATUSES,
+    Responses, SubmitWorkPr, WorkSubmission,
+    design::{
+        browser::{self, BrowserVerifyReport},
+        check, figures, html,
+        review_gate::{self, BundleFile, ReviewResult, SendCheckReport},
+        version::{self, NewVersion},
+    },
+    perm,
+    review::Session,
+};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::*;
@@ -33,6 +45,7 @@ use crate::{
     client::Api,
     local_settings::{self, SecretStore},
     ui::{self, chip, error_banner, field, note},
+    workspace::{self, ReviewTarget, WorkspaceDiff},
 };
 
 const MAX_LOG: usize = 600;
@@ -74,10 +87,22 @@ pub fn fix_prompt(errors: &[String]) -> String {
     format!("{PREAMBLE}\n\n할 일: 방금 한 작업을 검사했더니 오류가 {}건 나왔다. design/ 을 고쳐 오류를 없앤다. 검사를 통과시키려고 빈 말로 채우지 말고 규칙대로 고친다.\n{}{more}\n\n{CLOSING}", errors.len(), shown.join("\n"))
 }
 
+/// 헤드리스 브라우저 검증 오류를 고치라는 지시문
+pub fn browser_fix_prompt(report: &BrowserVerifyReport) -> String {
+    let mut lines = Vec::new();
+    for r in report.results.iter().filter(|r| !r.passed) {
+        let mut issues = Vec::new();
+        issues.extend(r.console_errors.iter().map(|e| format!("콘솔 오류: {e}")));
+        issues.extend(r.state_errors.iter().map(|e| format!("상태 오류: {e}")));
+        issues.extend(r.layout_issues.iter().map(|e| format!("레이아웃: {e}")));
+        lines.push(format!("- {} ({}): {}", r.screen_id, r.width, issues.join(" / ")));
+    }
+    format!("{PREAMBLE}\n\n할 일: 헤드리스 브라우저 화면 검증에서 오류가 {}건 나왔다. design/screens/ 와 design/assets/ 를 고쳐 콘솔 오류와 상태·레이아웃 오류를 없앤다.\n{}\n\n{CLOSING}", lines.len(), lines.join("\n"))
+}
+
 /// 에이전트가 써 둔 처리 결과 초안을 읽는다. 없거나 모양이 틀리면 없는 것으로 본다(초안일 뿐이다)
 pub fn read_draft(folder: &Path, session: &str) -> Option<Responses> {
-    // 세션 번호가 파일 이름에 들어간다. 번호 모양이 아니면 읽지 않는다(폴더 밖을 가리키지 못하게)
-    if !feedev_core::design::version::valid_id(session) {
+    if !version::valid_id(session) {
         return None;
     }
     let text = std::fs::read_to_string(folder.join(draft_file(session))).ok()?;
@@ -90,13 +115,56 @@ struct ResponseRow {
     text: String,
     status: usize,
     note: Entity<TextareaState>,
-    /// 이 코멘트로 바뀐 항목의 번호(에이전트의 초안이나 앞서 저장한 것에서 온다)
     refs: Vec<String>,
 }
 
 struct Running {
     handle: WorkHandle,
-    agent: &'static str,
+    agent_id: &'static str,
+    agent_label: &'static str,
+    run_id: Option<String>,
+    session_id: Option<String>,
+    model: Option<String>,
+    cost_usd: Option<f64>,
+    turns: Option<i32>,
+    folder: PathBuf,
+}
+
+#[derive(Clone)]
+enum ReviewerChoice {
+    Llm { id: String, label: String, model: String, preset: String, external: bool },
+    Cli { agent_id: &'static str, label: String, external: bool },
+}
+
+impl ReviewerChoice {
+    fn key(&self) -> String {
+        match self {
+            Self::Llm { id, .. } => format!("llm:{id}"),
+            Self::Cli { agent_id, .. } => format!("cli:{agent_id}"),
+        }
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Llm { label, model, external, .. } => format!("{label} ({model} · {})", if *external { "외부" } else { "로컬" }),
+            Self::Cli { label, external, .. } => format!("{label} CLI (읽기 전용 · {})", if *external { "외부" } else { "로컬" }),
+        }
+    }
+    fn is_external(&self) -> bool {
+        match self {
+            Self::Llm { external, .. } | Self::Cli { external, .. } => *external,
+        }
+    }
+    fn same_family_as(&self, writer_agent: Option<&str>) -> bool {
+        let Some(writer) = writer_agent else { return false };
+        match (writer, self) {
+            ("claude", Self::Cli { agent_id: "claude", .. }) => true,
+            ("claude", Self::Llm { preset, .. }) if preset == "anthropic" || preset == "anthropic-compatible" => true,
+            ("codex", Self::Cli { agent_id: "codex", .. }) => true,
+            ("codex", Self::Llm { preset, .. }) if preset == "openai" => true,
+            ("gemini", Self::Llm { preset, .. }) if preset == "gemini" => true,
+            _ => false,
+        }
+    }
 }
 
 pub struct WorkView {
@@ -104,7 +172,13 @@ pub struct WorkView {
     slug: String,
     permissions: Vec<String>,
     status: Option<DesignStatus>,
+    /// Git 프로젝트 또는 원격 서버일 때 이 컴퓨터에 둔 설계 작업 폴더
+    local_workspace: Option<PathBuf>,
+    local_status: Option<version::Status>,
     check: Option<CheckResult>,
+    figure_report: Option<FigureReport>,
+    browser_report: Option<BrowserVerifyReport>,
+    diff: WorkspaceDiff,
     error: Option<String>,
     notice: Option<String>,
     busy: bool,
@@ -114,21 +188,32 @@ pub struct WorkView {
     v_based: Entity<InputState>,
     v_sessions: Entity<InputState>,
     v_note: Entity<InputState>,
-    /// 되돌리기를 한 번 더 묻는 중인 버전
     ask_checkout: Option<String>,
-    // 에이전트
+    // 에이전트 + 컨텍스트
     found: Vec<(&'static str, Detected)>,
     scanned: bool,
     agent: Option<&'static str>,
+    resume_session: bool,
+    last_agent_session_id: Option<String>,
     inbox: Vec<InboxItem>,
-    /// 반영하게 할 세션. 없으면 직접 지시
+    files: Vec<FileEntry>,
+    selected_files: BTreeSet<String>,
+    asis_repos: Vec<ProjectRepo>,
+    selected_repos: BTreeSet<String>,
     task_session: Option<String>,
     instruction: Entity<TextareaState>,
     show_prompt: bool,
     running: Option<Running>,
     log: Vec<String>,
-    /// 마지막 실행이 어떻게 끝났는지
     finished: Option<String>,
+    // 독립 리뷰
+    reviewers: Vec<ReviewerChoice>,
+    reviewer_key: Option<String>,
+    review_bundle: Option<Vec<BundleFile>>,
+    review_scan: Option<SendCheckReport>,
+    review_approval: Entity<InputState>,
+    review_busy: bool,
+    review_result: Option<(ReviewResult, String)>,
     // 처리 결과
     resp_session: Option<Session>,
     resp_rows: Vec<ResponseRow>,
@@ -136,16 +221,33 @@ pub struct WorkView {
     resp_version: Entity<InputState>,
     // 내보내기
     export_internal: bool,
+    export_shots: bool,
+    // Git 작업 PR
+    pr_branch: Entity<InputState>,
+    pr_title: Entity<InputState>,
+    pr_desc: Entity<InputState>,
+    pr_version: Entity<InputState>,
+    pr_session: Entity<InputState>,
+    last_submission: Option<WorkSubmission>,
+    // DB 영속화 이력
+    runs: Vec<AgentRun>,
+    reviews: Vec<DesignReviewRecord>,
 }
 
 impl WorkView {
     pub fn new(api: Api, project: ProjectDetail, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let saved_ws = local_settings::load().workspace_for(&api.server, &project.summary.slug);
         let mut this = Self {
             api,
             slug: project.summary.slug,
             permissions: project.permissions,
             status: None,
+            local_workspace: saved_ws,
+            local_status: None,
             check: None,
+            figure_report: None,
+            browser_report: None,
+            diff: WorkspaceDiff::default(),
             error: None,
             notice: None,
             busy: false,
@@ -158,18 +260,40 @@ impl WorkView {
             found: Vec::new(),
             scanned: false,
             agent: None,
+            resume_session: false,
+            last_agent_session_id: None,
             inbox: Vec::new(),
+            files: Vec::new(),
+            selected_files: BTreeSet::new(),
+            asis_repos: Vec::new(),
+            selected_repos: BTreeSet::new(),
             task_session: None,
             instruction: cx.new(|cx| TextareaState::new(window, cx).rows(5).placeholder("에이전트에게 시킬 일. 예: 자료실의 요구사항을 바탕으로 로그인 화면과 회원가입 화면의 초안을 만들고, 원본에 요구사항·기능·프로세스를 함께 적는다")),
             show_prompt: false,
             running: None,
             log: Vec::new(),
             finished: None,
+            reviewers: Vec::new(),
+            reviewer_key: None,
+            review_bundle: None,
+            review_scan: None,
+            review_approval: cx.new(|cx| InputState::new(window, cx).placeholder("예: 김담당: 외부 모델 전송 승인")),
+            review_busy: false,
+            review_result: None,
             resp_session: None,
             resp_rows: Vec::new(),
             resp_plan: cx.new(|cx| InputState::new(window, cx).placeholder("작업 요약. 예: 코멘트 3건 반영, 1건 범위 검토")),
             resp_version: cx.new(|cx| InputState::new(window, cx).placeholder("결과 버전. 예: v0.2")),
             export_internal: false,
+            export_shots: false,
+            pr_branch: cx.new(|cx| InputState::new(window, cx).placeholder("비우면 feedev/work-<시각> 자동 생성")),
+            pr_title: cx.new(|cx| InputState::new(window, cx).placeholder("예: 1차 협의 피드백 반영 및 v0.2 생성")),
+            pr_desc: cx.new(|cx| InputState::new(window, cx).placeholder("PR 설명 메모(선택)")),
+            pr_version: cx.new(|cx| InputState::new(window, cx).placeholder("함께 올릴 새 버전(선택, 예: v0.2)")),
+            pr_session: cx.new(|cx| InputState::new(window, cx).placeholder("함께 올릴 처리 결과 세션(선택)")),
+            last_submission: None,
+            runs: Vec::new(),
+            reviews: Vec::new(),
         };
         this.refresh(window, cx);
         this.scan(cx);
@@ -185,6 +309,7 @@ impl WorkView {
         #[cfg(debug_assertions)]
         eprintln!("[dev] 설계 작업 오류: {err}");
         self.busy = false;
+        self.review_busy = false;
         self.notice = None;
         self.error = Some(err);
     }
@@ -193,38 +318,127 @@ impl WorkView {
         #[cfg(debug_assertions)]
         eprintln!("[dev] 설계 작업: {notice}");
         self.busy = false;
+        self.review_busy = false;
         self.error = None;
         self.notice = Some(notice);
     }
 
-    /// 에이전트가 일할 폴더. 서버가 이 컴퓨터에서 돌 때만 프로젝트 폴더를 직접 쓴다
-    fn local_folder(&self) -> Option<PathBuf> {
-        let folder = self.status.as_ref()?.folder.as_ref()?;
-        (self.api.is_local() && Path::new(folder).is_dir()).then(|| PathBuf::from(folder))
+    /// 서버 컴퓨터의 폴더를 이 컴퓨터에서 직접 다루는 모드인지
+    fn server_folder_mode(&self) -> bool {
+        self.api.is_local() && self.status.as_ref().is_some_and(|s| s.source == "folder" && s.can_work && s.folder.as_deref().is_some_and(|f| Path::new(f).is_dir()))
+    }
+
+    /// 에이전트·로컬 검증·독립 리뷰가 일할 이 컴퓨터의 폴더(서버 로컬 폴더 우선, 아니면 Git/원격용 로컬 작업 공간)
+    fn active_folder(&self) -> Option<PathBuf> {
+        if self.server_folder_mode() {
+            return self.status.as_ref()?.folder.as_ref().map(PathBuf::from);
+        }
+        self.local_workspace.clone().filter(|p| p.is_dir())
+    }
+
+    /// 서버 폴더가 아니라 로컬 작업 공간(Git 프로젝트 등)에서 직접 작업 중인지
+    fn local_workspace_mode(&self) -> bool {
+        !self.server_folder_mode() && self.active_folder().is_some()
+    }
+
+    fn effective_has_design(&self, status: &DesignStatus) -> bool {
+        if self.local_workspace_mode() {
+            self.local_status.as_ref().is_some_and(|s| s.has_design)
+        } else {
+            status.has_design
+        }
+    }
+
+    fn effective_same_as(&self, status: &DesignStatus) -> Option<String> {
+        if self.local_workspace_mode() {
+            self.local_status.as_ref().and_then(|s| s.same_as.clone())
+        } else {
+            status.same_as.clone()
+        }
+    }
+
+    fn effective_versions(&self, status: &DesignStatus) -> Vec<version::Manifest> {
+        if !self.local_workspace_mode() {
+            return status.versions.clone();
+        }
+        let mut by_id: std::collections::BTreeMap<String, version::Manifest> = std::collections::BTreeMap::new();
+        for m in &status.versions {
+            by_id.insert(m.id.clone(), m.clone());
+        }
+        if let Some(local) = &self.local_status {
+            for m in &local.versions {
+                by_id.insert(m.id.clone(), m.clone());
+            }
+        }
+        let mut merged: Vec<version::Manifest> = by_id.into_values().collect();
+        merged.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        merged
+    }
+
+    fn refresh_local_state(&mut self) {
+        // 설계 폴더 내용이 바뀌었을 수 있으므로 이전 전송 판정 묶음 캐시를 비운다
+        self.review_bundle = None;
+        self.review_scan = None;
+        if let Some(folder) = self.active_folder() {
+            self.diff = workspace::compute_diff(&folder);
+            self.local_status = version::status(&folder).ok();
+        } else {
+            self.diff = WorkspaceDiff::default();
+            self.local_status = None;
+        }
     }
 
     // ---- 불러오기 -----------------------------------------------------------
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (api, slug) = (self.api.clone(), self.slug.clone());
-        ui::run_in(window, cx, move || Ok((api.design_status(&slug)?, api.inbox(&slug).unwrap_or_default())), |this, res, window, cx| match res {
-            Ok((status, inbox)) => {
-                #[cfg(debug_assertions)]
-                eprintln!("[dev] 설계 작업 상태: {} · 작업 가능 {} · 작업본 {} · 같은 버전 {:?} · 버전 {}개 · 만들 수 있음 {} · 확정된 피드백 {}건", status.source, status.can_work, status.has_design, status.same_as, status.versions.len(), status.can_init, inbox.len());
-                // 버전 만들기의 기준 버전은 가장 뒤의 버전으로 채워 둔다
-                if this.v_based.read(cx).value().is_empty()
-                    && let Some(last) = status.versions.last() {
+        let can_files = self.can(perm::FILES_READ);
+        let can_repos = self.can(perm::REPO_VIEW);
+        ui::run_in(
+            window,
+            cx,
+            move || {
+                let status = api.design_status(&slug)?;
+                let inbox = api.inbox(&slug).unwrap_or_default();
+                let files = if can_files { api.files(&slug).unwrap_or_default() } else { Vec::new() };
+                let asis_repos = if can_repos {
+                    api.project_git(&slug).map(|g| g.repos.into_iter().filter(|r| r.role == "as-is" && r.state == "ready").collect()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let runs = api.runs(&slug).unwrap_or_default();
+                let reviews = api.reviews(&slug).unwrap_or_default();
+                Ok((status, inbox, files, asis_repos, runs, reviews))
+            },
+            |this, res, window, cx| match res {
+                Ok((status, inbox, files, asis_repos, runs, reviews)) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[dev] 설계 작업 상태: {} · 작업 가능 {} · 작업본 {} · 같은 버전 {:?} · 버전 {}개 · 만들 수 있음 {} · 확정된 피드백 {}건", status.source, status.can_work, status.has_design, status.same_as, status.versions.len(), status.can_init, inbox.len());
+                    if this.v_based.read(cx).value().is_empty()
+                        && let Some(last) = status.versions.last()
+                    {
                         let id = last.id.clone();
                         this.v_based.update(cx, |state, cx| state.set_value(id, window, cx));
                     }
-                this.status = Some(status);
-                this.inbox = inbox;
-            }
-            Err(err) => this.fail(err),
-        });
+                    if this.last_agent_session_id.is_none()
+                        && let Some(prev) = runs.iter().find(|r| r.agent_id == "claude" && !r.agent_session_id.is_empty())
+                    {
+                        this.last_agent_session_id = Some(prev.agent_session_id.clone());
+                    }
+                    this.status = Some(status);
+                    this.inbox = inbox;
+                    this.files = files;
+                    this.asis_repos = asis_repos;
+                    this.runs = runs;
+                    this.reviews = reviews;
+                    this.refresh_local_state();
+                }
+                Err(err) => this.fail(err),
+            },
+        );
     }
 
-    /// 작업을 맡길 수 있는 에이전트를 찾는다
+    /// 작업을 맡길 수 있는 에이전트(6종)와 독립 리뷰어(LLM 연결 + 읽기 전용 CLI)를 찾는다
     fn scan(&mut self, cx: &mut Context<Self>) {
         ui::run(
             cx,
@@ -232,14 +446,41 @@ impl WorkView {
                 let settings = local_settings::load();
                 let dirs = agents::search_dirs();
                 let found: Vec<(&'static str, Detected)> = agents::AGENTS.iter().filter(|def| !def.work_args.is_empty()).map(|def| (def.id, agents::detect(def, &settings.agent(def.id), &dirs))).collect();
-                Ok((found, settings.default_agent))
+                Ok((found, settings))
             },
             |this, res, _| {
-                if let Ok((found, default)) = res {
+                if let Ok((found, settings)) = res {
                     let usable = |id: &str| found.iter().any(|(a, d)| *a == id && d.path.is_some() && d.problem.is_empty());
-                    this.agent = found.iter().map(|(id, _)| *id).find(|id| *id == default && usable(id)).or_else(|| found.iter().map(|(id, _)| *id).find(|id| usable(id)));
-                    #[cfg(debug_assertions)]
-                    eprintln!("[dev] 작업을 맡길 수 있는 에이전트: {:?} · 고른 것 {:?}", found.iter().map(|(id, d)| format!("{id}={}", if d.path.is_some() { d.version.as_str() } else { "없음" })).collect::<Vec<_>>(), this.agent);
+                    this.agent = found.iter().map(|(id, _)| *id).find(|id| *id == settings.default_agent && usable(id)).or_else(|| found.iter().map(|(id, _)| *id).find(|id| usable(id)));
+
+                    let mut reviewers = Vec::new();
+                    for c in &settings.llm {
+                        if !c.model.trim().is_empty() {
+                            reviewers.push(ReviewerChoice::Llm {
+                                id: c.id.clone(),
+                                label: c.label.clone(),
+                                model: c.model.clone(),
+                                preset: c.preset.clone(),
+                                external: !c.is_local(),
+                            });
+                        }
+                    }
+                    for def in agents::AGENTS.iter().filter(|d| !d.review_args.is_empty()) {
+                        if usable(def.id) {
+                            let agent_cfg = settings.agent(def.id);
+                            let external = settings.connection(&agent_cfg.llm).map(|c| !c.is_local()).unwrap_or(true);
+                            reviewers.push(ReviewerChoice::Cli { agent_id: def.id, label: def.label.into(), external });
+                        }
+                    }
+                    // 가능하면 작성 에이전트와 다른 계열의 리뷰어를 기본으로 고른다
+                    if this.reviewer_key.is_none() {
+                        this.reviewer_key = reviewers
+                            .iter()
+                            .find(|r| !r.same_family_as(this.agent))
+                            .or_else(|| reviewers.first())
+                            .map(ReviewerChoice::key);
+                    }
+                    this.reviewers = reviewers;
                     this.found = found;
                 }
                 this.scanned = true;
@@ -247,7 +488,66 @@ impl WorkView {
         );
     }
 
-    // ---- 작업본 · 버전 -------------------------------------------------------
+    // ---- 로컬 작업 공간 (Git 프로젝트 / 원격 서버) ------------------------------
+
+    fn pick_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("로컬 설계 작업 폴더로".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update_in(cx, |this, _, cx| {
+                let mut settings = local_settings::load();
+                settings.set_workspace(&this.api.server, &this.slug, Some(path.to_string_lossy().into_owned()));
+                if let Err(err) = local_settings::save(&settings) {
+                    return this.fail(err);
+                }
+                this.local_workspace = Some(path.clone());
+                this.refresh_local_state();
+                this.done(format!("로컬 작업 공간을 연결했습니다: {}", path.display()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pull_workspace_from_server(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.status.as_ref().and_then(|s| s.design_repo.clone()) else {
+            return self.fail("연결된 설계 Git 저장소가 없습니다".into());
+        };
+        if repo.state != "ready" {
+            return self.fail("설계 저장소가 아직 준비되지 않았습니다. [저장소]에서 먼저 동기화하십시오".into());
+        }
+        let dest = self.local_workspace.clone().unwrap_or_else(|| workspace::default_workspace_dir(&self.slug));
+        let (api, slug, server) = (self.api.clone(), self.slug.clone(), self.api.server.to_string());
+        self.busy = true;
+        self.error = None;
+        ui::run(
+            cx,
+            move || {
+                let bundle = api.repo_bundle(&slug, &repo.id)?;
+                let (dir, count) = workspace::materialize_from_bundle(&bundle, &dest)?;
+                let mut settings = local_settings::load();
+                settings.set_workspace(&server, &slug, Some(dir.to_string_lossy().into_owned()));
+                local_settings::save(&settings)?;
+                Ok((dir, count, bundle.head_commit, bundle.skipped))
+            },
+            |this, res, _| match res {
+                Ok((dir, count, head, skipped)) => {
+                    this.local_workspace = Some(dir.clone());
+                    this.check = None;
+                    this.browser_report = None;
+                    this.figure_report = None;
+                    this.refresh_local_state();
+                    let short = &head[..head.len().min(8)];
+                    let skip_note = if skipped > 0 { format!(" (용량 제한으로 {skipped}개 생략)") } else { String::new() };
+                    this.done(format!("서버 저장소({short})에서 파일 {count}개를 로컬 작업 공간에 받았습니다{skip_note}: {}", dir.display()));
+                }
+                Err(err) => this.fail(err),
+            },
+        );
+    }
+
+    // ---- 작업본 · 검사 · 그림 · 브라우저 검증 · 롤백 ----------------------------
 
     fn init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (api, slug) = (self.api.clone(), self.slug.clone());
@@ -262,19 +562,102 @@ impl WorkView {
     }
 
     fn run_check(&mut self, cx: &mut Context<Self>) {
-        let (api, slug) = (self.api.clone(), self.slug.clone());
         self.busy = true;
         self.error = None;
+        if self.local_workspace_mode() {
+            let Some(folder) = self.active_folder() else {
+                return self.fail("로컬 작업 공간을 먼저 준비하십시오".into());
+            };
+            ui::run(
+                cx,
+                move || {
+                    let report = check::check(&folder.join("design"), check::Options { work: true });
+                    Ok(CheckResult { passed: report.passed(), summary: report.summary(), errors: report.errors })
+                },
+                |this, res, _| match res {
+                    Ok(result) => {
+                        this.busy = false;
+                        this.check = Some(result);
+                        this.refresh_local_state();
+                    }
+                    Err(err) => this.fail(err),
+                },
+            );
+            return;
+        }
+        let (api, slug) = (self.api.clone(), self.slug.clone());
         ui::run(cx, move || api.design_check(&slug), |this, res, _| match res {
             Ok(result) => {
-                #[cfg(debug_assertions)]
-                eprintln!("[dev] 검사: {} {:?}", result.summary, result.errors.iter().take(3).collect::<Vec<_>>());
                 this.busy = false;
                 this.check = Some(result);
             }
             Err(err) => this.fail(err),
         });
     }
+
+    fn regenerate_figures(&mut self, cx: &mut Context<Self>) {
+        self.busy = true;
+        self.error = None;
+        if self.local_workspace_mode() {
+            let Some(folder) = self.active_folder() else {
+                return self.fail("로컬 작업 공간을 먼저 준비하십시오".into());
+            };
+            ui::run(cx, move || figures::sync(&folder.join("design"), false), |this, res, _| match res {
+                Ok(report) => {
+                    let n = report.generated.len();
+                    this.figure_report = Some(report);
+                    this.refresh_local_state();
+                    this.done(format!("모델 기반 구성도 SVG {n}개를 다시 만들었습니다."));
+                }
+                Err(err) => this.fail(err),
+            });
+            return;
+        }
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        ui::run(cx, move || api.design_figures(&slug), |this, res, _| match res {
+            Ok(report) => {
+                let n = report.generated.len();
+                this.figure_report = Some(report);
+                this.done(format!("모델 기반 구성도 SVG {n}개를 다시 만들었습니다."));
+            }
+            Err(err) => this.fail(err),
+        });
+    }
+
+    fn verify_browser(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder() else {
+            return self.fail("헤드리스 브라우저 검증은 이 컴퓨터에 설계 폴더가 있어야 실행할 수 있습니다".into());
+        };
+        self.busy = true;
+        self.error = None;
+        ui::run(cx, move || browser::verify_screens(&folder.join("design")), |this, res, _| match res {
+            Ok(report) => {
+                this.busy = false;
+                this.browser_report = Some(report);
+            }
+            Err(err) => this.fail(err),
+        });
+    }
+
+    fn rollback(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder() else {
+            return self.fail("되돌릴 로컬 작업 폴더가 없습니다".into());
+        };
+        self.busy = true;
+        self.error = None;
+        ui::run(cx, move || workspace::rollback_checkpoint(&folder), |this, res, cx| match res {
+            Ok(()) => {
+                this.check = None;
+                this.browser_report = None;
+                this.refresh_local_state();
+                this.done("직전 에이전트 실행 전 체크포인트로 design/ 을 되돌렸습니다.");
+                this.reload_status(cx);
+            }
+            Err(err) => this.fail(err),
+        });
+    }
+
+    // ---- 버전 ---------------------------------------------------------------
 
     fn snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let value = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
@@ -290,16 +673,47 @@ impl WorkView {
     }
 
     fn make_version(&mut self, body: NewVersion, window: &mut Window, cx: &mut Context<Self>) {
-        let (api, slug) = (self.api.clone(), self.slug.clone());
         self.busy = true;
         self.error = None;
+        if self.local_workspace_mode() {
+            let Some(folder) = self.active_folder() else {
+                return self.fail("로컬 작업 공간이 없습니다".into());
+            };
+            ui::run_in(
+                window,
+                cx,
+                move || {
+                    let now = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                    version::snapshot(&folder, &body, &now).map_err(|e| e.to_string())
+                },
+                |this, res, window, cx| match res {
+                    Ok(manifest) => {
+                        let id = manifest.id.clone();
+                        this.done(format!("로컬 작업 공간에 버전 {id} 을 만들었습니다. 아래 [Git 저장소에 올리기]에서 PR 로 제출하십시오."));
+                        for input in [&this.v_id, &this.v_title, &this.v_sessions, &this.v_note] {
+                            input.update(cx, |state, cx| state.set_value("", window, cx));
+                        }
+                        this.v_based.update(cx, |state, cx| state.set_value(id.clone(), window, cx));
+                        this.resp_version.update(cx, |state, cx| state.set_value(id.clone(), window, cx));
+                        this.pr_version.update(cx, |state, cx| state.set_value(id, window, cx));
+                        this.check = None;
+                        this.refresh_local_state();
+                    }
+                    Err(err) => {
+                        this.fail(err);
+                        this.run_check(cx);
+                    }
+                },
+            );
+            return;
+        }
+        let (api, slug) = (self.api.clone(), self.slug.clone());
         ui::run_in(window, cx, move || api.design_snapshot(&slug, &body), |this, res, window, cx| match res {
             Ok(manifest) => {
                 this.done(format!("버전 {} 을 만들었습니다. 이제 [설계 검토]에서 이 버전으로 피드백 세션을 열 수 있습니다.", manifest.id));
                 for input in [&this.v_id, &this.v_title, &this.v_sessions, &this.v_note] {
                     input.update(cx, |state, cx| state.set_value("", window, cx));
                 }
-                // 다음 버전의 기준과 처리 결과의 결과 버전을 방금 만든 것으로 채운다
                 let id = manifest.id.clone();
                 this.v_based.update(cx, |state, cx| state.set_value(id.clone(), window, cx));
                 this.resp_version.update(cx, |state, cx| state.set_value(id, window, cx));
@@ -308,16 +722,29 @@ impl WorkView {
             }
             Err(err) => {
                 this.fail(err);
-                // 검사에 걸려 만들지 못했으면 무엇이 걸렸는지 바로 보인다
                 this.run_check(cx);
             }
         });
     }
 
     fn checkout(&mut self, id: String, force: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (api, slug) = (self.api.clone(), self.slug.clone());
         self.busy = true;
         self.ask_checkout = None;
+        if self.local_workspace_mode() {
+            let Some(folder) = self.active_folder() else {
+                return self.fail("로컬 작업 공간이 없습니다".into());
+            };
+            ui::run_in(window, cx, move || version::checkout(&folder, &id, force).map(|()| id).map_err(|e| e.to_string()), |this, res, _, _| match res {
+                Ok(id) => {
+                    this.check = None;
+                    this.refresh_local_state();
+                    this.done(format!("로컬 작업본을 {id} 의 내용으로 되돌렸습니다."));
+                }
+                Err(err) => this.fail(err),
+            });
+            return;
+        }
+        let (api, slug) = (self.api.clone(), self.slug.clone());
         ui::run_in(window, cx, move || api.design_checkout(&slug, &id, force).map(|status| (status, id)), |this, res, _, _| match res {
             Ok((status, id)) => {
                 this.done(format!("작업본을 {id} 의 내용으로 되돌렸습니다."));
@@ -340,13 +767,20 @@ impl WorkView {
         }
     }
 
-    fn start(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+    fn start(&mut self, kind: &'static str, session_for_run: Option<String>, prompt: String, cx: &mut Context<Self>) {
+        if self.running.is_some() || self.busy {
             return;
         }
-        let Some(folder) = self.local_folder() else { return self.fail("이 컴퓨터에서 프로젝트 폴더를 찾지 못했습니다".into()) };
-        let Some(def) = self.agent.and_then(agents::agent) else { return self.fail("작업을 맡길 에이전트가 없습니다. [이 컴퓨터] → [코드 에이전트 연결]에서 확인하십시오".into()) };
-        let Some(program) = self.found.iter().find(|(id, _)| *id == def.id).and_then(|(_, d)| d.path.clone()) else { return self.fail(format!("{} 의 실행 파일을 찾지 못했습니다", def.label)) };
+        let Some(folder) = self.active_folder() else {
+            return self.fail("이 컴퓨터에 설계 작업 폴더가 없습니다. Git 프로젝트라면 위에서 [서버에서 작업본 내려받기] 또는 [로컬 폴더 고르기]를 누르십시오".into());
+        };
+        let Some(def) = self.agent.and_then(agents::agent) else {
+            return self.fail("작업을 맡길 에이전트가 없습니다. [이 컴퓨터] → [코드 에이전트 연결]에서 확인하십시오".into());
+        };
+        let Some(program) = self.found.iter().find(|(id, _)| *id == def.id).and_then(|(_, d)| d.path.clone()) else {
+            return self.fail(format!("{} 의 실행 파일을 찾지 못했습니다", def.label));
+        };
+
         let settings = local_settings::load();
         let agent_settings = settings.agent(def.id);
         let connection = settings.connection(&agent_settings.llm).cloned();
@@ -357,60 +791,179 @@ impl WorkView {
             },
             None => String::new(),
         };
-        let plan = match agents::plan_work(def, &agent_settings, &prompt, connection.as_ref().map(|c| (c, key.as_str()))) {
-            Ok(plan) => plan,
-            Err(err) => return self.fail(err),
+        let resume = (self.resume_session && def.id == "claude").then(|| self.last_agent_session_id.clone()).flatten();
+
+        let selected_files: Vec<FileEntry> = self.files.iter().filter(|f| self.selected_files.contains(&f.id)).cloned().collect();
+        let selected_repos: Vec<ProjectRepo> = self.asis_repos.iter().filter(|r| self.selected_repos.contains(&r.id)).cloned().collect();
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let branch = self.pr_branch.read(cx).value().trim().to_string();
+        let model_hint = if !agent_settings.model.trim().is_empty() {
+            agent_settings.model.clone()
+        } else {
+            connection.as_ref().map(|c| c.model.clone()).unwrap_or_default()
         };
-        // 처리 결과 초안을 둘 자리를 먼저 만든다
-        let _ = std::fs::create_dir_all(folder.join(DRAFT_DIR));
+
+        self.busy = true;
         self.error = None;
         self.notice = None;
         self.finished = None;
         self.check = None;
-        self.log = vec![format!("$ {}", plan.display), format!("폴더: {}", folder.display())];
-        #[cfg(debug_assertions)]
-        eprintln!("[dev] 에이전트 실행: {} · 폴더 {}", plan.display, folder.display());
-        let (rx, handle) = agents::start_work(program, plan, folder, agents::search_dirs(), WORK_TIMEOUT, agents::renderer(def.id));
-        self.running = Some(Running { handle, agent: def.label });
-        cx.spawn(async move |this, cx| {
-            while let Ok(event) = rx.recv().await {
-                if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
-                    break;
+
+        // 뒤에서 체크포인트·피드백 동기화·참고 자료 스테이징·DB 실행 기록을 마친 뒤 에이전트를 띄운다
+        ui::run(
+            cx,
+            move || {
+                let _ = std::fs::create_dir_all(folder.join(DRAFT_DIR));
+                workspace::save_checkpoint(&folder)?;
+                if let Some(sid) = &session_for_run {
+                    workspace::sync_inbox_session(&api, &slug, sid, &folder)?;
                 }
-            }
-        })
-        .detach();
-        cx.notify();
+                let mut full_prompt = prompt;
+                if let Some(appendix) = workspace::stage_context(&api, &slug, &folder, &selected_files, &selected_repos)? {
+                    full_prompt.push_str(&appendix);
+                }
+                let plan = agents::plan_work(def, &agent_settings, &full_prompt, connection.as_ref().map(|c| (c, key.as_str())), resume.as_deref())?;
+                let run_id = api
+                    .create_run(
+                        &slug,
+                        &CreateAgentRun {
+                            kind: kind.to_string(),
+                            session_id: session_for_run.unwrap_or_default(),
+                            agent_id: def.id.to_string(),
+                            model: model_hint,
+                            branch,
+                            prompt: full_prompt,
+                        },
+                    )
+                    .ok()
+                    .map(|r| r.id);
+                Ok((def, program, plan, folder, run_id))
+            },
+            |this, res, cx| match res {
+                Ok((def, program, plan, folder, run_id)) => {
+                    this.busy = false;
+                    this.log = vec![format!("$ {}", plan.display), format!("폴더: {}", folder.display())];
+                    let (rx, handle) = agents::start_work(program, plan, folder.clone(), agents::search_dirs(), WORK_TIMEOUT, agents::event_parser(def.id));
+                    this.running = Some(Running {
+                        handle,
+                        agent_id: def.id,
+                        agent_label: def.label,
+                        run_id,
+                        session_id: None,
+                        model: None,
+                        cost_usd: None,
+                        turns: None,
+                        folder,
+                    });
+                    cx.spawn(async move |this, cx| {
+                        while let Ok(event) = rx.recv().await {
+                            if this.update(cx, |this, cx| this.on_event(event, cx)).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                }
+                Err(err) => this.fail(err),
+            },
+        );
     }
 
     fn on_event(&mut self, event: WorkEvent, cx: &mut Context<Self>) {
         match event {
             WorkEvent::Line(line) => {
-                #[cfg(debug_assertions)]
-                if std::env::var_os("FEEDEV_DEV_OPEN").is_some() {
-                    eprintln!("[dev] 에이전트: {}", line.chars().take(200).collect::<String>());
-                }
                 self.log.push(line);
                 if self.log.len() > MAX_LOG {
                     let cut = self.log.len() - MAX_LOG;
                     self.log.drain(..cut);
                 }
             }
+            WorkEvent::Meta { session_id, model, cost_usd, turns } => {
+                if let Some(run) = &mut self.running {
+                    if session_id.is_some() {
+                        run.session_id = session_id;
+                    }
+                    if model.is_some() {
+                        run.model = model;
+                    }
+                    if cost_usd.is_some() {
+                        run.cost_usd = cost_usd;
+                    }
+                    if turns.is_some() {
+                        run.turns = turns;
+                    }
+                }
+            }
             WorkEvent::Done { ok, code, millis, stopped } => {
-                let agent = self.running.take().map(|r| r.agent).unwrap_or("에이전트");
+                let Some(run) = self.running.take() else { return };
+                if run.agent_id == "claude"
+                    && let Some(sid) = &run.session_id
+                {
+                    self.last_agent_session_id = Some(sid.clone());
+                }
                 let seconds = millis as f64 / 1000.0;
                 let how = match (ok, stopped, code) {
-                    (true, _, _) => format!("{agent} 의 작업이 끝났습니다({seconds:.0}초). 검사를 돌립니다."),
-                    (false, true, _) => format!("{agent} 의 작업을 멈췄습니다({seconds:.0}초). 고치던 파일이 남아 있을 수 있습니다."),
-                    (false, false, Some(code)) => format!("{agent} 이(가) 오류로 끝났습니다(종료 코드 {code}, {seconds:.0}초). 위의 출력을 확인하십시오."),
-                    (false, false, None) => format!("{agent} 을(를) 실행하지 못했습니다."),
+                    (true, _, _) => format!("{} 의 작업이 끝났습니다({seconds:.0}초). 검사를 돌립니다.", run.agent_label),
+                    (false, true, _) => format!("{} 의 작업을 멈췄습니다({seconds:.0}초). 고치던 파일이 남아 있을 수 있습니다.", run.agent_label),
+                    (false, false, Some(code)) => format!("{} 이(가) 오류로 끝났습니다(종료 코드 {code}, {seconds:.0}초). 위의 출력을 확인하십시오.", run.agent_label),
+                    (false, false, None) => format!("{} 을(를) 실행하지 못했습니다.", run.agent_label),
                 };
-                #[cfg(debug_assertions)]
-                eprintln!("[dev] 에이전트 끝: {how}");
                 self.finished = Some(how);
-                // 끝나면 앱이 검사를 돌리고, 처리 결과 초안이 있으면 불러온다
-                self.run_check(cx);
-                self.reload_status(cx);
+
+                let diff = workspace::compute_diff(&run.folder);
+                let changed_files: Vec<String> = diff.changes.iter().map(|c| c.path.clone()).collect();
+                self.diff = diff;
+
+                let log_tail = self.log[self.log.len().saturating_sub(40)..].join("\n");
+                let status_str = if stopped { "stopped" } else if ok { "succeeded" } else { "failed" };
+                let (api, slug, local_mode) = (self.api.clone(), self.slug.clone(), self.local_workspace_mode());
+                let folder = run.folder.clone();
+                self.busy = true;
+                ui::run(
+                    cx,
+                    move || {
+                        let check_res = if local_mode {
+                            let rep = check::check(&folder.join("design"), check::Options { work: true });
+                            Ok(CheckResult { passed: rep.passed(), summary: rep.summary(), errors: rep.errors })
+                        } else {
+                            api.design_check(&slug)
+                        };
+                        let (check_passed, check_summary) = match &check_res {
+                            Ok(c) => (Some(c.passed), c.summary.clone()),
+                            Err(_) => (None, String::new()),
+                        };
+                        if let Some(run_id) = &run.run_id {
+                            let _ = api.finish_run(
+                                &slug,
+                                run_id,
+                                &FinishAgentRun {
+                                    status: status_str.into(),
+                                    exit_code: code,
+                                    duration_ms: millis as i64,
+                                    agent_session_id: run.session_id.unwrap_or_default(),
+                                    model: run.model.unwrap_or_default(),
+                                    cost_usd: run.cost_usd,
+                                    turns: run.turns,
+                                    check_passed,
+                                    check_summary,
+                                    changed_files,
+                                    log_tail,
+                                },
+                            );
+                        }
+                        let runs = api.runs(&slug).unwrap_or_default();
+                        Ok((check_res.ok(), runs))
+                    },
+                    |this, res, cx| {
+                        this.busy = false;
+                        if let Ok((check_res, runs)) = res {
+                            this.check = check_res;
+                            this.runs = runs;
+                        }
+                        this.refresh_local_state();
+                        this.reload_status(cx);
+                    },
+                );
             }
         }
         cx.notify();
@@ -422,6 +975,7 @@ impl WorkView {
             if let Ok(status) = res {
                 this.status = Some(status);
             }
+            this.refresh_local_state();
         });
     }
 
@@ -433,18 +987,198 @@ impl WorkView {
         }
     }
 
+    // ---- 교차 모델 독립 리뷰 ----------------------------------------------------
+
+    fn selected_reviewer(&self) -> Option<&ReviewerChoice> {
+        let key = self.reviewer_key.as_ref()?;
+        self.reviewers.iter().find(|r| &r.key() == key)
+    }
+
+    fn scan_for_review(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder() else {
+            return self.fail("리뷰할 로컬 설계 폴더가 없습니다".into());
+        };
+        self.review_busy = true;
+        self.error = None;
+        self.review_result = None;
+        ui::run(
+            cx,
+            move || {
+                let files = review_gate::collect_bundle(&folder)?;
+                let scan = review_gate::scan_outgoing(&files);
+                Ok((files, scan))
+            },
+            |this, res, _| {
+                this.review_busy = false;
+                match res {
+                    Ok((files, scan)) => {
+                        this.review_bundle = Some(files);
+                        this.review_scan = Some(scan);
+                    }
+                    Err(err) => this.fail(err),
+                }
+            },
+        );
+    }
+
+    fn execute_review(&mut self, cx: &mut Context<Self>) {
+        let Some(choice) = self.selected_reviewer().cloned() else {
+            return self.fail("독립 리뷰어를 먼저 고르십시오".into());
+        };
+        let (Some(files), Some(scan)) = (self.review_bundle.clone(), self.review_scan.clone()) else {
+            return self.fail("먼저 [전송 판정 실행]을 눌러 민감정보 검사와 묶음 지문을 확인하십시오".into());
+        };
+        if scan.blocked {
+            return self.fail("전송 판정에서 차단된 항목이 있어 리뷰를 보낼 수 없습니다. 해당 값을 예시 값으로 바꾼 뒤 다시 판정하십시오".into());
+        }
+        let approval = self.review_approval.read(cx).value().trim().to_string();
+        if choice.is_external() && approval.is_empty() {
+            return self.fail("외부 모델로 설계 묶음을 보내려면 승인자·승인 내용을 적어야 합니다".into());
+        }
+        let settings = local_settings::load();
+        let target = match choice {
+            ReviewerChoice::Llm { id, .. } => {
+                let Some(conn) = settings.connection(&id).cloned() else {
+                    return self.fail("선택한 LLM 연결을 찾지 못했습니다".into());
+                };
+                let key = match local_settings::key_for(&SecretStore::current(), &conn) {
+                    Ok((k, _)) => k,
+                    Err(err) => return self.fail(err),
+                };
+                ReviewTarget::Llm { conn, key }
+            }
+            ReviewerChoice::Cli { agent_id, .. } => {
+                let Some(program) = self.found.iter().find(|(id, _)| *id == agent_id).and_then(|(_, d)| d.path.clone()) else {
+                    return self.fail("선택한 리뷰 에이전트의 실행 파일을 찾지 못했습니다".into());
+                };
+                let agent_cfg = settings.agent(agent_id);
+                let conn = match settings.connection(&agent_cfg.llm).cloned() {
+                    Some(c) => match local_settings::key_for(&SecretStore::current(), &c) {
+                        Ok((k, _)) => Some((c, k)),
+                        Err(err) => return self.fail(err),
+                    },
+                    None => None,
+                };
+                ReviewTarget::Cli { agent_id, program, settings: agent_cfg, conn }
+            }
+        };
+
+        let digest = scan.digest.clone();
+        let file_count = scan.files.len() as i32;
+        let folder = self.active_folder();
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let is_ext = target.is_external();
+        let reviewer_label_hint = match &target {
+            ReviewTarget::Llm { conn, .. } => conn.label.clone(),
+            ReviewTarget::Cli { agent_id, .. } => agents::agent(agent_id).map(|d| d.label.to_string()).unwrap_or_else(|| agent_id.to_string()),
+        };
+        let reviewer_kind_hint = match &target {
+            ReviewTarget::Llm { .. } => "llm".to_string(),
+            ReviewTarget::Cli { .. } => "agent".to_string(),
+        };
+        self.review_busy = true;
+        self.error = None;
+        ui::run(
+            cx,
+            move || {
+                if let Some(dir) = &folder {
+                    let fresh = review_gate::collect_bundle(dir)?;
+                    if review_gate::bundle_digest(&fresh) != digest {
+                        return Err("전송 판정 이후 설계 파일이 변경되었습니다. 다시 [1. 전송 판정 실행]을 누르십시오".into());
+                    }
+                }
+                let exec = match workspace::run_independent_review(target, &files, &digest, &approval) {
+                    Ok(exec) => exec,
+                    Err(err) => {
+                        let _ = api.create_review(
+                            &slug,
+                            &CreateDesignReview {
+                                reviewer_kind: reviewer_kind_hint,
+                                reviewer_label: reviewer_label_hint,
+                                model: String::new(),
+                                external: is_ext,
+                                approval_text: approval,
+                                bundle_digest: digest,
+                                file_count,
+                                p0: 0,
+                                p1: 0,
+                                p2: 0,
+                                p3: 0,
+                                summary: format!("실행 실패: {}", err.chars().take(240).collect::<String>()),
+                                findings: json!([]),
+                                markdown: String::new(),
+                            },
+                        );
+                        return Err(err);
+                    }
+                };
+                let findings_val = serde_json::to_value(&exec.result.findings).unwrap_or(json!([]));
+                let audit_warn = api
+                    .create_review(
+                        &slug,
+                        &CreateDesignReview {
+                            reviewer_kind: exec.reviewer_kind.clone(),
+                            reviewer_label: exec.reviewer_label.clone(),
+                            model: exec.model.clone(),
+                            external: exec.external,
+                            approval_text: approval,
+                            bundle_digest: digest,
+                            file_count,
+                            p0: exec.result.count("P0") as i32,
+                            p1: exec.result.count("P1") as i32,
+                            p2: exec.result.count("P2") as i32,
+                            p3: exec.result.count("P3") as i32,
+                            summary: exec.result.summary.clone(),
+                            findings: findings_val,
+                            markdown: exec.markdown.clone(),
+                        },
+                    )
+                    .err();
+                let reviews = api.reviews(&slug).unwrap_or_default();
+                Ok((exec, reviews, audit_warn))
+            },
+            |this, res, _| match res {
+                Ok((exec, reviews, audit_warn)) => {
+                    this.review_busy = false;
+                    let mut summary = format!(
+                        "독립 리뷰 완료 ({} · {}): P0 {} · P1 {} · P2 {} · P3 {}",
+                        exec.reviewer_label,
+                        exec.model,
+                        exec.result.count("P0"),
+                        exec.result.count("P1"),
+                        exec.result.count("P2"),
+                        exec.result.count("P3")
+                    );
+                    if let Some(w) = audit_warn {
+                        summary.push_str(&format!(" (주의: 서버 감사 기록 저장 실패: {w})"));
+                    }
+                    this.review_result = Some((exec.result, exec.markdown));
+                    this.reviews = reviews;
+                    this.done(summary);
+                }
+                Err(err) => {
+                    this.review_busy = false;
+                    this.fail(err);
+                }
+            },
+        );
+    }
+
     // ---- 처리 결과 -----------------------------------------------------------
 
-    /// 처리 결과를 적을 세션을 연다. 이미 적은 것이 있으면 그것으로, 없으면 에이전트의 초안으로 채운다
     fn open_responses(&mut self, session: String, window: &mut Window, cx: &mut Context<Self>) {
         let (api, slug) = (self.api.clone(), self.slug.clone());
-        let folder = self.local_folder();
+        let folder = self.active_folder();
         ui::run_in(window, cx, move || api.session(&slug, &session), move |this, res, window, cx| match res {
             Ok(session) => {
                 let saved: Option<Responses> = session.responses.clone().and_then(|v| serde_json::from_value(v).ok());
+                let local_saved: Option<Responses> = folder
+                    .as_deref()
+                    .and_then(|f| std::fs::read_to_string(f.join("data/responses").join(format!("{}.json", session.id))).ok())
+                    .and_then(|t| serde_json::from_str(&t).ok());
                 let draft = folder.as_deref().and_then(|f| read_draft(f, &session.id));
-                let from_draft = saved.is_none() && draft.is_some();
-                let source = saved.or(draft).unwrap_or_default();
+                let from_draft = local_saved.is_none() && saved.is_none() && draft.is_some();
+                let source = local_saved.or(saved).or(draft).unwrap_or_default();
                 this.resp_rows = session
                     .comments
                     .iter()
@@ -465,8 +1199,6 @@ impl WorkView {
                     let version = source.result_version.clone();
                     this.resp_version.update(cx, |state, cx| state.set_value(version, window, cx));
                 }
-                #[cfg(debug_assertions)]
-                eprintln!("[dev] 처리 결과 열기: {} · 코멘트 {}건 · 초안에서 채움 {from_draft}", session.id, this.resp_rows.len());
                 this.notice = from_draft.then(|| "에이전트가 쓴 초안으로 채웠습니다. 고객에게 그대로 보이는 글이니 읽고 고친 뒤 저장하십시오.".to_string());
                 this.error = None;
                 this.resp_session = Some(session);
@@ -475,14 +1207,13 @@ impl WorkView {
         });
     }
 
-    fn save_responses(&mut self, cx: &mut Context<Self>) {
+    fn save_responses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.resp_session.as_ref().map(|s| s.id.clone()) else { return };
         let version = self.resp_version.read(cx).value().trim().to_string();
         let mut items = serde_json::Map::new();
         for row in &self.resp_rows {
             let status = RESPONSE_STATUSES[row.status];
             let mut item = json!({ "status": status, "note": row.note.read(cx).value().trim() });
-            // 반영한 코멘트에는 반영한 버전을 함께 적는다
             if status == "반영" && !version.is_empty() {
                 item["version"] = json!(version);
             }
@@ -492,8 +1223,21 @@ impl WorkView {
             items.insert(row.id.clone(), item);
         }
         let body = Responses { session_id: session.clone(), plan: self.resp_plan.read(cx).value().trim().to_string(), result_version: version, responded_at: String::new(), items };
-        let (api, slug) = (self.api.clone(), self.slug.clone());
         self.busy = true;
+        if self.local_workspace_mode() {
+            let Some(folder) = self.active_folder() else {
+                return self.fail("로컬 작업 공간이 없습니다".into());
+            };
+            ui::run_in(window, cx, move || workspace::write_local_responses(&folder, &session, &body).map(|()| session), |this, res, window, cx| match res {
+                Ok(session) => {
+                    this.pr_session.update(cx, |state, cx| state.set_value(session.clone(), window, cx));
+                    this.done(format!("{session} 의 처리 결과를 로컬 작업 공간(data/responses/{session}.json)에 저장했습니다. 아래 PR 올리기에 포함할 수 있습니다."));
+                }
+                Err(err) => this.fail(err),
+            });
+            return;
+        }
+        let (api, slug) = (self.api.clone(), self.slug.clone());
         ui::run(cx, move || api.write_responses(&slug, &session, &body).map(|_| session), |this, res, cx| match res {
             Ok(session) => {
                 this.done(format!("{session} 의 처리 결과를 저장했습니다. [설계 검토]에서 그 세션의 코멘트 아래에 보입니다."));
@@ -508,20 +1252,115 @@ impl WorkView {
         });
     }
 
-    // ---- 문서 내보내기 --------------------------------------------------------
+    // ---- Git 저장소 PR 올리기 ---------------------------------------------------
+
+    fn submit_pr(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.active_folder() else {
+            return self.fail("올릴 로컬 작업 공간이 없습니다".into());
+        };
+        let title = self.pr_title.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return self.fail("PR 제목을 적으십시오".into());
+        }
+        let branch = self.pr_branch.read(cx).value().trim().to_string();
+        let description = self.pr_desc.read(cx).value().trim().to_string();
+        let version_id = self.pr_version.read(cx).value().trim().to_string();
+        let session_id = self.pr_session.read(cx).value().trim().to_string();
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        self.busy = true;
+        self.error = None;
+        ui::run(
+            cx,
+            move || {
+                let files = workspace::collect_submission_files(&folder, &version_id, &session_id)?;
+                api.submit_work_pr(&slug, &SubmitWorkPr { branch, title, description, session_id, version_id, files })
+            },
+            |this, res, _| match res {
+                Ok(sub) => {
+                    let msg = if sub.change_url.is_empty() {
+                        format!("가지 {} 에 커밋했습니다. 다만 PR 생성에 실패했습니다: {}", sub.branch, sub.error)
+                    } else {
+                        format!("가지 {} 에 올리고 PR #{} 을 만들었습니다: {}", sub.branch, sub.change_number, sub.change_url)
+                    };
+                    this.last_submission = Some(sub);
+                    this.done(msg);
+                }
+                Err(err) => this.fail(err),
+            },
+        );
+    }
+
+    // ---- 문서 내보내기 (Markdown + 단일 파일 HTML) ------------------------------
 
     fn export(&mut self, version: String, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("이 폴더에 내보내기".into()) });
-        let (api, slug, internal) = (self.api.clone(), self.slug.clone(), self.export_internal);
+        let (api, slug, internal, local_root) = (self.api.clone(), self.slug.clone(), self.export_internal, self.active_folder());
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(folder) = paths.into_iter().next() else { return };
             let _ = this.update_in(cx, |this, _, cx| {
                 this.busy = true;
-                ui::run(cx, move || write_export(&api, &slug, &version, internal, &folder), |this, res, _| match res {
-                    Ok(text) => this.done(text),
-                    Err(err) => this.fail(err),
-                });
+                ui::run(
+                    cx,
+                    move || {
+                        if let Some(root) = local_root {
+                            let base = if version == "work" { root.join("design") } else { root.join("versions").join(&version) };
+                            if base.join("model.json").is_file() {
+                                let exported = feedev_core::design::export::markdown(&base, internal)?;
+                                feedev_core::design::export::write_to(&base, &exported, &folder).map_err(|e| format!("문서를 쓰지 못했습니다: {e}"))?;
+                                return Ok(format!("문서 {}개(그림 {}개)를 {} 에 내보냈습니다(로컬 작업 공간)", exported.files.len(), exported.figures.len(), folder.display()));
+                            }
+                        }
+                        write_export(&api, &slug, &version, internal, &folder)
+                    },
+                    |this, res, _| match res {
+                        Ok(text) => this.done(text),
+                        Err(err) => this.fail(err),
+                    },
+                );
+            });
+        })
+        .detach();
+    }
+
+    fn export_html(&mut self, version: String, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
+        let suffix = if self.export_internal { "-internal" } else { "" };
+        let suggested = format!("{}-{version}{suffix}.html", self.slug);
+        let picked = cx.prompt_for_new_path(&folder, Some(&suggested));
+        let (api, slug, internal, with_shots, local_root) = (self.api.clone(), self.slug.clone(), self.export_internal, self.export_shots, self.active_folder());
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(out_path))) = picked.await else { return };
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.busy = true;
+                ui::run(
+                    cx,
+                    move || {
+                        let html_text = if let Some(root) = local_root {
+                            let base = if version == "work" { root.join("design") } else { root.join("versions").join(&version) };
+                            if base.join("model.json").is_file() {
+                                let label = if version == "work" { "작업본" } else { version.as_str() };
+                                let date = Utc::now().format("%Y-%m-%d").to_string();
+                                let shots = if with_shots { Some(browser::capture_shots(&base)?) } else { None };
+                                html::render_folder(&base, label, &date, internal, shots.as_ref())?
+                            } else {
+                                api.export_docs_html(&slug, &version, internal)?
+                            }
+                        } else {
+                            api.export_docs_html(&slug, &version, internal)?
+                        };
+                        std::fs::write(&out_path, html_text).map_err(|e| format!("HTML 파일을 저장하지 못했습니다: {e}"))?;
+                        Ok(format!(
+                            "{version} 의 읽기용 HTML 을 저장했습니다{}: {}",
+                            if internal { "(내부용 — 밖으로 내보내지 않는다)" } else { "" },
+                            out_path.display()
+                        ))
+                    },
+                    |this, res, _| match res {
+                        Ok(text) => this.done(text),
+                        Err(err) => this.fail(err),
+                    },
+                );
             });
         })
         .detach();
@@ -529,15 +1368,12 @@ impl WorkView {
 
     // ---- 개발 중 확인용(배포용 빌드에는 들어가지 않는다) ----------------------------
 
-    /// `FEEDEV_DEV_WORK` 에 적은 일을 차례로 한다(`;;` 로 나눈다). 앞의 일이 끝나기를 기다렸다가 다음 일을 한다:
-    /// `init` · `check` · `snapshot:<이름>|<설명>` · `checkout:<버전>` · `agent:<지시>` · `feedback:<세션>` · `responses:<세션>` · `save-responses`
     #[cfg(debug_assertions)]
     fn dev_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(script) = std::env::var("FEEDEV_DEV_WORK") else { return };
         let steps: Vec<String> = script.split(";;").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
         cx.spawn_in(window, async move |this, cx| {
             for step in steps {
-                // 상태를 받았고, 하던 일이 없고, 에이전트를 다 찾았을 때 다음 일을 한다
                 for _ in 0..600 {
                     cx.background_executor().timer(Duration::from_millis(500)).await;
                     if this.update(cx, |this, _| this.status.is_some() && !this.busy && this.running.is_none() && this.scanned).unwrap_or(true) {
@@ -566,13 +1402,13 @@ impl WorkView {
                 self.make_version(NewVersion { id: id.into(), title: title.into(), based_on: based, sessions: vec![], note: String::new() }, window, cx);
             }
             "checkout" => self.checkout(arg.to_string(), true, window, cx),
-            "agent" => self.start(instruction_prompt(arg), cx),
+            "agent" => self.start("instruction", None, instruction_prompt(arg), cx),
             "feedback" => {
                 self.task_session = Some(arg.to_string());
-                self.start(feedback_prompt(arg), cx);
+                self.start("feedback", Some(arg.to_string()), feedback_prompt(arg), cx);
             }
             "responses" => self.open_responses(arg.to_string(), window, cx),
-            "save-responses" => self.save_responses(cx),
+            "save-responses" => self.save_responses(window, cx),
             _ => eprintln!("[dev] 모르는 일: {step}"),
         }
         cx.notify();
@@ -610,39 +1446,78 @@ fn card(title: &str, cx: &App) -> Div {
 impl WorkView {
     fn design_card(&self, status: &DesignStatus, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let mut b = card("작업본", cx);
+        let border = cx.theme().border;
+        let mut b = card("작업본 · 검증", cx);
+
         if let Some(folder) = &status.folder {
-            b = b.child(div().text_sm().text_color(muted).child(format!("폴더: {folder}")));
+            b = b.child(div().text_sm().text_color(muted).child(format!("서버 폴더: {folder}")));
         }
-        if !status.can_work {
-            let why = if status.source == "git" {
-                "설계 원본을 Git 저장소에서 받는 프로젝트입니다. 작업은 저장소에서 하고, 병합한 뒤 [저장소]에서 다시 받으면 새 버전이 여기에 나타납니다."
-            } else {
-                "이 프로젝트에는 설계 폴더가 없습니다. 시스템 관리자가 [프로젝트 설정]에서 폴더를 정하거나 [저장소]에서 설계 저장소를 연결해야 합니다."
-            };
-            return b.child(note(why, cx));
+        if let Some(repo) = &status.design_repo {
+            let short = &repo.head_commit[..repo.head_commit.len().min(8)];
+            b = b.child(div().text_sm().text_color(muted).child(format!("설계 Git 저장소: {} ({} @ {short}) · 상태 {}", repo.path, repo.branch, repo.state)));
         }
-        if !status.has_design {
-            b = b.child(note("이 폴더에는 아직 설계 원본(design/)이 없습니다.", cx));
-            if status.can_init {
+        if let Some(ws) = &self.local_workspace
+            && !self.server_folder_mode()
+        {
+            b = b.child(div().text_sm().text_color(muted).child(format!("로컬 작업 공간: {}", ws.display())));
+        }
+
+        // Git 프로젝트 또는 원격 서버일 때는 로컬 작업 공간 내려받기/고르기 제공
+        if !self.server_folder_mode() {
+            let mut ws_row = ui::row().flex_wrap();
+            if status.design_repo.as_ref().is_some_and(|r| r.state == "ready") {
+                ws_row = ws_row.child(Button::new("ws-pull").small().primary().label("서버에서 작업본 내려받기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.pull_workspace_from_server(cx))));
+            }
+            ws_row = ws_row.child(Button::new("ws-pick").small().label("로컬 폴더 고르기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.pick_workspace(window, cx))));
+            b = b.child(ws_row);
+            if self.active_folder().is_none() {
+                let why = if status.source == "git" {
+                    "설계 원본을 Git 저장소에서 받는 프로젝트입니다. [서버에서 작업본 내려받기]로 이 컴퓨터에 작업 공간을 만들거나, 이미 클론한 로컬 폴더를 고르면 여기서 에이전트 실행·검증·리뷰·PR 올리기까지 모두 할 수 있습니다."
+                } else if status.source == "folder" {
+                    "서버가 다른 컴퓨터에 있습니다. 이 컴퓨터에 둔 설계 폴더를 고르면 로컬 검증·에이전트 실행·독립 리뷰를 쓸 수 있습니다."
+                } else {
+                    "이 프로젝트에는 설계 원본이 없습니다. 시스템 관리자가 [프로젝트 설정]에서 폴더를 정하거나 [저장소]에서 설계 저장소를 연결해야 합니다."
+                };
+                return b.child(note(why, cx));
+            }
+        }
+
+        let has_design = self.effective_has_design(status);
+        if !has_design {
+            b = b.child(note("이 폴더에는 아직 설계 원본(design/model.json)이 없습니다.", cx));
+            if status.can_init && self.server_folder_mode() {
                 b = b
-                    .child(note("설계 원본을 만들면 쓰는 규칙(AGENTS.md)과 예시 화면 하나가 든 가장 작은 한 벌이 놓입니다. 그 뒤에 에이전트에게 실제 화면과 문서를 쓰게 합니다. 폴더에 이미 있는 파일은 건드리지 않습니다.", cx))
+                    .child(note("설계 원본을 만들면 쓰는 규칙(AGENTS.md)과 예시 화면 하나가 든 가장 작은 한 벌이 놓입니다. 그 뒤에 에이전트에게 실제 화면과 문서를 쓰게 합니다.", cx))
                     .child(ui::row().child(Button::new("init").primary().label("설계 원본 만들기").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.init(window, cx)))));
-            } else {
-                b = b.child(note("설계 원본은 프로젝트 설정 권한이 있는 사람이 만듭니다.", cx));
             }
             return b;
         }
-        let state = match &status.same_as {
+
+        let same_as = self.effective_same_as(status);
+        let versions = self.effective_versions(status);
+        let state = match &same_as {
             Some(v) => format!("버전 {v} 과 같습니다(버전으로 남기지 않은 변경이 없습니다)."),
-            None if status.versions.is_empty() => "아직 버전이 없습니다. 화면을 확인한 뒤 첫 버전을 만드십시오.".into(),
+            None if versions.is_empty() => "아직 버전이 없습니다. 화면을 확인한 뒤 첫 버전을 만드십시오.".into(),
             None => "버전으로 남기지 않은 변경이 있습니다.".into(),
         };
         b = b.child(div().text_sm().child(state));
-        if !status.show_work {
+        if self.server_folder_mode() && !status.show_work {
             b = b.child(note("작업본이 [설계 검토]에 보이지 않게 되어 있습니다. [프로젝트 설정]에서 '작업본 보이기'를 켜면 내부용 보기에서 확인할 수 있습니다.", cx));
         }
-        b = b.child(ui::row().child(Button::new("check").small().label(if self.busy { "하는 중" } else { "검사" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx)))).child(note("원본과 화면이 맞는지, 설명이 빠지거나 끊긴 연결이 없는지, 고객에게 보이는 글에 내부 표기가 없는지 봅니다", cx)));
+
+        // 검증 도구 막대: 정적 검사 · 구성도 SVG · 헤드리스 브라우저 검증 · 작업본 HTML
+        let mut toolbar = ui::row()
+            .flex_wrap()
+            .child(Button::new("check").small().label(if self.busy { "하는 중" } else { "검사" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx))))
+            .child(Button::new("gen-figures").small().ghost().label("그림 다시 만들기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.regenerate_figures(cx))));
+        if self.active_folder().is_some() {
+            toolbar = toolbar
+                .child(Button::new("verify-browser").small().ghost().label("브라우저 검증(Chrome)").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.verify_browser(cx))))
+                .child(Button::new("export-work-html").small().ghost().label("작업본 HTML 내보내기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.export_html("work".into(), window, cx))));
+        }
+        b = b.child(toolbar);
+
+        // 정적 검사 결과
         if let Some(check) = &self.check {
             b = b.child(div().text_sm().font_semibold().text_color(if check.passed { cx.theme().foreground } else { cx.theme().danger }).child(check.summary.clone()));
             if !check.errors.is_empty() {
@@ -653,13 +1528,73 @@ impl WorkView {
                 if check.errors.len() > 80 {
                     list = list.child(div().text_xs().text_color(muted).child(format!("그 밖에 {}건", check.errors.len() - 80)));
                 }
-                b = b.child(div().id("check-errors").max_h(px(260.)).overflow_y_scroll().child(list));
-                if self.local_folder().is_some() && self.agent.is_some() {
+                b = b.child(div().id("check-errors").max_h(px(220.)).overflow_y_scroll().child(list));
+                if self.active_folder().is_some() && self.agent.is_some() {
                     let errors = check.errors.clone();
-                    b = b.child(ui::row().child(Button::new("fix").small().label("오류를 에이전트에게 고치게 하기").disabled(self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| this.start(fix_prompt(&errors), cx)))));
+                    b = b.child(ui::row().child(Button::new("fix").small().label("오류를 에이전트에게 고치게 하기").disabled(self.running.is_some() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.start("fix", None, fix_prompt(&errors), cx)))));
                 }
             }
         }
+
+        // 구성도 생성 결과
+        if let Some(rep) = &self.figure_report {
+            b = b.child(note(format!("구성도 SVG {}개 생성: {}", rep.generated.len(), rep.generated.join(", ")), cx));
+        }
+
+        // 헤드리스 브라우저 검증 결과
+        if let Some(br) = &self.browser_report {
+            b = b.child(div().text_sm().font_semibold().text_color(if br.passed { cx.theme().foreground } else { cx.theme().danger }).child(br.summary.clone()));
+            let failed_rows: Vec<Div> = br
+                .results
+                .iter()
+                .filter(|r| !r.passed || !r.warnings.is_empty())
+                .take(40)
+                .map(|r| {
+                    let mut parts = Vec::new();
+                    parts.extend(r.console_errors.iter().map(|e| format!("콘솔: {e}")));
+                    parts.extend(r.state_errors.iter().map(|e| format!("상태: {e}")));
+                    parts.extend(r.layout_issues.iter().map(|e| format!("레이아웃: {e}")));
+                    parts.extend(r.warnings.iter().map(|w| format!("경고: {w}")));
+                    div().text_xs().text_color(if r.passed { muted } else { cx.theme().danger }).child(format!("· {} ({}) — {}", r.screen_id, r.width, parts.join(" · ")))
+                })
+                .collect();
+            if !failed_rows.is_empty() {
+                b = b.child(div().id("browser-errors").max_h(px(200.)).overflow_y_scroll().child(v_flex().gap_1().children(failed_rows)));
+            }
+            if !br.passed && br.chrome_found && self.active_folder().is_some() && self.agent.is_some() {
+                let prompt = browser_fix_prompt(br);
+                b = b.child(ui::row().child(Button::new("fix-browser").small().label("브라우저 오류를 에이전트에게 고치게 하기").disabled(self.running.is_some() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.start("fix", None, prompt.clone(), cx)))));
+            }
+        }
+
+        // 체크포인트 Diff & 롤백
+        if self.diff.has_checkpoint && !self.diff.changes.is_empty() {
+            let mut diff_box = v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(div().text_sm().font_semibold().child(format!("직전 실행 이후 바뀐 파일 {}개", self.diff.changes.len())))
+                        .child(Button::new("rollback-cp").xsmall().ghost().label("직전 체크포인트로 되돌리기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.rollback(cx)))),
+                );
+            for ch in self.diff.changes.iter().take(20) {
+                let mut row = v_flex().gap_1().child(h_flex().gap_2().child(chip(ch.kind.label(), cx)).child(div().text_xs().font_semibold().child(ch.path.clone())));
+                if !ch.preview.is_empty() {
+                    row = row.child(v_flex().pl_3().children(ch.preview.lines().map(|l| div().text_xs().text_color(muted).child(l.to_string()))));
+                }
+                diff_box = diff_box.child(row);
+            }
+            if self.diff.changes.len() > 20 {
+                diff_box = diff_box.child(note(format!("그 밖에 {}개 파일 변경됨", self.diff.changes.len() - 20), cx));
+            }
+            b = b.child(diff_box);
+        }
+
         b
     }
 
@@ -667,13 +1602,12 @@ impl WorkView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let mut b = card("에이전트에게 맡기기", cx);
-        if self.local_folder().is_none() {
-            let why = if self.api.is_local() { "프로젝트 폴더가 이 컴퓨터에 없습니다." } else { "서버가 다른 컴퓨터에 있어 프로젝트 폴더를 여기서 고칠 수 없습니다. 지금은 이 컴퓨터에서 도는 서버의 프로젝트만 에이전트에게 맡길 수 있습니다." };
-            return b.child(note(why, cx));
+        if self.active_folder().is_none() {
+            return b.child(note("먼저 위 [작업본 · 검증]에서 이 컴퓨터의 설계 작업 폴더를 준비하십시오.", cx));
         }
-        b = b.child(note("이 컴퓨터의 코드 에이전트가 프로젝트 폴더에서 일합니다. 폴더 안의 파일만 고치고, 명령 실행과 웹 접근은 주지 않습니다. 에이전트의 계정으로 모델에 요청이 나갑니다.", cx));
+        b = b.child(note("이 컴퓨터의 코드 에이전트가 작업 폴더에서 일합니다. 실행 전 자동으로 체크포인트를 남기고, 끝나면 검사와 실행 이력을 기록합니다.", cx));
 
-        // 에이전트
+        // 에이전트 6종 선택
         let mut agents_row = h_flex().gap_2().flex_wrap().items_center().child(div().text_sm().text_color(muted).child("에이전트"));
         if !self.scanned {
             agents_row = agents_row.child(note("찾는 중", cx));
@@ -682,15 +1616,51 @@ impl WorkView {
             let Some(def) = agents::agent(id) else { continue };
             let usable = detected.path.is_some() && detected.problem.is_empty();
             let id: &'static str = def.id;
-            let label = if usable { format!("{} {}", def.label, detected.version) } else { format!("{} (없음)", def.label) };
+            let suffix = if !def.verified { " · 문서기준" } else { "" };
+            let label = if usable { format!("{} {}{suffix}", def.label, detected.version) } else { format!("{} (없음)", def.label) };
             agents_row = agents_row.child(Button::new(("agent", ix)).small().label(label).selected(self.agent == Some(id)).disabled(!usable || self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| {
                 this.agent = Some(id);
                 cx.notify();
             })));
         }
         b = b.child(agents_row);
+        if self.agent == Some("claude")
+            && let Some(sid) = &self.last_agent_session_id
+        {
+            let short = &sid[..sid.len().min(12)];
+            b = b.child(Switch::new("resume-claude").label(format!("이전 Claude 대화 이어가기 (--resume {short})")).checked(self.resume_session).on_change(cx.listener(|this, v: &bool, _, cx| {
+                this.resume_session = *v;
+                cx.notify();
+            })));
+        }
         if self.scanned && self.agent.is_none() {
-            b = b.child(note("작업을 맡길 수 있는 에이전트(Claude Code, Codex)를 찾지 못했습니다. [이 컴퓨터] → [코드 에이전트 연결]에서 설치와 자리를 확인하십시오. 다른 에이전트를 쓰려면 아래 지시문을 복사해 그 도구에 직접 주십시오.", cx));
+            b = b.child(note("설치된 코드 에이전트를 찾지 못했습니다. [이 컴퓨터] → [코드 에이전트 연결]에서 확인하거나 아래 [지시문 복사]를 쓰십시오.", cx));
+        }
+
+        // 참고 자료 스테이징 (자료실 + AS-IS 저장소)
+        if !self.files.is_empty() || !self.asis_repos.is_empty() {
+            let mut ctx_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_sm().text_color(muted).child("참고 자료(.feedev/context/)"));
+            for (ix, f) in self.files.iter().take(15).enumerate() {
+                let id = f.id.clone();
+                let selected = self.selected_files.contains(&id);
+                ctx_row = ctx_row.child(Button::new(("ctx-file", ix)).xsmall().label(format!("[{}] {}", f.category, f.name)).selected(selected).disabled(self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.selected_files.remove(&id) {
+                        this.selected_files.insert(id.clone());
+                    }
+                    cx.notify();
+                })));
+            }
+            for (ix, r) in self.asis_repos.iter().enumerate() {
+                let id = r.id.clone();
+                let selected = self.selected_repos.contains(&id);
+                ctx_row = ctx_row.child(Button::new(("ctx-repo", ix)).xsmall().label(format!("[AS-IS] {}", r.path)).selected(selected).disabled(self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.selected_repos.remove(&id) {
+                        this.selected_repos.insert(id.clone());
+                    }
+                    cx.notify();
+                })));
+            }
+            b = b.child(ctx_row);
         }
 
         // 무엇을 시킬지
@@ -708,14 +1678,16 @@ impl WorkView {
             })));
         }
         b = b.child(tasks);
+
+        let same_as = self.effective_same_as(status);
+        let versions = self.effective_versions(status);
         match self.task_session.as_ref().and_then(|id| waiting.iter().find(|i| &i.session_id == id)) {
             Some(item) => {
                 b = b.child(div().text_sm().child(format!("{} · {} · 기준 버전 {} · 코멘트 {}건", item.session_id, item.title, item.version_id, item.count)));
-                // 반영은 그 세션의 기준 버전 형상에서 시작한다
-                if status.same_as.as_ref() != Some(&item.version_id) {
+                if same_as.as_ref() != Some(&item.version_id) {
                     let base = item.version_id.clone();
-                    let exists = status.versions.iter().any(|v| v.id == base);
-                    let state = match &status.same_as {
+                    let exists = versions.iter().any(|v| v.id == base);
+                    let state = match &same_as {
                         Some(v) => format!("작업본은 지금 {v} 과 같습니다."),
                         None => "작업본에 버전으로 남기지 않은 변경이 있습니다.".into(),
                     };
@@ -731,22 +1703,24 @@ impl WorkView {
             None => b = b.child(Textarea::new(&self.instruction)),
         }
 
-        // 실행
+        // 실행 버튼
         let mut actions = ui::row().flex_wrap();
         match &self.running {
             Some(run) => {
-                actions = actions.child(div().text_sm().font_semibold().child(format!("{} 이(가) 일하는 중", run.agent))).child(Button::new("stop").small().label("멈추기").on_click(cx.listener(|this, _, _, cx| this.stop(cx))));
+                actions = actions.child(div().text_sm().font_semibold().child(format!("{} 이(가) 일하는 중", run.agent_label))).child(Button::new("stop").small().label("멈추기").on_click(cx.listener(|this, _, _, cx| this.stop(cx))));
             }
             None => {
                 actions = actions
                     .child(Button::new("run").small().primary().label("실행").disabled(self.agent.is_none() || self.busy).on_click(cx.listener(|this, _, window, cx| match this.prompt(cx) {
                         Ok(prompt) => {
-                            // 이 세션을 반영한 버전을 만들 때 적을 수 있게 '반영한 세션'을 채워 둔다
-                            if let Some(session) = this.task_session.clone()
-                                && this.v_sessions.read(cx).value().is_empty() {
-                                    this.v_sessions.update(cx, |state, cx| state.set_value(session, window, cx));
-                                }
-                            this.start(prompt, cx)
+                            let kind = if this.task_session.is_some() { "feedback" } else { "instruction" };
+                            let sid = this.task_session.clone();
+                            if let Some(session) = &sid
+                                && this.v_sessions.read(cx).value().is_empty()
+                            {
+                                this.v_sessions.update(cx, |state, cx| state.set_value(session.clone(), window, cx));
+                            }
+                            this.start(kind, sid, prompt, cx);
                         }
                         Err(err) => this.fail(err),
                     })))
@@ -770,7 +1744,6 @@ impl WorkView {
             b = b.child(div().p_3().rounded(px(4.)).border_1().border_color(border).text_xs().children(text.lines().map(|l| div().child(if l.is_empty() { " ".to_string() } else { l.to_string() }))));
         }
         if !self.log.is_empty() {
-            // 끝에서부터 보이게 뒤의 줄만 그린다
             let shown = &self.log[self.log.len().saturating_sub(200)..];
             b = b.child(div().id("agent-log").max_h(px(320.)).overflow_y_scroll().p_3().rounded(px(4.)).border_1().border_color(border).children(shown.iter().map(|l| div().text_xs().child(l.clone()))));
         }
@@ -783,18 +1756,133 @@ impl WorkView {
         b
     }
 
+    fn review_card(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mut b = card("교차 모델 독립 리뷰 (전송 판정 · 승인 관문)", cx).child(note(
+            "작성 에이전트와 독립된 모델이 AGENTS.md 5절 기준으로 설계 묶음만 검토합니다. data/(세션 기록)와 versions/ 는 묶음에서 제외되며, 외부 전송 전 비밀키·개인정보 스캔과 작업자 승인을 거칩니다.",
+            cx,
+        ));
+
+        // 리뷰어 선택
+        let mut r_row = h_flex().gap_2().flex_wrap().items_center().child(div().text_sm().text_color(muted).child("리뷰어"));
+        if self.reviewers.is_empty() {
+            r_row = r_row.child(note("쓸 수 있는 리뷰어가 없습니다. [이 컴퓨터] → [LLM 연결] 또는 [코드 에이전트 연결]에서 설정하십시오.", cx));
+        } else {
+            for (ix, choice) in self.reviewers.iter().enumerate() {
+                let key = choice.key();
+                r_row = r_row.child(Button::new(("reviewer", ix)).xsmall().label(choice.display()).selected(self.reviewer_key.as_ref() == Some(&key)).disabled(self.review_busy).on_click(cx.listener(move |this, _, _, cx| {
+                    this.reviewer_key = Some(key.clone());
+                    cx.notify();
+                })));
+            }
+        }
+        b = b.child(r_row);
+
+        let chosen = self.selected_reviewer();
+        if let Some(choice) = chosen
+            && choice.same_family_as(self.agent)
+        {
+            b = b.child(note("주의: 작성 에이전트와 같은 공급자 계열입니다. 교차 검증 효과를 높이려면 다른 계열의 모델(예: Codex, Gemini, OpenAI, 로컬 Ollama)을 고르십시오.", cx));
+        }
+
+        // 1단계: 전송 판정
+        b = b.child(
+            ui::row()
+                .child(Button::new("review-scan").small().label(if self.review_busy { "확인 중" } else { "1. 전송 판정 실행" }).disabled(self.review_busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.scan_for_review(cx))))
+                .child(note("전송할 설계 파일 목록, 크기, SHA-256 지문, 비밀키·실제 전화번호·주민번호 패턴을 확인합니다", cx)),
+        );
+
+        if let Some(scan) = &self.review_scan {
+            let short_digest = &scan.digest[..scan.digest.len().min(16)];
+            let kb = (scan.total_bytes + 1023) / 1024;
+            let mut box_div = v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(border).child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(chip(if scan.blocked { "전송 차단 (P0)" } else { "전송 가능" }, cx))
+                    .child(div().text_xs().child(format!("파일 {}개 · {kb} KB · 지문 sha256 {short_digest}", scan.files.len()))),
+            );
+            for blk in &scan.blocks {
+                box_div = box_div.child(div().text_xs().text_color(cx.theme().danger).child(format!("· 차단: {}:{} — {}", blk.file, blk.line, blk.reason)));
+            }
+            for warn in &scan.warnings {
+                box_div = box_div.child(div().text_xs().text_color(muted).child(format!("· 참고: {warn}")));
+            }
+            b = b.child(box_div);
+
+            // 2단계: 승인 및 실행
+            let external = chosen.is_some_and(ReviewerChoice::is_external);
+            if external {
+                b = b.child(field("외부 전송 승인 문구(필수)", Input::new(&self.review_approval), cx));
+            }
+            let can_run = !scan.blocked && chosen.is_some() && !self.review_busy && self.running.is_none();
+            b = b.child(
+                ui::row().child(
+                    Button::new("review-run")
+                        .small()
+                        .primary()
+                        .label(if self.review_busy { "리뷰 실행 중" } else if external { "2. 승인하고 독립 리뷰 실행" } else { "2. 로컬 독립 리뷰 실행" })
+                        .disabled(!can_run)
+                        .on_click(cx.listener(|this, _, _, cx| this.execute_review(cx))),
+                ),
+            );
+        }
+
+        // 3단계: 리뷰 결과 및 1-click 수정 맡기기
+        if let Some((result, markdown)) = &self.review_result {
+            let mut res_box = v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .child(div().text_sm().font_semibold().child(format!("{} (P0 {} · P1 {} · P2 {} · P3 {})", result.summary, result.count("P0"), result.count("P1"), result.count("P2"), result.count("P3"))));
+            for f in &result.findings {
+                res_box = res_box.child(
+                    v_flex()
+                        .gap_1()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(h_flex().gap_2().child(chip(f.severity.clone(), cx)).child(div().text_xs().font_semibold().child(format!("{} · {}", f.id, f.location))))
+                        .children((!f.impact.is_empty()).then(|| div().text_xs().child(format!("영향: {}", f.impact))))
+                        .children((!f.suggestion.is_empty()).then(|| div().text_xs().text_color(muted).child(format!("제안: {}", f.suggestion)))),
+                );
+            }
+            let mut r_actions = ui::row();
+            if !result.findings.is_empty() && self.agent.is_some() {
+                let prompt = instruction_prompt(&review_gate::fix_from_review_prompt(result));
+                r_actions = r_actions.child(Button::new("fix-review").small().primary().label("지적 사항을 작성 에이전트에게 수정 맡기기").disabled(self.running.is_some() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.start("review-fix", None, prompt.clone(), cx))));
+            }
+            let md = markdown.clone();
+            r_actions = r_actions.child(Button::new("copy-review-md").small().ghost().label("리뷰 리포트 복사").on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                this.done("독립 리뷰 Markdown 리포트를 복사했습니다.");
+                cx.notify();
+            })));
+            b = b.child(res_box.child(r_actions));
+        }
+        b
+    }
+
     fn versions_card(&self, status: &DesignStatus, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let mut b = card("버전", cx).child(note("버전은 한번 만들면 고치지 않습니다. 피드백 세션은 버전을 기준으로 열립니다. 작업본을 [설계 검토]에서 확인한 뒤에 만드십시오.", cx));
-        if status.has_design {
+        let has_design = self.effective_has_design(status);
+        let same_as = self.effective_same_as(status);
+        let versions = self.effective_versions(status);
+        let can_mutate = self.server_folder_mode() || self.local_workspace_mode();
+
+        let mut b = card("버전 · 문서 내보내기", cx).child(note("버전은 한번 만들면 고치지 않습니다. 피드백 세션은 버전을 기준으로 열립니다. 작업본을 [설계 검토]에서 확인한 뒤에 만드십시오.", cx));
+        if has_design && can_mutate {
             b = b
                 .child(h_flex().gap_3().items_end().child(div().w(px(140.)).child(field("이름", Input::new(&self.v_id), cx))).child(div().flex_1().child(field("설명", Input::new(&self.v_title), cx))))
                 .child(h_flex().gap_3().items_end().child(div().w(px(140.)).child(field("기준 버전", Input::new(&self.v_based), cx))).child(div().flex_1().child(field("반영한 세션", Input::new(&self.v_sessions), cx))).child(div().flex_1().child(field("메모", Input::new(&self.v_note), cx))))
-                .child(ui::row().child(Button::new("snapshot").small().primary().label("버전 만들기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.snapshot(window, cx)))).child(note("검사를 통과해야 만들어집니다", cx)));
+                .child(ui::row().child(Button::new("snapshot").small().primary().label(if self.local_workspace_mode() { "로컬 버전 만들기" } else { "버전 만들기" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.snapshot(window, cx)))).child(note("검사를 통과해야 만들어집니다", cx)));
         }
         if let Some(id) = &self.ask_checkout {
-            let dirty = status.has_design && status.same_as.is_none();
+            let dirty = has_design && same_as.is_none();
             let text = if dirty { format!("작업본을 {id} 의 내용으로 바꿉니다. 버전으로 남기지 않은 변경은 사라집니다. 되돌릴 수 없습니다.") } else { format!("작업본을 {id} 의 내용으로 바꿉니다.") };
             let id = id.clone();
             b = b.child(v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(border).child(div().text_sm().child(text)).child(ui::row().child(Button::new("checkout-ok").small().primary().label(if dirty { "변경을 버리고 되돌리기" } else { "되돌리기" }).disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.checkout(id.clone(), dirty, window, cx)))).child(Button::new("checkout-cancel").small().ghost().label("그만두기").on_click(cx.listener(|this, _, _, cx| {
@@ -802,33 +1890,36 @@ impl WorkView {
                 cx.notify();
             })))));
         }
-        for (ix, v) in status.versions.iter().rev().enumerate() {
+        for (ix, v) in versions.iter().rev().enumerate() {
             let id = v.id.clone();
             let based = v.based_on.as_ref().map(|b| format!("기준 {b}")).unwrap_or_else(|| "기준 없음".into());
             let sessions = if v.sessions.is_empty() { String::new() } else { format!(" · 세션 {}", v.sessions.join(", ")) };
             let mut row = h_flex()
-                .gap_3()
+                .gap_2()
                 .items_start()
                 .py_2()
                 .border_t_1()
                 .border_color(border)
                 .child(div().w(px(70.)).flex_shrink_0().text_sm().font_semibold().child(v.id.clone()))
                 .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(v.title.clone())).child(div().text_xs().text_color(muted).child(format!("{} · {based}{sessions}", v.created_at.get(..10).unwrap_or(&v.created_at)))))
-                .children((status.same_as.as_ref() == Some(&v.id)).then(|| chip("작업본과 같음", cx)));
-            if status.can_work {
-                row = row.child(Button::new(("checkout", ix)).xsmall().ghost().label("이 버전으로 되돌리기").disabled(self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| {
+                .children((same_as.as_ref() == Some(&v.id)).then(|| chip("작업본과 같음", cx)));
+            if can_mutate {
+                row = row.child(Button::new(("checkout", ix)).xsmall().ghost().label("되돌리기").disabled(self.running.is_some()).on_click(cx.listener(move |this, _, _, cx| {
                     this.ask_checkout = Some(id.clone());
                     cx.notify();
                 })));
             }
             let export_id = v.id.clone();
-            row = row.child(Button::new(("export", ix)).xsmall().ghost().label("문서 내보내기").disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.export(export_id.clone(), window, cx))));
+            let html_id = v.id.clone();
+            row = row
+                .child(Button::new(("export", ix)).xsmall().ghost().label("Markdown").disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.export(export_id.clone(), window, cx))))
+                .child(Button::new(("export-html", ix)).xsmall().ghost().label("HTML 한 파일").disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.export_html(html_id.clone(), window, cx))));
             b = b.child(row);
         }
-        if status.versions.is_empty() {
+        if versions.is_empty() {
             b = b.child(note("아직 만든 버전이 없습니다", cx));
         } else {
-            let mut row = ui::row().child(div().text_sm().text_color(muted).child("내보낼 때"));
+            let mut row = ui::row().flex_wrap().child(div().text_sm().text_color(muted).child("내보낼 때"));
             row = row.child(Button::new("export-external").xsmall().label("회의용").selected(!self.export_internal).on_click(cx.listener(|this, _, _, cx| {
                 this.export_internal = false;
                 cx.notify();
@@ -839,14 +1930,21 @@ impl WorkView {
                     cx.notify();
                 })));
             }
-            b = b.child(row.child(note("Markdown 파일과 그림을 고른 폴더에 씁니다. 내부용은 밖으로 내보내지 않습니다", cx)));
+            if self.active_folder().is_some() {
+                row = row.child(Switch::new("export-shots").label("HTML에 화면 그림 포함(--shots)").checked(self.export_shots).on_change(cx.listener(|this, v: &bool, _, cx| {
+                    this.export_shots = *v;
+                    cx.notify();
+                })));
+            }
+            b = b.child(row.child(note("내부용은 밖으로 내보내지 않습니다", cx)));
         }
         b
     }
 
-    fn responses_card(&self, status: &DesignStatus, cx: &mut Context<Self>) -> Div {
+    fn responses_card(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
+        let can_save = self.server_folder_mode() || self.local_workspace_mode();
         let mut b = card("처리 결과", cx).child(note("확정한 세션의 코멘트마다 어떻게 처리했는지 적습니다. 회의용 보기에 그대로 나오므로 내부 표기 없이 적습니다.", cx));
         let waiting: Vec<&InboxItem> = self.inbox.iter().filter(|i| !i.withdrawn).collect();
         if waiting.is_empty() {
@@ -860,8 +1958,8 @@ impl WorkView {
         }
         b = b.child(row);
         let Some(session) = &self.resp_session else { return b };
-        if !status.can_work {
-            return b.child(note("이 프로젝트의 처리 결과는 저장소에서 옵니다", cx));
+        if !can_save {
+            return b.child(note("로컬 작업 공간을 먼저 준비하면 처리 결과를 저장해 PR 로 올릴 수 있습니다.", cx));
         }
         b = b
             .child(div().text_sm().child(format!("{} · {} · 기준 버전 {}", session.id, session.title, session.version_id)))
@@ -887,7 +1985,95 @@ impl WorkView {
                     .children((!r.refs.is_empty()).then(|| div().text_xs().text_color(muted).child(format!("바뀐 항목: {}", r.refs.join(", "))))),
             );
         }
-        b.child(ui::row().child(Button::new("save-responses").small().primary().label("처리 결과 저장").disabled(self.busy || self.resp_rows.is_empty()).on_click(cx.listener(|this, _, _, cx| this.save_responses(cx)))).child(note("결과 버전은 먼저 만들어 두어야 합니다", cx)))
+        b.child(
+            ui::row()
+                .child(Button::new("save-responses").small().primary().label(if self.local_workspace_mode() { "로컬에 처리 결과 저장" } else { "처리 결과 저장" }).disabled(self.busy || self.resp_rows.is_empty()).on_click(cx.listener(|this, _, window, cx| this.save_responses(window, cx))))
+                .child(note("결과 버전은 먼저 만들어 두어야 합니다", cx)),
+        )
+    }
+
+    fn git_submit_card(&self, cx: &mut Context<Self>) -> Div {
+        let mut b = card("Git 저장소에 올리기 (새 가지 · PR / MR)", cx).child(note(
+            "로컬 작업 공간에서 바뀐 design/ 파일과(선택) 새 버전·처리 결과를 서버에서 다시 검사한 뒤 새 가지로 푸시하고 병합 요청(PR/MR)을 만듭니다. 기준 가지에는 직접 올리지 않습니다.",
+            cx,
+        ));
+        b = b
+            .child(h_flex().gap_3().items_end().child(div().w(px(260.)).child(field("새 가지 이름", Input::new(&self.pr_branch), cx))).child(div().flex_1().child(field("PR / MR 제목", Input::new(&self.pr_title), cx))))
+            .child(h_flex().gap_3().items_end().child(div().w(px(200.)).child(field("포함할 새 버전(선택)", Input::new(&self.pr_version), cx))).child(div().w(px(220.)).child(field("포함할 처리 결과 세션(선택)", Input::new(&self.pr_session), cx))).child(div().flex_1().child(field("설명(선택)", Input::new(&self.pr_desc), cx))))
+            .child(ui::row().child(Button::new("submit-pr").small().primary().label(if self.busy { "올리는 중" } else { "검사 후 새 가지로 올리고 PR 만들기" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.submit_pr(cx)))));
+        if let Some(sub) = &self.last_submission {
+            let mut row = ui::row().flex_wrap().child(chip(format!("가지: {}", sub.branch), cx)).child(div().text_xs().child(format!("커밋 {}", &sub.commit[..sub.commit.len().min(8)])));
+            if !sub.change_url.is_empty() {
+                let url = sub.change_url.clone();
+                row = row.child(Button::new("open-pr").xsmall().label(format!("PR #{} 열기", sub.change_number)).on_click(move |_, _, cx| cx.open_url(&url)));
+            }
+            b = b.child(row);
+        }
+        b
+    }
+
+    fn history_card(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mut b = card("실행 · 독립 리뷰 이력", cx);
+        if self.runs.is_empty() && self.reviews.is_empty() {
+            return b.child(note("아직 기록된 에이전트 실행이나 독립 리뷰 이력이 없습니다.", cx));
+        }
+        if !self.runs.is_empty() {
+            b = b.child(div().text_sm().font_semibold().child(format!("최근 에이전트 실행 {}건", self.runs.len())));
+            for r in self.runs.iter().take(10) {
+                let cost = r.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
+                let turns = r.turns.map(|t| format!(" · {t}턴")).unwrap_or_default();
+                let secs = (r.duration_ms as f64) / 1000.0;
+                let check_label = match r.check_passed {
+                    Some(true) => " · 검사 통과",
+                    Some(false) => " · 검사 실패",
+                    None => "",
+                };
+                b = b.child(
+                    h_flex()
+                        .gap_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(chip(r.status.clone(), cx))
+                        .child(chip(r.kind.clone(), cx))
+                        .child(div().flex_1().min_w_0().text_xs().child(format!("{} {} · {secs:.0}초{turns}{cost}{check_label} · 변경 {}건", r.agent_id, r.model, r.changed_files.len())))
+                        .child(div().text_xs().text_color(muted).child(format!("{} · {}", r.user_name, r.created_at.get(..16).unwrap_or(&r.created_at)))),
+                );
+            }
+        }
+        if !self.reviews.is_empty() {
+            b = b.child(div().pt_2().text_sm().font_semibold().child(format!("최근 교차 모델 독립 리뷰 {}건", self.reviews.len())));
+            for (ix, rv) in self.reviews.iter().take(10).enumerate() {
+                let md = rv.markdown.clone();
+                let digest = &rv.bundle_digest[..rv.bundle_digest.len().min(10)];
+                b = b.child(
+                    h_flex()
+                        .gap_2()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(border)
+                        .child(chip(if rv.external { "외부 승인" } else { "로컬" }, cx))
+                        .child(div().flex_1().min_w_0().text_xs().child(format!("{} ({}) · P0 {} P1 {} P2 {} P3 {} · 지문 {digest} · {}", rv.reviewer_label, rv.model, rv.p0, rv.p1, rv.p2, rv.p3, rv.summary)))
+                        .child(div().text_xs().text_color(muted).child(format!("{} · {}", rv.user_name, rv.created_at.get(..16).unwrap_or(&rv.created_at))))
+                        .child(Button::new(("copy-hist-rv", ix)).xsmall().ghost().label("복사").on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
+                            this.done("저장된 독립 리뷰 리포트를 복사했습니다.");
+                            cx.notify();
+                        }))),
+                );
+            }
+        }
+        b
+    }
+}
+
+impl Drop for WorkView {
+    fn drop(&mut self) {
+        if let Some(run) = &self.running {
+            run.handle.stop();
+        }
     }
 }
 
@@ -903,21 +2089,26 @@ impl Render for WorkView {
         let Some(status) = self.status.clone() else {
             return page.child(note(if self.error.is_some() { "" } else { "불러오는 중" }, cx));
         };
+        let has_design = self.effective_has_design(&status);
         page = page.child(self.design_card(&status, cx));
-        if status.can_work && status.has_design {
+        if self.active_folder().is_some() && has_design {
             page = page.child(self.agent_card(&status, cx));
+            page = page.child(self.review_card(cx));
         }
-        if status.has_design || !status.versions.is_empty() {
+        if has_design || !status.versions.is_empty() {
             page = page.child(self.versions_card(&status, cx));
-            page = page.child(self.responses_card(&status, cx));
+            page = page.child(self.responses_card(cx));
         }
+        if status.source == "git" && self.active_folder().is_some() && has_design {
+            page = page.child(self.git_submit_card(cx));
+        }
+        page = page.child(self.history_card(cx));
         page
     }
 }
 
 #[cfg(test)]
 mod tests {
-    // 화면 라이브러리를 통째로 들여오면 그쪽의 `test` 가 잡힌다. 쓰는 것만 들여온다
     use super::{DRAFT_DIR, draft_file, feedback_prompt, fix_prompt, instruction_prompt, read_draft};
 
     #[test]
@@ -944,7 +2135,6 @@ mod tests {
         assert_eq!((draft.plan.as_str(), draft.items["C-001"]["note"].as_str()), ("1건 반영", Some("고침")));
         std::fs::write(dir.join(draft_file("S-2")), "JSON 이 아님").unwrap();
         assert!(read_draft(&dir, "S-2").is_none());
-        // 번호 모양이 아닌 이름으로는 폴더 밖을 읽지 않는다
         std::fs::write(dir.join("outside.json"), r#"{"plan":"밖"}"#).unwrap();
         assert!(read_draft(&dir.join(DRAFT_DIR), "../outside").is_none() && read_draft(&dir, "x/../../S-1").is_none());
         std::fs::remove_dir_all(dir).unwrap();

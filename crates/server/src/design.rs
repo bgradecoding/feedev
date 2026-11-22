@@ -17,7 +17,7 @@ use axum::{
 use chrono::Utc;
 use feedev_core::{
     CheckResult, CheckoutRequest, CreateDesignPr, DesignStatus, FigureReport, Responses, SubmitWorkPr, WorkSubmission,
-    design::{browser, check, export, figures, html, review_gate, version},
+    design::{analyze, browser, check, devenv, diff, export, figures, html, infra, review_gate, spec, trace, version},
     perm,
 };
 use serde::Deserialize;
@@ -124,9 +124,15 @@ fn need_design(root: &FsPath) -> AppResult<()> {
 
 pub async fn status(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<DesignStatus>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
-    ctx.require(perm::DESIGN_WORK, "설계 작업")?;
+    ctx.require(perm::DESIGN_INTERNAL, "설계 상태 보기")?;
     let _guard = state.project_lock(ctx.id).read_owned().await;
-    Ok(Json(status_of(&state, &ctx).await?))
+    let mut st = status_of(&state, &ctx).await?;
+    if !ctx.can(perm::DESIGN_WORK) {
+        st.folder = None;
+        st.can_work = false;
+        st.can_init = false;
+    }
+    Ok(Json(st))
 }
 
 pub async fn init(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<(StatusCode, Json<DesignStatus>)> {
@@ -341,6 +347,76 @@ pub enum DesignCommand {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// OpenAPI 3.1, PostgreSQL DDL, Gherkin, 권한 매트릭스를 생성해 폴더에 내보낸다
+    Spec {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 두 버전 사이의 시맨틱 Diff 와 구현 태스크 DAG 를 보인다
+    Diff {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// AS-IS 코드 폴더 및/또는 RFP·OpenAPI 문서를 정적 분석하고 선택적으로 초안 설계를 합성한다
+    Analyze {
+        #[arg(long)]
+        code: Option<PathBuf>,
+        #[arg(long = "doc")]
+        docs: Vec<PathBuf>,
+        #[arg(long)]
+        draft_out: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long, default_value = "신규 프로젝트")]
+        name: String,
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Terraform · Kubernetes · Docker Compose 구성을 내보내고 보안·Drift 감사를 돌린다
+    Infra {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 개발환경(Devcontainer · docker-compose.dev.yml · .env.example · seed.sql)을 내보낸다
+    Devenv {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+    /// 설계 원본과 코드 폴더를 대조해 양방향 추적표·Spec Drift·인계 리포트를 만든다
+    Trace {
+        #[arg(long)]
+        code: PathBuf,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        test_cmd: Option<String>,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
     /// 빈 폴더에 설계 원본을 처음 놓는다
     Init {
         #[arg(long)]
@@ -478,6 +554,214 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
                 eprintln!(" 차단: {}:{} — {}", b.file, b.line, b.reason);
             }
             !report.blocked
+        }
+        DesignCommand::Spec { out, version, root } => {
+            let base = folder(&root, &version)?;
+            let bundle = spec::generate_bundle(&base).map_err(|m| anyhow::anyhow!(m))?;
+            for f in &bundle.files {
+                let target = out.join(&f.path);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&target, &f.content)?;
+            }
+            println!(
+                "구현 명세 {}개 생성: {} (IF {}/{} 계약 · 엔티티 {} · 시나리오 {})",
+                bundle.files.len(),
+                out.display(),
+                bundle.coverage.interfaces_with_contract,
+                bundle.coverage.interfaces_total,
+                bundle.coverage.entities_total,
+                bundle.coverage.scenarios_total
+            );
+            true
+        }
+        DesignCommand::Diff { from, to, json: as_json, root } => {
+            let to_dir = folder(&root, &to)?;
+            let to_model: Value = serde_json::from_str(&fs::read_to_string(to_dir.join("model.json"))?)?;
+            let from_model = match &from {
+                Some(v) => Some(serde_json::from_str::<Value>(&fs::read_to_string(folder(&root, &Some(v.clone()))?.join("model.json"))?)?),
+                None => None,
+            };
+            let d = diff::semantic_diff(from.as_deref().unwrap_or(""), from_model.as_ref(), to.as_deref().unwrap_or("work"), &to_model);
+            let dag = diff::build_task_dag(&d, &to_model);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&json!({ "diff": d, "tasks": dag }))?);
+            } else {
+                println!("시맨틱 Diff ({} -> {}): 추가 {} · 수정 {} · 삭제 {}", d.from_label, d.to_label, d.added, d.modified, d.removed);
+                println!("구현 태스크 DAG {}건:", dag.len());
+                for t in &dag {
+                    println!("  {} [{}] {} (선행: {})", t.task_key, t.layer, t.title, if t.depends_on.is_empty() { "-".into() } else { t.depends_on.join(", ") });
+                }
+            }
+            true
+        }
+        DesignCommand::Analyze { code, docs, draft_out, force, name, json_out } => {
+            if code.is_none() && docs.is_empty() {
+                bail!("--code <폴더> 또는 --doc <문서> 중 하나 이상을 주어야 합니다");
+            }
+            let as_is = code.as_deref().map(analyze::analyze_codebase).unwrap_or_default();
+            let mut extracted = analyze::DocExtractResult::default();
+            let mut seq = 1usize;
+            for doc_path in &docs {
+                let text = fs::read_to_string(doc_path).with_context(|| format!("문서를 읽지 못했습니다: {}", doc_path.display()))?;
+                let fname = doc_path.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
+                let part = analyze::extract_from_document(fname, &text, seq);
+                seq += part.requirements.len();
+                extracted.requirements.extend(part.requirements);
+                extracted.endpoints.extend(part.endpoints);
+                extracted.open_questions.extend(part.open_questions);
+                extracted.out_of_scope.extend(part.out_of_scope);
+            }
+            let mut combined_eps = extracted.endpoints.clone();
+            combined_eps.extend(as_is.endpoints.clone());
+            let unique_eps = analyze::dedup_endpoints(&combined_eps);
+            println!(
+                "통합 분석: 코드 파일 {}개 · 프레임워크 {:?} · 요구사항 {}건 · API {}건 · 엔티티 {}건 · 미결 질문 {}건",
+                as_is.files_scanned,
+                as_is.frameworks,
+                extracted.requirements.len(),
+                unique_eps.len(),
+                as_is.entities.len(),
+                extracted.open_questions.len()
+            );
+            for d in &as_is.debt_notes {
+                println!(" - {d}");
+            }
+            if let Some(jout) = json_out {
+                if let Some(parent) = jout.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&jout, serde_json::to_string_pretty(&json!({ "asIs": as_is, "extracted": extracted, "uniqueEndpoints": unique_eps }))?)?;
+                println!("분석 JSON 저장: {}", jout.display());
+            }
+            if let Some(out_root) = draft_out {
+                if out_root.join("design/model.json").is_file() && !force {
+                    bail!("이미 {} 에 design/model.json 이 있습니다. 덮어쓰려면 --force 를 붙이십시오", out_root.display());
+                }
+                let draft = analyze::synthesize_draft_design(&name, &extracted.requirements, &unique_eps, &as_is.entities, &extracted.open_questions);
+                for f in &draft.files {
+                    let target = out_root.join(&f.path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&target, &f.content)?;
+                }
+                if !out_root.join("AGENTS.md").exists() {
+                    fs::write(out_root.join("AGENTS.md"), include_str!("../template/AGENTS.md"))?;
+                }
+                for dir in ["versions", "data"] {
+                    fs::create_dir_all(out_root.join(dir))?;
+                }
+                let rep = check::check(&out_root.join("design"), check::Options { work: true });
+                println!("초안 합성: {} ({})", out_root.display(), rep.summary());
+                return Ok(rep.passed());
+            }
+            true
+        }
+        DesignCommand::Infra { out, version, root } => {
+            let base = folder(&root, &version)?;
+            let bundle = infra::generate_bundle(&base).map_err(|m| anyhow::anyhow!(m))?;
+            if let Some(dir) = out {
+                for f in &bundle.files {
+                    let target = dir.join(&f.path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&target, &f.content)?;
+                }
+                println!("IaC 파일 {}개 생성: {}", bundle.files.len(), dir.display());
+            }
+            println!("{}", bundle.audit.summary);
+            for f in &bundle.audit.findings {
+                eprintln!(" - [{}] {} ({}): {}", f.severity, f.rule, f.target, f.message);
+            }
+            bundle.audit.passed
+        }
+        DesignCommand::Devenv { out, version, root } => {
+            let base = folder(&root, &version)?;
+            let bundle = devenv::generate_bundle(&base, true).map_err(|m| anyhow::anyhow!(m))?;
+            if let Some(dir) = out {
+                for f in &bundle.files {
+                    let target = dir.join(&f.path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&target, &f.content)?;
+                }
+                println!("개발환경 파일 {}개 생성: {}", bundle.files.len(), dir.display());
+            }
+            for rt in &bundle.runtimes {
+                println!(" - {}: {}", rt.label, if rt.available { rt.version.as_str() } else { "없음" });
+            }
+            true
+        }
+        DesignCommand::Trace { code, version, test_cmd, strict, json: as_json, out, root } => {
+            let base = folder(&root, &version)?;
+            let model: Value = serde_json::from_str(&fs::read_to_string(base.join("model.json"))?)?;
+            let mut runs = Vec::new();
+            let mut test_ok = true;
+            if let Some(cmd_str) = test_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let output = std::process::Command::new(if cfg!(windows) { "cmd" } else { "/bin/sh" })
+                    .args(if cfg!(windows) { vec!["/C", cmd_str] } else { vec!["-c", cmd_str] })
+                    .current_dir(&code)
+                    .output()
+                    .with_context(|| format!("테스트 명령을 실행하지 못했습니다: {cmd_str}"))?;
+                let passed = output.status.success();
+                test_ok = passed;
+                runs.push(trace::TestRunSummary {
+                    id: "cli-run-1".into(),
+                    command: cmd_str.to_string(),
+                    passed,
+                    summary: if passed { "CLI 자동 테스트 통과".into() } else { format!("CLI 자동 테스트 실패 (code {:?})", output.status.code()) },
+                    linked_refs: Vec::new(),
+                    created_at: Utc::now().to_rfc3339(),
+                });
+            }
+            let rep = trace::analyze_code_trace(&model, &code, &runs);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "양방향 추적: 요구사항 {}건 중 구현 {}건 · 검증 {}건 ({}%) · Drift {}건",
+                    rep.requirements_total, rep.implemented_count, rep.verified_count, rep.coverage_pct, rep.drifts.len()
+                );
+                for d in &rep.drifts {
+                    println!(" - [{}] {} ({}): {}", d.severity, d.target, d.kind, d.detail);
+                }
+            }
+            if let Some(file) = out {
+                if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let commit_sha = std::process::Command::new("git")
+                    .args(["rev-parse", "--short", "HEAD"])
+                    .current_dir(&code)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_else(|| "-".into());
+                let meta_header = format!(
+                    "<!-- generatedAt: {} | designVersion: {} | codeCommit: {} -->\n\n> 생성 시각: {} · 기준 설계: {} · 코드 커밋: `{}`\n\n",
+                    Utc::now().to_rfc3339(),
+                    version.as_deref().unwrap_or("work"),
+                    commit_sha,
+                    Utc::now().format("%Y-%m-%d %H:%M UTC"),
+                    version.as_deref().unwrap_or("work"),
+                    commit_sha
+                );
+                fs::write(&file, format!("{meta_header}{}", rep.handover_markdown))?;
+                if !as_json {
+                    println!("시험 결과서 · 추적표 저장: {}", file.display());
+                }
+            }
+            let drift_ok = if strict {
+                rep.drifts.iter().all(|d| d.severity != "P0" && d.severity != "P1")
+            } else {
+                rep.drifts.iter().all(|d| d.severity != "P0")
+            };
+            test_ok && drift_ok
         }
         DesignCommand::Init { name, root } => {
             fs::create_dir_all(&root)?;

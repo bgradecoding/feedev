@@ -86,6 +86,7 @@ pub const AGENTS: &[AgentDef] = &[
             "{prompt}",
             "--output-format",
             "text",
+            "--strict-mcp-config",
             "--allowedTools",
             "Read,Glob,Grep",
             "--disallowedTools",
@@ -462,15 +463,40 @@ pub fn plan_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Op
     Ok(built)
 }
 
-/// 격리된 임시 폴더에서 읽기 전용 독립 리뷰를 맡기는 명령을 짠다
+/// 코드 구현 저장소(`code`) 작업용 명령을 짠다.
+/// 설계 작업과 달리 빌드·테스트 실행이 필요하므로 Claude Code 에 Bash 도구를 허용한다(격리된 작업 가지에서 실행).
+pub fn plan_code_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>) -> Result<RunPlan, String> {
+    if def.id == "claude" {
+        const CLAUDE_CODE_ARGS: &[&str] = &[
+            "-p",
+            "{prompt}",
+            "--output-format",
+            "text",
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Read,Edit,Write,Glob,Grep,Bash",
+            "--disallowedTools",
+            "WebFetch,WebSearch,Task,Agent,Workflow,Skill,CronCreate,CronDelete,RemoteTrigger,SendMessage",
+        ];
+        return plan_with_extra(def, CLAUDE_CODE_ARGS, settings, prompt, llm, true);
+    }
+    plan_work(def, settings, prompt, llm, None)
+}
+
+/// 격리된 임시 폴더에서 읽기 전용 독립 리뷰를 맡기는 명령을 짠다(extra_args 무시로 권한 우회 차단)
 pub fn plan_review(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>) -> Result<RunPlan, String> {
     if def.review_args.is_empty() {
         return Err(format!("{} 은(는) 읽기 전용 독립 리뷰를 지원하지 않습니다. Claude Code, Codex CLI 또는 LLM 연결을 고르십시오", def.label));
     }
-    plan(def, def.review_args, settings, prompt, llm)
+    plan_with_extra(def, def.review_args, settings, prompt, llm, false)
 }
 
 fn plan(def: &AgentDef, template: &[&str], settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>) -> Result<RunPlan, String> {
+    plan_with_extra(def, template, settings, prompt, llm, true)
+}
+
+fn plan_with_extra(def: &AgentDef, template: &[&str], settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>, include_extra: bool) -> Result<RunPlan, String> {
     let mut args: Vec<String> = template.iter().map(|a| a.replace("{prompt}", prompt)).collect();
     let mut env: Vec<(String, String)> = Vec::new();
     let mut shown_env: Vec<String> = Vec::new();
@@ -508,7 +534,9 @@ fn plan(def: &AgentDef, template: &[&str], settings: &AgentSettings, prompt: &st
     if !model.is_empty() && !def.model_flag.is_empty() {
         args.extend([def.model_flag.to_string(), model]);
     }
-    args.extend(split_args(&settings.extra_args)?);
+    if include_extra {
+        args.extend(split_args(&settings.extra_args)?);
+    }
     // 화면에 보일 명령에서 긴 지시문은 줄여 적는다
     let brief = |a: &String| if a.chars().count() > 80 { format!("{}…", a.chars().take(60).collect::<String>().replace('\n', " ")) } else { a.clone() };
     let quoted: Vec<String> = args.iter().map(brief).map(|a| if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c == '"') { format!("'{a}'") } else { a }).collect();

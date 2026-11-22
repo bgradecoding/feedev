@@ -18,14 +18,17 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    analysis_page::AnalysisView,
     client::{self, Api},
-    local_server,
+    develop_page::DevelopView,
     git_pages::{GitHostsView, ReposView},
+    infra_page::{DevEnvView, InfraView},
+    local_server,
     pages::{AccountView, FeedbackView, FilesView, MembersView, SettingsView, UsersView},
     review::ReviewView,
-    work_page::WorkView,
     settings_pages::{AgentSettingsView, LlmSettingsView},
     ui::{self, chip, error_banner, field, note},
+    work_page::WorkView,
 };
 
 // ---- 이 컴퓨터에 기억해 두는 것(서버 주소와 이메일. 비밀번호와 토큰은 두지 않는다) ---------------
@@ -320,6 +323,10 @@ enum Page {
     Feedback(Entity<FeedbackView>),
     Work(Entity<WorkView>),
     Files(Entity<FilesView>),
+    Analysis(Entity<AnalysisView>),
+    Develop(Entity<DevelopView>),
+    Infra(Entity<InfraView>),
+    DevEnv(Entity<DevEnvView>),
     Members(Entity<MembersView>),
     Settings(Entity<SettingsView>),
     /// 다음 단계에서 만들 기능
@@ -433,6 +440,10 @@ impl MainView {
                     "work" => Page::Work(cx.new(|cx| WorkView::new(api, project, window, cx))),
                     "files" => Page::Files(cx.new(|cx| FilesView::new(api, project, cx))),
                     "repos" => Page::Repos(cx.new(|cx| ReposView::new(api, project, window, cx))),
+                    "analysis" => Page::Analysis(cx.new(|cx| AnalysisView::new(api, project, cx))),
+                    "develop" => Page::Develop(cx.new(|cx| DevelopView::new(api, project, window, cx))),
+                    "infra" => Page::Infra(cx.new(|cx| InfraView::new(api, project, cx))),
+                    "devenv" => Page::DevEnv(cx.new(|cx| DevEnvView::new(api, project, window, cx))),
                     "members" => Page::Members(cx.new(|cx| MembersView::new(api, project, window, cx))),
                     "settings" => Page::Settings(cx.new(|cx| SettingsView::new(api, project, self.me.user.system_admin, window, cx))),
                     _ => Page::Overview,
@@ -612,6 +623,26 @@ impl MainView {
         let Some(p) = &self.project else { return div().into_any_element() };
         let ready: Vec<String> = p.menu.iter().filter(|m| m.stage == "ready" && m.id != "overview").map(|m| m.label.clone()).collect();
         let planned: Vec<String> = p.menu.iter().filter(|m| m.stage != "ready").map(|m| m.label.clone()).collect();
+        let has_menu = |id: &str| p.menu.iter().any(|m| m.id == id && m.stage == "ready");
+        let mut actions = ui::row().flex_wrap();
+        if has_menu("analysis") {
+            actions = actions.child(Button::new("go-analysis").label("1. 분석 · 설계").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx))));
+        }
+        if has_menu("work") {
+            actions = actions.child(Button::new("go-work").label("2. 설계 작업").on_click(cx.listener(|this, _, window, cx| this.open_menu("work", window, cx))));
+        }
+        if has_menu("review") {
+            actions = actions.child(Button::new("go-review").primary().label("3. 설계 검토").on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx))));
+        }
+        if has_menu("develop") {
+            actions = actions.child(Button::new("go-develop").label("4. 구현 · 추적").on_click(cx.listener(|this, _, window, cx| this.open_menu("develop", window, cx))));
+        }
+        if has_menu("infra") {
+            actions = actions.child(Button::new("go-infra").ghost().label("인프라").on_click(cx.listener(|this, _, window, cx| this.open_menu("infra", window, cx))));
+        }
+        if has_menu("devenv") {
+            actions = actions.child(Button::new("go-devenv").ghost().label("개발환경").on_click(cx.listener(|this, _, window, cx| this.open_menu("devenv", window, cx))));
+        }
         ui::page("overview", p.summary.name.clone(), cx)
             .child(ui::row().child(chip(format!("내 역할: {}", p.summary.role_name), cx)).child(chip(p.summary.slug.clone(), cx)))
             .children((!p.summary.description.is_empty()).then(|| div().child(p.summary.description.clone())))
@@ -620,13 +651,13 @@ impl MainView {
                     ("git", true) => "설계 원본: 연결한 Git 저장소",
                     ("git", false) => "설계 원본: Git 저장소를 연결했지만 아직 받아 오지 못했습니다. [저장소]에서 상태를 확인하십시오.",
                     ("folder", _) => "설계 원본: 서버 컴퓨터의 폴더",
-                    _ => "설계 원본: 아직 없습니다. [저장소]에서 설계 저장소를 연결해야 설계 검토를 쓸 수 있습니다.",
+                    _ => "설계 원본: 아직 없습니다. [분석 · 설계]에서 초안을 생성하거나 [저장소]에서 설계 저장소를 연결하십시오.",
                 },
                 cx,
             ))
             .child(note(format!("쓸 수 있는 메뉴: {}", ready.join(", ")), cx))
             .children((!planned.is_empty()).then(|| note(format!("다음 단계에서 열리는 메뉴: {}", planned.join(", ")), cx)))
-            .child(ui::row().child(Button::new("go-review").primary().label("설계 검토 열기").on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx)))))
+            .child(actions)
             .into_any_element()
     }
 }
@@ -644,6 +675,7 @@ fn icon_of(menu_id: &str) -> IconName {
         "members" => IconName::User,
         "settings" => IconName::Settings,
         "analysis" => IconName::Search,
+        "develop" => IconName::SquareTerminal,
         "infra" => IconName::Globe,
         "devenv" => IconName::SquareTerminal,
         "work" => IconName::Bot,
@@ -666,6 +698,10 @@ impl Render for MainView {
             Page::Feedback(v) => v.clone().into_any_element(),
             Page::Work(v) => v.clone().into_any_element(),
             Page::Files(v) => v.clone().into_any_element(),
+            Page::Analysis(v) => v.clone().into_any_element(),
+            Page::Develop(v) => v.clone().into_any_element(),
+            Page::Infra(v) => v.clone().into_any_element(),
+            Page::DevEnv(v) => v.clone().into_any_element(),
             Page::Members(v) => v.clone().into_any_element(),
             Page::Settings(v) => v.clone().into_any_element(),
             Page::Planned(item) => ui::page("planned", item.label.clone(), cx)

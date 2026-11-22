@@ -293,6 +293,14 @@ impl Git {
         Ok(self.run(Some(dir), None, &["status", "--porcelain"], &[], None, LOCAL).await?.trim().is_empty())
     }
 
+    /// 원격 `base_branch` 최신 트리 안에 특정 경로(`versions/v0.2` 등)가 이미 있는지 확인한다
+    pub async fn remote_path_exists(&self, remote: &Remote, dir: &Path, base_branch: &str, rel_path: &str) -> Result<bool, GitError> {
+        self.fetch(remote, dir, base_branch, false).await?;
+        let base = self.rev_parse(dir, &format!("refs/remotes/origin/{base_branch}")).await?;
+        let out = self.run(Some(dir), None, &["ls-tree", "--name-only", &base, "--", rel_path], &[], None, LOCAL).await?;
+        Ok(!out.trim().is_empty())
+    }
+
     /// `base_branch` 의 맨 끝에 `files` 를 넣은 커밋을 만들어 새 가지 `new_branch` 로 올린다.
     /// 작업 폴더와 받아 둔 가지는 건드리지 않는다(따로 만든 색인에서 커밋을 짓는다).
     #[allow(clippy::too_many_arguments)]

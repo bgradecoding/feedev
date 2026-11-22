@@ -351,9 +351,27 @@ pub struct FlowStep {
     pub internal: Option<StepInternal>,
 }
 
+fn string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        Some(OneOrMany::One(s)) if !s.trim().is_empty() => Ok(vec![s]),
+        Some(OneOrMany::Many(v)) => Ok(v),
+        _ => Ok(Vec::new()),
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
 pub struct StepInternal {
+    #[serde(deserialize_with = "string_or_vec")]
     pub data: Vec<String>,
     pub audit: String,
     pub note: String,

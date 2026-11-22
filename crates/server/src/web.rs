@@ -157,13 +157,32 @@ pub async fn shell_asset(State(state): State<Shared>, user: AuthUser, Path((slug
 }
 
 /// 화면과 그 자산만 내보낸다. 원본(model.json)은 내부 메모가 들어 있어 주소로 직접 열 수 없고, 보기에 맞춰 거른 것만 API로 준다.
+/// 화면 HTML에는 CSP를 붙여 미리보기 화면이 인증 쿠키로 같은 도메인의 API를 호출하거나 외부로 통신하지 못하게 막고,
+/// assets 에서는 HTML을 차단하고 SVG에 sandbox CSP를 붙여 저장형 XSS 우회를 막는다.
 pub async fn version_file(State(state): State<Shared>, user: AuthUser, Path((slug, version, kind, path)): Path<(String, String, String, String)>) -> AppResult<Response> {
     let (rv, _guard) = rv(&state, &user, &slug).await?;
     if !["screens", "assets"].contains(&kind.as_str()) {
         return Err(AppError::not_found("없는 주소입니다"));
     }
+    let low_path = path.to_ascii_lowercase();
+    if kind == "assets" && (low_path.ends_with(".html") || low_path.ends_with(".htm") || low_path.ends_with(".xhtml")) {
+        return Err(AppError::not_found("없는 주소입니다"));
+    }
     let base: PathBuf = rv.version_dir(&version)?.join(&kind);
-    serve(&base, &path)
+    let mut res = serve(&base, &path)?;
+    res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if kind == "screens" {
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'self' 'unsafe-inline' data:; connect-src 'none'; form-action 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"),
+        );
+    } else if low_path.ends_with(".svg") {
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; sandbox"),
+        );
+    }
+    Ok(res)
 }
 
 #[derive(Deserialize)]

@@ -7,6 +7,7 @@ mod error;
 mod gitapi;
 mod gitcmd;
 mod githost;
+mod pipeline;
 mod review;
 mod runs;
 mod secrets;
@@ -224,7 +225,18 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/design/pr", post(design::create_pr))
         .route("/api/projects/{slug}/runs", get(runs::list_runs).post(runs::create_run))
         .route("/api/projects/{slug}/runs/{id}", patch(runs::finish_run))
-        .route("/api/projects/{slug}/reviews", get(runs::list_reviews).post(runs::create_review))
+        .route("/api/projects/{slug}/reviews", get(runs::list_reviews).post(runs::create_review).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
+        .route("/api/projects/{slug}/analysis", get(pipeline::list_analysis).post(pipeline::run_analysis))
+        .route("/api/projects/{slug}/analysis/draft", post(pipeline::apply_draft))
+        .route("/api/projects/{slug}/design/diff", get(pipeline::design_diff))
+        .route("/api/projects/{slug}/tasks", get(pipeline::list_tasks).post(pipeline::generate_tasks))
+        .route("/api/projects/{slug}/tasks/{id}", patch(pipeline::update_task))
+        .route("/api/projects/{slug}/test-runs", get(pipeline::list_test_runs).post(pipeline::create_test_run))
+        .route("/api/projects/{slug}/trace", post(pipeline::run_trace))
+        .route("/api/projects/{slug}/versions/{version}/model", get(pipeline::version_model))
+        .route("/api/projects/{slug}/versions/{version}/spec", get(pipeline::version_spec))
+        .route("/api/projects/{slug}/versions/{version}/infra", get(pipeline::version_infra))
+        .route("/api/projects/{slug}/versions/{version}/devenv", get(pipeline::version_devenv))
         .route("/api/projects/{slug}/versions/{version}/docs", get(design::export_docs))
         .route("/api/projects/{slug}/versions/{version}/docs/html", get(design::export_html))
         .route("/api/projects/{slug}/responses/{session}", put(design::write_responses))

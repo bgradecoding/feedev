@@ -20,7 +20,11 @@ const FILL_OUTSIDE: &str = "#f6f6f6";
 const FONT: &str = "-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif";
 
 fn esc(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn esc_attr(text: &str) -> String {
+    esc(text).replace('"', "&quot;")
 }
 
 fn fmt_num(v: f64) -> String {
@@ -68,7 +72,7 @@ fn wrap_svg(w: f64, h: f64, title: &str, parts: &[String]) -> String {
     let w_s = fmt_num(w);
     let h_s = fmt_num(h);
     let mut lines = vec![
-        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_s} {h_s}" width="{w_s}" height="{h_s}" font-family="{FONT}" role="img" aria-label="{}">"#, esc(title)),
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w_s} {h_s}" width="{w_s}" height="{h_s}" font-family="{FONT}" role="img" aria-label="{}">"#, esc_attr(title)),
         format!("<title>{}</title>", esc(title)),
         "<defs>".into(),
         format!(r#"<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="{INK}"/></marker>"#),
@@ -77,7 +81,6 @@ fn wrap_svg(w: f64, h: f64, title: &str, parts: &[String]) -> String {
         format!(r#"<rect x="0" y="0" width="{w_s}" height="{h_s}" fill="{FILL_PLAIN}"/>"#),
     ];
     lines.extend(parts.iter().cloned());
-    lines.push(String::new());
     lines.push("</svg>".into());
     lines.push(String::new());
     lines.join("\n")
@@ -250,7 +253,7 @@ pub fn render_model_figures(model: &Value) -> BTreeMap<String, String> {
     }
     for process in list(model, "processes") {
         let id = s(process, "id");
-        if !id.is_empty() {
+        if !id.is_empty() && !id.contains('/') && !id.contains('\\') && !id.contains("..") {
             out.insert(format!("flow-{}.svg", id.to_ascii_lowercase()), draw_process_flow(process));
         }
     }

@@ -12,6 +12,8 @@
 | `tests/run.sh` | 서버 시험을 모두 돌림: 시험용 DB와 폴더를 새로 만들어 서버를 띄우고, 끝나면 지움 |
 | `tests/smoke.py` | 역할별 권한과 검토 흐름 |
 | `tests/design_smoke.py` | 설계 작업: 설계 원본 만들기, 검사, 버전 만들기와 되돌리기, 문서 내보내기, 처리 결과 적기 |
+| `tests/phase1_smoke.py` | Phase 1 E2E: `feedev.json` 정책, 구성도 SVG 생성, 단일 파일 HTML 내보내기, `rootPath` 전환, 실행·리뷰 이력 DB, Git 묶음 내려받기 및 서버 검증 PR 제출 |
+| `tests/phase2_3_smoke.py` | Phase 2·3 E2E: AS-IS·RFP·OpenAPI 분석, 검사 통과 초안 생성, OpenAPI·DDL·Gherkin·권한 계약, 시맨틱 Diff·태스크 DAG, IaC 생성·보안 감사, 개발환경, 양방향 추적·Drift·인계 리포트 |
 | `crates/core/tests/node_parity.rs` | 옮긴 설계 도구가 예전 도구(Node)와 같은 결과를 내는지 맞춰 봄(예전 설계 저장소가 있을 때만 돈다) |
 | `tests/git_smoke.py` · `fake_git_host.py` | Git 연동을 끝에서 끝까지. 실제 호스트 대신 이 컴퓨터에 띄운 시험용 호스트에 붙음 |
 
@@ -109,39 +111,48 @@ open dist/FEEDEV.app          # 또는 응용 프로그램 폴더로 옮겨서 �
 
 확정된 피드백을 설계에 반영하고 새 버전으로 남기는 일이다. 앱의 [설계 작업]에서 한다.
 
-1. **설계 원본 만들기**(새 프로젝트): 프로젝트 폴더에 쓰는 규칙(`AGENTS.md`)과 예시 화면 하나가 든 가장 작은 한 벌(`design/`)을 놓는다. 검사를 통과하는 상태다. 작업본이 [설계 검토]의 내부용 보기에 '작업본' 버전으로 보이게 된다
-2. **에이전트에게 맡기기**: 직접 지시하거나 확정된 피드백 세션을 골라 [실행]을 누르면, 이 컴퓨터의 코드 에이전트가 프로젝트 폴더에서 일한다. 출력이 나오는 대로 보이고 [멈추기]로 끝낼 수 있다
-3. **검사**: 에이전트가 끝나면 앱이 검사를 돌린다. 오류가 있으면 목록을 보이고 [오류를 에이전트에게 고치게 하기]로 다시 맡길 수 있다
-4. **버전 만들기**: [설계 검토]에서 작업본을 확인한 뒤 사람이 만든다. 검사를 통과해야 만들어진다. 이전 버전으로 되돌릴 수도 있다(남기지 않은 변경이 있으면 한 번 더 묻는다)
-5. **처리 결과**: 코멘트마다 반영 · 보류 · 범위 검토와 그 글을 적는다. 에이전트가 쓴 초안(`.feedev/responses-<세션>.json`)이 있으면 불러온다. 고객에게 그대로 보이는 글이라 내부 표기가 있으면 서버가 받지 않는다
-6. **문서 내보내기**: 버전의 설계 문서를 Markdown 파일과 그림으로 고른 폴더에 쓴다(회의용 또는 내부용)
+1. **설계 원본 만들기 / 로컬 작업 공간 준비**: 폴더 프로젝트는 `AGENTS.md`·`design/feedev.json`·예시 화면 한 벌을 놓는다. Git 저장소 프로젝트(또는 원격 HTTPS 서버)는 [서버에서 작업본 내려받기]로 이 컴퓨터에 로컬 작업 공간을 풀거나 기존 클론 폴더를 연결한다
+2. **참고 자료 스테이징 · 에이전트에게 맡기기**: 자료실 파일(RFP·요구사항)과 AS-IS 코드 저장소를 고르면 `.feedev/context/`에 스테이징된다. Claude Code, Codex, OpenCode, Gemini CLI, Cline CLI, Aider 6종 중 설치된 도구에 직접 지시하거나 확정된 피드백 세션을 맡긴다. 실행 전 자동으로 체크포인트(`.feedev/checkpoint/`)를 남기고, 실행 결과(비용·턴·세션 ID·변경 파일·검사 결과)는 DB(`agent_runs`)에 영속화된다. Claude Code는 `--resume`으로 이전 대화를 이어 갈 수 있다
+3. **자동 검증(정적 검사 · 구성도 SVG · 헤드리스 브라우저 · Diff/롤백)**: 에이전트가 끝나면 `design/feedev.json` 정책을 반영해 정적 검사를 돌린다. [그림 다시 만들기]로 모델 기반 구성도(`screens.svg`, `flow-*.svg`)를 갱신하고, [브라우저 검증(Chrome)]으로 화면 폭·상태 전환·콘솔 오류·레이아웃 넘침·터치 영역을 점검한다. 직전 체크포인트 대비 파일별 Diff를 보고 한 번에 되돌릴 수 있다
+4. **교차 모델 독립 리뷰 (전송 판정 · 승인 관문)**: 작성 에이전트와 다른 모델(저장된 LLM 연결 또는 격리된 임시 폴더에서 도는 읽기 전용 `claude`/`codex` CLI)로 설계 묶음만 독립 검토한다. `data/`와 `versions/`는 묶음에서 제외되며, 전송 전 비밀키·개인정보 스캔(P0 차단)과 SHA-256 지문 확인, 외부 전송 시 작업자 승인 문구 입력을 강제한다. 리뷰 결과는 DB(`design_reviews`)에 남고, [지적 사항을 작성 에이전트에게 수정 맡기기]로 바로 수정 루프를 돌릴 수 있다
+5. **버전 만들기 · 처리 결과 · Git PR 올리기**: 사람이 확인한 뒤 새 버전을 만들고 코멘트별 처리 결과를 적는다. Git 저장소 프로젝트는 [검사 후 새 가지로 올리고 PR 만들기]를 누르면 서버가 변경분(`design/`, 선택적 새 버전·처리 결과)을 재검사한 뒤 새 가지로 푸시하고 PR/MR을 만든다
+6. **문서 내보내기 (Markdown · 단일 파일 HTML)**: 회의용 또는 내부용으로 Markdown 폴더 내보내기와 모바일·PC 읽기용 단일 파일 HTML 내보내기(로컬 크롬 `--shots` 화면 그림 포함 선택)를 지원한다
 
 에이전트에게 맡기는 조건
 
-- 서버가 이 컴퓨터에서 돌고, 프로젝트가 폴더로 등록되어 있을 때만 된다(그 폴더에서 에이전트가 일한다). 설계 원본을 Git 저장소에서 받는 프로젝트는 저장소에서 작업하고 병합한 것을 받아 온다
-- 맡을 수 있는 에이전트는 명령을 확인한 Claude Code와 Codex다. 다른 에이전트는 [지시문 복사]로 지시문을 가져가 직접 준다
-- Claude Code는 파일 고치기만 묻지 않고 받고(`--permission-mode acceptEdits`), 읽기·찾기·고치기 도구만 허락하고, 명령 실행·웹·다른 에이전트 띄우기는 빼고 돌린다. Codex는 작업 폴더 안에서만 쓸 수 있는 샌드박스(`--sandbox workspace-write`)로 돌린다
-- 에이전트는 사용자의 계정과 설정으로 돈다. 모델에 요청이 나가고 비용이 든다(Claude Code는 끝날 때 비용을 알려 주고, 앱이 그 줄을 보인다)
-- 새 버전은 에이전트가 만들지 않는다
+- 폴더 프로젝트(로컬 서버)뿐 아니라 Git 저장소 프로젝트 및 원격 HTTPS 서버에서도 이 컴퓨터의 로컬 작업 공간에서 에이전트를 돌리고 PR로 제출할 수 있다
+- Claude Code는 `--permission-mode acceptEdits`와 허용 도구 제한으로, Codex는 `--sandbox workspace-write --json`으로, OpenCode·Gemini CLI·Cline CLI·Aider는 각 도구의 비대화식 플래그로 실행한다(실행 전 체크포인트·Diff·롤백으로 보호)
+- 에이전트는 사용자의 계정과 설정으로 돈다. 모델에 요청이 나가고 비용이 든다(Claude Code는 턴 수와 비용을 실행 이력에 함께 남긴다)
+- 새 버전 생성과 PR 병합 승인은 사람이 한다
 
 명령 줄 도구(서버 없이 폴더에 대고 쓴다)
 
 ```
 feedev-server design check --root <폴더>                       # 작업본 검사(--version v0.1 이면 그 버전)
+feedev-server design figures [--check] --root <폴더>           # 모델 기반 구성도 SVG 생성/일치 확인
+feedev-server design verify-screens --root <폴더>              # 헤드리스 크롬 화면 자동 검증
+feedev-server design review-scan --root <폴더>                 # 독립 리뷰 묶음 전송 판정(비밀키·개인정보·SHA-256)
+feedev-server design analyze [--code <폴더>] [--doc <문서>] [--draft-out <폴더>] [--force]  # AS-IS·RFP·OpenAPI 분석 및 초안 합성
+feedev-server design spec --out <폴더> [--version v0.2] --root <폴더>   # OpenAPI 3.1 · PostgreSQL DDL · Gherkin · 권한 매트릭스 생성
+feedev-server design diff --from v0.1 --to v0.2 [--json] --root <폴더>  # 시맨틱 Diff 및 구현 태스크 DAG
+feedev-server design infra --out <폴더> [--version v0.2] --root <폴더>  # Terraform · K8s · Docker Compose · Dockerfile 생성 및 보안 감사
+feedev-server design devenv --out <폴더> [--version v0.2] --root <폴더> # Devcontainer · Compose · .env.example · seed.sql 및 런타임 점검
+feedev-server design trace --code <코드폴더> [--test-cmd "npm test"] [--strict] [--out handover.md] --root <폴더>  # 양방향 추적·Drift·인계 리포트
 feedev-server design list --root <폴더>                        # 버전 목록
 feedev-server design verify --root <폴더>                      # 만든 뒤 바뀐 버전이 있는지
 feedev-server design snapshot v0.2 --title "1차 협의 반영" --based-on v0.1 --sessions S-20261201-01 --root <폴더>
 feedev-server design checkout v0.1 --root <폴더>               # 작업본을 그 버전으로(--force 는 남기지 않은 변경을 버림)
 feedev-server design docs --out <내보낼 폴더> --root <폴더>     # 설계 문서를 Markdown 으로(--version, --internal)
+feedev-server design docs --html <파일.html> [--shots] --root <폴더>  # 읽기용 단일 파일 HTML 내보내기
 feedev-server design init --name "<프로젝트 이름>" --root <폴더>  # 빈 폴더에 설계 원본 놓기
 ```
 
 예전 도구와의 관계
 
-- 이 도구는 Node로 만든 설계 검토 도구에서 나왔다. 검사, 버전의 내용 값(`treeHash`), 문서 뽑기와 Markdown 내보내기는 그 도구의 것(`tools/check.mjs`, `tools/version.mjs`, `tools/docs.mjs`)을 Rust로 옮긴 것이고 같은 결과를 낸다. 예전 설계 저장소의 작업본과 버전 25개, 일부러 망가뜨린 사본 47가지에서 오류 목록이 같고, 내보낸 문서 249개가 글자까지 같았다(`node_parity.rs`)
+- 이 도구는 Node로 만든 설계 검토 도구에서 나왔다. 검사, 버전의 내용 값(`treeHash`), 문서 뽑기와 Markdown 내보내기, 읽기용 HTML 한 파일, 모델 기반 구성도 SVG 생성, 전송 판정 기반 독립 리뷰를 Rust 플랫폼으로 통합했다. 예전 설계 저장소의 작업본과 버전 25개, 일부러 망가뜨린 사본 47가지에서 오류 목록이 같고, 내보낸 문서 249개가 글자까지 같았다(`node_parity.rs`)
 - 예전 도구와 그 설계 저장소는 여기에 들어 있지 않다. 위 비교를 다시 돌리려면 그 폴더를 `FEEDEV_LEGACY_REPO`로 알려 준다(아래 '확인')
-- 옮기지 않은 것: 그림을 그림 도구로 다시 그려 비교하기(`tools/figures.mjs --check`, 그림 정의가 프로젝트마다 다르다), 읽기용 HTML 한 파일(`tools/docs.mjs --html`), 다른 모델 리뷰(`tools/review.mjs`)
-- 더한 검사: 없는 화면 폭, 상태가 하나도 없는 화면, 통째로 빠진 목록(검토 화면이 열지 못하는 값)
+- 프로젝트별 내부 표기 규칙은 `design/feedev.json`으로 정의한다(없으면 기존 기본 목록 사용)
+- 더한 검사: 없는 화면 폭, 상태가 하나도 없는 화면, 통째로 빠진 목록(검토 화면이 열지 못하는 값), 헤드리스 크롬 화면 검증
 - 검토 페이지가 문서를 그리는 데는 `shell/`의 JS(`docs-model.js`, `prose-model.js`)를 쓰고, 내보내기는 Rust 쪽(`crates/core/src/design/`)이 한다. 두 쪽은 같은 결과를 내야 한다. 한쪽을 고치면 다른 쪽도 고친다
 
 ## 띄우기 (서버를 따로)
@@ -217,10 +228,9 @@ FEEDEV_LEGACY_REPO=<예전 설계 저장소 폴더> cargo test -p feedev-core --
 
 ## 아직 없는 것
 
-- 설계 작업: Git 저장소에서 받는 프로젝트의 작업(이 컴퓨터에 받아 가지에서 고치고 병합 요청까지), 서버가 다른 컴퓨터에 있을 때 에이전트에게 맡기기, 자료실의 자료(RFP, 요구사항)를 에이전트에게 넘기기, 읽기용 HTML 한 파일, 검사에서 보는 내부 표기 목록을 프로젝트마다 정하기
 - 설계 검토: 코멘트 쓰는 칸의 `⌘ + Enter` 등록
-- 분석·설계, 인프라(IaC), 개발환경(메뉴에 '준비 중'으로만 있다)
+- 분석·구현 고도화: PDF/DOCX/HWP 바이너리 문서 텍스트 추출, 실시간 코딩 에이전트 스트리밍 중지 버튼 및 worktree 병렬 실행, IaC 원격 클라우드 drift(`terraform plan` 자동 실행)
 - LLM 연결: AWS Bedrock, Google Vertex AI, Azure, 사용자 정의 머리말, 서버 쪽(중앙)의 LLM 연결, 프로젝트별로 쓸 수 있는 모델을 정하는 정책
 - Git: 저장소가 바뀌면 알아서 다시 받기(지금은 [동기화]를 눌러야 한다), SSH 접속, Bitbucket Data Center, OAuth 앱 연결
 - SSO, 앱의 로그인 유지(앱을 켤 때마다 로그인한다), 자동 업데이트, 다른 Mac에 나눠 줄 수 있는 서명·공증, Windows·Linux 묶음
-- CI(올릴 때마다 빌드와 시험 돌리기), 예전 설계 저장소 없이 도는 서버 시험 재료
+- 예전 설계 저장소 없이 도는 서버 시험 재료

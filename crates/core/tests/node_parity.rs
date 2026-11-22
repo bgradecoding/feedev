@@ -12,7 +12,7 @@ use std::{
     process::Command,
 };
 
-use feedev_core::design::{check, export, version};
+use feedev_core::design::{check, export, figures, version};
 use serde_json::{Value, json};
 
 fn repo() -> Option<PathBuf> {
@@ -73,6 +73,13 @@ fn every_version_and_the_work_copy_pass() {
     if let Ok(out) = Command::new("node").arg(root.join("tools/check.mjs")).output() {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), report.summary());
     }
+}
+
+#[test]
+fn model_figures_match_existing_isos_svgs() {
+    let Some(root) = repo() else { return };
+    let report = figures::sync(&root.join("design"), true).unwrap();
+    assert!(report.stale.is_empty(), "ISOS 그림과 다름: {:?}", report.stale);
 }
 
 #[test]

@@ -547,9 +547,10 @@ impl SettingsView {
     pub fn new(api: Api, project: ProjectDetail, system_admin: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = project.settings.unwrap_or_default();
         let initial_root = project.root_path.unwrap_or_default();
-        Self {
-            api,
-            slug: project.summary.slug,
+        let slug = project.summary.slug.clone();
+        let this = Self {
+            api: api.clone(),
+            slug: slug.clone(),
             system_admin,
             initial_root_path: initial_root.clone(),
             root_path: cx.new(|cx| InputState::new(window, cx).placeholder("비우면 연결한 Git 저장소를 설계 원본으로 씁니다").default_value(initial_root)),
@@ -561,7 +562,23 @@ impl SettingsView {
             error: None,
             notice: None,
             busy: false,
-        }
+        };
+        // 탭을 다시 열 때마다 최신 서버 설정을 불러와 이전 저장 값이 덮어쓰이지 않게 한다
+        ui::run_in(window, cx, move || api.project(&slug), |this, res, window, cx| {
+            if let Ok(fresh) = res {
+                let st = fresh.settings.unwrap_or_default();
+                let root = fresh.root_path.unwrap_or_default();
+                this.initial_root_path = root.clone();
+                this.root_path.update(cx, |s, cx| s.set_value(root, window, cx));
+                this.name.update(cx, |s, cx| s.set_value(fresh.summary.name, window, cx));
+                this.description.update(cx, |s, cx| s.set_value(fresh.summary.description, window, cx));
+                this.customer_versions.update(cx, |s, cx| s.set_value(st.customer_versions.join(", "), window, cx));
+                this.show_work = st.show_work;
+                this.archived = fresh.summary.archived;
+                cx.notify();
+            }
+        });
+        this
     }
 
     fn pick_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {

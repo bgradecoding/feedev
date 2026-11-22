@@ -30,8 +30,9 @@ trap cleanup EXIT INT TERM
 (cd "$PLATFORM" && cargo build -q -p feedev-server)
 BIN="${CARGO_TARGET_DIR:-$PLATFORM/target}/debug/feedev-server"
 SHELL_DIR="$PLATFORM/shell"
+PG_BASE="${FEEDEV_TEST_PG_BASE:-postgres://localhost}"
 createdb "$DB"
-export DATABASE_URL="postgres://localhost/$DB"
+export DATABASE_URL="$PG_BASE/$DB"
 
 MATERIAL=""
 if [ -d "$LEGACY/versions/v0.1" ] && [ -d "$LEGACY/versions/v0.25" ] && [ -d "$LEGACY/design" ] && [ -d "$LEGACY/data/sessions" ]; then
@@ -66,6 +67,8 @@ if [ -n "$MATERIAL" ]; then
   python3 "$HERE/smoke.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
   FEEDEV_LEGACY_REPO="$LEGACY" python3 "$HERE/git_smoke.py" "http://127.0.0.1:$PORT" --data-dir "$WORK/data" --db "$DB" | grep -v '^통과' || status=1
   python3 "$HERE/design_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
+  python3 "$HERE/phase1_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
+  python3 "$HERE/phase2_3_smoke.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
 else
   echo "시험 재료(버전과 세션 기록이 쌓인 설계 저장소)가 없어 검토·Git·설계 작업 시험을 건너뜁니다: $LEGACY"
   echo "FEEDEV_LEGACY_REPO=<그 폴더> tests/run.sh 로 다시 돌리십시오. 지금은 첫 설정 시험만 돌립니다."
@@ -79,7 +82,7 @@ cat >"$WORK/wrapper.sh" <<EOS
 echo \$! >"$WORK/setup-server.pid"
 exec sleep 600
 EOS
-DATABASE_URL="postgres://localhost/${DB}_setup" FEEDEV_SETUP_TOKEN="$SETUP_TOKEN" sh "$WORK/wrapper.sh" &
+DATABASE_URL="$PG_BASE/${DB}_setup" FEEDEV_SETUP_TOKEN="$SETUP_TOKEN" sh "$WORK/wrapper.sh" &
 WRAPPER_PID=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
   curl -s -o /dev/null "http://127.0.0.1:$SETUP_PORT/api/setup" && break

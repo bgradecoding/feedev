@@ -160,9 +160,14 @@ impl CheckPolicy {
     }
 
     /// 설계 폴더(`design/` 또는 `versions/vX.Y/`)에서 `feedev.json` 을 읽어 규칙을 만든다.
-    /// 없으면 상위 폴더의 `feedev.json` 도 한 번 찾고, 둘 다 없으면 기본 규칙을 쓴다.
+    /// 없으면 상위 폴더(및 `versions/<v>` 의 프로젝트 루트)의 `feedev.json` 도 찾고, 없으면 기본 규칙을 쓴다.
     pub fn load(base: &Path) -> Self {
-        let candidate = [Some(base.join("feedev.json")), base.parent().map(|p| p.join("feedev.json"))]
+        let grandparent = base
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("versions"))
+            .and_then(|p| p.parent())
+            .map(|p| p.join("feedev.json"));
+        let candidate = [Some(base.join("feedev.json")), base.parent().map(|p| p.join("feedev.json")), grandparent]
             .into_iter()
             .flatten()
             .find(|p| p.is_file());
@@ -617,6 +622,52 @@ pub fn check_with_policy(base: &Path, options: Options, policy: CheckPolicy) -> 
                     c.fail(format!("{eid}: 없는 동작 {action}"));
                 } else if !emitted.contains(action) {
                     c.fail(format!("{eid}: 화면이 동작 {action} 을 알리지 않음"));
+                }
+            }
+        }
+    }
+
+    // 확장 구현 계약(entities, acceptance)이 선언된 경우에만 참조 무결성을 함께 확인한다(기존 모델과 100% 호환)
+    let entities = list(&model, "entities");
+    let acceptance = list(&model, "acceptance");
+    if !entities.is_empty() || !acceptance.is_empty() {
+        let req_ids: HashSet<&str> = requirements.iter().map(|r| s(r, "id")).collect();
+        if !entities.is_empty() {
+            let mut ent_ids = HashSet::new();
+            for ent in entities {
+                let eid = s(ent, "id");
+                if eid.is_empty() || !ent_ids.insert(eid) {
+                    c.fail(format!("entities: 번호가 비어 있거나 겹침 {eid}"));
+                }
+                if s(ent, "table").is_empty() && s(ent, "name").is_empty() {
+                    c.fail(format!("{eid}: 테이블 이름(table) 또는 엔티티 이름(name)이 비어 있음"));
+                }
+                if list(ent, "columns").is_empty() {
+                    c.fail(format!("{eid}: 컬럼(columns)이 하나도 없음"));
+                }
+                for rq in list(ent, "requirements") {
+                    c.need(&req_ids, Some(rq), eid);
+                }
+            }
+        }
+        if !acceptance.is_empty() {
+            let mut ts_ids = HashSet::new();
+            for sc in acceptance {
+                let sid = s(sc, "id");
+                if sid.is_empty() || !ts_ids.insert(sid) {
+                    c.fail(format!("acceptance: 번호가 비어 있거나 겹침 {sid}"));
+                }
+                if !s(sc, "requirement").is_empty() {
+                    c.need(&req_ids, sc.get("requirement"), sid);
+                }
+                if !s(sc, "function").is_empty() {
+                    c.need(&function_ids, sc.get("function"), sid);
+                }
+                if !s(sc, "interface").is_empty() {
+                    c.need(&interface_ids, sc.get("interface"), sid);
+                }
+                for rl in list(sc, "rules") {
+                    c.need(&rule_ids, Some(rl), sid);
                 }
             }
         }

@@ -1,9 +1,13 @@
 //! FEEDEV 데스크톱 앱. 바깥(메뉴, 목록, 코멘트)은 네이티브이고, 가운데의 화면 시연만 웹뷰다.
 
 mod agents;
+mod analysis_page;
 mod app;
 mod client;
+mod code_runner;
+mod develop_page;
 mod git_pages;
+mod infra_page;
 mod llm_client;
 mod local_server;
 mod local_settings;

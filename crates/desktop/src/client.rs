@@ -3,10 +3,18 @@
 use std::{sync::Arc, time::Duration};
 
 use feedev_core::{
-    AddProjectRepo, AgentRun, CheckResult, CheckoutRequest, CreateAgentRun, CreateDesignPr, CreateDesignReview, CreateGitConnection, CreateGitHost, CreateProject, CreateUser, DesignReviewRecord, DesignStatus,
-    FigureReport, FileEntry, FinishAgentRun, GitHost, InboxItem, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectGit, ProjectRepo, ProjectSummary, Publication, RemoteRepoSummary, RepoBundle,
-    RepoTreeEntry, Responses, Role, RotateGitToken, SetMember, SetupRequest, SubmitWorkPr, Ticket, UpdateProject, UpdateUser, User, WorkSubmission,
-    design::version::{Manifest, NewVersion},
+    AddProjectRepo, AgentRun, AnalysisReportRecord, ApplyDraftRequest, CheckResult, CheckoutRequest, CreateAgentRun, CreateDesignPr, CreateDesignReview, CreateGitConnection, CreateGitHost,
+    CreateProject, CreateTestRun, CreateUser, DesignReviewRecord, DesignStatus, DiffAndTasksResponse, FigureReport, FileEntry, FinishAgentRun, GenerateTasksRequest, GitHost, ImplTaskRecord,
+    InboxItem, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectGit, ProjectRepo, ProjectSummary, Publication, RemoteRepoSummary, RepoBundle, RepoTreeEntry, Responses, Role,
+    RotateGitToken, RunAnalysisRequest, RunTraceRequest, SetMember, SetupRequest, SubmitWorkPr, TestRunRecord, Ticket, UpdateImplTask, UpdateProject, UpdateUser, User, WorkSubmission,
+    design::{
+        analyze::SynthesizedDraft,
+        devenv::DevEnvBundle,
+        infra::InfraBundle,
+        spec::SpecBundle,
+        trace::TraceReport,
+        version::{Manifest, NewVersion},
+    },
     review::{Comment, CommentInput, Model, NewSession, ReviewState, Session},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -167,6 +175,7 @@ impl Api {
     pub fn remove_repo(&self, slug: &str, id: &str) -> Res<Value> {
         read(self.req("DELETE", &format!("/api/projects/{slug}/git/repos/{id}")).call())
     }
+    #[allow(dead_code)]
     pub fn repo_tree(&self, slug: &str, id: &str) -> Res<Vec<RepoTreeEntry>> {
         self.get(&format!("/api/projects/{slug}/git/repos/{id}/tree"))
     }
@@ -200,6 +209,7 @@ impl Api {
     pub fn submit_work_pr(&self, slug: &str, body: &SubmitWorkPr) -> Res<WorkSubmission> {
         read(self.req("POST", &format!("/api/projects/{slug}/design/submit-pr")).timeout(Duration::from_secs(300)).send_json(body))
     }
+    #[allow(dead_code)]
     pub fn create_design_pr(&self, slug: &str, body: &CreateDesignPr) -> Res<WorkSubmission> {
         read(self.req("POST", &format!("/api/projects/{slug}/design/pr")).timeout(Duration::from_secs(120)).send_json(body))
     }
@@ -233,6 +243,47 @@ impl Api {
         self.send("POST", &format!("/api/projects/{slug}/reviews"), body)
     }
 
+    // ---- Phase 2 & 3: 분석·초안 · 구현 명세 · 태스크 DAG · 인프라 · 개발환경 · 추적
+    pub fn list_analysis(&self, slug: &str) -> Res<Vec<AnalysisReportRecord>> {
+        self.get(&format!("/api/projects/{slug}/analysis"))
+    }
+    pub fn run_analysis(&self, slug: &str, body: &RunAnalysisRequest) -> Res<AnalysisReportRecord> {
+        read(self.req("POST", &format!("/api/projects/{slug}/analysis")).timeout(Duration::from_secs(180)).send_json(body))
+    }
+    pub fn apply_draft(&self, slug: &str, body: &ApplyDraftRequest) -> Res<SynthesizedDraft> {
+        read(self.req("POST", &format!("/api/projects/{slug}/analysis/draft")).timeout(Duration::from_secs(120)).send_json(body))
+    }
+    pub fn version_spec(&self, slug: &str, version: &str) -> Res<SpecBundle> {
+        self.get(&format!("/api/projects/{slug}/versions/{}/spec", encode(version)))
+    }
+    pub fn design_diff(&self, slug: &str, from: &str, to: &str) -> Res<DiffAndTasksResponse> {
+        self.get(&format!("/api/projects/{slug}/design/diff?from={}&to={}", encode(from), encode(to)))
+    }
+    pub fn list_tasks(&self, slug: &str) -> Res<Vec<ImplTaskRecord>> {
+        self.get(&format!("/api/projects/{slug}/tasks"))
+    }
+    pub fn generate_tasks(&self, slug: &str, body: &GenerateTasksRequest) -> Res<Vec<ImplTaskRecord>> {
+        self.send("POST", &format!("/api/projects/{slug}/tasks"), body)
+    }
+    pub fn update_task(&self, slug: &str, id: &str, body: &UpdateImplTask) -> Res<ImplTaskRecord> {
+        self.send("PATCH", &format!("/api/projects/{slug}/tasks/{id}"), body)
+    }
+    pub fn list_test_runs(&self, slug: &str) -> Res<Vec<TestRunRecord>> {
+        self.get(&format!("/api/projects/{slug}/test-runs"))
+    }
+    pub fn create_test_run(&self, slug: &str, body: &CreateTestRun) -> Res<TestRunRecord> {
+        self.send("POST", &format!("/api/projects/{slug}/test-runs"), body)
+    }
+    pub fn version_infra(&self, slug: &str, version: &str) -> Res<InfraBundle> {
+        self.get(&format!("/api/projects/{slug}/versions/{}/infra", encode(version)))
+    }
+    pub fn version_devenv(&self, slug: &str, version: &str) -> Res<DevEnvBundle> {
+        self.get(&format!("/api/projects/{slug}/versions/{}/devenv", encode(version)))
+    }
+    pub fn run_trace(&self, slug: &str, body: &RunTraceRequest) -> Res<TraceReport> {
+        read(self.req("POST", &format!("/api/projects/{slug}/trace")).timeout(Duration::from_secs(180)).send_json(body))
+    }
+
     // ---- 자료실
     pub fn files(&self, slug: &str) -> Res<Vec<FileEntry>> {
         self.get(&format!("/api/projects/{slug}/files"))
@@ -255,8 +306,14 @@ impl Api {
     pub fn review_state(&self, slug: &str) -> Res<ReviewState> {
         self.get(&format!("/p/{slug}/api/state"))
     }
+    pub fn model_json(&self, slug: &str, version: &str, internal: bool) -> Res<Value> {
+        self.get(&format!("/p/{slug}/api/versions/{}/model?view={}", encode(version), if internal { "internal" } else { "external" }))
+    }
+    pub fn internal_model_json(&self, slug: &str, version: &str) -> Res<Value> {
+        self.get(&format!("/api/projects/{slug}/versions/{}/model", encode(version)))
+    }
     pub fn model(&self, slug: &str, version: &str, internal: bool) -> Res<Model> {
-        let raw: Value = self.get(&format!("/p/{slug}/api/versions/{version}/model?view={}", if internal { "internal" } else { "external" }))?;
+        let raw: Value = self.model_json(slug, version, internal)?;
         // null 로 적힌 칸은 없는 칸으로 읽는다
         serde_json::from_value(feedev_core::review::drop_nulls(raw)).map_err(|err| format!("설계 원본의 형식이 맞지 않습니다: {err}"))
     }

@@ -116,45 +116,99 @@ impl ReviewResult {
     }
 }
 
-fn push_bundle_file(out: &mut Vec<BundleFile>, rel: &str, full: &Path) -> Result<(), String> {
-    if !full.is_file() {
+fn safe_bundle_rel(rel: &str) -> Result<&str, String> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+        return Err(format!("허용하지 않는 리뷰 묶음 경로입니다: {rel}"));
+    }
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(format!("허용하지 않는 리뷰 묶음 경로입니다: {rel}"));
+        }
+    }
+    Ok(rel)
+}
+
+fn ensure_contained_non_symlink(canon_root: &Path, full: &Path, rel: &str) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("경로를 확인하지 못했습니다({rel}): {e}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("링크 경로는 리뷰 묶음에 넣을 수 없습니다: {rel}"));
+    }
+    let canon = full.canonicalize().map_err(|e| format!("경로를 확인하지 못했습니다({rel}): {e}"))?;
+    if !canon.starts_with(canon_root) {
+        return Err(format!("프로젝트 폴더 바깥 경로는 리뷰 묶음에 넣을 수 없습니다: {rel}"));
+    }
+    Ok(true)
+}
+
+fn push_bundle_file(canon_root: &Path, out: &mut Vec<BundleFile>, rel: &str, full: &Path) -> Result<(), String> {
+    safe_bundle_rel(rel)?;
+    if !ensure_contained_non_symlink(canon_root, full, rel)? {
         return Ok(());
     }
-    if fs::symlink_metadata(full).map_err(|e| e.to_string())?.file_type().is_symlink() {
-        return Err(format!("링크 파일은 리뷰 묶음에 넣을 수 없습니다: {rel}"));
+    if !full.is_file() {
+        return Ok(());
     }
     let bytes = fs::read(full).map_err(|e| format!("파일을 읽지 못했습니다({rel}): {e}"))?;
     out.push(BundleFile { path: rel.to_string(), bytes });
     Ok(())
 }
 
-fn push_bundle_dir(out: &mut Vec<BundleFile>, rel_dir: &str, full_dir: &Path, exts: &[&str]) -> Result<(), String> {
+fn push_bundle_dir(canon_root: &Path, out: &mut Vec<BundleFile>, rel_dir: &str, full_dir: &Path, exts: &[&str], depth: usize) -> Result<(), String> {
+    if depth > 8 {
+        return Ok(());
+    }
+    safe_bundle_rel(rel_dir)?;
+    if !ensure_contained_non_symlink(canon_root, full_dir, rel_dir)? {
+        return Ok(());
+    }
     if !full_dir.is_dir() {
         return Ok(());
     }
     let mut names: Vec<String> = fs::read_dir(full_dir).map_err(|e| e.to_string())?.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
     names.sort();
     for name in names {
-        if !exts.is_empty() && !exts.iter().any(|ext| name.ends_with(ext)) {
+        if name.starts_with('.') {
             continue;
         }
         let full = full_dir.join(&name);
         let rel = format!("{rel_dir}/{name}");
-        push_bundle_file(out, &rel, &full)?;
+        let Ok(meta) = fs::symlink_metadata(&full) else { continue };
+        if meta.file_type().is_symlink() {
+            return Err(format!("링크 경로는 리뷰 묶음에 넣을 수 없습니다: {rel}"));
+        }
+        if meta.is_dir() {
+            // assets/figures 는 별도 확장자 규칙(.svg)으로 수집한다
+            if rel == "design/assets/figures" {
+                continue;
+            }
+            push_bundle_dir(canon_root, out, &rel, &full, exts, depth + 1)?;
+            continue;
+        }
+        if !exts.is_empty() && !exts.iter().any(|ext| name.ends_with(ext)) {
+            continue;
+        }
+        push_bundle_file(canon_root, out, &rel, &full)?;
     }
     Ok(())
 }
 
 /// 프로젝트 폴더에서 독립 리뷰에 필요한 설계 파일만 모은다(`data/`, `versions/`, `.feedev/`, `.git/` 제외)
 pub fn collect_bundle(root: &Path) -> Result<Vec<BundleFile>, String> {
+    let canon_root = root.canonicalize().map_err(|e| format!("프로젝트 폴더를 열지 못했습니다: {e}"))?;
+    // design/ 자체가 링크인지 먼저 확인한다
+    ensure_contained_non_symlink(&canon_root, &root.join("design"), "design")?;
     let mut out = Vec::new();
-    push_bundle_file(&mut out, "AGENTS.md", &root.join("AGENTS.md"))?;
-    push_bundle_file(&mut out, "design/model.json", &root.join("design/model.json"))?;
-    push_bundle_file(&mut out, "design/feedev.json", &root.join("design/feedev.json"))?;
-    push_bundle_dir(&mut out, "design/docs", &root.join("design/docs"), &[".md"])?;
-    push_bundle_dir(&mut out, "design/screens", &root.join("design/screens"), &[".html"])?;
-    push_bundle_dir(&mut out, "design/assets", &root.join("design/assets"), &[".js", ".css"])?;
-    push_bundle_dir(&mut out, "design/assets/figures", &root.join("design/assets/figures"), &[".svg"])?;
+    push_bundle_file(&canon_root, &mut out, "AGENTS.md", &root.join("AGENTS.md"))?;
+    push_bundle_file(&canon_root, &mut out, "design/model.json", &root.join("design/model.json"))?;
+    push_bundle_file(&canon_root, &mut out, "design/feedev.json", &root.join("design/feedev.json"))?;
+    push_bundle_dir(&canon_root, &mut out, "design/docs", &root.join("design/docs"), &[".md"], 0)?;
+    push_bundle_dir(&canon_root, &mut out, "design/screens", &root.join("design/screens"), &[".html"], 0)?;
+    push_bundle_dir(&canon_root, &mut out, "design/assets", &root.join("design/assets"), &[".js", ".css"], 0)?;
+    push_bundle_dir(&canon_root, &mut out, "design/assets/figures", &root.join("design/assets/figures"), &[".svg"], 0)?;
 
     if !out.iter().any(|f| f.path == "design/model.json") {
         return Err("리뷰할 설계 원본(design/model.json)이 없습니다".into());
@@ -214,8 +268,10 @@ pub fn stage_isolated_bundle(files: &[BundleFile], stage_dir: &Path) -> Result<P
         let _ = fs::remove_dir_all(stage_dir);
     }
     fs::create_dir_all(stage_dir).map_err(|e| format!("임시 리뷰 폴더를 만들지 못했습니다: {e}"))?;
+    let canon_stage = stage_dir.canonicalize().map_err(|e| format!("임시 리뷰 폴더를 확인하지 못했습니다: {e}"))?;
     for f in files {
-        let target = stage_dir.join(&f.path);
+        let rel = safe_bundle_rel(&f.path)?;
+        let target = canon_stage.join(rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -224,7 +280,7 @@ pub fn stage_isolated_bundle(files: &[BundleFile], stage_dir: &Path) -> Result<P
     // 사본의 해시가 보낼 묶음과 바이트까지 같은지 다시 확인
     let mut check_files = Vec::new();
     for f in files {
-        let bytes = fs::read(stage_dir.join(&f.path)).map_err(|e| e.to_string())?;
+        let bytes = fs::read(canon_stage.join(&f.path)).map_err(|e| e.to_string())?;
         check_files.push(BundleFile { path: f.path.clone(), bytes });
     }
     if bundle_digest(&check_files) != bundle_digest(files) {

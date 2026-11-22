@@ -78,7 +78,21 @@ pub async fn seed_hosts(db: &PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn hosts(State(state): State<Shared>, _user: AuthUser) -> AppResult<Json<Vec<GitHost>>> {
+pub async fn hosts(State(state): State<Shared>, user: AuthUser) -> AppResult<Json<Vec<GitHost>>> {
+    if !user.system_admin {
+        let allowed: bool = sqlx::query_scalar(
+            "select exists(select 1 from memberships m join roles r on r.id = m.role_id \
+             where m.user_id = $1 and ($2 = any(r.permissions) or $3 = any(r.permissions)))",
+        )
+        .bind(user.id)
+        .bind(perm::REPO_VIEW)
+        .bind(perm::REPO_MANAGE)
+        .fetch_one(&state.db)
+        .await?;
+        if !allowed {
+            return Err(AppError::forbidden("Git 호스트 목록을 볼 권한이 없습니다"));
+        }
+    }
     let rows = sqlx::query("select id, provider, name, base_url, api_url, builtin from git_hosts order by builtin desc, name").fetch_all(&state.db).await?;
     Ok(Json(rows.iter().map(host_of).collect()))
 }
@@ -586,7 +600,27 @@ const MAX_TREE_FILES: usize = 2000;
 const MAX_BUNDLE_FILE: u64 = 2 * 1024 * 1024;
 const MAX_BUNDLE_TOTAL: usize = 24 * 1024 * 1024;
 
-fn walk_repo_files(dir: &std::path::Path, rel: &str, depth: usize, out: &mut Vec<(String, std::path::PathBuf, u64)>) {
+fn resolve_repo_root(base: &std::path::Path, subdir: &str) -> AppResult<std::path::PathBuf> {
+    let clean = subdir.trim().trim_matches('/');
+    if clean.is_empty() {
+        return Ok(base.to_path_buf());
+    }
+    if !valid_subdir(clean) {
+        return Err(AppError::bad("하위 폴더 경로가 맞지 않습니다"));
+    }
+    let joined = base.join(clean);
+    if !joined.is_dir() {
+        return Err(AppError::conflict("저장소 안의 지정된 하위 폴더를 찾지 못했습니다"));
+    }
+    let canon_base = base.canonicalize().map_err(|_| AppError::conflict("저장소 폴더를 열지 못했습니다"))?;
+    let canon_sub = joined.canonicalize().map_err(|_| AppError::conflict("저장소 하위 폴더를 열지 못했습니다"))?;
+    if !canon_sub.starts_with(&canon_base) {
+        return Err(AppError::bad("하위 폴더가 저장소 바깥을 가리킵니다"));
+    }
+    Ok(canon_sub)
+}
+
+fn walk_repo_files(dir: &std::path::Path, rel: &str, depth: usize, skip_dotfiles: bool, out: &mut Vec<(String, std::path::PathBuf, u64)>) {
     if depth > 24 || out.len() >= MAX_TREE_FILES {
         return;
     }
@@ -600,6 +634,9 @@ fn walk_repo_files(dir: &std::path::Path, rel: &str, depth: usize, out: &mut Vec
         if name == ".git" || name == ".feedev" || name == "node_modules" || name == "target" {
             continue;
         }
+        if skip_dotfiles && name.starts_with('.') {
+            continue;
+        }
         let full = dir.join(&name);
         let Ok(meta) = std::fs::symlink_metadata(&full) else { continue };
         if meta.file_type().is_symlink() {
@@ -607,9 +644,55 @@ fn walk_repo_files(dir: &std::path::Path, rel: &str, depth: usize, out: &mut Vec
         }
         let path = if rel.is_empty() { name } else { format!("{rel}/{name}") };
         if meta.is_dir() {
-            walk_repo_files(&full, &path, depth + 1, out);
+            walk_repo_files(&full, &path, depth + 1, skip_dotfiles, out);
         } else if meta.is_file() {
             out.push((path, full, meta.len()));
+        }
+    }
+}
+
+/// 설계 저장소 묶음에 꼭 필요한 경로만 고른다(`design/`, `AGENTS.md`, `feedev.json`, `data/inbox/`, `data/responses/`, `versions/*/manifest.json`).
+/// 과거 고정 버전 본체, `data/sessions/`, 점 파일(`.gitignore` 등), 저장소의 다른 코드는 담지 않는다.
+fn collect_design_bundle_files(root: &std::path::Path, out: &mut Vec<(String, std::path::PathBuf, u64)>) {
+    let mut push_single = |rel: &str| {
+        let full = root.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&full)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+        {
+            out.push((rel.to_string(), full, meta.len()));
+        }
+    };
+    push_single("AGENTS.md");
+    push_single("feedev.json");
+    for sub in ["design", "data/inbox", "data/responses"] {
+        let dir = root.join(sub);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            walk_repo_files(&dir, sub, 0, true, out);
+        }
+    }
+    let versions_dir = root.join("versions");
+    if let Ok(meta) = std::fs::symlink_metadata(&versions_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(&versions_dir)
+    {
+        let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.sort();
+        for name in names {
+            if !version::valid_id(&name) {
+                continue;
+            }
+            let manifest = versions_dir.join(&name).join("manifest.json");
+            if let Ok(m) = std::fs::symlink_metadata(&manifest)
+                && !m.file_type().is_symlink()
+                && m.is_file()
+            {
+                out.push((format!("versions/{name}/manifest.json"), manifest, m.len()));
+            }
         }
     }
 }
@@ -623,13 +706,13 @@ pub async fn repo_tree(State(state): State<Shared>, user: AuthUser, Path((slug, 
     }
     let _guard = state.project_lock(ctx.id).read_owned().await;
     let base = state.repo_dir(ctx.id, id);
-    let root = if repo.role == "design" && !repo.subdir.is_empty() { base.join(&repo.subdir) } else { base };
+    let root = resolve_repo_root(&base, &repo.subdir)?;
     let mut found = Vec::new();
-    walk_repo_files(&root, "", 0, &mut found);
+    walk_repo_files(&root, "", 0, false, &mut found);
     Ok(Json(found.into_iter().map(|(path, _, size)| RepoTreeEntry { path, size }).collect()))
 }
 
-/// 받아 둔 저장소(`design` 또는 `as-is`)의 파일 묶음을 내려 준다.
+/// 받아 둔 저장소(`design`, `as-is`, `code`)의 파일 묶음을 내려 준다.
 /// 로컬 작업 공간 초기화(Git 프로젝트)나 에이전트 참고 자료 스테이징(AS-IS 코드)에 쓴다.
 pub async fn repo_bundle(State(state): State<Shared>, user: AuthUser, Path((slug, id)): Path<(String, Uuid)>) -> AppResult<Json<RepoBundle>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
@@ -640,14 +723,21 @@ pub async fn repo_bundle(State(state): State<Shared>, user: AuthUser, Path((slug
     }
     let _guard = state.project_lock(ctx.id).read_owned().await;
     let base = state.repo_dir(ctx.id, id);
-    let root = if repo.role == "design" && !repo.subdir.is_empty() { base.join(&repo.subdir) } else { base };
+    let root = resolve_repo_root(&base, &repo.subdir)?;
     let mut found = Vec::new();
-    walk_repo_files(&root, "", 0, &mut found);
+    if repo.role == "design" {
+        collect_design_bundle_files(&root, &mut found);
+    } else {
+        walk_repo_files(&root, "", 0, true, &mut found);
+    }
     let mut files = Vec::new();
     let mut total = 0usize;
     let mut skipped = 0usize;
     for (rel, full, size) in found {
-        // 설계 묶음에서는 과거 고정 버전 전체 대신 `design/`, `AGENTS.md`, `feedev.json`, `data/`, 그리고 최신 `versions/*/manifest.json` 위주로 담아 용량을 지킨다
+        if !safe_rel_path(&rel) {
+            skipped += 1;
+            continue;
+        }
         if size > MAX_BUNDLE_FILE || total + (size as usize) > MAX_BUNDLE_TOTAL {
             skipped += 1;
             continue;
@@ -773,57 +863,85 @@ pub async fn submit_design_work(state: &Shared, user: &AuthUser, ctx: &ProjectCt
         decoded.push((f.path.clone(), bytes));
     }
 
-    // 서버 측 재검증: 임시 폴더에 현재 저장소의 design/ 을 복사하고 제출된 변경을 얹어 검사 통과 여부를 확인한다
+    // 서버 측 재검증: 프로젝트 읽기 잠금 아래 임시 폴더에 현재 저장소의 design/ 및 루트 feedev.json 을 복사하고 제출된 변경을 얹어 검사 통과 여부를 확인한다
     let staging = state.cfg.data_dir.join("tmp").join(format!("submit-{}", Uuid::new_v4()));
-    let verify_res = (|| -> AppResult<()> {
-        let staged_design = staging.join("design");
-        copy_dir_plain(&design.root.join("design"), &staged_design)?;
-        for (rel, content) in &decoded {
-            let dest = staging.join(rel);
-            match content {
-                Some(bytes) => {
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
+    let verify_res = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        (|| -> AppResult<()> {
+            let staged_design = staging.join("design");
+            copy_dir_plain(&design.root.join("design"), &staged_design)?;
+            let root_cfg = design.root.join("feedev.json");
+            if root_cfg.is_file() {
+                std::fs::create_dir_all(&staging)?;
+                let _ = std::fs::copy(&root_cfg, staging.join("feedev.json"));
+            }
+            for (rel, content) in &decoded {
+                let dest = staging.join(rel);
+                match content {
+                    Some(bytes) => {
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&dest, bytes)?;
                     }
-                    std::fs::write(&dest, bytes)?;
+                    None => {
+                        let _ = std::fs::remove_file(&dest);
+                    }
                 }
-                None => {
-                    let _ = std::fs::remove_file(&dest);
+            }
+            if has_design_change {
+                let report = check::check(&staged_design, check::Options { work: true });
+                if !report.passed() {
+                    let first: Vec<String> = report.errors.iter().take(5).cloned().collect();
+                    return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("설계 검사를 통과하지 못해 PR을 올리지 않았습니다({}건): {}", report.errors.len(), first.join(" / "))));
                 }
             }
-        }
-        if has_design_change {
-            let report = check::check(&staged_design, check::Options { work: true });
-            if !report.passed() {
-                let first: Vec<String> = report.errors.iter().take(5).cloned().collect();
-                return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("설계 검사를 통과하지 못해 PR을 올리지 않았습니다({}건): {}", report.errors.len(), first.join(" / "))));
+            if has_version_files {
+                let vdir = staging.join("versions").join(version_id);
+                let mtext = std::fs::read_to_string(vdir.join("manifest.json")).map_err(|_| AppError::bad("새 버전에 manifest.json 이 없습니다"))?;
+                let manifest: version::Manifest = serde_json::from_str(&mtext).map_err(|_| AppError::bad("새 버전의 manifest.json 형식이 맞지 않습니다"))?;
+                if manifest.id != version_id {
+                    return Err(AppError::bad("버전 이름과 manifest.json 의 id 가 다릅니다"));
+                }
+                let hash = version::tree_hash(&vdir)?;
+                if hash != manifest.tree_hash {
+                    return Err(AppError::bad("새 버전의 treeHash 가 파일 내용과 맞지 않습니다"));
+                }
+                let vreport = check::check(&vdir, check::Options { work: true });
+                if !vreport.passed() {
+                    return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("새 버전 {version_id} 이(가) 검사를 통과하지 못했습니다({}건)", vreport.errors.len())));
+                }
             }
-        }
-        if has_version_files {
-            let vdir = staging.join("versions").join(version_id);
-            let mtext = std::fs::read_to_string(vdir.join("manifest.json")).map_err(|_| AppError::bad("새 버전에 manifest.json 이 없습니다"))?;
-            let manifest: version::Manifest = serde_json::from_str(&mtext).map_err(|_| AppError::bad("새 버전의 manifest.json 형식이 맞지 않습니다"))?;
-            if manifest.id != version_id {
-                return Err(AppError::bad("버전 이름과 manifest.json 의 id 가 다릅니다"));
+            if let Some(bytes) = &response_json {
+                let text = String::from_utf8_lossy(bytes);
+                let parsed: feedev_core::Responses = serde_json::from_str(&text).map_err(|_| AppError::bad("처리 결과 JSON 형식이 맞지 않습니다"))?;
+                if parsed.items.is_empty() {
+                    return Err(AppError::bad("처리 결과에 항목이 하나 이상 있어야 합니다"));
+                }
+                let policy = check::CheckPolicy::load(&staged_design);
+                if let Some(hit) = policy.leak_in(&parsed.plan) {
+                    return Err(AppError::bad(format!("처리 결과 요약에 내부 표기 '{hit}' 가 있어 올릴 수 없습니다")));
+                }
+                for (cid, item) in &parsed.items {
+                    let st = item.get("status").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !matches!(st, "반영" | "보류" | "범위 검토") {
+                        return Err(AppError::bad(format!("{cid} 의 처리 구분이 맞지 않습니다")));
+                    }
+                    let note = item.get("note").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if note.is_empty() {
+                        return Err(AppError::bad(format!("{cid} 의 처리 결과 설명이 비어 있습니다")));
+                    }
+                    if let Some(hit) = policy.leak_in(note) {
+                        return Err(AppError::bad(format!("{cid} 의 처리 결과에 내부 표기 '{hit}' 가 있어 올릴 수 없습니다")));
+                    }
+                }
+                if let Some(hit) = policy.leak_in(&text) {
+                    return Err(AppError::bad(format!("처리 결과에 내부 표기 '{hit}' 가 있어 올릴 수 없습니다")));
+                }
             }
-            let hash = version::tree_hash(&vdir)?;
-            if hash != manifest.tree_hash {
-                return Err(AppError::bad("새 버전의 treeHash 가 파일 내용과 맞지 않습니다"));
-            }
-            let vreport = check::check(&vdir, check::Options { work: true });
-            if !vreport.passed() {
-                return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, format!("새 버전 {version_id} 이(가) 검사를 통과하지 못했습니다({}건)", vreport.errors.len())));
-            }
-        }
-        if let Some(bytes) = &response_json {
-            let text = String::from_utf8_lossy(bytes);
-            let policy = check::CheckPolicy::load(&staged_design);
-            if let Some(hit) = policy.leak_in(&text) {
-                return Err(AppError::bad(format!("처리 결과에 내부 표기 '{hit}' 가 있어 올릴 수 없습니다")));
-            }
-        }
-        Ok(())
-    })();
+            Ok(())
+        })()
+    };
     let _ = std::fs::remove_dir_all(&staging);
     verify_res?;
 
@@ -843,6 +961,13 @@ pub async fn submit_design_work(state: &Shared, user: &AuthUser, ctx: &ProjectCt
     let published = {
         let lock = state.repo_lock(repo_id);
         let _git = lock.lock().await;
+        if has_version_files {
+            let remote = target.connection.remote(&target.path);
+            let version_prefix = format!("{prefix}versions/{version_id}");
+            if state.git.remote_path_exists(&remote, &dir, &target.branch, &version_prefix).await.map_err(git_failed)? {
+                return Err(AppError::conflict(format!("{version_id} 버전은 원격 저장소에 이미 있습니다. 고정된 버전은 덮어쓸 수 없습니다")));
+            }
+        }
         state.git.publish(&target.connection.remote(&target.path), &dir, &target.branch, &branch, &prefixed, &format!("{title}\n\n{details}"), &user.name, &user.email).await
     }
     .map_err(git_failed)?;

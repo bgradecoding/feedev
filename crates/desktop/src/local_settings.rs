@@ -36,6 +36,8 @@ pub struct LocalSettings {
     pub default_agent: String,
     /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 설계 작업 폴더(Git 저장소 프로젝트·원격 서버용)
     pub workspaces: BTreeMap<String, String>,
+    /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 개발 코드(`code`) 저장소 폴더
+    pub code_workspaces: BTreeMap<String, String>,
 }
 
 impl LocalSettings {
@@ -49,7 +51,7 @@ impl LocalSettings {
         format!("{}|{slug}", server.trim_end_matches('/'))
     }
     pub fn workspace_for(&self, server: &str, slug: &str) -> Option<PathBuf> {
-        self.workspaces.get(&Self::workspace_key(server, slug)).map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from)
+        self.workspaces.get(&Self::workspace_key(server, slug)).map(|p| p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
     pub fn set_workspace(&mut self, server: &str, slug: &str, path: Option<String>) {
         let key = Self::workspace_key(server, slug);
@@ -59,6 +61,20 @@ impl LocalSettings {
             }
             None => {
                 self.workspaces.remove(&key);
+            }
+        }
+    }
+    pub fn code_workspace_for(&self, server: &str, slug: &str) -> Option<PathBuf> {
+        self.code_workspaces.get(&Self::workspace_key(server, slug)).map(|p| p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+    pub fn set_code_workspace(&mut self, server: &str, slug: &str, path: Option<String>) {
+        let key = Self::workspace_key(server, slug);
+        match path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                self.code_workspaces.insert(key, p);
+            }
+            None => {
+                self.code_workspaces.remove(&key);
             }
         }
     }

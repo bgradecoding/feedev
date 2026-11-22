@@ -31,7 +31,16 @@ pub struct Exported {
 }
 
 fn file_name(doc: &Doc) -> String {
-    format!("{}-{}.md", doc.no, doc.title.replace(' ', "-"))
+    let safe_title: String = doc
+        .title
+        .chars()
+        .map(|c| match c {
+            ' ' | '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            _ => c,
+        })
+        .collect();
+    let clean = safe_title.replace("..", "-");
+    format!("{}-{clean}.md", doc.no)
 }
 
 /// 설계 폴더(`design/` 또는 `versions/<버전>/`)의 문서를 Markdown 으로 만든다. `internal` 이면 내부 메모를 붙인다(밖으로 내보내지 않는다)

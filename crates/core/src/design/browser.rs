@@ -118,13 +118,16 @@ async function checkOne(job) {{
     setTimeout(finish, 4000);
   }});
   host.appendChild(frame);
-  frame.src = '/' + job.file;
+  frame.src = '/' + job.file + (job.states.length > 0 ? '#' + job.states[0] : '');
   await loaded;
   await wait(80);
   const win = frame.contentWindow;
   const doc = frame.contentDocument;
   if (!win || !doc || !doc.body) {{
     return {{ screenId: job.id, width: job.width, passed: false, consoleErrors: ['문서를 열지 못함'], stateErrors, layoutIssues, warnings }};
+  }}
+  if (Array.isArray(win.__feedevErrors)) {{
+    for (const msg of win.__feedevErrors) consoleErrors.push(String(msg).slice(0, 200));
   }}
   const origErr = win.console && win.console.error;
   if (win.console) {{
@@ -143,10 +146,7 @@ async function checkOne(job) {{
   if (nested.length > 0) {{
     layoutIssues.push('누를 수 있는 요소 안에 누를 수 있는 요소가 ' + nested.length + '건 중첩됨');
   }}
-  const rids = new Set([...doc.querySelectorAll('[data-rid]')].map((el) => el.getAttribute('data-rid')));
-  for (const rid of job.elements) {{
-    if (!rids.has(rid)) layoutIssues.push('DOM에 없는 화면 항목 표식: ' + rid);
-  }}
+  const seenRids = new Set([...doc.querySelectorAll('[data-rid]')].map((el) => el.getAttribute('data-rid')));
   for (const st of job.states) {{
     try {{
       if (win.Demo && typeof win.Demo.show === 'function') {{
@@ -158,6 +158,9 @@ async function checkOne(job) {{
         }}
       }}
       await wait(20);
+      for (const el of doc.querySelectorAll('[data-rid]')) {{
+        seenRids.add(el.getAttribute('data-rid'));
+      }}
       const sec = doc.querySelector('section.state[data-state="' + st + '"]');
       if (!sec) {{
         stateErrors.push('상태 섹션 없음: ' + st);
@@ -170,6 +173,10 @@ async function checkOne(job) {{
     }} catch (err) {{
       stateErrors.push('상태 ' + st + ' 전환 예외: ' + String(err).slice(0, 160));
     }}
+  }}
+  const missingRids = job.elements.filter((rid) => !seenRids.has(rid));
+  if (missingRids.length > 0) {{
+    warnings.push('초기 시연 상태 DOM에 없는 표식(조건부 렌더 가능): ' + missingRids.join(', '));
   }}
   // 기본 상태로 돌려 가로 넘침과 터치 대상 크기 확인
   if (job.states.length > 0 && win.Demo && typeof win.Demo.show === 'function') {{
@@ -211,6 +218,51 @@ pub fn parse_harness_dom(dom: &str) -> Result<Vec<ScreenVerifyResult>, String> {
     serde_json::from_str(&raw).map_err(|e| format!("브라우저 검증 결과를 읽지 못했습니다: {e}"))
 }
 
+use std::sync::atomic::AtomicU64;
+
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const LOAD_ERROR_SHIM: &str = r#"<script>(function(){var e=window.__feedevErrors=[];window.addEventListener('error',function(ev){e.push(String(ev.message||'로드 오류'));});window.addEventListener('unhandledrejection',function(ev){e.push(String(ev.reason||'처리되지 않은 거부'));});if(window.console&&console.error){var o=console.error;console.error=function(){try{e.push(Array.prototype.slice.call(arguments).map(String).join(' '));}catch(_){}return o.apply(console,arguments);};}})();</script>"#;
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16))
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn inject_shim_into_html(bytes: Vec<u8>) -> Vec<u8> {
+    let text = String::from_utf8_lossy(&bytes);
+    if let Some(idx) = text.to_ascii_lowercase().find("<head>") {
+        let pos = idx + 6;
+        let mut out = String::with_capacity(text.len() + LOAD_ERROR_SHIM.len());
+        out.push_str(&text[..pos]);
+        out.push_str(LOAD_ERROR_SHIM);
+        out.push_str(&text[pos..]);
+        out.into_bytes()
+    } else {
+        let mut out = String::with_capacity(text.len() + LOAD_ERROR_SHIM.len());
+        out.push_str(LOAD_ERROR_SHIM);
+        out.push_str(&text);
+        out.into_bytes()
+    }
+}
+
+fn safe_screen_filename_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 /// 설계 폴더(`design/` 또는 `versions/<버전>/`)를 임시 127.0.0.1 서버로 띄우는 작은 정적 서버
 struct TempDesignServer {
     port: u16,
@@ -219,7 +271,7 @@ struct TempDesignServer {
 }
 
 impl TempDesignServer {
-    fn start(base: PathBuf, harness_html: String) -> Result<Self, String> {
+    fn start(base: PathBuf, harness_html: String, inject_error_shim: bool) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("임시 검증 서버를 열지 못했습니다: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -241,7 +293,7 @@ impl TempDesignServer {
                             continue;
                         }
                         let raw_path = first.split_whitespace().nth(1).unwrap_or("/");
-                        let path = raw_path.split('?').next().unwrap_or("/");
+                        let path = percent_decode(raw_path.split('?').next().unwrap_or("/"));
                         if path == "/__verify.html" {
                             let bytes = harness_html.as_bytes();
                             let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
@@ -249,12 +301,18 @@ impl TempDesignServer {
                             continue;
                         }
                         let rel = path.trim_start_matches('/');
-                        let safe = !rel.is_empty() && rel.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\\'));
+                        let safe = !rel.is_empty() && !rel.contains('\0') && rel.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains('\\'));
                         let served = safe
                             .then(|| canonical_base.join(rel).canonicalize().ok())
                             .flatten()
                             .filter(|p| p.starts_with(&canonical_base) && p.is_file())
-                            .and_then(|p| fs::read(&p).ok().map(|b| (mime_of(&p), b)));
+                            .and_then(|p| {
+                                fs::read(&p).ok().map(|b| {
+                                    let mime = mime_of(&p);
+                                    let bytes = if inject_error_shim && mime.starts_with("text/html") { inject_shim_into_html(b) } else { b };
+                                    (mime, bytes)
+                                })
+                            });
                         match served {
                             Some((mime, bytes)) => {
                                 let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
@@ -311,13 +369,14 @@ pub fn verify_screens(base: &Path) -> Result<BrowserVerifyReport, String> {
         }
     }
     let mut all_results = Vec::new();
-    let profile_dir = std::env::temp_dir().join(format!("feedev-chrome-verify-{}", std::process::id()));
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let profile_dir = std::env::temp_dir().join(format!("feedev-chrome-verify-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&profile_dir);
     fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
     // 화면이 많아도 시간 안에 끝나도록 8개씩 나누어 돌린다
     for chunk in jobs.chunks(8) {
         let harness = build_harness_html(&Value::Array(chunk.to_vec()));
-        let server = TempDesignServer::start(base.to_path_buf(), harness)?;
+        let server = TempDesignServer::start(base.to_path_buf(), harness, true)?;
         let url = format!("http://127.0.0.1:{}/__verify.html", server.port);
         let out = Command::new(&chrome)
             .args([
@@ -359,15 +418,16 @@ pub fn capture_shots(base: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     };
     let model: Value = fs::read_to_string(base.join("model.json")).map_err(|_| "원본(model.json)을 찾지 못했습니다".to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| format!("원본을 읽지 못했습니다: {e}")))?;
     let phone_apps: std::collections::HashSet<&str> = list(&model, "apps").iter().filter(|a| strs(a, "widths").contains(&"phone")).map(|a| s(a, "id")).collect();
-    let dir = std::env::temp_dir().join(format!("feedev-shots-{}", std::process::id()));
+    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("feedev-shots-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let server = TempDesignServer::start(base.to_path_buf(), String::new())?;
+    let server = TempDesignServer::start(base.to_path_buf(), String::new(), false)?;
     let mut shots = HashMap::new();
     for sc in list(&model, "screens") {
         let id = s(sc, "id");
         let file = s(sc, "file");
-        if id.is_empty() || file.is_empty() {
+        if !safe_screen_filename_id(id) || file.is_empty() {
             continue;
         }
         let png = dir.join(format!("{id}.png"));

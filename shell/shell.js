@@ -801,7 +801,7 @@ const actionCard = (a) => {
       { class: 'steps' },
       a.steps.map((st, i) => {
         const node = S.ix.nodes.get(st.node);
-        const inner = S.view === 'internal' && st.internal ? h('div', { class: 'inner' }, [st.internal.data ? `데이터: ${st.internal.data.join(', ')}` : null, st.internal.audit ? `감사 기록: ${st.internal.audit}` : null, st.internal.note].filter(Boolean).map((line) => h('div', {}, line))) : null;
+        const inner = S.view === 'internal' && st.internal ? h('div', { class: 'inner' }, [st.internal.data ? `데이터: ${Array.isArray(st.internal.data) ? st.internal.data.join(', ') : st.internal.data}` : null, st.internal.audit ? `감사 기록: ${st.internal.audit}` : null, st.internal.note].filter(Boolean).map((line) => h('div', {}, line))) : null;
         return h(
           'li',
           { class: 'step', 'data-step': String(i) },
