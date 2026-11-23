@@ -120,6 +120,8 @@ pub struct Session {
     #[serde(default)]
     pub shared_at: Option<String>,
     #[serde(default)]
+    pub discard_reason: String,
+    #[serde(default)]
     pub comments: Vec<Comment>,
     #[serde(default)]
     pub hidden_internal: usize,
@@ -226,6 +228,9 @@ pub struct Screen {
     pub elements: Vec<Element>,
     /// 화면에 들어올 때 부르는 동작
     pub on_load: String,
+    /// 기존 코드 리빌드 프로젝트에서 이 화면에 대응하는 AS-IS 소스 경로(선택)
+    #[serde(default)]
+    pub as_is_source: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -320,6 +325,9 @@ pub struct Interface {
     pub path: String,
     pub service: String,
     pub function: String,
+    /// 기존 코드 리빌드 시 원본 AS-IS 엔드포인트·파일 매핑(선택)
+    #[serde(default)]
+    pub as_is: Option<Value>,
 }
 
 /// 서버를 부르는 동작과 그 호출 흐름

@@ -639,7 +639,7 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
                 if out_root.join("design/model.json").is_file() && !force {
                     bail!("이미 {} 에 design/model.json 이 있습니다. 덮어쓰려면 --force 를 붙이십시오", out_root.display());
                 }
-                let draft = analyze::synthesize_draft_design(&name, &extracted.requirements, &unique_eps, &as_is.entities, &extracted.open_questions);
+                let draft = analyze::synthesize_rebuild_design(&name, &as_is, &extracted);
                 for f in &draft.files {
                     let target = out_root.join(&f.path);
                     if let Some(parent) = target.parent() {

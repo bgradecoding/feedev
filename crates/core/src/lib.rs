@@ -780,7 +780,7 @@ pub type Json = Value;
 
 // ---- Phase 2 & 3: 분석·초안, 구현 태스크 DAG, 검증 실행, 양방향 추적 ---------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RunAnalysisRequest {
     /// 분석할 자료실 파일 ID 목록(비어 있으면 자료실 전체의 텍스트/YAML/JSON 파일)
@@ -789,6 +789,12 @@ pub struct RunAnalysisRequest {
     /// 분석할 AS-IS 저장소 ID 목록(비어 있으면 준비된 AS-IS 저장소 전체)
     #[serde(default)]
     pub repo_ids: Vec<String>,
+    /// 이 컴퓨터(로컬 서버)에 있는 기존 코드 폴더 경로(Git 등록 없이 직접 리빌드 분석)
+    #[serde(default)]
+    pub local_code_paths: Vec<String>,
+    /// 원격 서버 사용 시 데스크톱 앱이 로컬 기존 코드 폴더를 직접 정적 분석해 보낸 결과
+    #[serde(default)]
+    pub client_as_is: Option<design::analyze::AsIsReport>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

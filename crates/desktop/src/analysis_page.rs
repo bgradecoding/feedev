@@ -3,11 +3,15 @@
 //!   2. 검사 통과 설계 SSOT 초안 자동 생성 + AI 고도화 지시문
 //!   3. 기계 판독형 구현 계약(OpenAPI 3.1 · PostgreSQL DDL · Gherkin · 권한 매트릭스) 조회 및 내보내기
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use feedev_core::{
     AnalysisReportRecord, ApplyDraftRequest, DesignStatus, FileEntry, ProjectDetail, ProjectRepo, RunAnalysisRequest,
-    design::{analyze::SynthesizedDraft, spec::SpecBundle},
+    design::{
+        analyze::{self, SynthesizedDraft},
+        spec::SpecBundle,
+        version::NewVersion,
+    },
     perm,
 };
 use gpui_kit::component::{
@@ -23,9 +27,12 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 
 use crate::{
     client::Api,
-    code_runner,
+    code_runner, local_settings,
     ui::{self, chip, error_banner, note},
 };
+
+/// 분석 화면에서 [설계 검토]나 [설계 작업] 등 다른 메뉴로 바로 이동할 때 보낸다
+pub struct OpenMenu(pub &'static str);
 
 fn card(title: &str, cx: &App) -> Div {
     v_flex().gap_3().p_4().rounded(cx.theme().radius).border_1().border_color(cx.theme().border).child(div().font_semibold().child(title.to_string()))
@@ -40,6 +47,8 @@ pub struct AnalysisView {
     selected_files: BTreeSet<String>,
     asis_repos: Vec<ProjectRepo>,
     selected_repos: BTreeSet<String>,
+    /// 이 컴퓨터에 둔 기존 코드(AS-IS) 폴더(원격 서버에서도 로컬 분석 후 결과를 전달한다)
+    as_is_folder: Option<PathBuf>,
     reports: Vec<AnalysisReportRecord>,
     active_report: usize,
     force_overwrite: bool,
@@ -53,8 +62,11 @@ pub struct AnalysisView {
     notice: Option<String>,
 }
 
+impl EventEmitter<OpenMenu> for AnalysisView {}
+
 impl AnalysisView {
     pub fn new(api: Api, project: ProjectDetail, cx: &mut Context<Self>) -> Self {
+        let as_is_folder = local_settings::load().as_is_workspace_for(&api.server, &project.summary.slug);
         let this = Self {
             api,
             slug: project.summary.slug,
@@ -64,6 +76,7 @@ impl AnalysisView {
             selected_files: BTreeSet::new(),
             asis_repos: Vec::new(),
             selected_repos: BTreeSet::new(),
+            as_is_folder,
             reports: Vec::new(),
             active_report: 0,
             force_overwrite: false,
@@ -77,6 +90,32 @@ impl AnalysisView {
         };
         this.load(cx);
         this
+    }
+
+    fn pick_as_is_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("기존 코드(AS-IS) 폴더 고르기".into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let _ = this.update_in(cx, |this, _, cx| {
+                let mut cfg = local_settings::load();
+                cfg.set_as_is_workspace(&this.api.server, &this.slug, Some(path.to_string_lossy().into_owned()));
+                let _ = local_settings::save(&cfg);
+                this.as_is_folder = Some(path.clone());
+                this.notice = Some(format!("기존 코드(AS-IS) 로컬 폴더를 연결했습니다: {}", path.display()));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_as_is_folder(&mut self, cx: &mut Context<Self>) {
+        let mut cfg = local_settings::load();
+        cfg.set_as_is_workspace(&self.api.server, &self.slug, None);
+        let _ = local_settings::save(&cfg);
+        self.as_is_folder = None;
+        self.notice = Some("기존 코드(AS-IS) 로컬 폴더 연결을 해제했습니다.".into());
+        cx.notify();
     }
 
     fn load(&self, cx: &mut Context<Self>) {
@@ -111,21 +150,55 @@ impl AnalysisView {
 
     fn run_analysis(&mut self, cx: &mut Context<Self>) {
         let (api, slug) = (self.api.clone(), self.slug.clone());
-        let body = RunAnalysisRequest {
-            file_ids: self.selected_files.iter().cloned().collect(),
-            repo_ids: self.selected_repos.iter().cloned().collect(),
+        let file_ids: Vec<String> = self.selected_files.iter().cloned().collect();
+        let repo_ids: Vec<String> = self.selected_repos.iter().cloned().collect();
+        let local_folder = self.as_is_folder.clone();
+        self.busy = true;
+        self.error = None;
+        self.notice = Some(if local_folder.is_some() { "로컬 기존 코드(AS-IS)와 자료실 문서를 정적 역공학 분석하는 중…".into() } else { "기존 코드·자료실 정적 분석 중…".into() });
+        ui::run(
+            cx,
+            move || {
+                let client_as_is = match local_folder {
+                    Some(dir) if dir.is_dir() => Some(analyze::analyze_codebase(&dir)),
+                    Some(dir) => return Err(format!("연결한 기존 코드 폴더를 찾지 못했습니다: {}", dir.display())),
+                    None => None,
+                };
+                let body = RunAnalysisRequest { file_ids, repo_ids, local_code_paths: Vec::new(), client_as_is };
+                api.run_analysis(&slug, &body)
+            },
+            |this, res, cx| {
+                this.busy = false;
+                match res {
+                    Ok(rep) => {
+                        this.notice = Some(rep.summary.clone());
+                        this.reports.insert(0, rep);
+                        this.active_report = 0;
+                        let _ = cx;
+                    }
+                    Err(err) => this.error = Some(err),
+                }
+            },
+        );
+    }
+
+    fn create_initial_version(&mut self, cx: &mut Context<Self>) {
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let body = NewVersion {
+            id: "v0.1".into(),
+            title: "기존 코드 리빌드 초안".into(),
+            based_on: None,
+            sessions: Vec::new(),
+            note: "AS-IS 정적 역공학 분석 결과로 합성한 리빌드 설계 초안".into(),
         };
         self.busy = true;
         self.error = None;
-        self.notice = None;
-        ui::run(cx, move || api.run_analysis(&slug, &body), |this, res, cx| {
+        ui::run(cx, move || api.design_snapshot(&slug, &body), |this, res, cx| {
             this.busy = false;
             match res {
-                Ok(rep) => {
-                    this.notice = Some(rep.summary.clone());
-                    this.reports.insert(0, rep);
-                    this.active_report = 0;
-                    let _ = cx;
+                Ok(m) => {
+                    this.notice = Some(format!("{} 버전을 만들었습니다. 이제 [설계 검토]에서 피드백 세션을 열고 검토할 수 있습니다.", m.id));
+                    this.load(cx);
                 }
                 Err(err) => this.error = Some(err),
             }
@@ -239,8 +312,18 @@ impl Render for AnalysisView {
         }
 
         // 카드 1: AS-IS · RFP 분석
-        let mut c1 = card("1. AS-IS 코드 · 자료실(RFP/요구사항/OpenAPI) 분석", cx)
-            .child(note("자료실의 요구사항·OpenAPI 문서와 연결된 AS-IS 저장소를 정적 분석해 엔드포인트·엔티티·요구사항·미결 질문을 뽑습니다. 아무것도 고르지 않으면 전체를 분석합니다.", cx));
+        let mut c1 = card("1. 기존 코드(AS-IS) 역공학 · 자료실(RFP/요구사항/OpenAPI) 분석", cx)
+            .child(note("기존 코드가 있는 로컬 폴더를 고르거나 연결된 AS-IS Git 저장소·자료실 문서를 함께 정적 역공학 분석해 도메인·엔드포인트·엔티티·화면·외부 연계·리빌드 위험을 뽑습니다.", cx));
+        let folder_label = self
+            .as_is_folder
+            .as_ref()
+            .map(|p| format!("연결된 기존 코드(AS-IS) 로컬 폴더: {}", p.display()))
+            .unwrap_or_else(|| "기존 코드(AS-IS) 로컬 폴더가 아직 지정되지 않았습니다(선택 — Git 저장소 없이 바로 리빌드 분석 가능).".into());
+        let mut local_row = ui::row().flex_wrap().child(Button::new("pick-asis-folder").small().label("기존 코드(AS-IS) 로컬 폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_as_is_folder(window, cx))));
+        if self.as_is_folder.is_some() {
+            local_row = local_row.child(Button::new("clear-asis-folder").small().ghost().label("연결 해제").on_click(cx.listener(|this, _, _, cx| this.clear_as_is_folder(cx))));
+        }
+        c1 = c1.child(div().text_sm().text_color(muted).child(folder_label)).child(local_row);
         if !self.files.is_empty() {
             let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("자료실"));
             for (ix, f) in self.files.iter().take(15).enumerate() {
@@ -255,7 +338,7 @@ impl Render for AnalysisView {
             c1 = c1.child(row);
         }
         if !self.asis_repos.is_empty() {
-            let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("AS-IS 저장소"));
+            let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("AS-IS Git 저장소"));
             for (ix, r) in self.asis_repos.iter().enumerate() {
                 let id = r.id.clone();
                 row = row.child(Button::new(("an-repo", ix)).xsmall().label(format!("{} ({})", r.path, r.branch)).selected(self.selected_repos.contains(&id)).on_click(cx.listener(move |this, _, _, cx| {
@@ -268,7 +351,7 @@ impl Render for AnalysisView {
             c1 = c1.child(row);
         }
         if self.can_work {
-            c1 = c1.child(ui::row().child(Button::new("run-analysis").small().primary().label(if self.busy { "분석 중" } else { "정적 분석 실행" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_analysis(cx)))));
+            c1 = c1.child(ui::row().child(Button::new("run-analysis").small().primary().label(if self.busy { "분석 중" } else { "기존 코드 · 문서 정적 분석 실행" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_analysis(cx)))));
         }
         if self.reports.len() > 1 {
             let mut rep_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("분석 이력"));
@@ -282,6 +365,19 @@ impl Render for AnalysisView {
             c1 = c1.child(rep_row);
         }
         if let Some(rep) = self.reports.get(self.active_report) {
+            let mut meta_chips = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(chip(format!("스캔 파일 {}개", rep.as_is.files_scanned), cx))
+                .children(rep.as_is.languages.iter().take(6).map(|(lang, cnt)| chip(format!("{lang} {cnt}"), cx)))
+                .children(rep.as_is.frameworks.iter().map(|fw| chip(fw.clone(), cx)))
+                .children(rep.as_is.auth_signals.iter().map(|a| chip(format!("인증: {a}"), cx)));
+            for intg in &rep.as_is.integrations {
+                meta_chips = meta_chips.child(chip(format!("연계: {intg}"), cx));
+            }
+            for job in &rep.as_is.background_jobs {
+                meta_chips = meta_chips.child(chip(format!("비동기: {job}"), cx));
+            }
             let mut detail = v_flex()
                 .gap_2()
                 .p_3()
@@ -289,15 +385,46 @@ impl Render for AnalysisView {
                 .border_1()
                 .border_color(border)
                 .child(div().text_sm().font_semibold().child(rep.summary.clone()))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .flex_wrap()
-                        .children(rep.as_is.frameworks.iter().map(|fw| chip(fw.clone(), cx)))
-                        .children(rep.as_is.auth_signals.iter().map(|a| chip(format!("인증: {a}"), cx))),
-                );
+                .child(meta_chips);
+            if !rep.as_is.domains.is_empty() {
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("도메인별 리빌드 전략 ({}개 영역)", rep.as_is.domains.len())));
+                for dm in rep.as_is.domains.iter().take(12) {
+                    detail = detail.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(chip(dm.strategy.clone(), cx))
+                            .child(div().text_xs().font_semibold().child(format!("{} ({})", dm.label, dm.name)))
+                            .child(div().text_xs().text_color(muted).child(format!("API {} · 테이블 {} · 화면 {}", dm.endpoints, dm.entities, dm.screens))),
+                    );
+                }
+            }
+            if !rep.as_is.rebuild_risks.is_empty() {
+                detail = detail.child(div().pt_1().text_xs().font_semibold().text_color(cx.theme().danger).child(format!("리빌드 위험 및 주의사항 ({}건)", rep.as_is.rebuild_risks.len())));
+                for rk in rep.as_is.rebuild_risks.iter().take(12) {
+                    let sev_color = if rk.severity == "P0" { cx.theme().danger } else { muted };
+                    detail = detail.child(
+                        v_flex()
+                            .gap_1()
+                            .pl_2()
+                            .border_l_2()
+                            .border_color(sev_color)
+                            .child(div().text_xs().font_semibold().text_color(sev_color).child(format!("[{}] {} — {}", rk.severity, rk.category, rk.detail)))
+                            .child(div().text_xs().text_color(muted).child(format!("위치: {} · 권고: {}", rk.location, rk.recommendation))),
+                    );
+                }
+            }
+            if !rep.as_is.screens.is_empty() {
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("감지된 기존 화면 · 라우트 ({}건)", rep.as_is.screens.len())));
+                for sc in rep.as_is.screens.iter().take(10) {
+                    let route_txt = if sc.route.is_empty() { String::new() } else { format!(" [{}]", sc.route) };
+                    let grp = if sc.app_group.is_empty() { "web" } else { sc.app_group.as_str() };
+                    detail = detail.child(div().text_xs().child(format!("· [{grp}] {}{route_txt} ({})", sc.name, sc.file)));
+                }
+            }
             if !rep.extracted.requirements.is_empty() {
-                detail = detail.child(div().text_xs().font_semibold().child(format!("추출된 요구사항 ({}건)", rep.extracted.requirements.len())));
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("추출된 요구사항 ({}건)", rep.extracted.requirements.len())));
                 for r in rep.extracted.requirements.iter().take(12) {
                     detail = detail.child(div().text_xs().child(format!("· {} [{}] {} ({})", r.id, r.actor, r.text, r.source)));
                 }
@@ -306,19 +433,22 @@ impl Render for AnalysisView {
             all_eps.extend(rep.as_is.endpoints.clone());
             let unique_eps = feedev_core::design::analyze::dedup_endpoints(&all_eps);
             if !unique_eps.is_empty() {
-                detail = detail.child(div().text_xs().font_semibold().child(format!("감지된 API 엔드포인트 (중복 제거 {}건)", unique_eps.len())));
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("감지된 API 엔드포인트 (중복 제거 {}건)", unique_eps.len())));
                 for ep in unique_eps.iter().take(12) {
                     detail = detail.child(div().text_xs().child(format!("· {} {} ({}) {}", ep.method, ep.path, ep.file, ep.summary)));
                 }
             }
             if !rep.as_is.entities.is_empty() {
-                detail = detail.child(div().text_xs().font_semibold().child(format!("감지된 데이터 테이블 ({}건)", rep.as_is.entities.len())));
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("감지된 데이터 테이블 ({}건)", rep.as_is.entities.len())));
                 for ent in rep.as_is.entities.iter().take(10) {
                     detail = detail.child(div().text_xs().child(format!("· {} ({}) — 컬럼: {}", ent.name, ent.table, ent.columns.join(", "))));
                 }
             }
+            if !rep.as_is.env_vars.is_empty() {
+                detail = detail.child(div().pt_1().text_xs().text_color(muted).child(format!("환경변수({}개): {}", rep.as_is.env_vars.len(), rep.as_is.env_vars.iter().take(16).cloned().collect::<Vec<_>>().join(", "))));
+            }
             if !rep.extracted.open_questions.is_empty() {
-                detail = detail.child(div().text_xs().font_semibold().child(format!("결정 필요 질문 ({}건)", rep.extracted.open_questions.len())));
+                detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("결정 필요 질문 ({}건)", rep.extracted.open_questions.len())));
                 for q in rep.extracted.open_questions.iter().take(8) {
                     detail = detail.child(div().text_xs().text_color(muted).child(format!("? {q}")));
                 }
@@ -330,16 +460,21 @@ impl Render for AnalysisView {
         }
         page = page.child(c1);
 
-        // 카드 2: 설계 SSOT 초안 생성
-        let mut c2 = card("2. 검사 통과 설계 SSOT 초안 생성", cx)
-            .child(note("분석 결과에서 요구사항·기능·인터페이스·호출 흐름·엔티티·인수 시나리오·화면·SVG 구성도까지 정합성 검사를 통과하는 초기 design/ 한 벌을 합성합니다.", cx));
+        // 카드 2: 리빌드 설계 SSOT 초안 생성
+        let mut c2 = card("2. 리빌드 설계 SSOT 초안 합성 (11종 문서 · 다중 화면 시연 · 시스템 단계 · 4종 SVG)", cx)
+            .child(note("AS-IS 분석 결과에서 11종 설계 문서(01~11), 다중 앱·화면 시연본, 시스템 처리 단계, 다계층 호출 흐름, 보류 화면, SVG 그림 4종까지 정합성 검사를 통과하는 리빌드 design/ 한 벌을 합성합니다.", cx));
+        let is_folder = self.status.as_ref().is_some_and(|s| s.source == "folder" && s.can_work);
+        let has_design = self.status.as_ref().is_some_and(|s| s.has_design);
+        let no_versions = self.status.as_ref().is_some_and(|s| s.versions.is_empty());
         if self.can_work {
-            let is_folder = self.status.as_ref().is_some_and(|s| s.source == "folder" && s.can_work);
             let mut row = ui::row().flex_wrap();
             if is_folder {
-                row = row.child(Button::new("draft-apply-folder").small().primary().label("폴더에 초안 설계 생성").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.synthesize_draft(true, cx))));
+                row = row.child(Button::new("draft-apply-folder").small().primary().label("폴더에 리빌드 초안 생성").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.synthesize_draft(true, cx))));
             }
             row = row.child(Button::new("draft-preview").small().label("초안 합성(미리보기/내보내기)").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.synthesize_draft(false, cx))));
+            if is_folder && has_design && no_versions {
+                row = row.child(Button::new("draft-snapshot-v01").small().label("초안으로 첫 버전(v0.1) 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_initial_version(cx))));
+            }
             if is_folder {
                 row = row.child(Switch::new("draft-force").label("기존 design/ 덮어쓰기 허용").checked(self.force_overwrite).on_change(cx.listener(|this, v: &bool, _, cx| {
                     this.force_overwrite = *v;
@@ -348,12 +483,21 @@ impl Render for AnalysisView {
             }
             c2 = c2.child(row);
         }
+        if has_design {
+            c2 = c2.child(
+                ui::row()
+                    .flex_wrap()
+                    .child(Button::new("draft-open-review").small().primary().label("설계 검토에서 바로 보기").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review")))))
+                    .child(Button::new("draft-open-work").small().ghost().label("설계 작업으로 이동").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("work"))))),
+            );
+        }
         if let Some(draft) = &self.draft {
             let prompt = draft.ai_prompt.clone();
             c2 = c2
                 .child(div().text_sm().child(draft.summary.clone()))
                 .child(
                     ui::row()
+                        .flex_wrap()
                         .child(Button::new("draft-export").small().label("로컬 폴더에 초안 파일 내보내기").on_click(cx.listener(|this, _, window, cx| this.export_draft_to_folder(window, cx))))
                         .child(Button::new("draft-copy-ai").small().ghost().label("AI 고도화 지시문 복사").on_click(cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));

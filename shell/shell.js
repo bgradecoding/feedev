@@ -599,30 +599,32 @@ const renderDoc = () => {
     return;
   }
   $('doc').replaceChildren(
-    h('h1', {}, `${doc.no} ${doc.title}`),
-    h('p', { class: 'doc-intro' }, doc.intro),
-    ...doc.sections.flatMap((section) => [
-      h('h2', { id: `doc-${section.id}` }, section.title, section.screen ? h('button', { type: 'button', class: 'tb mini', onclick: () => go(section.screen) }, '화면 열기') : null),
-      section.note ? h('p', { class: 'doc-note' }, section.note) : null,
-      h(
-        'table',
-        { class: 'doc-table' },
-        h('thead', {}, h('tr', {}, ...section.columns.map((c) => h('th', { scope: 'col' }, c)), h('th', { scope: 'col', class: 'doc-act' }, '코멘트'))),
+    ...[
+      h('h1', {}, `${doc.no} ${doc.title}`),
+      h('p', { class: 'doc-intro' }, doc.intro),
+      ...doc.sections.flatMap((section) => [
+        h('h2', { id: `doc-${section.id}` }, section.title, section.screen ? h('button', { type: 'button', class: 'tb mini', onclick: () => go(section.screen) }, '화면 열기') : null),
+        section.note ? h('p', { class: 'doc-note' }, section.note) : null,
         h(
-          'tbody',
-          {},
-          ...section.rows.map((row) => {
-            const n = countFor((c) => c.target.id === row.target.id);
-            return h(
-              'tr',
-              { 'data-target': row.target.id, class: S.focusId === row.target.id ? 'is-selected' : '', onclick: () => S.mode === 'comment' && setTarget(row.target) },
-              ...row.cells.map((text, i) => h('td', { class: i === 0 && !section.plain ? 'mono' : '' }, withIds(text), i === 1 && S.view === 'internal' && row.internal ? h('div', { class: 'inner' }, row.internal) : null)),
-              h('td', { class: 'doc-act' }, n ? h('button', { type: 'button', class: 'count', title: '이 항목의 코멘트 보기', onclick: (e) => (e.stopPropagation(), focusTarget(row.target)) }, String(n)) : null, open ? commentButton(row.target) : null),
-            );
-          }),
+          'table',
+          { class: 'doc-table' },
+          h('thead', {}, h('tr', {}, ...section.columns.map((c) => h('th', { scope: 'col' }, c)), h('th', { scope: 'col', class: 'doc-act' }, '코멘트'))),
+          h(
+            'tbody',
+            {},
+            ...section.rows.map((row) => {
+              const n = countFor((c) => c.target.id === row.target.id);
+              return h(
+                'tr',
+                { 'data-target': row.target.id, class: S.focusId === row.target.id ? 'is-selected' : '', onclick: () => S.mode === 'comment' && setTarget(row.target) },
+                ...row.cells.map((text, i) => h('td', { class: i === 0 && !section.plain ? 'mono' : '' }, withIds(text), i === 1 && S.view === 'internal' && row.internal ? h('div', { class: 'inner' }, row.internal) : null)),
+                h('td', { class: 'doc-act' }, n ? h('button', { type: 'button', class: 'count', title: '이 항목의 코멘트 보기', onclick: (e) => (e.stopPropagation(), focusTarget(row.target)) }, String(n)) : null, open ? commentButton(row.target) : null),
+              );
+            }),
+          ),
         ),
-      ),
-    ]),
+      ]),
+    ].filter(Boolean),
   );
   $('doc-area').scrollTop = keep;
 };
@@ -790,12 +792,20 @@ const actionCard = (a) => {
   const fn = S.ix.functions.get(a.function);
   const itf = S.ix.interfaces.get(a.interface);
   const chips = (ids) => (ids ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id)?.status ?? '')}`, title: S.ix.rules.get(id)?.text ?? '' }, id));
+  const asIsText = (() => {
+    const v = itf?.asIs;
+    if (!v) return null;
+    if (typeof v === 'string') return v;
+    const joined = [v.method, v.path].filter(Boolean).join(' ').trim();
+    return joined ? (v.source ? `${joined} (${v.source})` : joined) : null;
+  })();
   return h(
     'div',
     { class: 'card' },
-    h('div', { class: 'row' }, h('strong', {}, a.label), h('span', { class: 'meta' }, a.trigger)),
+    h('div', { class: 'row' }, h('strong', {}, a.label), h('span', { class: 'meta' }, a.trigger), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb mini', onclick: () => showAction(a, true) }, '다시 재생')),
     h('dl', { class: 'kv' }, a.access ? h('dt', {}, '권한') : null, a.access ? h('dd', {}, a.access) : null, h('dt', {}, '기능'), h('dd', { class: 'row' }, h('span', { class: 'mono' }, fn.id), fn.name, commentButton({ type: 'function', id: fn.id, label: fn.name, screen: '', state: '' })), itf ? h('dt', {}, '인터페이스') : null, itf ? h('dd', { class: 'row' }, h('span', { class: 'mono' }, itf.id), itf.name, commentButton({ type: 'interface', id: itf.id, label: `${itf.method} ${itf.path}`, screen: '', state: '' })) : null),
     itf ? h('div', { class: 'api' }, h('b', {}, itf.method), ` ${itf.path}`) : h('div', { class: 'api' }, '화면이 부르지 않는 처리(시스템)'),
+    asIsText ? h('div', { class: 'row' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, asIsText)) : null,
     h(
       'ol',
       { class: 'steps' },
@@ -847,8 +857,10 @@ const showAction = (a, animate) => {
 };
 const renderFlowLog = () => {
   $('flow-log').replaceChildren(
-    S.flow.log.length > 1 ? h('div', { class: 'sec' }, '앞선 동작') : null,
-    ...S.flow.log.slice(1, 12).map((entry) => h('button', { type: 'button', class: 'item', onclick: () => showAction(entry.action, false) }, h('span', {}, h('span', { class: 'mono' }, `${entry.screen} `), entry.action.label), h('span', { class: 'meta' }, entry.at))),
+    ...[
+      S.flow.log.length > 1 ? h('div', { class: 'sec' }, '앞선 동작') : null,
+      ...S.flow.log.slice(1, 12).map((entry) => h('button', { type: 'button', class: 'item', onclick: () => showAction(entry.action, false) }, h('span', {}, h('span', { class: 'mono' }, `${entry.screen} `), entry.action.label), h('span', { class: 'meta' }, entry.at))),
+    ].filter(Boolean),
   );
 };
 const playAction = (id, screenId) => {
@@ -877,20 +889,22 @@ const renderItems = () => {
     return h('div', { class: 'rule' }, h('span', { class: `chip ${cls(r.status)}`, title: r.status === '기본안' ? `협의 필요: ${r.ask ?? ''}` : '' }, r.status), h('span', {}, h('span', { class: 'mono' }, `${r.id} `), h('strong', {}, r.name), h('div', {}, r.text)), commentButton({ type: 'rule', id: r.id, label: r.name, context: r.text, screen: S.screenId, state: '' }));
   };
   $('items').replaceChildren(
-    h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'mono' }, sc.id), h('strong', {}, sc.title), h('span', { class: 'spacer' }), commentButton(targetOfScreen)), h('p', { class: 'note' }, sc.desc), h('div', { class: 'row' }, sc.states.map((st) => h('button', { type: 'button', class: 'tb mini', onclick: () => setState(st.id) }, st.label)))),
-    h('div', { class: 'sec' }, '화면 항목'),
-    ...sc.elements.map((e) =>
-      h(
-        'div',
-        { class: 'item', onmouseenter: () => showHover(e.id), onmouseleave: () => S.mode !== 'comment' && showHover(null) },
-        h('div', {}, h('div', { class: 'row' }, h('span', { class: 'mono' }, e.id), h('strong', {}, e.label), h('span', { class: 'chip' }, e.type)), h('div', { class: 'desc' }, e.desc), S.view === 'internal' && e.internal?.note ? h('div', { class: 'inner' }, e.internal.note) : null, h('div', { class: 'row' }, e.function ? h('span', { class: 'chip', title: S.ix.functions.get(e.function)?.name }, e.function) : null, (e.rules ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id).status)}`, title: S.ix.rules.get(id).text }, id)))),
-        commentButton(() => targetOfElement(e.id)),
+    ...[
+      h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'mono' }, sc.id), h('strong', {}, sc.title), h('span', { class: 'spacer' }), commentButton(targetOfScreen)), h('p', { class: 'note' }, sc.desc), sc.asIsSource ? h('div', { class: 'row' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, sc.asIsSource)) : null, h('div', { class: 'row' }, sc.states.map((st) => h('button', { type: 'button', class: 'tb mini', onclick: () => setState(st.id) }, st.label)))),
+      h('div', { class: 'sec' }, '화면 항목'),
+      ...sc.elements.map((e) =>
+        h(
+          'div',
+          { class: 'item', onmouseenter: () => showHover(e.id), onmouseleave: () => S.mode !== 'comment' && showHover(null) },
+          h('div', {}, h('div', { class: 'row' }, h('span', { class: 'mono' }, e.id), h('strong', {}, e.label), h('span', { class: 'chip' }, e.type)), h('div', { class: 'desc' }, e.desc), S.view === 'internal' && e.internal?.note ? h('div', { class: 'inner' }, e.internal.note) : null, h('div', { class: 'row' }, e.function ? h('span', { class: 'chip', title: S.ix.functions.get(e.function)?.name }, e.function) : null, e.action ? h('button', { type: 'button', class: 'tb mini', onclick: () => (setRightTab('flow'), playAction(e.action, S.screenId)) }, `▶ ${e.action}`) : null, (e.rules ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id).status)}`, title: S.ix.rules.get(id).text }, id)))),
+          commentButton(() => targetOfElement(e.id)),
+        ),
       ),
-    ),
-    ruleIds.length ? h('div', { class: 'sec' }, '동작 조건') : null,
-    ruleIds.length ? h('div', { class: 'card' }, ruleIds.map(ruleRow)) : null,
-    reqIds.length ? h('div', { class: 'sec' }, '관련 요구사항') : null,
-    reqIds.length ? h('div', { class: 'card' }, reqIds.map((id) => h('div', { class: 'rule' }, h('span', { class: 'mono' }, id), h('span', {}, S.ix.requirements.get(id).text), commentButton({ type: 'requirement', id, label: S.ix.requirements.get(id).text.slice(0, 40), screen: '', state: '' })))) : null,
+      ruleIds.length ? h('div', { class: 'sec' }, '동작 조건') : null,
+      ruleIds.length ? h('div', { class: 'card' }, ruleIds.map(ruleRow)) : null,
+      reqIds.length ? h('div', { class: 'sec' }, '관련 요구사항') : null,
+      reqIds.length ? h('div', { class: 'card' }, reqIds.map((id) => h('div', { class: 'rule' }, h('span', { class: 'mono' }, id), h('span', {}, S.ix.requirements.get(id).text), commentButton({ type: 'requirement', id, label: S.ix.requirements.get(id).text.slice(0, 40), screen: '', state: '' })))) : null,
+    ].filter(Boolean),
   );
 };
 
@@ -1088,33 +1102,35 @@ const renderReview = () => {
   const hiddenCount = s.comments.length - rows.length;
   const select = (options, value, onChange) => h('select', { disabled: !open, onchange: (e) => onChange(e.target.value) }, options.map((o) => h('option', { value: o, selected: o === value }, o)));
   $('rv-body').replaceChildren(
-    S.meeting ? h('div', { class: 'banner warn' }, `회의용으로 띄운 서버입니다. 검토와 확정은 회의가 끝난 뒤 다시 띄워서 하십시오.${s.hiddenInternal ? ` 내부 메모 ${s.hiddenInternal}건은 지금 보이지 않습니다.` : ''}`) : null,
-    banner,
-    hiddenCount ? h('div', { class: 'banner warn' }, `내부 메모 ${hiddenCount}건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.`) : null,
-    rows.length
-      ? h(
-          'table',
-          { class: 'rv-table' },
-          h('thead', {}, h('tr', {}, ['공유', '번호', '대상', '종류', '발언', '내용', ''].map((t) => h('th', {}, t)))),
-          h(
-            'tbody',
-            {},
-            rows.map((c) =>
-              h(
-                'tr',
-                { class: c.include === false ? 'is-excluded' : '' },
-                h('td', {}, h('input', { type: 'checkbox', checked: c.include !== false, disabled: !open, 'aria-label': `${c.id} 공유에 포함`, onchange: (e) => patchComment(c, { include: e.target.checked }) })),
-                h('td', {}, h('span', { class: 'mono' }, c.id), c.author?.name ? h('div', { class: 'meta' }, c.author.name) : null, c.internal ? h('div', {}, h('span', { class: 'chip 내부' }, '내부')) : null),
-                h('td', { style: 'min-width:200px' }, targetLine(c.target, false)),
-                h('td', {}, select(KINDS, c.kind, (v) => patchComment(c, { kind: v }))),
-                h('td', {}, select(SPEAKERS, c.speaker, (v) => patchComment(c, { speaker: v }))),
-                h('td', { style: 'width:42%' }, open ? h('textarea', { value: c.text, onchange: (e) => (e.target.value.trim() ? patchComment(c, { text: e.target.value }) : (e.target.value = c.text)) }) : h('p', { class: 'text' }, c.text)),
-                h('td', {}, open ? h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => (await api('DELETE', `/api/sessions/${s.id}/comments/${c.id}`), await reloadSession(), renderReview())) }, '삭제') : null),
+    ...[
+      S.meeting ? h('div', { class: 'banner warn' }, `회의용으로 띄운 서버입니다. 검토와 확정은 회의가 끝난 뒤 다시 띄워서 하십시오.${s.hiddenInternal ? ` 내부 메모 ${s.hiddenInternal}건은 지금 보이지 않습니다.` : ''}`) : null,
+      banner,
+      hiddenCount ? h('div', { class: 'banner warn' }, `내부 메모 ${hiddenCount}건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.`) : null,
+      rows.length
+        ? h(
+            'table',
+            { class: 'rv-table' },
+            h('thead', {}, h('tr', {}, ['공유', '번호', '대상', '종류', '발언', '내용', ''].map((t) => h('th', {}, t)))),
+            h(
+              'tbody',
+              {},
+              rows.map((c) =>
+                h(
+                  'tr',
+                  { class: c.include === false ? 'is-excluded' : '' },
+                  h('td', {}, h('input', { type: 'checkbox', checked: c.include !== false, disabled: !open, 'aria-label': `${c.id} 공유에 포함`, onchange: (e) => patchComment(c, { include: e.target.checked }) })),
+                  h('td', {}, h('span', { class: 'mono' }, c.id), c.author?.name ? h('div', { class: 'meta' }, c.author.name) : null, c.internal ? h('div', {}, h('span', { class: 'chip 내부' }, '내부')) : null),
+                  h('td', { style: 'min-width:200px' }, targetLine(c.target, false)),
+                  h('td', {}, select(KINDS, c.kind, (v) => patchComment(c, { kind: v }))),
+                  h('td', {}, select(SPEAKERS, c.speaker, (v) => patchComment(c, { speaker: v }))),
+                  h('td', { style: 'width:42%' }, open ? h('textarea', { value: c.text, onchange: (e) => (e.target.value.trim() ? patchComment(c, { text: e.target.value }) : (e.target.value = c.text)) }) : h('p', { class: 'text' }, c.text)),
+                  h('td', {}, open ? h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => (await api('DELETE', `/api/sessions/${s.id}/comments/${c.id}`), await reloadSession(), renderReview())) }, '삭제') : null),
+                ),
               ),
             ),
-          ),
-        )
-      : h('div', { class: 'card empty' }, '이 세션에는 코멘트가 없습니다.'),
+          )
+        : h('div', { class: 'card empty' }, '이 세션에는 코멘트가 없습니다.'),
+    ].filter(Boolean),
   );
 };
 $('btn-review').addEventListener('click', () => {

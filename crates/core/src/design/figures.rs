@@ -245,6 +245,54 @@ pub fn draw_system_overview(raw: &Value) -> String {
     wrap_svg(1000.0, (y + 8.0).max(160.0), "시스템 구성도", &parts)
 }
 
+/// 원본(`entities`)에서 뽑는 논리 데이터 구성도(`data.svg`)
+pub fn draw_data_map(raw: &Value) -> String {
+    let entities = list(raw, "entities");
+    if entities.is_empty() {
+        return wrap_svg(1000.0, 140.0, "데이터 구성도", &[draw_box(340.0, 40.0, 320.0, 56.0, "데이터 모델 초안", &["엔티티 정의 대기".into()], FILL_DATA)]);
+    }
+    let cols = 3usize;
+    let box_w = 296.0;
+    let gap_x = 26.0;
+    let gap_y = 22.0;
+    let box_h = 104.0;
+    let mut parts = Vec::new();
+    let row_count = entities.len().div_ceil(cols).max(1);
+    let total_h = 46.0 + (row_count as f64) * (box_h + gap_y) + 20.0;
+    parts.push(draw_group(18.0, 14.0, 964.0, total_h - 24.0, &format!("논리 데이터 모델 ({}개 엔티티)", entities.len())));
+    for (idx, ent) in entities.iter().enumerate() {
+        let col = idx % cols;
+        let r = idx / cols;
+        let bx = 34.0 + (col as f64) * (box_w + gap_x);
+        let by = 48.0 + (r as f64) * (box_h + gap_y);
+        let name = s(ent, "name");
+        let table = s(ent, "table");
+        let title = if name.is_empty() { table.to_string() } else if table.is_empty() || name.eq_ignore_ascii_case(table) { name.to_string() } else { format!("{name} ({table})") };
+        let col_names: Vec<String> = list(ent, "columns")
+            .iter()
+            .take(5)
+            .map(|c| {
+                let cname = s(c, "name");
+                let pk = c.get("pk").and_then(Value::as_bool).unwrap_or(false);
+                if pk { format!("{cname} [PK]") } else { cname.to_string() }
+            })
+            .collect();
+        let mut sub = Vec::new();
+        let eid = s(ent, "id");
+        if !eid.is_empty() {
+            sub.push(eid.to_string());
+        }
+        if !col_names.is_empty() {
+            let joined = col_names.join(", ");
+            for line in wrap_text(&joined, 26).into_iter().take(2) {
+                sub.push(line);
+            }
+        }
+        parts.push(draw_box(bx, by, box_w, box_h, &title, &sub, FILL_DATA));
+    }
+    wrap_svg(1000.0, total_h.max(160.0), "데이터 구성도", &parts)
+}
+
 /// 원본에서 자동으로 만들 수 있는 그림(파일 이름 → SVG 글)
 pub fn render_model_figures(model: &Value) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();

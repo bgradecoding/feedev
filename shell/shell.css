@@ -74,26 +74,36 @@ p {
 .top {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 8px 14px;
+  gap: 8px;
+  padding: 8px 12px;
   background: var(--top);
   color: #e6ebf0;
   flex-shrink: 0;
+  width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 .top-brand {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  margin-right: 8px;
+  margin-right: 4px;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 220px;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 .top-brand strong {
   font-size: 15px;
   letter-spacing: -0.02em;
+  flex: none;
 }
 .top-brand span {
   font-size: 12px;
   color: #a9b6c2;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .top-field {
   display: flex;
@@ -102,19 +112,25 @@ p {
   font-size: 12px;
   color: #a9b6c2;
   white-space: nowrap;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 .top-field.dark {
   color: var(--muted);
 }
 .top-field select {
   height: 30px;
-  max-width: 260px;
+  width: 100%;
+  min-width: 96px;
+  max-width: 196px;
   border: 1px solid #45525f;
   border-radius: 6px;
   background: var(--top-2);
   color: #f1f4f7;
   padding: 0 8px;
   font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .top-field.dark select {
   background: var(--panel);
@@ -230,7 +246,10 @@ dialog .tb.primary,
 /* 본문 3단 */
 .body {
   flex: 1;
+  width: 100%;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr) 388px;
 }
@@ -403,20 +422,35 @@ dialog .tb.primary,
   border: 1px solid var(--line);
   white-space: nowrap;
 }
-.actor.환자 {
+.actor.환자,
+.actor.사용자,
+.actor.고객 {
   background: #e6f4ef;
   border-color: #c4e4d8;
   color: #0f6b5f;
 }
-.actor.의료진 {
+.actor.의료진,
+.actor.개발자,
+.actor.담당자 {
   background: #e9f1fc;
   border-color: #c9dcf6;
   color: #1d4f9c;
 }
-.actor.관리자 {
+.actor.관리자,
+.actor.운영자 {
   background: #fdeede;
   color: #8a4b08;
   border-color: #f3d3ad;
+}
+.actor.시스템 {
+  background: #eef2f6;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+.chip.as-is {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #3730a3;
 }
 .count {
   min-width: 18px;
@@ -993,6 +1027,12 @@ dialog.wide {
   border-radius: 6px;
   background: #fff;
   height: 28px;
+  min-width: 82px;
+  white-space: nowrap;
+}
+.rv-table td:nth-child(4),
+.rv-table td:nth-child(5) {
+  white-space: nowrap;
 }
 .rv-table input[type='checkbox'] {
   width: 17px;
@@ -1261,11 +1301,13 @@ h3.prose-heading {
 }
 .top-field {
   min-width: 0;
-  flex: 0 1 auto;
+  flex: 0 0 auto;
 }
 .top-field select {
-  flex: 1 1 auto;
-  min-width: 120px;
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 110px;
+  max-width: 196px;
 }
 
 /* ---- 데스크톱 앱에 끼워 넣었을 때(?embed): 가운데 영역만 보인다. 양옆과 위쪽, 가운데 위의 띠는 앱이 그린다 ---- */

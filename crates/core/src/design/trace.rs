@@ -65,6 +65,22 @@ pub struct DriftItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct AsIsParityReport {
+    pub endpoints_total: usize,
+    pub endpoints_in_design: usize,
+    pub endpoints_in_new_code: usize,
+    pub entities_total: usize,
+    pub entities_in_design: usize,
+    pub entities_in_new_code: usize,
+    pub parity_pct: u32,
+    pub missing_endpoints_in_design: Vec<String>,
+    pub missing_endpoints_in_new_code: Vec<String>,
+    pub missing_entities_in_design: Vec<String>,
+    pub missing_entities_in_new_code: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct TraceReport {
     pub project: String,
     pub requirements_total: usize,
@@ -73,6 +89,8 @@ pub struct TraceReport {
     pub coverage_pct: u32,
     pub rows: Vec<RequirementTraceRow>,
     pub drifts: Vec<DriftItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_is_parity: Option<AsIsParityReport>,
     pub reverse_sync_prompt: String,
     pub handover_markdown: String,
 }
@@ -142,6 +160,22 @@ fn walk_source(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, std::
 /// 설계 원본(`model.json`), 실제 코드 폴더, 테스트 실행 기록을 교차 대조해
 /// 양방향 추적표·Spec Drift·역동기화 지시문·인계 리포트를 산출한다.
 pub fn analyze_code_trace(model: &Value, code_root: &Path, test_runs: &[TestRunSummary]) -> TraceReport {
+    analyze_code_trace_with_asis(model, code_root, test_runs, None)
+}
+
+fn canonical_table_key(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
+    if clean.len() > 4 && clean.ends_with("ies") {
+        format!("{}y", &clean[..clean.len() - 3])
+    } else if clean.len() > 3 && clean.ends_with('s') && !clean.ends_with("ss") && !clean.ends_with("us") && !clean.ends_with("is") {
+        clean[..clean.len() - 1].to_string()
+    } else {
+        clean
+    }
+}
+
+/// 기존 코드(AS-IS) 분석 결과까지 함께 대조해 리빌드 동등성(AS-IS → TO-BE Parity)을 산출한다.
+pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: &[TestRunSummary], baseline_asis: Option<&analyze::AsIsReport>) -> TraceReport {
     let project = model.pointer("/meta/project").and_then(Value::as_str).unwrap_or("FEEDEV 프로젝트").to_string();
     let asis = analyze::analyze_codebase(code_root);
 
@@ -364,6 +398,90 @@ pub fn analyze_code_trace(model: &Value, code_root: &Path, test_runs: &[TestRunS
         }
     }
 
+    // 5. 기존 코드(AS-IS) → 리빌드(TO-BE 설계 · 신규 코드) 동등성 검증
+    let as_is_parity = baseline_asis.filter(|b| !b.endpoints.is_empty() || !b.entities.is_empty()).map(|base| {
+        let mut design_tables: BTreeSet<String> = list(model, "entities").iter().map(|e| s(e, "table").to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+        for ent in list(model, "entities") {
+            let n = s(ent, "name").to_ascii_lowercase();
+            if !n.is_empty() {
+                design_tables.insert(n);
+            }
+        }
+        let mut design_asis_routes: BTreeSet<String> = design_routes.keys().cloned().collect();
+        for iface in list(model, "interfaces") {
+            if let Some(a) = iface.get("asIs") {
+                let m = s(a, "method");
+                let p = s(a, "path");
+                if !m.is_empty() && !p.is_empty() {
+                    design_asis_routes.insert(normalize_route_key(m, p));
+                }
+            }
+        }
+        let unique_base_eps = analyze::dedup_endpoints(&base.endpoints);
+        let mut endpoints_in_design = 0usize;
+        let mut endpoints_in_new_code = 0usize;
+        let mut missing_endpoints_in_design = Vec::new();
+        let mut missing_endpoints_in_new_code = Vec::new();
+        for ep in &unique_base_eps {
+            let key = normalize_route_key(&ep.method, &ep.path);
+            let label = format!("{} {} ({})", ep.method, ep.path, ep.file);
+            if design_asis_routes.contains(&key) {
+                endpoints_in_design += 1;
+            } else {
+                missing_endpoints_in_design.push(label.clone());
+            }
+            if code_route_map.contains_key(&key) {
+                endpoints_in_new_code += 1;
+            } else {
+                missing_endpoints_in_new_code.push(label);
+            }
+        }
+        let design_table_keys: BTreeSet<String> = design_tables.iter().map(|t| canonical_table_key(t)).collect();
+        let code_table_keys: BTreeSet<String> = code_tables.keys().map(|t| canonical_table_key(t)).collect();
+        let mut seen_tbl = BTreeSet::new();
+        let mut entities_total = 0usize;
+        let mut entities_in_design = 0usize;
+        let mut entities_in_new_code = 0usize;
+        let mut missing_entities_in_design = Vec::new();
+        let mut missing_entities_in_new_code = Vec::new();
+        for ent in &base.entities {
+            let tbl = ent.table.to_ascii_lowercase();
+            let key = canonical_table_key(&tbl);
+            if key.is_empty() || !seen_tbl.insert(key.clone()) {
+                continue;
+            }
+            entities_total += 1;
+            let label = format!("{} ({})", ent.table, ent.file);
+            let name_key = canonical_table_key(&ent.name);
+            if design_tables.contains(&tbl) || design_table_keys.contains(&key) || design_table_keys.contains(&name_key) {
+                entities_in_design += 1;
+            } else {
+                missing_entities_in_design.push(label.clone());
+            }
+            if code_tables.contains_key(&tbl) || code_table_keys.contains(&key) || code_table_keys.contains(&name_key) {
+                entities_in_new_code += 1;
+            } else {
+                missing_entities_in_new_code.push(label);
+            }
+        }
+        let denom = unique_base_eps.len() + entities_total;
+        let numer = endpoints_in_new_code + entities_in_new_code;
+        let parity_pct = if denom == 0 { 100 } else { ((numer * 100) / denom) as u32 };
+        AsIsParityReport {
+            endpoints_total: unique_base_eps.len(),
+            endpoints_in_design,
+            endpoints_in_new_code,
+            entities_total,
+            entities_in_design,
+            entities_in_new_code,
+            parity_pct,
+            missing_endpoints_in_design,
+            missing_endpoints_in_new_code,
+            missing_entities_in_design,
+            missing_entities_in_new_code,
+        }
+    });
+
     let total = rows.len();
     let coverage_pct = if total == 0 { 100 } else { ((verified_count * 100) / total) as u32 };
     let reverse_sync_prompt = if shadow_apis.is_empty() {
@@ -377,7 +495,7 @@ pub fn analyze_code_trace(model: &Value, code_root: &Path, test_runs: &[TestRunS
         )
     };
 
-    let handover_markdown = render_handover_markdown(&project, model, &rows, &drifts, test_runs, coverage_pct);
+    let handover_markdown = render_handover_markdown_with_parity(&project, model, &rows, &drifts, test_runs, coverage_pct, as_is_parity.as_ref());
     TraceReport {
         project,
         requirements_total: total,
@@ -386,6 +504,7 @@ pub fn analyze_code_trace(model: &Value, code_root: &Path, test_runs: &[TestRunS
         coverage_pct,
         rows,
         drifts,
+        as_is_parity,
         reverse_sync_prompt,
         handover_markdown,
     }
@@ -393,6 +512,10 @@ pub fn analyze_code_trace(model: &Value, code_root: &Path, test_runs: &[TestRunS
 
 /// 고객 제출·인계용 시험 결과서 및 최종 E2E 요구사항 추적표 Markdown 을 생성한다
 pub fn render_handover_markdown(project: &str, model: &Value, rows: &[RequirementTraceRow], drifts: &[DriftItem], test_runs: &[TestRunSummary], coverage_pct: u32) -> String {
+    render_handover_markdown_with_parity(project, model, rows, drifts, test_runs, coverage_pct, None)
+}
+
+fn render_handover_markdown_with_parity(project: &str, model: &Value, rows: &[RequirementTraceRow], drifts: &[DriftItem], test_runs: &[TestRunSummary], coverage_pct: u32, parity: Option<&AsIsParityReport>) -> String {
     let spec_bundle = spec::generate_bundle_from_model(model);
     let mut lines = vec![
         format!("# {project} 시험 결과서 · E2E 요구사항 추적표"),
@@ -452,6 +575,23 @@ pub fn render_handover_markdown(project: &str, model: &Value, rows: &[Requiremen
         }
     }
     lines.push(String::new());
+    if let Some(p) = parity {
+        lines.push("## 4-1. 기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증".into());
+        lines.push(String::new());
+        lines.push(format!("- AS-IS API 이관률: 설계 반영 {}/{}건 · 신규 코드 구현 {}/{}건", p.endpoints_in_design, p.endpoints_total, p.endpoints_in_new_code, p.endpoints_total));
+        lines.push(format!("- AS-IS 데이터 테이블 이관률: 설계 반영 {}/{}건 · 신규 코드 반영 {}/{}건", p.entities_in_design, p.entities_total, p.entities_in_new_code, p.entities_total));
+        lines.push(format!("- 종합 리빌드 코드 동등성: {}%", p.parity_pct));
+        if !p.missing_endpoints_in_design.is_empty() {
+            lines.push(format!("- 설계 미반영 AS-IS API: {}", p.missing_endpoints_in_design.join(", ")));
+        }
+        if !p.missing_endpoints_in_new_code.is_empty() {
+            lines.push(format!("- 신규 코드 미구현 AS-IS API: {}", p.missing_endpoints_in_new_code.join(", ")));
+        }
+        if !p.missing_entities_in_new_code.is_empty() {
+            lines.push(format!("- 신규 코드 미반영 AS-IS 테이블: {}", p.missing_entities_in_new_code.join(", ")));
+        }
+        lines.push(String::new());
+    }
     lines.push("## 5. 인계 확인".into());
     lines.push(String::new());
     lines.push("| 구분 | 담당자 | 확인 일자 | 비고 |".into());
@@ -553,6 +693,22 @@ mod tests {
         assert!(rep.drifts.iter().any(|d| d.kind == "shadow_api" && d.target == "DELETE /api/secret-admin"), "{:?}", rep.drifts);
         assert!(rep.reverse_sync_prompt.contains("/api/secret-admin"));
         assert!(rep.handover_markdown.contains("검증 완료") && rep.handover_markdown.contains("E2E 요구사항 추적표"));
+
+        // AS-IS 동등성(Parity) 검증 테스트
+        let baseline = analyze::AsIsReport {
+            endpoints: vec![
+                analyze::DiscoveredEndpoint { method: "GET".into(), path: "/api/articles".into(), file: "old/a.js".into(), line: 1, summary: String::new() },
+                analyze::DiscoveredEndpoint { method: "POST".into(), path: "/api/legacy-only".into(), file: "old/b.js".into(), line: 2, summary: String::new() },
+            ],
+            entities: vec![analyze::DiscoveredEntity { name: "Article".into(), table: "articles".into(), file: "old/s.sql".into(), columns: vec!["id".into()] }],
+            ..Default::default()
+        };
+        let parity_rep = analyze_code_trace_with_asis(&model, &dir, &runs, Some(&baseline));
+        let p = parity_rep.as_is_parity.expect("AS-IS 동등성 리포트");
+        assert_eq!((p.endpoints_total, p.endpoints_in_design, p.endpoints_in_new_code), (2, 1, 1));
+        assert_eq!((p.entities_total, p.entities_in_design, p.entities_in_new_code), (1, 1, 1));
+        assert_eq!(p.parity_pct, 66);
+        assert!(parity_rep.handover_markdown.contains("기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

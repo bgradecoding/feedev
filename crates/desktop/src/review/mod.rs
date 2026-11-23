@@ -24,7 +24,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    input::{InputState, TextareaState},
+    input::{InputEvent, InputState, TextareaState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -182,6 +182,10 @@ pub struct ReviewView {
     /// 강조하는 대상(고른 대상, 핀이나 목록에서 누른 대상)
     focus: Option<String>,
     all_screens: bool,
+    /// 코멘트 종류 필터(None=전체, Some(ix)=KINDS[ix])
+    comment_kind_filter: Option<usize>,
+    /// 왼쪽 패널(프로세스·화면·문서) 빠른 검색어
+    left_filter: Entity<InputState>,
     flow: Flow,
     /// 동작이 일어나면 호출 흐름 탭으로 옮긴다
     follow_flow: bool,
@@ -204,6 +208,7 @@ pub struct ReviewView {
     opened_with: (String, Option<String>, bool),
     focus_handle: FocusHandle,
     _toast_timer: Option<Task<()>>,
+    _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -241,6 +246,8 @@ impl ReviewView {
 
         let internal_view = feedev_core::has(&project.permissions, perm::DESIGN_INTERNAL);
         let from_git = project.design_source == "git";
+        let left_filter = cx.new(|cx| InputState::new(window, cx).placeholder("프로세스 · 화면 · 문서 검색"));
+        let filter_sub = cx.subscribe(&left_filter, |_, _, _: &InputEvent, cx| cx.notify());
         let mut this = Self {
             api,
             slug: project.summary.slug.clone(),
@@ -268,9 +275,11 @@ impl ReviewView {
             kind: 0,
             speaker: 0,
             internal: false,
-            text: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("회의에서 나온 말이나 합의한 내용. 실제 개인정보는 적지 않습니다")),
+            text: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("회의에서 나온 말이나 합의한 내용. 실제 개인정보는 적지 않습니다 (⌘+Enter 등록)")),
             focus: None,
             all_screens: false,
+            comment_kind_filter: None,
+            left_filter,
             flow: Flow::default(),
             follow_flow: true,
             show_versions: false,
@@ -287,6 +296,7 @@ impl ReviewView {
             opened_with: (String::new(), None, false),
             focus_handle: cx.focus_handle(),
             _toast_timer: None,
+            _subs: vec![filter_sub],
             _tasks: vec![from_page, poll],
         };
         this.load_state(true, cx);
@@ -723,6 +733,12 @@ impl ReviewView {
         self.show_action(id, steps, true, cx);
     }
 
+    fn replay_flow(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.flow.current.clone() else { return };
+        let Some(steps) = self.action(&id).map(|a| a.steps.len()) else { return };
+        self.show_action(id, steps, true, cx);
+    }
+
     fn show_action(&mut self, id: String, steps: usize, animate: bool, cx: &mut Context<Self>) {
         self.flow.current = Some(id);
         self.flow.upto = if animate { 0 } else { steps };
@@ -857,6 +873,16 @@ impl ReviewView {
         let Some(session) = self.session.as_ref().map(|s| s.id.clone()) else { return };
         let (api, slug) = (self.api.clone(), self.slug.clone());
         let body = CommentInput { include: Some(include), ..Default::default() };
+        ui::run(cx, move || api.update_comment(&slug, &session, &comment, &body), |this, res, cx| match res {
+            Ok(_) => this.reload_session(true, cx),
+            Err(err) => this.fail(err),
+        });
+    }
+
+    fn set_comment_meta(&mut self, comment: String, kind: Option<String>, speaker: Option<String>, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref().map(|s| s.id.clone()) else { return };
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let body = CommentInput { kind, speaker, ..Default::default() };
         ui::run(cx, move || api.update_comment(&slug, &session, &comment, &body), |this, res, cx| match res {
             Ok(_) => this.reload_session(true, cx),
             Err(err) => this.fail(err),
@@ -1001,6 +1027,10 @@ impl ReviewView {
                 let _ = self.webview.read(cx).raw().evaluate_script(arg);
             }
             "screen" => self.go_screen(arg.to_string(), String::new(), cx),
+            "state" => self.set_screen_state(arg.to_string(), cx),
+            "width" => self.set_width(arg == "phone", cx),
+            "action" => self.play(arg.to_string(), self.screen.clone().unwrap_or_default(), true, cx),
+            "replay" => self.replay_flow(cx),
             "doc" => self.open_doc(arg.to_string(), cx),
             "step" => self.open_step(arg.to_string(), cx),
             "mode" => self.set_mode(arg == "comment", cx),
@@ -1117,7 +1147,15 @@ impl ReviewView {
                     .child(Button::new("width-pc").small().label("PC").selected(!self.phone).on_click(cx.listener(|this, _, _, cx| this.set_width(false, cx)))),
             );
         }
-        bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().child(if self.reviewing { "검토 · 확정".to_string() } else { self.title() }));
+        if !self.show_left
+            && let Some(ver) = &self.version {
+                let ctx = match &self.session {
+                    Some(s) => format!("{ver} · {} ({}건)", s.id, self.comments().count()),
+                    None => ver.clone(),
+                };
+                bar = bar.child(tone_badge(ctx, Tone::Slate, cx));
+            }
+        bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(if self.reviewing { "검토 · 확정".to_string() } else { self.title() }));
         if let Some(toast) = &self.toast {
             bar = bar.child(div().max_w(px(360.)).truncate().text_xs().font_semibold().text_color(cx.theme().danger).child(toast.clone()));
         }
@@ -1128,6 +1166,26 @@ impl ReviewView {
             })));
         }
         bar = bar.child(Button::new("toggle-right").small().ghost().label("◨").tooltip("오른쪽 패널 접기·펴기 ( ] )").on_click(cx.listener(|this, _, _, cx| this.on_key("]", cx))));
+
+        // 화면 시연 중 상태가 2개 이상이면 가운데 띠 바로 아래에 상태 전환 띠를 둔다(브라우저 검토 화면의 '상태' 고르기와 대응)
+        let state_bar = (self.showing_screen() && !self.reviewing)
+            .then(|| self.current_screen())
+            .flatten()
+            .filter(|sc| sc.states.len() > 1)
+            .map(|sc| {
+                let states = sc.states.clone();
+                let as_is = sc.as_is_source.clone();
+                let mut row = h_flex().gap_1().flex_wrap().items_center().px_3().py_1().border_b_1().border_color(border).child(div().text_xs().text_color(muted).child("상태"));
+                for (ix, st) in states.into_iter().enumerate() {
+                    let id = st.id.clone();
+                    let current = self.screen_state == st.id || (self.screen_state.is_empty() && ix == 0);
+                    row = row.child(Button::new(("stage-state", ix)).xsmall().label(st.label).selected(current).on_click(cx.listener(move |this, _, _, cx| this.set_screen_state(id.clone(), cx))));
+                }
+                if !as_is.is_empty() {
+                    row = row.child(div().flex_1()).child(tone_badge(format!("AS-IS {as_is}"), Tone::Indigo, cx));
+                }
+                row
+            });
 
         let hint = self.comment_mode.then(|| {
             let text = if self.step.is_some() {
@@ -1150,15 +1208,89 @@ impl ReviewView {
                     v_flex()
                         .gap_2()
                         .child(div().font_semibold().child("아직 볼 수 있는 설계 버전이 없습니다"))
-                        .child(div().text_sm().text_color(muted).child("설계 원본이 없는 프로젝트이면 [설계 작업]에서 설계 원본을 만드십시오. 원본을 만들면 작업본이 여기에 보이고, 버전을 만들면 고객도 볼 수 있습니다."))
+                        .child(div().text_sm().text_color(muted).child("기존 코드가 있는 리빌드 프로젝트라면 [기존 분석·초안]에서 코드 분석 후 초안을 합성하고, 신규 프로젝트라면 [설계 작업]에서 설계 원본을 만드십시오."))
                         .children(self.error.as_ref().map(|e| ui::error_banner(e, cx))),
                 )
                 .into_any_element()
         } else {
             div().flex_1().min_h_0().child(self.webview.clone()).into_any_element()
         };
-        v_flex().flex_1().min_w_0().h_full().child(bar).children(if self.reviewing { None } else { hint }).child(body)
+        v_flex().flex_1().min_w_0().h_full().child(bar).children(state_bar).children(if self.reviewing { None } else { hint }).child(body)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Tone {
+    Accent,
+    Green,
+    Blue,
+    Amber,
+    Red,
+    Dark,
+    Indigo,
+    Slate,
+}
+
+pub(super) fn tone_colors(tone: Tone, cx: &App) -> (Hsla, Hsla, Hsla) {
+    let dark = cx.theme().background.l < 0.5;
+    match (tone, dark) {
+        (Tone::Accent, _) => (rgb(0xc2410c).into(), rgb(0xc2410c).into(), rgb(0xffffff).into()),
+        (Tone::Dark, _) => (rgb(0x2a3644).into(), rgb(0x2a3644).into(), rgb(0xffffff).into()),
+        (Tone::Green, false) => (rgb(0xe1f3ea).into(), rgb(0xbfe3d2).into(), rgb(0x176a50).into()),
+        (Tone::Green, true) => (rgb(0x12382b).into(), rgb(0x246b53).into(), rgb(0x8be2c0).into()),
+        (Tone::Blue, false) => (rgb(0xe9f1fc).into(), rgb(0xc9dcf6).into(), rgb(0x1d5fbf).into()),
+        (Tone::Blue, true) => (rgb(0x162b4d).into(), rgb(0x2d5494).into(), rgb(0x9bc4ff).into()),
+        (Tone::Amber, false) => (rgb(0xfff1d7).into(), rgb(0xf0d9a4).into(), rgb(0x7a4f00).into()),
+        (Tone::Amber, true) => (rgb(0x422e09).into(), rgb(0x7d5814).into(), rgb(0xfcd58b).into()),
+        (Tone::Red, false) => (rgb(0xffecec).into(), rgb(0xf3c3c8).into(), rgb(0xa12a36).into()),
+        (Tone::Red, true) => (rgb(0x4a161c).into(), rgb(0x8c2e38).into(), rgb(0xffa6b0).into()),
+        (Tone::Indigo, false) => (rgb(0xeef2ff).into(), rgb(0xc7d2fe).into(), rgb(0x3730a3).into()),
+        (Tone::Indigo, true) => (rgb(0x1e204a).into(), rgb(0x434794).into(), rgb(0xb8c0ff).into()),
+        (Tone::Slate, false) => (rgb(0xf1f4f8).into(), rgb(0xd5dde6).into(), rgb(0x44525f).into()),
+        (Tone::Slate, true) => (rgb(0x252d38).into(), rgb(0x3f4c5e).into(), rgb(0xcbd5e1).into()),
+    }
+}
+
+pub(super) fn tone_badge(label: impl Into<SharedString>, tone: Tone, cx: &App) -> Div {
+    let (bg, border, fg) = tone_colors(tone, cx);
+    div().flex_shrink_0().px(px(6.)).py(px(1.)).rounded(px(4.)).bg(bg).border_1().border_color(border).text_xs().font_semibold().text_color(fg).child(label.into())
+}
+
+pub(super) fn count_pill(n: usize, cx: &App) -> Option<Div> {
+    if n == 0 {
+        return None;
+    }
+    let (bg, _, fg) = tone_colors(Tone::Accent, cx);
+    Some(div().flex_shrink_0().min_w(px(18.)).px(px(5.)).rounded(px(999.)).bg(bg).text_xs().font_semibold().text_color(fg).text_center().child(n.to_string()))
+}
+
+pub(super) fn actor_badge(actor: &str, cx: &App) -> Div {
+    let tone = match actor {
+        "환자" | "사용자" | "고객" => Tone::Green,
+        "의료진" | "개발자" | "담당자" => Tone::Blue,
+        "관리자" | "운영자" => Tone::Amber,
+        _ => Tone::Slate,
+    };
+    tone_badge(actor.to_string(), tone, cx)
+}
+
+pub(super) fn tone_for_label(label: &str) -> Tone {
+    match label {
+        "합의" | "계약" | "반영" => Tone::Green,
+        "결정 필요" | "기본안" | "보류" => Tone::Amber,
+        "질문" | "설계 기준" => Tone::Blue,
+        "내부" => Tone::Dark,
+        "범위 검토" | "공유 제외" => Tone::Red,
+        _ => Tone::Slate,
+    }
+}
+
+pub(super) fn kind_badge(label: &str, cx: &App) -> Div {
+    tone_badge(label.to_string(), tone_for_label(label), cx)
+}
+
+pub(super) fn internal_box(text: impl Into<SharedString>) -> Div {
+    div().px_2().py_1().rounded(px(4.)).bg(rgb(0x2a3644)).text_xs().text_color(rgb(0xdfe6ec)).child(text.into())
 }
 
 fn status_label(status: &str) -> &'static str {
@@ -1185,6 +1317,13 @@ impl Render for ReviewView {
             .size_full()
             .items_start()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = &ev.keystroke.modifiers;
+                if this.target.is_some() && !this.busy && ev.keystroke.key == "enter" && (m.platform || m.control) {
+                    cx.stop_propagation();
+                    this.submit(window, cx);
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 // 글을 쓰는 칸에 초점이 있을 때는 단축키로 보지 않는다
                 let m = &ev.keystroke.modifiers;

@@ -8,16 +8,31 @@ use crate::ui::{chip, field};
 /// 목록의 한 줄. 지금 보는 것은 바탕색으로 알린다
 fn nav_row(id: (&'static str, usize), current: bool, cx: &App) -> Stateful<Div> {
     let accent = cx.theme().accent;
-    h_flex().id(id).gap_2().px_2().py_1().rounded(px(4.)).items_start().cursor_pointer().when(current, |d| d.bg(accent)).hover(move |s| s.bg(accent))
+    h_flex()
+        .id(id)
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded(px(4.))
+        .border_l_2()
+        .border_color(if current { rgb(0xc2410c).into() } else { gpui_kit::transparent_black() })
+        .items_start()
+        .cursor_pointer()
+        .when(current, |d| d.bg(accent))
+        .hover(move |s| s.bg(accent))
 }
 
-fn count_badge(n: usize, cx: &App) -> Option<Div> {
-    (n > 0).then(|| div().flex_shrink_0().px_1().rounded(px(999.)).border_1().border_color(cx.theme().border).text_xs().child(n.to_string()))
+fn filter_matches(query: &str, fields: &[&str]) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    fields.iter().any(|f| f.to_lowercase().contains(query))
 }
 
 impl ReviewView {
     pub(super) fn left(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
+        let query = self.left_filter.read(cx).value().trim().to_lowercase();
         let tab = |id: &'static str, label: &'static str, which: LeftTab, cx: &mut Context<Self>| {
             Button::new(id).small().label(label).selected(self.left_tab == which).on_click(cx.listener(move |this, _, _, cx| {
                 this.left_tab = which;
@@ -25,10 +40,17 @@ impl ReviewView {
             }))
         };
         let list = match self.left_tab {
-            LeftTab::Process => self.process_list(cx),
-            LeftTab::Screens => self.screen_list(cx),
-            LeftTab::Docs => self.doc_list(cx),
+            LeftTab::Process => self.process_list(&query, cx),
+            LeftTab::Screens => self.screen_list(&query, cx),
+            LeftTab::Docs => self.doc_list(&query, cx),
         };
+        let mut search_bar = h_flex().gap_1().px_2().py_1().border_b_1().border_color(border).items_center().child(div().flex_1().min_w_0().child(Input::new(&self.left_filter).small()));
+        if !query.is_empty() {
+            search_bar = search_bar.child(Button::new("clear-left-filter").xsmall().ghost().label("×").tooltip("검색 지우기").on_click(cx.listener(|this, _, window, cx| {
+                this.left_filter.update(cx, |s, cx| s.set_value("", window, cx));
+                cx.notify();
+            })));
+        }
         v_flex()
             .w(px(LEFT_W))
             .h_full()
@@ -38,6 +60,7 @@ impl ReviewView {
             .child(self.version_box(cx))
             .child(self.session_picker(cx))
             .child(h_flex().gap_1().px_2().py_2().border_b_1().border_color(border).child(tab("left-process", "프로세스", LeftTab::Process, cx)).child(tab("left-screens", "화면", LeftTab::Screens, cx)).child(tab("left-docs", "문서", LeftTab::Docs, cx)))
+            .child(search_bar)
             .child(div().id("left-list").flex_1().min_h_0().overflow_y_scroll().p_2().child(list))
             .child(div().p_2().border_t_1().border_color(border).child(Button::new("reset-demo").xsmall().ghost().label("시연 데이터 처음으로").on_click(cx.listener(|this, _, _, cx| this.reset_demo(cx)))))
     }
@@ -113,6 +136,7 @@ impl ReviewView {
             let of_version = state.map(|s| s.sessions.as_slice()).unwrap_or(&[]).iter().filter(|s| Some(&s.version_id) == self.version.as_ref());
             let rows = of_version.enumerate().map(|(ix, s)| {
                 let id = s.id.clone();
+                let is_current = self.session.as_ref().is_some_and(|cur| cur.id == s.id);
                 let mark = if meeting.as_ref() == Some(&s.id) { "● " } else { "" };
                 div()
                     .id(("session", ix))
@@ -120,6 +144,7 @@ impl ReviewView {
                     .py_1()
                     .rounded(px(4.))
                     .cursor_pointer()
+                    .when(is_current, |d| d.bg(accent))
                     .hover(move |st| st.bg(accent))
                     .on_click(cx.listener(move |this, _, _, cx| this.select_session(Some(id.clone()), cx)))
                     .child(div().text_sm().child(format!("{mark}{} · {}", s.id, s.title)))
@@ -161,16 +186,22 @@ impl ReviewView {
         b
     }
 
-    fn process_list(&self, cx: &mut Context<Self>) -> Div {
+    fn process_list(&self, query: &str, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let mut list = v_flex().gap_1();
         let Some(model) = &self.model else { return list };
         let can_comment = self.can_comment();
         let mut ix = 0usize;
+        let mut shown_any = false;
         for p in &model.processes {
+            let p_match = filter_matches(query, &[&p.id, &p.name]);
+            let matching_steps: Vec<&Step> = p.steps.iter().filter(|st| p_match || filter_matches(query, &[&st.id, &st.text, &st.actor, &st.screen, &st.branch])).collect();
+            if matching_steps.is_empty() {
+                continue;
+            }
+            shown_any = true;
             list = list.child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child(format!("{} {}", p.id, p.name)));
-            for st in &p.steps {
+            for st in matching_steps {
                 let system = st.screen.is_empty();
                 // 화면이 없는 단계(시스템이 하는 처리)는 누르면 가운데에 그 처리의 설명과 호출 흐름을 보인다
                 let current = if system { self.step.as_ref() == Some(&st.id) } else { self.showing_screen() && self.screen.as_ref() == Some(&st.screen) };
@@ -180,9 +211,9 @@ impl ReviewView {
                 let text = if st.branch.is_empty() { st.text.clone() } else { format!("{} · {}", st.text, st.branch) };
                 let mut row = nav_row(("step", ix), current, cx)
                     .on_click(cx.listener(move |this, _, _, cx| if screen.is_empty() { this.open_step(id.clone(), cx) } else { this.go_screen(screen.clone(), String::new(), cx) }))
-                    .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(border).text_xs().child(st.actor.clone()))
+                    .child(actor_badge(&st.actor, cx))
                     .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(text)).child(div().text_xs().text_color(muted).child(place)))
-                    .children(count_badge(n, cx));
+                    .children(count_pill(n, cx));
                 if can_comment {
                     let target = Target { screen: st.screen.clone(), ..self.target_of("step", st.id.clone(), st.text.clone(), "") };
                     row = row.child(Button::new(("step-add", ix)).xsmall().ghost().label("＋").tooltip("이 단계에 코멘트").on_click(cx.listener(move |this, _, _, cx| {
@@ -196,13 +227,14 @@ impl ReviewView {
         }
         if model.processes.is_empty() {
             list = list.child(div().p_2().child(note("이 버전에는 프로세스가 없습니다", cx)));
+        } else if !shown_any {
+            list = list.child(div().p_2().child(note("검색 조건에 맞는 프로세스 단계가 없습니다", cx)));
         }
         list
     }
 
-    fn screen_list(&self, cx: &mut Context<Self>) -> Div {
+    fn screen_list(&self, query: &str, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
         let mut list = v_flex().gap_1();
         let Some(model) = &self.model else { return list };
         let built = model.screens.len();
@@ -212,22 +244,33 @@ impl ReviewView {
         list = list.child(div().px_2().py_1().child(note(format!("화면 {}개 중 {built}개 작성{hold_text}", built + planned), cx)));
         let can_comment = self.can_comment();
         let (mut ix, mut px_ix) = (0usize, 0usize);
+        let mut shown_any = false;
         for app in &model.apps {
+            let built_screens: Vec<&Screen> = model.screens.iter().filter(|s| s.app == app.id && filter_matches(query, &[&s.id, &s.title, &s.desc, &s.as_is_source, &app.label])).collect();
+            let planned_screens: Vec<_> = model.planned.iter().filter(|s| s.app == app.id && filter_matches(query, &[&s.id, &s.title, &s.desc, &s.status, &app.label])).collect();
+            if built_screens.is_empty() && planned_screens.is_empty() {
+                continue;
+            }
+            shown_any = true;
             list = list.child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child(format!("{} 화면", app.label)));
-            for screen in model.screens.iter().filter(|s| s.app == app.id) {
+            for screen in built_screens {
                 let id = screen.id.clone();
                 let current = self.showing_screen() && self.screen.as_ref() == Some(&screen.id);
                 let n = self.count(|c| c.target.screen == screen.id);
+                let mut meta = h_flex().gap_1().items_center().child(div().text_xs().text_color(muted).child(screen.id.clone()));
+                if !screen.as_is_source.is_empty() {
+                    meta = meta.child(tone_badge("AS-IS", Tone::Indigo, cx));
+                }
                 list = list.child(
                     nav_row(("screen", ix), current, cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.go_screen(id.clone(), String::new(), cx)))
-                        .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(screen.title.clone())).child(div().text_xs().text_color(muted).child(screen.id.clone())))
-                        .children(count_badge(n, cx)),
+                        .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(screen.title.clone())).child(meta))
+                        .children(count_pill(n, cx)),
                 );
                 ix += 1;
             }
             // 아직 만들지 않은 화면(화면 목록에만 있다). 누를 수는 없고 코멘트는 달 수 있다
-            for screen in model.planned.iter().filter(|s| s.app == app.id) {
+            for screen in planned_screens {
                 let n = self.count(|c| c.target.id == screen.id);
                 let ask = if screen.status == "보류" && !screen.ask.is_empty() { format!(" 협의 필요: {}", screen.ask) } else { String::new() };
                 let mut row = h_flex()
@@ -243,8 +286,8 @@ impl ReviewView {
                             .child(div().text_xs().text_color(muted).child(screen.id.clone()))
                             .child(div().text_xs().text_color(muted).child(format!("{}{ask}", screen.desc))),
                     )
-                    .children(count_badge(n, cx))
-                    .child(div().flex_shrink_0().px_1().rounded(px(4.)).border_1().border_color(border).text_xs().child(screen.status.clone()));
+                    .children(count_pill(n, cx))
+                    .child(kind_badge(&screen.status, cx));
                 if can_comment {
                     let target = self.target_of("screen", screen.id.clone(), screen.title.clone(), format!("화면 목록 · {}", screen.status));
                     row = row.child(Button::new(("planned-add", px_ix)).xsmall().ghost().label("＋").tooltip("이 화면에 코멘트").on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx))));
@@ -253,16 +296,24 @@ impl ReviewView {
                 px_ix += 1;
             }
         }
+        if !shown_any && !query.is_empty() {
+            list = list.child(div().p_2().child(note("검색 조건에 맞는 화면이 없습니다", cx)));
+        }
         list
     }
 
-    fn doc_list(&self, cx: &mut Context<Self>) -> Div {
+    fn doc_list(&self, query: &str, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let mut list = v_flex().gap_1().child(div().px_2().pt_2().pb_1().text_xs().font_semibold().text_color(muted).child("설계 문서"));
         if self.docs.is_empty() {
             return list.child(div().p_2().child(note(if self.page_ready { "이 버전에는 문서가 없습니다" } else { "문서 목록을 불러오는 중" }, cx)));
         }
+        let mut shown_any = false;
         for (ix, doc) in self.docs.iter().enumerate() {
+            if !filter_matches(query, &[&doc.no, &doc.title, &doc.size]) {
+                continue;
+            }
+            shown_any = true;
             let id = doc.id.clone();
             let current = self.doc.as_ref() == Some(&doc.id);
             let n = self.count(|c| doc.targets.contains(&c.target.id));
@@ -271,8 +322,11 @@ impl ReviewView {
                     .on_click(cx.listener(move |this, _, _, cx| this.open_doc(id.clone(), cx)))
                     .child(div().flex_shrink_0().text_xs().font_semibold().text_color(muted).child(doc.no.clone()))
                     .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(doc.title.clone())).child(div().text_xs().text_color(muted).child(doc.size.clone())))
-                    .children(count_badge(n, cx)),
+                    .children(count_pill(n, cx)),
             );
+        }
+        if !shown_any && !query.is_empty() {
+            return list.child(div().p_2().child(note("검색 조건에 맞는 문서가 없습니다", cx)));
         }
         list.child(div().p_2().child(note("표의 행과 문단마다 코멘트를 달 수 있습니다. 02~05, 08의 목록 표는 설계 원본에서 뽑은 것이고, 11은 문서들의 연결을 모은 표입니다", cx)))
     }

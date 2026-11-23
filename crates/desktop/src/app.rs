@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use feedev_core::{CreateProject, Me, MenuItem, ProjectDetail, SetupRequest, sysperm};
+use feedev_core::{AnalysisReportRecord, CreateProject, DesignStatus, Me, MenuItem, ProjectDetail, SetupRequest, review::ReviewState, sysperm};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName,
     button::{Button, ButtonVariants as _},
@@ -18,12 +18,12 @@ use gpui_kit::component::{Sizable as _, StyledExt as _};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    analysis_page::AnalysisView,
+    analysis_page::{AnalysisView, OpenMenu},
     client::{self, Api},
     develop_page::DevelopView,
     git_pages::{GitHostsView, ReposView},
     infra_page::{DevEnvView, InfraView},
-    local_server,
+    local_server, local_settings,
     pages::{AccountView, FeedbackView, FilesView, MembersView, SettingsView, UsersView},
     review::ReviewView,
     settings_pages::{AgentSettingsView, LlmSettingsView},
@@ -340,13 +340,32 @@ struct NewProject {
     description: Entity<InputState>,
 }
 
+#[derive(Default)]
+struct OverviewStats {
+    loaded_for: String,
+    design: Option<DesignStatus>,
+    latest_analysis: Option<AnalysisReportRecord>,
+    review: Option<ReviewState>,
+    tasks_total: usize,
+    tasks_done: usize,
+    tasks_review: usize,
+    test_runs_total: usize,
+    test_runs_passed: usize,
+    asis_repos: usize,
+    code_repos: usize,
+    as_is_folder: Option<PathBuf>,
+    code_folder: Option<PathBuf>,
+}
+
 pub struct MainView {
     api: Api,
     me: Me,
     project: Option<ProjectDetail>,
+    overview: OverviewStats,
     /// 지금 열린 메뉴의 번호
     active: String,
     page: Page,
+    _page_sub: Option<Subscription>,
     error: Option<String>,
     busy: bool,
     new_project: Option<NewProject>,
@@ -380,7 +399,43 @@ impl MainView {
             });
         }
         let _ = (&window, &cx);
-        Self { api, me, project: None, active: "projects".into(), page: Page::Projects, error: None, busy: false, new_project: None }
+        Self { api, me, project: None, overview: OverviewStats::default(), active: "projects".into(), page: Page::Projects, _page_sub: None, error: None, busy: false, new_project: None }
+    }
+
+    fn load_overview(&mut self, slug: String, cx: &mut Context<Self>) {
+        let api = self.api.clone();
+        ui::run(
+            cx,
+            move || {
+                let design = api.design_status(&slug).ok();
+                let latest_analysis = api.list_analysis(&slug).ok().and_then(|mut v| if v.is_empty() { None } else { Some(v.remove(0)) });
+                let review = api.review_state(&slug).ok();
+                let tasks = api.list_tasks(&slug).unwrap_or_default();
+                let test_runs = api.list_test_runs(&slug).unwrap_or_default();
+                let git = api.project_git(&slug).ok();
+                let cfg = local_settings::load();
+                Ok(OverviewStats {
+                    loaded_for: slug.clone(),
+                    design,
+                    latest_analysis,
+                    review,
+                    tasks_total: tasks.len(),
+                    tasks_done: tasks.iter().filter(|t| t.status == "done").count(),
+                    tasks_review: tasks.iter().filter(|t| t.status == "review").count(),
+                    test_runs_total: test_runs.len(),
+                    test_runs_passed: test_runs.iter().filter(|r| r.passed).count(),
+                    asis_repos: git.as_ref().map(|g| g.repos.iter().filter(|r| r.role == "as-is").count()).unwrap_or(0),
+                    code_repos: git.as_ref().map(|g| g.repos.iter().filter(|r| r.role == "code").count()).unwrap_or(0),
+                    as_is_folder: cfg.as_is_workspace_for(&api.server, &slug),
+                    code_folder: cfg.code_workspace_for(&api.server, &slug),
+                })
+            },
+            |this, res, _| {
+                if let Ok(stats) = res {
+                    this.overview = stats;
+                }
+            },
+        );
     }
 
     fn reload_me(&mut self, cx: &mut Context<Self>) {
@@ -428,9 +483,11 @@ impl MainView {
             return self.open_local(id, window, cx);
         }
         self.error = None;
+        self._page_sub = None;
         let api = self.api.clone();
         if let Some(project) = self.project.clone() {
             let Some(item) = project.menu.iter().find(|m| m.id == id).cloned() else { return };
+            let slug = project.summary.slug.clone();
             self.page = if item.stage != "ready" {
                 Page::Planned(item)
             } else {
@@ -440,13 +497,22 @@ impl MainView {
                     "work" => Page::Work(cx.new(|cx| WorkView::new(api, project, window, cx))),
                     "files" => Page::Files(cx.new(|cx| FilesView::new(api, project, cx))),
                     "repos" => Page::Repos(cx.new(|cx| ReposView::new(api, project, window, cx))),
-                    "analysis" => Page::Analysis(cx.new(|cx| AnalysisView::new(api, project, cx))),
+                    "analysis" => {
+                        let view = cx.new(|cx| AnalysisView::new(api, project, cx));
+                        self._page_sub = Some(cx.subscribe_in(&view, window, |this, _, ev: &OpenMenu, window, cx| {
+                            this.open_menu(ev.0, window, cx);
+                        }));
+                        Page::Analysis(view)
+                    }
                     "develop" => Page::Develop(cx.new(|cx| DevelopView::new(api, project, window, cx))),
                     "infra" => Page::Infra(cx.new(|cx| InfraView::new(api, project, cx))),
                     "devenv" => Page::DevEnv(cx.new(|cx| DevEnvView::new(api, project, window, cx))),
                     "members" => Page::Members(cx.new(|cx| MembersView::new(api, project, window, cx))),
                     "settings" => Page::Settings(cx.new(|cx| SettingsView::new(api, project, self.me.user.system_admin, window, cx))),
-                    _ => Page::Overview,
+                    _ => {
+                        self.load_overview(slug, cx);
+                        Page::Overview
+                    }
                 }
             };
         } else {
@@ -621,44 +687,174 @@ impl MainView {
 
     fn overview_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = &self.project else { return div().into_any_element() };
-        let ready: Vec<String> = p.menu.iter().filter(|m| m.stage == "ready" && m.id != "overview").map(|m| m.label.clone()).collect();
-        let planned: Vec<String> = p.menu.iter().filter(|m| m.stage != "ready").map(|m| m.label.clone()).collect();
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let radius = cx.theme().radius;
         let has_menu = |id: &str| p.menu.iter().any(|m| m.id == id && m.stage == "ready");
-        let mut actions = ui::row().flex_wrap();
-        if has_menu("analysis") {
-            actions = actions.child(Button::new("go-analysis").label("1. 분석 · 설계").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx))));
+        let ov = (self.overview.loaded_for == p.summary.slug).then_some(&self.overview);
+
+        let stage_card = |step_no: &'static str, title: &'static str, summary: String, badges: Vec<String>, btn_id: &'static str, btn_label: &'static str, menu_id: &'static str, primary: bool, cx: &mut Context<Self>| {
+            let mut c = v_flex()
+                .flex_1()
+                .min_w(px(300.))
+                .gap_2()
+                .p_4()
+                .rounded(radius)
+                .border_1()
+                .border_color(border)
+                .child(h_flex().gap_2().items_center().child(chip(step_no, cx)).child(div().font_semibold().child(title)))
+                .child(div().text_sm().text_color(muted).child(summary));
+            if !badges.is_empty() {
+                c = c.child(h_flex().gap_1().flex_wrap().children(badges.into_iter().map(|b| chip(b, cx))));
+            }
+            if has_menu(menu_id) {
+                let b = Button::new(btn_id).small().label(btn_label).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu_id, window, cx)));
+                c = c.child(ui::row().child(if primary { b.primary() } else { b }));
+            }
+            c
+        };
+
+        let mut page = ui::page("overview", format!("{} · 기존 코드 리빌드 허브", p.summary.name), cx)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(chip(format!("내 역할: {}", p.summary.role_name), cx))
+                    .child(chip(p.summary.slug.clone(), cx))
+                    .child(chip(
+                        match (p.design_source.as_str(), p.design_ready) {
+                            ("git", true) => "설계 원본: Git 저장소",
+                            ("git", false) => "설계 원본: Git 동기화 필요",
+                            ("folder", _) => "설계 원본: 로컬 폴더",
+                            _ => "설계 원본: 미생성",
+                        },
+                        cx,
+                    ))
+                    .children(ov.and_then(|o| o.as_is_folder.as_ref()).map(|f| chip(format!("AS-IS 폴더: {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx)))
+                    .children(ov.and_then(|o| o.code_folder.as_ref()).map(|f| chip(format!("개발 코드: {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx))),
+            )
+            .children((!p.summary.description.is_empty()).then(|| div().text_sm().child(p.summary.description.clone())));
+
+        let has_design_live = ov.and_then(|o| o.design.as_ref()).map(|d| d.has_design).unwrap_or(p.design_ready);
+        if !has_design_live && has_menu("analysis") {
+            page = page.child(
+                v_flex()
+                    .gap_2()
+                    .p_4()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(cx.theme().primary)
+                    .child(div().font_semibold().child("기존 코드에서 리빌드 시작하기"))
+                    .child(note("1) [분석 · 설계]에서 기존 코드(AS-IS) 로컬 폴더나 Git 저장소를 지정해 정적 역공학 분석을 실행하십시오. 2) 분석 결과로 11종 설계 문서·다중 화면 시연·시스템 단계·SVG 4종이 포함된 리빌드 초안을 합성하고 첫 버전(v0.1)을 만드십시오. 3) [설계 검토]에서 팀·고객 피드백을 확정한 뒤 [구현 · 추적]에서 AS-IS 동등성을 검증하며 리빌드하십시오.", cx))
+                    .child(ui::row().child(Button::new("start-rebuild-guide").small().primary().label("1단계: 기존 코드 분석 시작 →").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx))))),
+            );
         }
-        if has_menu("work") {
-            actions = actions.child(Button::new("go-work").label("2. 설계 작업").on_click(cx.listener(|this, _, window, cx| this.open_menu("work", window, cx))));
+
+        // 4단계 리빌드 파이프라인 카드
+        let (s1_sum, s1_badges) = match ov.and_then(|o| o.latest_analysis.as_ref()) {
+            Some(rep) => {
+                let p0 = rep.as_is.rebuild_risks.iter().filter(|r| r.severity == "P0").count();
+                let mut b = vec![
+                    format!("파일 {}개", rep.as_is.files_scanned),
+                    format!("API {}건", rep.as_is.endpoints.len()),
+                    format!("테이블 {}건", rep.as_is.entities.len()),
+                    format!("도메인 {}개", rep.as_is.domains.len()),
+                ];
+                if p0 > 0 {
+                    b.push(format!("P0 위험 {p0}건"));
+                }
+                (rep.summary.clone(), b)
+            }
+            None => (
+                "기존 코드(로컬 폴더 또는 AS-IS Git)와 자료실 문서를 정적 역공학 분석해 리빌드 초안 SSOT와 구현 계약을 합성합니다.".into(),
+                ov.filter(|o| o.asis_repos > 0).map(|o| vec![format!("AS-IS Git {}개", o.asis_repos)]).unwrap_or_default(),
+            ),
+        };
+
+        let (s2_sum, s2_badges) = match ov.and_then(|o| o.review.as_ref()) {
+            Some(rv) => {
+                let vers = rv.versions.iter().filter(|v| !v.work).count();
+                let open_s = rv.sessions.iter().filter(|s| s.status == "open").count();
+                let shared_s = rv.sessions.iter().filter(|s| s.status == "shared").count();
+                let latest = rv.versions.iter().rev().find(|v| !v.work).or(rv.versions.last()).map(|v| v.id.clone()).unwrap_or_else(|| "없음".into());
+                let mut b = vec![format!("최신 {latest}"), format!("고정 버전 {vers}개"), format!("진행 세션 {open_s} · 확정 {shared_s}")];
+                if let Some(m) = &rv.meeting_session {
+                    b.push(format!("회의 세션 {m}"));
+                }
+                ("화면 시연·11종 설계 문서·시스템 단계·호출 흐름을 검토하고 코멘트를 확정·공유합니다.".into(), b)
+            }
+            None => ("화면 시연과 11종 설계 문서, 호출 흐름을 검토하고 회의 피드백을 확정합니다.".into(), Vec::new()),
+        };
+
+        let (s3_sum, s3_badges) = match ov.and_then(|o| o.design.as_ref()) {
+            Some(ds) => {
+                let state_txt = if !ds.has_design {
+                    "작업본(design/)이 아직 없습니다. [분석 · 설계]에서 초안을 생성하거나 [설계 작업]에서 초기화하십시오."
+                } else if ds.same_as.is_some() {
+                    "작업본이 최신 고정 버전과 일치합니다. 피드백 반영·독립 리뷰 후 새 버전을 발행하십시오."
+                } else {
+                    "작업본(design/)에 아직 버전으로 남기지 않은 변경 사항이 있습니다. 정합성 검사 후 버전을 발행하십시오."
+                };
+                let mut b = vec![format!("원본: {}", ds.source), format!("버전 {}개", ds.versions.len())];
+                if let Some(same) = &ds.same_as {
+                    b.push(format!("작업본 = {same}"));
+                } else if ds.has_design {
+                    b.push("미발행 변경 있음".into());
+                }
+                (state_txt.into(), b)
+            }
+            None => ("정합성 검사·SVG 그림 재생성·버전 발행·AI 설계 고도화·독립 리뷰를 수행합니다.".into(), Vec::new()),
+        };
+
+        let (s4_sum, s4_badges) = match ov {
+            Some(o) if o.tasks_total > 0 || o.test_runs_total > 0 => (
+                "설계 Diff 기반 구현 태스크 DAG, AI 코딩·검증, 양방향 추적, AS-IS→TO-BE 동등성(Parity) 및 Drift를 관리합니다.".into(),
+                vec![
+                    format!("태스크 완료 {}/{}", o.tasks_done, o.tasks_total),
+                    format!("리뷰 대기 {}건", o.tasks_review),
+                    format!("자동 시험 통과 {}/{}", o.test_runs_passed, o.test_runs_total),
+                ],
+            ),
+            _ => (
+                "확정된 리빌드 설계에서 태스크 DAG를 생성하고 기존 코드(AS-IS) 대비 구현 동등성과 Drift를 검증합니다.".into(),
+                ov.filter(|o| o.code_repos > 0).map(|o| vec![format!("코드 Git {}개", o.code_repos)]).unwrap_or_default(),
+            ),
+        };
+
+        let row1 = h_flex()
+            .gap_3()
+            .flex_wrap()
+            .items_stretch()
+            .child(stage_card("1단계", "기존 코드 역공학 · 초안 합성", s1_sum, s1_badges, "go-analysis", "분석 · 설계 열기", "analysis", !has_design_live, cx))
+            .child(stage_card("2단계", "설계 검토 · 피드백 확정", s2_sum, s2_badges, "go-review", "설계 검토 열기", "review", has_design_live, cx));
+        let row2 = h_flex()
+            .gap_3()
+            .flex_wrap()
+            .items_stretch()
+            .child(stage_card("3단계", "설계 작업 · 버전 · 독립 리뷰", s3_sum, s3_badges, "go-work", "설계 작업 열기", "work", false, cx))
+            .child(stage_card("4단계", "리빌드 구현 · 동등성 추적", s4_sum, s4_badges, "go-develop", "구현 · 추적 열기", "develop", false, cx));
+
+        let mut quick = ui::row().flex_wrap();
+        if has_menu("feedback") {
+            quick = quick.child(Button::new("go-feedback").small().ghost().label("피드백 수신함").on_click(cx.listener(|this, _, window, cx| this.open_menu("feedback", window, cx))));
         }
-        if has_menu("review") {
-            actions = actions.child(Button::new("go-review").primary().label("3. 설계 검토").on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx))));
+        if has_menu("files") {
+            quick = quick.child(Button::new("go-files").small().ghost().label("자료실").on_click(cx.listener(|this, _, window, cx| this.open_menu("files", window, cx))));
         }
-        if has_menu("develop") {
-            actions = actions.child(Button::new("go-develop").label("4. 구현 · 추적").on_click(cx.listener(|this, _, window, cx| this.open_menu("develop", window, cx))));
+        if has_menu("repos") {
+            quick = quick.child(Button::new("go-repos").small().ghost().label("저장소").on_click(cx.listener(|this, _, window, cx| this.open_menu("repos", window, cx))));
         }
         if has_menu("infra") {
-            actions = actions.child(Button::new("go-infra").ghost().label("인프라").on_click(cx.listener(|this, _, window, cx| this.open_menu("infra", window, cx))));
+            quick = quick.child(Button::new("go-infra").small().ghost().label("인프라(IaC·보안)").on_click(cx.listener(|this, _, window, cx| this.open_menu("infra", window, cx))));
         }
         if has_menu("devenv") {
-            actions = actions.child(Button::new("go-devenv").ghost().label("개발환경").on_click(cx.listener(|this, _, window, cx| this.open_menu("devenv", window, cx))));
+            quick = quick.child(Button::new("go-devenv").small().ghost().label("개발환경(Compose·시드)").on_click(cx.listener(|this, _, window, cx| this.open_menu("devenv", window, cx))));
         }
-        ui::page("overview", p.summary.name.clone(), cx)
-            .child(ui::row().child(chip(format!("내 역할: {}", p.summary.role_name), cx)).child(chip(p.summary.slug.clone(), cx)))
-            .children((!p.summary.description.is_empty()).then(|| div().child(p.summary.description.clone())))
-            .child(note(
-                match (p.design_source.as_str(), p.design_ready) {
-                    ("git", true) => "설계 원본: 연결한 Git 저장소",
-                    ("git", false) => "설계 원본: Git 저장소를 연결했지만 아직 받아 오지 못했습니다. [저장소]에서 상태를 확인하십시오.",
-                    ("folder", _) => "설계 원본: 서버 컴퓨터의 폴더",
-                    _ => "설계 원본: 아직 없습니다. [분석 · 설계]에서 초안을 생성하거나 [저장소]에서 설계 저장소를 연결하십시오.",
-                },
-                cx,
-            ))
-            .child(note(format!("쓸 수 있는 메뉴: {}", ready.join(", ")), cx))
-            .children((!planned.is_empty()).then(|| note(format!("다음 단계에서 열리는 메뉴: {}", planned.join(", ")), cx)))
-            .child(actions)
-            .into_any_element()
+        let slug_reload = p.summary.slug.clone();
+        quick = quick.child(Button::new("reload-overview").small().ghost().label("현황 새로고침").on_click(cx.listener(move |this, _, _, cx| this.load_overview(slug_reload.clone(), cx))));
+
+        page.child(row1).child(row2).child(quick).into_any_element()
     }
 }
 

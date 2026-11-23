@@ -14,6 +14,7 @@
 | `tests/design_smoke.py` | 설계 작업: 설계 원본 만들기, 검사, 버전 만들기와 되돌리기, 문서 내보내기, 처리 결과 적기 |
 | `tests/phase1_smoke.py` | Phase 1 E2E: `feedev.json` 정책, 구성도 SVG 생성, 단일 파일 HTML 내보내기, `rootPath` 전환, 실행·리뷰 이력 DB, Git 묶음 내려받기 및 서버 검증 PR 제출 |
 | `tests/phase2_3_smoke.py` | Phase 2·3 E2E: AS-IS·RFP·OpenAPI 분석, 검사 통과 초안 생성, OpenAPI·DDL·Gherkin·권한 계약, 시맨틱 Diff·태스크 DAG, IaC 생성·보안 감사, 개발환경, 양방향 추적·Drift·인계 리포트 |
+| `tests/rebuild_e2e.py` | 기존 코드 리빌드 E2E: 다중 도메인 AS-IS 코드 정적 역공학(로컬 분석 전달 포함) → 11종 문서·다중 화면·시스템 단계·SVG 4종 초안 합성 → 헤드리스 Chrome 화면 검증 → 세션/코멘트/확정 → AS-IS→TO-BE 동등성(Parity) 검증 |
 | `crates/core/tests/node_parity.rs` | 옮긴 설계 도구가 예전 도구(Node)와 같은 결과를 내는지 맞춰 봄(예전 설계 저장소가 있을 때만 돈다) |
 | `tests/git_smoke.py` · `fake_git_host.py` | Git 연동을 끝에서 끝까지. 실제 호스트 대신 이 컴퓨터에 띄운 시험용 호스트에 붙음 |
 
@@ -228,7 +229,6 @@ FEEDEV_LEGACY_REPO=<예전 설계 저장소 폴더> cargo test -p feedev-core --
 
 ## 아직 없는 것
 
-- 설계 검토: 코멘트 쓰는 칸의 `⌘ + Enter` 등록
 - 분석·구현 고도화: PDF/DOCX/HWP 바이너리 문서 텍스트 추출, 실시간 코딩 에이전트 스트리밍 중지 버튼 및 worktree 병렬 실행, IaC 원격 클라우드 drift(`terraform plan` 자동 실행)
 - LLM 연결: AWS Bedrock, Google Vertex AI, Azure, 사용자 정의 머리말, 서버 쪽(중앙)의 LLM 연결, 프로젝트별로 쓸 수 있는 모델을 정하는 정책
 - Git: 저장소가 바뀌면 알아서 다시 받기(지금은 [동기화]를 눌러야 한다), SSH 접속, Bitbucket Data Center, OAuth 앱 연결

@@ -69,6 +69,7 @@ if [ -n "$MATERIAL" ]; then
   python3 "$HERE/design_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
   python3 "$HERE/phase1_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
   python3 "$HERE/phase2_3_smoke.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
+  python3 "$HERE/rebuild_e2e.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
 else
   echo "시험 재료(버전과 세션 기록이 쌓인 설계 저장소)가 없어 검토·Git·설계 작업 시험을 건너뜁니다: $LEGACY"
   echo "FEEDEV_LEGACY_REPO=<그 폴더> tests/run.sh 로 다시 돌리십시오. 지금은 첫 설정 시험만 돌립니다."

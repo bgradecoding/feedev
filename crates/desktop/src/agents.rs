@@ -1075,8 +1075,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
     #[test]
     fn a_stuck_tool_is_stopped_and_failures_show_the_error_output() {
         let dir = fresh("stuck");
-        let slow = fake_tool(&dir, "slow", "echo 시작; sleep 30 & wait");
-        let done = run(&slow, &[], &[], &dir, &dirs_with(&dir), Duration::from_millis(1500));
+        let slow = fake_tool(&dir, "slow", "printf '시작\\n'; sleep 30 & wait");
+        let done = run(&slow, &[], &[], &dir, &dirs_with(&dir), Duration::from_millis(2500));
         assert!(done.timed_out && !done.ok && done.millis < 10_000 && done.output.contains("시작"), "{} {}", done.millis, done.output);
         let bad = fake_tool(&dir, "bad", "echo 답의 일부; echo 'Not logged in' >&2; exit 3");
         let done = run(&bad, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(5));

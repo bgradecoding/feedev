@@ -6,7 +6,7 @@
 //! - 자동화 시험 이력 (`/test-runs`) 및 설계↔코드↔테스트 양방향 추적·Drift·인계 리포트 (`/trace`)
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::HashSet,
     fs,
     path::{Path as FsPath, PathBuf},
 };
@@ -177,7 +177,7 @@ pub async fn run_analysis(State(state): State<Shared>, user: AuthUser, Path(slug
         }
     }
 
-    // 2) 연결된 AS-IS Git 저장소 정적 역공학 분석 (subdir 반영 + spawn_blocking)
+    // 2) 연결된 AS-IS Git 저장소 + 로컬 폴더(시스템 관리자) + 데스크톱 로컬 분석 결과 병합
     let wanted_repos: HashSet<String> = body.repo_ids.iter().cloned().collect();
     let repo_rows = sqlx::query("select id, path, subdir from project_repos where project_id = $1 and role = 'as-is' and state = 'ready' order by created_at asc")
         .bind(ctx.id)
@@ -196,31 +196,25 @@ pub async fn run_analysis(State(state): State<Shared>, user: AuthUser, Path(slug
             repo_dirs.push(dir);
         }
     }
-    let analyzed_repos = repo_dirs.len();
-    let merged_as_is = tokio::task::spawn_blocking(move || {
-        let mut merged = AsIsReport::default();
-        let mut fw_set = BTreeSet::new();
-        let mut env_set = BTreeSet::new();
-        let mut auth_set = BTreeSet::new();
-        for dir in repo_dirs {
-            let part = analyze::analyze_codebase(&dir);
-            merged.files_scanned += part.files_scanned;
-            for (k, v) in part.languages {
-                *merged.languages.entry(k).or_insert(0) += v;
+    if !body.local_code_paths.is_empty() {
+        user.require_system_admin()?;
+        for raw in &body.local_code_paths {
+            let p = FsPath::new(raw.trim());
+            if !p.is_absolute() || !p.is_dir() {
+                return Err(AppError::bad(format!("기존 코드 폴더를 찾지 못했습니다: {raw}")));
             }
-            fw_set.extend(part.frameworks);
-            env_set.extend(part.env_vars);
-            auth_set.extend(part.auth_signals);
-            merged.endpoints.extend(part.endpoints);
-            merged.entities.extend(part.entities);
-            merged.screens.extend(part.screens);
-            merged.test_files.extend(part.test_files);
-            merged.debt_notes.extend(part.debt_notes);
+            repo_dirs.push(p.to_path_buf());
         }
-        merged.frameworks = fw_set.into_iter().collect();
-        merged.env_vars = env_set.into_iter().collect();
-        merged.auth_signals = auth_set.into_iter().collect();
-        merged
+    }
+    let has_client_asis = body.client_as_is.is_some();
+    let client_as_is = body.client_as_is;
+    let analyzed_sources = repo_dirs.len() + usize::from(has_client_asis);
+    let merged_as_is = tokio::task::spawn_blocking(move || {
+        let mut parts: Vec<AsIsReport> = repo_dirs.into_iter().map(|dir| analyze::analyze_codebase(&dir)).collect();
+        if let Some(local_rep) = client_as_is {
+            parts.push(local_rep);
+        }
+        analyze::merge_as_is_reports(parts)
     })
     .await
     .map_err(|_| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "AS-IS 정적 분석 작업을 끝내지 못했습니다"))?;
@@ -234,9 +228,11 @@ pub async fn run_analysis(State(state): State<Shared>, user: AuthUser, Path(slug
     all_eps.extend(merged_as_is.endpoints.clone());
     let unique_ep_count = analyze::dedup_endpoints(&all_eps).len();
     let summary = format!(
-        "자료 {analyzed_files}건{skip_note} · AS-IS 저장소 {analyzed_repos}개 분석: 요구사항 {}건 · API {unique_ep_count}건 · 엔티티 {}건 · 미결 질문 {}건",
+        "자료 {analyzed_files}건{skip_note} · AS-IS 코드원 {analyzed_sources}곳 분석: 요구사항 {}건 · API {unique_ep_count}건 · 엔티티 {}건 · 화면 {}개 · 위험 {}건 · 미결 질문 {}건",
         extracted.requirements.len(),
         merged_as_is.entities.len(),
+        merged_as_is.screens.len(),
+        merged_as_is.rebuild_risks.len(),
         extracted.open_questions.len()
     );
     let id = Uuid::new_v4();
@@ -281,10 +277,7 @@ pub async fn apply_draft(State(state): State<Shared>, user: AuthUser, Path(slug)
         ),
         None => (AsIsReport::default(), DocExtractResult::default()),
     };
-    let mut endpoints = extracted.endpoints.clone();
-    endpoints.extend(as_is.endpoints.clone());
-    let endpoints = analyze::dedup_endpoints(&endpoints);
-    let draft = analyze::synthesize_draft_design(&ctx.summary.name, &extracted.requirements, &endpoints, &as_is.entities, &extracted.open_questions);
+    let draft = analyze::synthesize_rebuild_design(&ctx.summary.name, &as_is, &extracted);
 
     if body.write_to_folder {
         if ctx.design_source != "folder" {
@@ -667,7 +660,12 @@ pub async fn run_trace(State(state): State<Shared>, user: AuthUser, Path(slug): 
             created_at: r.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
         })
         .collect();
-    let report = tokio::task::spawn_blocking(move || trace::analyze_code_trace(&model, &code_root, &summaries))
+    let latest_asis: Option<AsIsReport> = sqlx::query_scalar::<_, Value>("select as_is from analysis_reports where project_id = $1 order by created_at desc limit 1")
+        .bind(ctx.id)
+        .fetch_optional(&state.db)
+        .await?
+        .and_then(|v| serde_json::from_value(v).ok());
+    let report = tokio::task::spawn_blocking(move || trace::analyze_code_trace_with_asis(&model, &code_root, &summaries, latest_asis.as_ref()))
         .await
         .map_err(|_| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, "양방향 추적 분석을 끝내지 못했습니다"))?;
     Ok(Json(report))

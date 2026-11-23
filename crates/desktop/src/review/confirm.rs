@@ -30,7 +30,13 @@ impl ReviewView {
                 };
                 format!("{at}에 확정해 공유한 세션입니다. 공유한 내용은 고칠 수 없습니다. {work}")
             }
-            "discarded" => "폐기한 세션입니다.".into(),
+            "discarded" => {
+                if s.discard_reason.is_empty() {
+                    "폐기한 세션입니다.".into()
+                } else {
+                    format!("폐기한 세션입니다. 사유: {}", s.discard_reason)
+                }
+            }
             _ => "회의에서 적은 코멘트를 검토합니다. 내용을 고치거나 공유에서 뺀 뒤 [피드백 확정 및 공유]를 누르면 이 버전 기준의 확정본이 작업자에게 전달됩니다. 그 전에는 전달되지 않습니다.".into(),
         };
 
@@ -55,7 +61,7 @@ impl ReviewView {
             body = body.child(note("이 세션에는 코멘트가 없습니다.", cx));
         } else {
             let head = |label: &'static str, w: f32| div().w(px(w)).flex_shrink_0().text_xs().text_color(muted).child(label);
-            body = body.child(h_flex().gap_3().px_2().pb_1().border_b_1().border_color(border).child(head("공유", 56.)).child(head("번호", 96.)).child(head("대상", 230.)).child(head("종류 · 발언", 110.)).child(div().flex_1().text_xs().text_color(muted).child("내용")).child(head("", 96.)));
+            body = body.child(h_flex().gap_3().px_2().pb_1().border_b_1().border_color(border).child(head("공유", 56.)).child(head("번호", 96.)).child(head("대상", 210.)).child(head("종류 · 발언", 180.)).child(div().flex_1().text_xs().text_color(muted).child("내용")).child(head("", 96.)));
         }
         for (ix, c) in rows.into_iter().enumerate() {
             let author = c.author.as_ref().and_then(|a| a.name.clone()).unwrap_or_default();
@@ -68,6 +74,26 @@ impl ReviewView {
                     .child(Button::new(("rv-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx))))
                     .child(Button::new(("rv-del", ix)).xsmall().ghost().label("삭제").on_click(cx.listener(move |this, _, _, cx| this.delete(id_del.clone(), cx))));
             }
+            let kind_speaker = if editable {
+                let id_k = c.id.clone();
+                let id_sp = c.id.clone();
+                v_flex()
+                    .w(px(180.))
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(h_flex().gap_1().flex_wrap().children(KINDS.iter().enumerate().map(|(ki, k)| {
+                        let cid = id_k.clone();
+                        let val = (*k).to_string();
+                        Button::new(("rv-k", ix * 10 + ki)).xsmall().label(*k).selected(c.kind == *k).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), Some(val.clone()), None, cx)))
+                    })))
+                    .child(h_flex().gap_1().flex_wrap().children(SPEAKERS.iter().enumerate().map(|(si, sp)| {
+                        let cid = id_sp.clone();
+                        let val = (*sp).to_string();
+                        Button::new(("rv-sp", ix * 10 + si)).xsmall().label(*sp).selected(c.speaker == *sp).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), None, Some(val.clone()), cx)))
+                    })))
+            } else {
+                v_flex().w(px(180.)).flex_shrink_0().gap_1().child(kind_badge(&c.kind, cx)).child(chip(c.speaker.clone(), cx))
+            };
             body = body.child(
                 h_flex()
                     .gap_3()
@@ -78,9 +104,9 @@ impl ReviewView {
                     .border_color(border)
                     .when(!c.include, |d| d.opacity(0.55))
                     .child(div().w(px(56.)).flex_shrink_0().child(Switch::new(("rv-inc", ix)).checked(c.include).disabled(!(open && self.can(perm::COMMENT_MODERATE))).on_change(cx.listener(move |this, value: &bool, _, cx| this.set_include(id_inc.clone(), *value, cx)))))
-                    .child(v_flex().w(px(96.)).flex_shrink_0().gap_1().child(div().text_xs().font_semibold().child(c.id.clone())).children((!author.is_empty()).then(|| div().text_xs().text_color(muted).child(author))).children(c.internal.then(|| chip("내부", cx))))
-                    .child(v_flex().w(px(230.)).flex_shrink_0().child(div().text_xs().text_color(muted).child(target_id)).child(div().text_xs().child(target_rest)))
-                    .child(v_flex().w(px(110.)).flex_shrink_0().gap_1().child(chip(c.kind.clone(), cx)).child(chip(c.speaker.clone(), cx)))
+                    .child(v_flex().w(px(96.)).flex_shrink_0().gap_1().child(div().text_xs().font_semibold().child(c.id.clone())).children((!author.is_empty()).then(|| div().text_xs().text_color(muted).child(author))).children(c.internal.then(|| kind_badge("내부", cx))))
+                    .child(v_flex().w(px(210.)).flex_shrink_0().child(div().text_xs().text_color(muted).child(target_id)).child(div().text_xs().child(target_rest)))
+                    .child(kind_speaker)
                     .child(div().flex_1().min_w_0().text_sm().child(c.text.clone()))
                     .child(actions),
             );

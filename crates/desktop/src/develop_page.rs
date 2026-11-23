@@ -40,6 +40,7 @@ pub struct DevelopView {
     to_ver: Entity<InputState>,
     diff_preview: Option<DiffAndTasksResponse>,
     tasks: Vec<ImplTaskRecord>,
+    task_filter: Option<&'static str>,
     test_runs: Vec<TestRunRecord>,
     expanded_run: Option<String>,
     // 로컬 코드 저장소 + 코딩 파이프라인
@@ -67,6 +68,7 @@ impl DevelopView {
             to_ver: cx.new(|cx| InputState::new(window, cx).placeholder("대상 버전(비우면 작업본)").default_value("work")),
             diff_preview: None,
             tasks: Vec::new(),
+            task_filter: None,
             test_runs: Vec::new(),
             expanded_run: None,
             code_folder: saved_code,
@@ -352,13 +354,15 @@ impl DevelopView {
                         .into_iter()
                         .map(|r| TestRunSummary { id: r.id, command: r.command, passed: r.passed, summary: r.summary, linked_refs: r.linked_refs, created_at: r.created_at })
                         .collect();
-                    Ok(trace::analyze_code_trace(&model_val, &code_root, &runs))
+                    let latest_as_is = api.list_analysis(&slug).ok().and_then(|mut reps| if reps.is_empty() { None } else { Some(reps.remove(0).as_is) });
+                    Ok(trace::analyze_code_trace_with_asis(&model_val, &code_root, &runs, latest_as_is.as_ref()))
                 },
                 |this, res, _| {
                     this.busy = false;
                     match res {
                         Ok(rep) => {
-                            this.notice = Some(format!("추적 완료: 검증률 {}% ({}/{}) · Drift {}건", rep.coverage_pct, rep.verified_count, rep.requirements_total, rep.drifts.len()));
+                            let parity_txt = rep.as_is_parity.as_ref().map(|p| format!(" · AS-IS 동등성 {}%", p.parity_pct)).unwrap_or_default();
+                            this.notice = Some(format!("추적 완료: 검증률 {}% ({}/{}) · Drift {}건{parity_txt}", rep.coverage_pct, rep.verified_count, rep.requirements_total, rep.drifts.len()));
                             this.trace_report = Some(rep);
                         }
                         Err(err) => this.error = Some(err),
@@ -371,7 +375,8 @@ impl DevelopView {
             this.busy = false;
             match res {
                 Ok(rep) => {
-                    this.notice = Some(format!("추적 완료: 검증률 {}% ({}/{}) · Drift {}건", rep.coverage_pct, rep.verified_count, rep.requirements_total, rep.drifts.len()));
+                    let parity_txt = rep.as_is_parity.as_ref().map(|p| format!(" · AS-IS 동등성 {}%", p.parity_pct)).unwrap_or_default();
+                    this.notice = Some(format!("추적 완료: 검증률 {}% ({}/{}) · Drift {}건{parity_txt}", rep.coverage_pct, rep.verified_count, rep.requirements_total, rep.drifts.len()));
                     this.trace_report = Some(rep);
                 }
                 Err(err) => this.error = Some(err),
@@ -487,8 +492,25 @@ impl Render for DevelopView {
         if self.tasks.is_empty() {
             c2 = c2.child(note("아직 생성된 구현 태스크가 없습니다. 위에서 [구현 태스크 DAG 생성·저장]을 누르십시오.", cx));
         } else {
+            let mut filter_row = h_flex().gap_1().flex_wrap().items_center().child(
+                Button::new("tf-all").xsmall().label(format!("전체 {}", self.tasks.len())).selected(self.task_filter.is_none()).on_click(cx.listener(|this, _, _, cx| {
+                    this.task_filter = None;
+                    cx.notify();
+                })),
+            );
+            for (fi, st) in ["todo", "running", "review", "done", "blocked"].into_iter().enumerate() {
+                let cnt = self.tasks.iter().filter(|t| t.status == st).count();
+                if cnt == 0 && self.task_filter != Some(st) {
+                    continue;
+                }
+                filter_row = filter_row.child(Button::new(("tf", fi)).xsmall().label(format!("{st} {cnt}")).selected(self.task_filter == Some(st)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.task_filter = if this.task_filter == Some(st) { None } else { Some(st) };
+                    cx.notify();
+                })));
+            }
+            c2 = c2.child(filter_row);
             let done_keys: std::collections::HashSet<&str> = self.tasks.iter().filter(|t| t.status == "done" || t.status == "review").map(|t| t.task_key.as_str()).collect();
-            for (ix, t) in self.tasks.iter().take(40).enumerate() {
+            for (ix, t) in self.tasks.iter().filter(|t| self.task_filter.is_none_or(|st| t.status == st)).take(40).enumerate() {
                 let task_clone = t.clone();
                 let id_done = t.id.clone();
                 let id_reset = t.id.clone();
@@ -548,15 +570,48 @@ impl Render for DevelopView {
                 .children(self.trace_report.is_some().then(|| Button::new("export-handover").small().ghost().label("시험 결과서·추적표 저장(.md)").on_click(cx.listener(|this, _, window, cx| this.export_handover(window, cx))))),
         );
         if let Some(rep) = &self.trace_report {
-            c3 = c3.child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(chip(format!("요구사항 {}건", rep.requirements_total), cx))
-                    .child(chip(format!("구현 {}건", rep.implemented_count), cx))
-                    .child(chip(format!("테스트 검증 {}건 ({}%)", rep.verified_count, rep.coverage_pct), cx))
-                    .child(chip(format!("Drift {}건", rep.drifts.len()), cx)),
-            );
+            let mut summary_chips = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(chip(format!("요구사항 {}건", rep.requirements_total), cx))
+                .child(chip(format!("구현 {}건", rep.implemented_count), cx))
+                .child(chip(format!("테스트 검증 {}건 ({}%)", rep.verified_count, rep.coverage_pct), cx))
+                .child(chip(format!("Drift {}건", rep.drifts.len()), cx));
+            if let Some(p) = &rep.as_is_parity {
+                summary_chips = summary_chips.child(chip(format!("AS-IS→TO-BE 동등성 {}%", p.parity_pct), cx));
+            }
+            c3 = c3.child(summary_chips);
+            if let Some(p) = &rep.as_is_parity {
+                let mut parity_box = v_flex()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(border)
+                    .child(div().text_xs().font_semibold().child(format!("기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증 ({}%)", p.parity_pct)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(chip(format!("AS-IS API 설계 {}/{}", p.endpoints_in_design, p.endpoints_total), cx))
+                            .child(chip(format!("AS-IS API 신규 구현 {}/{}", p.endpoints_in_new_code, p.endpoints_total), cx))
+                            .child(chip(format!("AS-IS 테이블 설계 {}/{}", p.entities_in_design, p.entities_total), cx))
+                            .child(chip(format!("AS-IS 테이블 신규 구현 {}/{}", p.entities_in_new_code, p.entities_total), cx)),
+                    );
+                if !p.missing_endpoints_in_design.is_empty() {
+                    parity_box = parity_box.child(div().text_xs().text_color(cx.theme().danger).child(format!("설계에 누락된 AS-IS API ({}건): {}", p.missing_endpoints_in_design.len(), p.missing_endpoints_in_design.iter().take(8).cloned().collect::<Vec<_>>().join(", "))));
+                }
+                if !p.missing_endpoints_in_new_code.is_empty() {
+                    parity_box = parity_box.child(div().text_xs().text_color(muted).child(format!("신규 코드 미구현 AS-IS API ({}건): {}", p.missing_endpoints_in_new_code.len(), p.missing_endpoints_in_new_code.iter().take(8).cloned().collect::<Vec<_>>().join(", "))));
+                }
+                if !p.missing_entities_in_design.is_empty() {
+                    parity_box = parity_box.child(div().text_xs().text_color(cx.theme().danger).child(format!("설계에 누락된 AS-IS 테이블 ({}건): {}", p.missing_entities_in_design.len(), p.missing_entities_in_design.iter().take(8).cloned().collect::<Vec<_>>().join(", "))));
+                }
+                if !p.missing_entities_in_new_code.is_empty() {
+                    parity_box = parity_box.child(div().text_xs().text_color(muted).child(format!("신규 코드 미구현 AS-IS 테이블 ({}건): {}", p.missing_entities_in_new_code.len(), p.missing_entities_in_new_code.iter().take(8).cloned().collect::<Vec<_>>().join(", "))));
+                }
+                c3 = c3.child(parity_box);
+            }
             for r in rep.rows.iter().take(20) {
                 c3 = c3.child(div().text_xs().child(format!("· [{}] {} {} — 코드 {}개 · 테스트 {}개", r.status, r.requirement_id, r.requirement_text, r.code_files.len(), r.test_files.len())));
             }

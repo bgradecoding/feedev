@@ -38,6 +38,8 @@ pub struct LocalSettings {
     pub workspaces: BTreeMap<String, String>,
     /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 개발 코드(`code`) 저장소 폴더
     pub code_workspaces: BTreeMap<String, String>,
+    /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 기존 코드(`as-is`) 폴더
+    pub as_is_workspaces: BTreeMap<String, String>,
 }
 
 impl LocalSettings {
@@ -75,6 +77,20 @@ impl LocalSettings {
             }
             None => {
                 self.code_workspaces.remove(&key);
+            }
+        }
+    }
+    pub fn as_is_workspace_for(&self, server: &str, slug: &str) -> Option<PathBuf> {
+        self.as_is_workspaces.get(&Self::workspace_key(server, slug)).map(|p| p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
+    }
+    pub fn set_as_is_workspace(&mut self, server: &str, slug: &str, path: Option<String>) {
+        let key = Self::workspace_key(server, slug);
+        match path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                self.as_is_workspaces.insert(key, p);
+            }
+            None => {
+                self.as_is_workspaces.remove(&key);
             }
         }
     }
@@ -239,11 +255,15 @@ mod tests {
         let mut settings = LocalSettings { llm: vec![conn("a", "ollama")], default_llm: "a".into(), ..Default::default() };
         settings.agents.insert("claude".into(), AgentSettings { model: "opus".into(), llm: "a".into(), ..Default::default() });
         settings.set_workspace("https://feedev.example.com/", "isos", Some("/tmp/ws/isos".into()));
+        settings.set_as_is_workspace("https://feedev.example.com/", "isos", Some("/tmp/legacy/isos".into()));
         assert_eq!(settings.workspace_for("https://feedev.example.com", "isos").as_deref(), Some(Path::new("/tmp/ws/isos")));
+        assert_eq!(settings.as_is_workspace_for("https://feedev.example.com", "isos").as_deref(), Some(Path::new("/tmp/legacy/isos")));
         save_to(&dir, &settings).unwrap();
         assert_eq!(load_from(&dir), settings);
         settings.set_workspace("https://feedev.example.com", "isos", None);
+        settings.set_as_is_workspace("https://feedev.example.com", "isos", None);
         assert_eq!(settings.workspace_for("https://feedev.example.com", "isos"), None);
+        assert_eq!(settings.as_is_workspace_for("https://feedev.example.com", "isos"), None);
         let store = SecretStore::File(dir.join("secrets.json"));
         store.set("a", "sk-secret-value").unwrap();
         // 키는 설정 파일에 들어가지 않는다

@@ -130,8 +130,10 @@ impl ReviewView {
         }
         b.children(self.error.as_ref().map(|e| error_banner(e, cx))).child(
             ui::row()
-                .child(Button::new("submit-comment").small().primary().label(if self.editing.is_some() { "저장" } else { "등록" }).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
-                .child(Button::new("cancel-comment").small().ghost().label("취소").on_click(cx.listener(|this, _, _, cx| this.cancel_draft(cx)))),
+                .child(Button::new("submit-comment").small().primary().label(if self.editing.is_some() { "저장" } else { "등록" }).tooltip("⌘+Enter 로 바로 등록").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
+                .child(Button::new("cancel-comment").small().ghost().label("취소").on_click(cx.listener(|this, _, _, cx| this.cancel_draft(cx))))
+                .child(div().flex_1())
+                .child(div().text_xs().text_color(muted).child("⌘+Enter")),
         )
     }
 
@@ -153,11 +155,11 @@ impl ReviewView {
                     .flex_wrap()
                     .items_center()
                     .child(div().text_xs().font_semibold().child(c.id.clone()))
-                    .child(chip(c.kind.clone(), cx))
+                    .child(kind_badge(&c.kind, cx))
                     .child(chip(c.speaker.clone(), cx))
                     .children((!author.is_empty()).then(|| div().text_xs().text_color(muted).child(author)))
-                    .children(c.internal.then(|| chip("내부", cx)))
-                    .children((!c.include).then(|| chip("공유 제외", cx)))
+                    .children(c.internal.then(|| kind_badge("내부", cx)))
+                    .children((!c.include).then(|| kind_badge("공유 제외", cx)))
                     .child(div().flex_1())
                     .child(div().text_xs().text_color(muted).child(when(c.updated_at.as_deref().unwrap_or(&c.created_at)))),
             )
@@ -169,17 +171,21 @@ impl ReviewView {
         if let Some(r) = reply {
             let field = |key: &str| r.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
             let version = field("version");
-            card = card.child(
-                v_flex()
-                    .mt_1()
-                    .gap_1()
-                    .p_2()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(h_flex().gap_2().items_center().child(chip(field("status"), cx)).children((!version.is_empty()).then(|| div().text_xs().text_color(muted).child(format!("반영 버전 {version}")))))
-                    .child(div().text_xs().child(field("note"))),
-            );
+            let status = field("status");
+            let refs: Vec<String> = r.get("refs").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let mut reply_box = v_flex()
+                .mt_1()
+                .gap_1()
+                .p_2()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(h_flex().gap_2().items_center().child(kind_badge(&status, cx)).children((!version.is_empty()).then(|| div().text_xs().text_color(muted).child(format!("반영 버전 {version}")))))
+                .child(div().text_xs().child(field("note")));
+            if !refs.is_empty() {
+                reply_box = reply_box.child(h_flex().gap_1().flex_wrap().children(refs.into_iter().map(|rf| tone_badge(rf, Tone::Blue, cx))));
+            }
+            card = card.child(reply_box);
         }
         if self.can_edit(c) {
             let (for_edit, id) = (c.clone(), c.id.clone());
@@ -203,7 +209,12 @@ impl ReviewView {
             }
         pane = pane.child(self.composer(cx));
         let screen = self.screen.clone().unwrap_or_default();
-        let list: Vec<&Comment> = self.comments().filter(|c| self.all_screens || c.target.screen == screen).collect();
+        let kind_filter = self.comment_kind_filter.map(|ix| KINDS[ix]);
+        let list: Vec<&Comment> = self
+            .comments()
+            .filter(|c| self.all_screens || c.target.screen == screen)
+            .filter(|c| kind_filter.is_none_or(|k| c.kind == k))
+            .collect();
         pane = pane.child(
             h_flex()
                 .gap_2()
@@ -222,11 +233,25 @@ impl ReviewView {
                     cx.notify();
                 }))),
         );
+        let mut filter_row = h_flex().gap_1().flex_wrap().px_3().pb_2().child(
+            Button::new("kf-all").xsmall().ghost().label("전체").selected(self.comment_kind_filter.is_none()).on_click(cx.listener(|this, _, _, cx| {
+                this.comment_kind_filter = None;
+                cx.notify();
+            })),
+        );
+        for (ix, k) in KINDS.iter().enumerate() {
+            filter_row = filter_row.child(Button::new(("kf", ix)).xsmall().ghost().label(*k).selected(self.comment_kind_filter == Some(ix)).on_click(cx.listener(move |this, _, _, cx| {
+                this.comment_kind_filter = if this.comment_kind_filter == Some(ix) { None } else { Some(ix) };
+                cx.notify();
+            })));
+        }
+        pane = pane.child(filter_row);
         if list.is_empty() {
-            let text = match (&self.session, self.all_screens) {
-                (None, _) => "세션을 고르면 코멘트가 보입니다.",
-                (Some(_), false) => "이 화면에는 아직 코멘트가 없습니다.",
-                (Some(_), true) => "아직 코멘트가 없습니다.",
+            let text = match (&self.session, self.all_screens, self.comment_kind_filter) {
+                (None, _, _) => "세션을 고르면 코멘트가 보입니다.",
+                (Some(_), _, Some(_)) => "고른 종류의 코멘트가 없습니다.",
+                (Some(_), false, None) => "이 화면에는 아직 코멘트가 없습니다.",
+                (Some(_), true, None) => "아직 코멘트가 없습니다.",
             };
             pane = pane.child(div().p_3().child(note(text, cx)));
         }
@@ -267,27 +292,61 @@ impl ReviewView {
                 }
             }
         }
-        let mut diagram = v_flex().gap_1().p_3();
+        let dark = cx.theme().background.l < 0.5;
+        let done_bg: Hsla = if dark { rgb(0x431c0d).into() } else { rgb(0xfff3ea).into() };
+        let done_border: Hsla = if dark { rgb(0x9a3412).into() } else { rgb(0xf3c6a8).into() };
+        let done_fg: Hsla = if dark { rgb(0xfdba74).into() } else { rgb(0xc2410c).into() };
+        let on_bg: Hsla = rgb(0xc2410c).into();
+        let on_fg: Hsla = rgb(0xffffff).into();
+        let on_sub: Hsla = rgb(0xffe1cf).into();
+
+        let mut diagram = v_flex().gap_1().m_3().p_2().rounded(px(8.)).border_1().border_color(border);
         let mut ix = 0usize;
         for (group, nodes) in model.diagram() {
-            diagram = diagram.child(div().text_xs().text_color(muted).child(group));
+            diagram = diagram.child(div().pt_1().text_xs().font_semibold().text_color(muted).child(group));
             let mut row = h_flex().gap_1().flex_wrap();
             for node in nodes {
                 let hit = reached.iter().find(|(n, _, _)| *n == node.id);
+                let is_on = hit.is_some_and(|h| h.2);
+                let is_done = hit.is_some() && !is_on;
                 let target = self.target_of(node.kind, node.id.clone(), format!("{} {}", node.label, node.sub).trim().to_string(), "");
                 let can_comment = self.can_comment();
+                let mut head_row = h_flex().gap_1().items_center().child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .when(is_on, |d| d.text_color(on_fg))
+                        .when(is_done, |d| d.text_color(done_fg))
+                        .child(node.label.clone()),
+                );
+                if let Some(h) = hit {
+                    head_row = head_row.child(
+                        div()
+                            .flex_shrink_0()
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .px(px(4.))
+                            .rounded(px(999.))
+                            .bg(rgb(0x1c2632))
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xffffff))
+                            .text_center()
+                            .child(h.1.to_string()),
+                    );
+                }
                 let mut cell = v_flex()
                     .id(("node", ix))
                     .px_2()
                     .py_1()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .border_1()
-                    .border_color(border)
-                    .when(hit.is_some(), |d| d.bg(accent))
-                    .when(hit.is_some_and(|h| h.2), |d| d.border_2().border_color(cx.theme().foreground))
-                    .child(h_flex().gap_1().items_center().child(div().text_xs().font_semibold().child(node.label.clone())).children(hit.map(|h| div().text_xs().text_color(muted).child(h.1.to_string()))));
+                    .border_color(if is_on { on_bg } else if is_done { done_border } else { border })
+                    .when(is_done, |d| d.bg(done_bg))
+                    .when(is_on, |d| d.bg(on_bg))
+                    .child(head_row);
                 if !node.sub.is_empty() {
-                    cell = cell.child(div().text_xs().text_color(muted).child(node.sub.clone()));
+                    cell = cell.child(div().text_xs().text_color(if is_on { on_sub } else { muted }).child(node.sub.clone()));
                 }
                 if can_comment {
                     cell = cell.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx)));
@@ -335,7 +394,16 @@ impl ReviewView {
         let Some(model) = &self.model else { return div() };
         let function = model.functions.iter().find(|f| f.id == a.function);
         let interface = model.interfaces.iter().find(|i| i.id == a.interface);
-        let mut card = v_flex().gap_2().p_3().border_t_1().border_color(border).child(h_flex().gap_2().items_start().child(div().flex_1().min_w_0().text_sm().font_semibold().child(a.label.clone())).child(div().text_xs().text_color(muted).child(a.trigger.clone())));
+        let mut card = v_flex().gap_2().p_3().border_t_1().border_color(border).child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(div().flex_1().min_w_0().text_sm().font_semibold().child(a.label.clone()))
+                .child(Button::new("replay-flow").xsmall().ghost().label("다시 재생").on_click(cx.listener(|this, _, _, cx| this.replay_flow(cx)))),
+        );
+        if !a.trigger.is_empty() {
+            card = card.child(div().text_xs().text_color(muted).child(a.trigger.clone()));
+        }
         if !a.access.is_empty() {
             card = card.child(h_flex().gap_2().items_start().child(mono("권한", cx)).child(div().flex_1().min_w_0().text_xs().child(a.access.clone())));
         }
@@ -348,7 +416,26 @@ impl ReviewView {
                 let target = self.target_of("interface", i.id.clone(), format!("{} {}", i.method, i.path), "");
                 card = card
                     .child(h_flex().gap_2().items_center().child(mono("인터페이스", cx)).child(div().flex_1().min_w_0().text_xs().child(format!("{} {}", i.id, i.name))).children(self.comment_button("flow-interface", "코멘트", target, cx)))
-                    .child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().child(format!("{} {}", i.method, i.path)));
+                    .child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().font_semibold().child(format!("{} {}", i.method, i.path)));
+                if let Some(as_is) = &i.as_is {
+                    let summary = as_is
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let m = as_is.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                            let p = as_is.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let s = as_is.get("source").and_then(|v| v.as_str()).unwrap_or("");
+                            let joined = format!("{m} {p}").trim().to_string();
+                            if !joined.is_empty() {
+                                Some(if s.is_empty() { joined } else { format!("{joined} ({s})") })
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(summary) = summary {
+                        card = card.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().flex_1().min_w_0().text_xs().text_color(muted).child(summary)));
+                    }
+                }
             }
             None => card = card.child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().child("화면이 부르지 않는 처리(시스템)")),
         }
@@ -361,13 +448,18 @@ impl ReviewView {
             let on = i == self.flow.upto;
             let mut body = v_flex().flex_1().min_w_0().gap_1().child(div().text_xs().font_semibold().child(place)).child(div().text_xs().child(st.text.clone()));
             if !st.rules.is_empty() {
-                body = body.child(h_flex().gap_1().flex_wrap().children(st.rules.iter().map(|id| chip(id.clone(), cx))));
+                body = body.child(h_flex().gap_1().flex_wrap().children(st.rules.iter().map(|id| {
+                    let status = model.rules.iter().find(|r| &r.id == id).map(|r| r.status.as_str()).unwrap_or("");
+                    tone_badge(id.clone(), tone_for_label(status), cx)
+                })));
             }
             // 내부용 보기: 다루는 데이터, 감사 기록, 설계 메모
             if self.internal_view
                 && let Some(inner) = &st.internal {
-                    let lines = [(!inner.data.is_empty()).then(|| format!("데이터: {}", inner.data.join(", "))), (!inner.audit.is_empty()).then(|| format!("감사 기록: {}", inner.audit)), (!inner.note.is_empty()).then(|| inner.note.clone())];
-                    body = body.children(lines.into_iter().flatten().map(|line| div().text_xs().text_color(muted).child(line)));
+                    let lines: Vec<String> = [(!inner.data.is_empty()).then(|| format!("데이터: {}", inner.data.join(", "))), (!inner.audit.is_empty()).then(|| format!("감사 기록: {}", inner.audit)), (!inner.note.is_empty()).then(|| inner.note.clone())].into_iter().flatten().collect();
+                    if !lines.is_empty() {
+                        body = body.child(internal_box(lines.join("\n")));
+                    }
                 }
             let target = self.target_of("flow-step", format!("{}#{}", a.id, i + 1), format!("{} {}단계 {}", a.label, i + 1, node.map(|n| n.label).unwrap_or_default()), st.text.clone());
             card = card.child(
@@ -375,10 +467,22 @@ impl ReviewView {
                     .gap_2()
                     .items_start()
                     .p_1()
-                    .rounded(px(4.))
+                    .rounded(px(6.))
                     .when(on, |d| d.bg(accent))
-                    .when(!shown, |d| d.opacity(0.45))
-                    .child(div().flex_shrink_0().w(px(18.)).text_xs().text_color(muted).child((i + 1).to_string()))
+                    .when(!shown, |d| d.opacity(0.4))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w(px(20.))
+                            .h(px(20.))
+                            .rounded(px(999.))
+                            .bg(if on { rgb(0xc2410c) } else { rgb(0x1c2632) })
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(0xffffff))
+                            .text_center()
+                            .child((i + 1).to_string()),
+                    )
                     .child(body)
                     .children(self.comment_button(("flow-step", i), "코멘트", target, cx)),
             );
@@ -407,6 +511,9 @@ impl ReviewView {
             .border_color(border)
             .child(h_flex().gap_2().items_center().child(mono(screen.id.clone(), cx)).child(div().flex_1().min_w_0().text_sm().font_semibold().child(screen.title.clone())).children(self.target_screen().and_then(|t| self.comment_button("items-screen", "코멘트", t, cx))))
             .child(div().text_sm().child(screen.desc.clone()));
+        if !screen.as_is_source.is_empty() {
+            head = head.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().text_xs().text_color(muted).child(screen.as_is_source.clone())));
+        }
         head = head.child(h_flex().gap_1().flex_wrap().children(screen.states.iter().enumerate().map(|(ix, st)| {
             let id = st.id.clone();
             let current = self.screen_state == st.id || (self.screen_state.is_empty() && ix == 0);
@@ -414,6 +521,7 @@ impl ReviewView {
         })));
         pane = pane.child(head).child(section_title(format!("화면 항목 {}개", screen.elements.len()), cx));
 
+        let screen_id = screen.id.clone();
         for (ix, e) in screen.elements.iter().enumerate() {
             let hover_id = e.id.clone();
             let memo = e.internal.as_ref().and_then(|i| i.get("note")).and_then(|n| n.as_str()).map(str::to_string);
@@ -431,14 +539,22 @@ impl ReviewView {
                 .child(div().text_sm().child(e.desc.clone()));
             if self.internal_view
                 && let Some(memo) = memo {
-                    item = item.child(div().text_xs().text_color(muted).child(format!("내부 메모: {memo}")));
+                    item = item.child(internal_box(format!("내부 메모: {memo}")));
                 }
-            let mut links = h_flex().gap_1().flex_wrap();
+            let mut links = h_flex().gap_1().flex_wrap().items_center();
             if !e.function.is_empty() {
                 links = links.child(chip(e.function.clone(), cx));
             }
-            links = links.children(e.rules.iter().map(|id| chip(id.clone(), cx)));
-            if !e.function.is_empty() || !e.rules.is_empty() {
+            if !e.action.is_empty() {
+                let act_id = e.action.clone();
+                let sc_id = screen_id.clone();
+                links = links.child(Button::new(("e-act", ix)).xsmall().ghost().label(format!("▶ {}", e.action)).tooltip("호출 흐름 그림으로 보기").on_click(cx.listener(move |this, _, _, cx| this.play(act_id.clone(), sc_id.clone(), true, cx))));
+            }
+            links = links.children(e.rules.iter().map(|id| {
+                let status = model.rules.iter().find(|r| &r.id == id).map(|r| r.status.as_str()).unwrap_or("");
+                tone_badge(id.clone(), tone_for_label(status), cx)
+            }));
+            if !e.function.is_empty() || !e.rules.is_empty() || !e.action.is_empty() {
                 item = item.child(links);
             }
             pane = pane.child(item);
@@ -465,7 +581,7 @@ impl ReviewView {
                     .py_2()
                     .border_b_1()
                     .border_color(border)
-                    .child(h_flex().gap_2().items_center().child(chip(r.status.clone(), cx)).child(mono(r.id.clone(), cx)).child(div().flex_1().min_w_0().text_sm().font_semibold().child(r.name.clone())).children(self.comment_button(("rule-comment", ix), "코멘트", target, cx)))
+                    .child(h_flex().gap_2().items_center().child(kind_badge(&r.status, cx)).child(mono(r.id.clone(), cx)).child(div().flex_1().min_w_0().text_sm().font_semibold().child(r.name.clone())).children(self.comment_button(("rule-comment", ix), "코멘트", target, cx)))
                     .child(div().text_sm().child(r.text.clone()))
                     .children(ask.map(|a| div().text_xs().text_color(muted).child(a))),
             );
