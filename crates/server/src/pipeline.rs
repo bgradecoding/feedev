@@ -598,6 +598,75 @@ pub async fn version_infra(State(state): State<Shared>, user: AuthUser, Path((sl
     Ok(Json(bundle))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct LocalAwsQuery {
+    pub version: String,
+    pub endpoint: String,
+}
+
+fn load_local_aws_bundle(ctx: &ProjectCtx, user: &AuthUser, version: &str) -> AppResult<infra::LocalAwsBundle> {
+    let ver = if version.trim().is_empty() { "work" } else { version.trim() };
+    let (_, base) = resolve_design_dir(ctx, user, ver)?;
+    let bundle = infra::generate_bundle(&base).map_err(AppError::bad)?;
+    Ok(bundle.local_aws)
+}
+
+pub async fn local_aws_status(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Query(q): Query<LocalAwsQuery>) -> AppResult<Json<infra::LocalAwsStatus>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_INTERNAL, "로컬 AWS 에뮬레이터 상태 조회")?;
+    let local_aws = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        load_local_aws_bundle(&ctx, &user, &q.version)?
+    };
+    let status = crate::aws_emulator::inspect_local_aws(&state.aws_emulator, &q.endpoint, &local_aws)
+        .await
+        .map_err(AppError::bad)?;
+    Ok(Json(status))
+}
+
+pub async fn local_aws_apply(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<infra::LocalAwsActionRequest>) -> AppResult<Json<infra::LocalAwsStatus>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_WORK, "로컬 AWS 에뮬레이터 인프라 생성")?;
+    let local_aws = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        load_local_aws_bundle(&ctx, &user, &body.version)?
+    };
+    let status = crate::aws_emulator::provision_local_aws(&state.aws_emulator, &body.endpoint, &local_aws, body.use_builtin_emulator)
+        .await
+        .map_err(AppError::bad)?;
+    state
+        .audit(
+            Some(user.id),
+            Some(ctx.id),
+            "infra.local_aws.apply",
+            json!({ "endpoint": status.endpoint, "mode": status.mode, "healthy": status.healthy, "resources": status.provisioned.len() }),
+        )
+        .await;
+    Ok(Json(status))
+}
+
+pub async fn local_aws_destroy(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<infra::LocalAwsActionRequest>) -> AppResult<Json<infra::LocalAwsStatus>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_WORK, "로컬 AWS 에뮬레이터 인프라 정리")?;
+    let local_aws = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        load_local_aws_bundle(&ctx, &user, &body.version)?
+    };
+    let status = crate::aws_emulator::destroy_local_aws(&state.aws_emulator, &body.endpoint, &local_aws, body.stop_emulator)
+        .await
+        .map_err(AppError::bad)?;
+    state
+        .audit(
+            Some(user.id),
+            Some(ctx.id),
+            "infra.local_aws.destroy",
+            json!({ "endpoint": status.endpoint, "stopped": !status.running }),
+        )
+        .await;
+    Ok(Json(status))
+}
+
 pub async fn version_devenv(State(state): State<Shared>, user: AuthUser, Path((slug, ver)): Path<(String, String)>) -> AppResult<Json<devenv::DevEnvBundle>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
     ctx.require(perm::DESIGN_INTERNAL, "개발환경 구성 보기")?;

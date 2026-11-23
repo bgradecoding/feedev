@@ -10,7 +10,7 @@ use feedev_core::{
     design::{
         analyze::SynthesizedDraft,
         devenv::DevEnvBundle,
-        infra::InfraBundle,
+        infra::{InfraBundle, LocalAwsActionRequest, LocalAwsStatus},
         spec::SpecBundle,
         trace::TraceReport,
         version::{Manifest, NewVersion},
@@ -276,6 +276,15 @@ impl Api {
     }
     pub fn version_infra(&self, slug: &str, version: &str) -> Res<InfraBundle> {
         self.get(&format!("/api/projects/{slug}/versions/{}/infra", encode(version)))
+    }
+    pub fn local_aws_status(&self, slug: &str, version: &str, endpoint: &str) -> Res<LocalAwsStatus> {
+        self.get(&format!("/api/projects/{slug}/infra/local/status?version={}&endpoint={}", encode(version), encode(endpoint)))
+    }
+    pub fn local_aws_apply(&self, slug: &str, body: &LocalAwsActionRequest) -> Res<LocalAwsStatus> {
+        read(self.req("POST", &format!("/api/projects/{slug}/infra/local/apply")).timeout(Duration::from_secs(120)).send_json(body))
+    }
+    pub fn local_aws_destroy(&self, slug: &str, body: &LocalAwsActionRequest) -> Res<LocalAwsStatus> {
+        read(self.req("POST", &format!("/api/projects/{slug}/infra/local/destroy")).timeout(Duration::from_secs(120)).send_json(body))
     }
     pub fn version_devenv(&self, slug: &str, version: &str) -> Res<DevEnvBundle> {
         self.get(&format!("/api/projects/{slug}/versions/{}/devenv", encode(version)))

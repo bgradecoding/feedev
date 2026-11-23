@@ -505,7 +505,7 @@ impl MainView {
                         Page::Analysis(view)
                     }
                     "develop" => Page::Develop(cx.new(|cx| DevelopView::new(api, project, window, cx))),
-                    "infra" => Page::Infra(cx.new(|cx| InfraView::new(api, project, cx))),
+                    "infra" => Page::Infra(cx.new(|cx| InfraView::new(api, project, window, cx))),
                     "devenv" => Page::DevEnv(cx.new(|cx| DevEnvView::new(api, project, window, cx))),
                     "members" => Page::Members(cx.new(|cx| MembersView::new(api, project, window, cx))),
                     "settings" => Page::Settings(cx.new(|cx| SettingsView::new(api, project, self.me.user.system_admin, window, cx))),
@@ -846,7 +846,7 @@ impl MainView {
             quick = quick.child(Button::new("go-repos").small().ghost().label("저장소").on_click(cx.listener(|this, _, window, cx| this.open_menu("repos", window, cx))));
         }
         if has_menu("infra") {
-            quick = quick.child(Button::new("go-infra").small().ghost().label("인프라(IaC·보안)").on_click(cx.listener(|this, _, window, cx| this.open_menu("infra", window, cx))));
+            quick = quick.child(Button::new("go-infra").small().ghost().label("인프라(IaC·로컬 AWS)").on_click(cx.listener(|this, _, window, cx| this.open_menu("infra", window, cx))));
         }
         if has_menu("devenv") {
             quick = quick.child(Button::new("go-devenv").small().ghost().label("개발환경(Compose·시드)").on_click(cx.listener(|this, _, window, cx| this.open_menu("devenv", window, cx))));

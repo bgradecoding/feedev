@@ -14,7 +14,7 @@
 | `tests/design_smoke.py` | 설계 작업: 설계 원본 만들기, 검사, 버전 만들기와 되돌리기, 문서 내보내기, 처리 결과 적기 |
 | `tests/phase1_smoke.py` | Phase 1 E2E: `feedev.json` 정책, 구성도 SVG 생성, 단일 파일 HTML 내보내기, `rootPath` 전환, 실행·리뷰 이력 DB, Git 묶음 내려받기 및 서버 검증 PR 제출 |
 | `tests/phase2_3_smoke.py` | Phase 2·3 E2E: AS-IS·RFP·OpenAPI 분석, 검사 통과 초안 생성, OpenAPI·DDL·Gherkin·권한 계약, 시맨틱 Diff·태스크 DAG, IaC 생성·보안 감사, 개발환경, 양방향 추적·Drift·인계 리포트 |
-| `tests/rebuild_e2e.py` | 기존 코드 리빌드 E2E: 다중 도메인 AS-IS 코드 정적 역공학(로컬 분석 전달 포함) → 11종 문서·다중 화면·시스템 단계·SVG 4종 초안 합성 → 헤드리스 Chrome 화면 검증 → 세션/코멘트/확정 → AS-IS→TO-BE 동등성(Parity) 검증 |
+| `tests/rebuild_e2e.py` | 기존 코드 리빌드 E2E: 다중 도메인 AS-IS 코드 정적 역공학(로컬 분석 전달 포함) → 11종 문서·다중 화면·시스템 단계·SVG 4종 초안 합성 → 로컬 AWS 에뮬레이터(S3·SQS·SNS·Secrets·SSM·KMS·Logs·Events·SES·ECR·STS) 프로비저닝·스모크 검증 → 세션/코멘트/확정 → AS-IS→TO-BE 동등성(Parity) 검증 |
 | `crates/core/tests/node_parity.rs` | 옮긴 설계 도구가 예전 도구(Node)와 같은 결과를 내는지 맞춰 봄(예전 설계 저장소가 있을 때만 돈다) |
 | `tests/git_smoke.py` · `fake_git_host.py` | Git 연동을 끝에서 끝까지. 실제 호스트 대신 이 컴퓨터에 띄운 시험용 호스트에 붙음 |
 
@@ -174,7 +174,12 @@ target/debug/feedev-server serve --shell-dir shell
 
 # 데스크톱 앱
 target/debug/feedev
+
+# (선택) 로컬 AWS 에뮬레이터만 단독 실행(DB 불필요, S3·SQS·SNS·Secrets·SSM·KMS·Logs·Events·SES·DynamoDB·ECR·STS)
+target/debug/feedev-server aws-emulator --bind 127.0.0.1:4566
 ```
+
+프로젝트의 [인프라] 메뉴에서는 설계 원본(`model.json`)에서 운영용 IaC(`infra/terraform/`, `infra/k8s/`, `docker-compose.yml`, `Dockerfile`)와 함께 **로컬 AWS 에뮬레이터 구성(`infra/local-aws/`: LocalStack Compose · Terraform LocalStack 프로바이더 · `init-aws.sh` · `provision.sh` · `.env.local-aws`)**을 자동 생성합니다. LocalStack(Docker)이 실행 중이면 그대로 연결하고, Docker 나 Terraform 이 없어도 [로컬 AWS 인프라 생성·적용] 한 번으로 FEEDEV 내장 AWS 에뮬레이터를 띄워 리소스 생성과 S3/SQS/Secrets/STS 왕복 스모크 검증까지 로컬에서 마칠 수 있습니다(루프백 `127.0.0.1`/`localhost` 주소만 허용해 운영 AWS 오접속을 차단합니다).
 
 DB 주소는 `DATABASE_URL`(기본 `postgres://localhost/feedev`). 나머지 계정과 구성원은 앱의 [계정 관리], [구성원]에서 넣는다.
 

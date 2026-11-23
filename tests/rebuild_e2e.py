@@ -289,6 +289,72 @@ check('asIsParity 리포트가 계산되고 미구현 AS-IS API/테이블을 정
       and '## 4-1. 기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증' in trace['handoverMarkdown'],
       parity)
 
+# 8. 로컬 AWS 에뮬레이터(LocalStack / 내장 에뮬레이터) 백엔드 인프라 프로비저닝 E2E
+import socket
+import urllib.request
+
+s = socket.socket()
+s.bind(('127.0.0.1', 0))
+aws_port = s.getsockname()[1]
+s.close()
+aws_ep = f'http://127.0.0.1:{aws_port}'
+
+inf = expect('v0.1 인프라 + 로컬 AWS 에뮬레이터 구성 조회', 'dev', 'GET', '/api/projects/rebuild-hub/versions/v0.1/infra', 200)
+local_aws = inf.get('localAws') or {}
+check('로컬 AWS 에뮬레이터 6종 실행 파일(LocalStack Compose·Terraform·init/provision/.env)과 리소스 유도',
+      len(inf['files']) == 5
+      and len(local_aws.get('files', [])) == 6
+      and any(f['path'].endswith('docker-compose.local-aws.yml') for f in local_aws['files'])
+      and any(f['path'].endswith('provider.localstack.tf') for f in local_aws['files'])
+      and any(r['service'] == 's3' for r in local_aws.get('resources', []))
+      and any(r['service'] == 'sqs' for r in local_aws.get('resources', []))
+      and any(r['service'] == 'secretsmanager' for r in local_aws.get('resources', [])),
+      local_aws.get('summary'))
+
+expect('고객은 로컬 AWS 프로비저닝 차단(403)', 'cust', 'POST', '/api/projects/rebuild-hub/infra/local/apply', 403, {
+    'version': 'v0.1', 'endpoint': aws_ep, 'useBuiltinEmulator': True,
+})
+expect('루프백이 아닌 외부 AWS 주소는 차단(400)', 'dev', 'POST', '/api/projects/rebuild-hub/infra/local/apply', 400, {
+    'version': 'v0.1', 'endpoint': 'https://s3.amazonaws.com', 'useBuiltinEmulator': True,
+})
+
+st_before = expect('프로비저닝 전 로컬 AWS 상태는 중지됨', 'dev', 'GET', f'/api/projects/rebuild-hub/infra/local/status?version=v0.1&endpoint={aws_ep}', 200)
+check('시작 전 running=False', st_before['running'] is False and st_before['mode'] == 'stopped', st_before)
+
+applied = expect('내장 AWS 에뮬레이터 자동 기동 + 전체 백엔드 인프라 프로비저닝 + 스모크 검증', 'dev', 'POST', '/api/projects/rebuild-hub/infra/local/apply', 200, {
+    'version': 'v0.1', 'endpoint': aws_ep, 'useBuiltinEmulator': True,
+})
+check('프로비저닝 리소스 전부 생성 및 STS/S3/SQS/Secrets 왕복 스모크 검증 통과',
+      applied['running'] is True
+      and applied['mode'] == 'builtin'
+      and applied['healthy'] is True
+      and len(applied['provisioned']) >= 6
+      and all(p['status'] != 'error' for p in applied['provisioned'])
+      and len(applied['smokeChecks']) >= 4
+      and all(sc['passed'] is True for sc in applied['smokeChecks']),
+      applied)
+
+# 실제 로컬 HTTP 에뮬레이터에 직접 S3 객체 Put/Get 및 /_localstack/health 확인
+with urllib.request.urlopen(f'{aws_ep}/_localstack/health', timeout=5) as resp:
+    health_json = json.loads(resp.read().decode('utf-8'))
+check('에뮬레이터 /_localstack/health 직접 응답 정상', health_json.get('edition') == 'feedev-builtin' and health_json.get('services', {}).get('s3') == 'running', health_json)
+
+first_bucket = next(p['name'] for p in applied['provisioned'] if p['service'] == 's3')
+put_req = urllib.request.Request(f'{aws_ep}/{first_bucket}/hello-rebuild.txt', data=b'local-aws-ok', method='PUT')
+with urllib.request.urlopen(put_req, timeout=5) as resp:
+    put_status = resp.status
+with urllib.request.urlopen(f'{aws_ep}/{first_bucket}/hello-rebuild.txt', timeout=5) as resp:
+    got_body = resp.read()
+check('실제 에뮬레이터 S3 버킷에 파일 직접 업로드/조회 왕복 성공', put_status == 200 and got_body == b'local-aws-ok', (put_status, got_body))
+
+st_live = expect('프로비저닝 후 상태 조회에서 모든 리소스 ready 확인', 'dev', 'GET', f'/api/projects/rebuild-hub/infra/local/status?version=v0.1&endpoint={aws_ep}', 200)
+check('모든 로컬 AWS 리소스 ready', st_live['running'] is True and st_live['healthy'] is True and all(p['status'] == 'ready' for p in st_live['provisioned']), st_live['provisioned'])
+
+destroyed = expect('로컬 AWS 리소스 정리 및 내장 에뮬레이터 중지', 'dev', 'POST', '/api/projects/rebuild-hub/infra/local/destroy', 200, {
+    'version': 'v0.1', 'endpoint': aws_ep, 'stopEmulator': True,
+})
+check('정리 후 에뮬레이터 중지됨', destroyed['running'] is False and destroyed['mode'] == 'stopped', destroyed)
+
 fake.stop()
 shutil.rmtree(WORK, ignore_errors=True)
 c.finish('기존 코드 리빌드 E2E 시험')

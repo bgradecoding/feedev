@@ -663,16 +663,22 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
             let base = folder(&root, &version)?;
             let bundle = infra::generate_bundle(&base).map_err(|m| anyhow::anyhow!(m))?;
             if let Some(dir) = out {
-                for f in &bundle.files {
+                for f in bundle.files.iter().chain(&bundle.local_aws.files) {
                     let target = dir.join(&f.path);
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
                     fs::write(&target, &f.content)?;
+                    #[cfg(unix)]
+                    if f.path.ends_with(".sh") {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o755));
+                    }
                 }
-                println!("IaC 파일 {}개 생성: {}", bundle.files.len(), dir.display());
+                println!("IaC 파일 {}개 + 로컬 AWS 에뮬레이터 파일 {}개 생성: {}", bundle.files.len(), bundle.local_aws.files.len(), dir.display());
             }
             println!("{}", bundle.audit.summary);
+            println!("{}", bundle.local_aws.summary);
             for f in &bundle.audit.findings {
                 eprintln!(" - [{}] {} ({}): {}", f.severity, f.rule, f.target, f.message);
             }

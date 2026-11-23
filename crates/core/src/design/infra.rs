@@ -4,15 +4,17 @@
 //! 시크릿 노출·DB 공개·암호화 누락·root 컨테이너·설계 대비 서비스 Drift 를 점검한다.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    process::Command,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
+    devenv::RuntimeTool,
     docs::{list, s},
     spec::SpecFile,
 };
@@ -69,12 +71,88 @@ pub struct InfraAuditReport {
     pub findings: Vec<InfraAuditFinding>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAwsResource {
+    /// `s3` · `sqs` · `sns` · `secretsmanager` · `ssm` · `kms` · `logs` · `events` · `ses` · `dynamodb` · `ecr`
+    pub service: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalAwsBundle {
+    pub endpoint: String,
+    pub region: String,
+    pub services: Vec<String>,
+    pub resources: Vec<LocalAwsResource>,
+    pub env_vars: BTreeMap<String, String>,
+    pub files: Vec<SpecFile>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalAwsActionRequest {
+    /// 대상 설계 버전(비우면 `work`)
+    pub version: String,
+    /// 로컬 AWS 에뮬레이터 주소(비우면 `http://127.0.0.1:4566`, 루프백만 허용)
+    pub endpoint: String,
+    /// 외부 LocalStack 이 꺼져 있으면 내장 AWS 에뮬레이터를 자동 기동할지 여부
+    pub use_builtin_emulator: bool,
+    /// 정리 시 내장 에뮬레이터 프로세스까지 중지할지 여부
+    pub stop_emulator: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProvisionedAwsItem {
+    pub service: String,
+    pub name: String,
+    pub arn_or_url: String,
+    /// `ready` · `created` · `exists` · `missing` · `error`
+    pub status: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AwsSmokeCheck {
+    pub service: String,
+    pub operation: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalAwsStatus {
+    pub running: bool,
+    /// `builtin` · `localstack` · `external` · `stopped`
+    pub mode: String,
+    pub endpoint: String,
+    pub region: String,
+    pub healthy: bool,
+    pub services: BTreeMap<String, String>,
+    pub provisioned: Vec<ProvisionedAwsItem>,
+    pub smoke_checks: Vec<AwsSmokeCheck>,
+    pub env_vars: BTreeMap<String, String>,
+    pub summary: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InfraBundle {
     pub spec: InfraSpec,
     pub files: Vec<SpecFile>,
     pub audit: InfraAuditReport,
+    #[serde(default)]
+    pub local_aws: LocalAwsBundle,
 }
 
 fn slugify(raw: &str) -> String {
@@ -653,6 +731,637 @@ pub fn audit_infra(spec: &InfraSpec, files: &[SpecFile]) -> InfraAuditReport {
     InfraAuditReport { passed, summary, findings }
 }
 
+pub const DEFAULT_LOCAL_AWS_ENDPOINT: &str = "http://127.0.0.1:4566";
+
+/// 로컬 AWS 에뮬레이터 주소는 반드시 이 컴퓨터의 루프백(`127.0.0.1` · `localhost`) `http://` 만 허용한다.
+/// 실수로 운영 AWS 나 사내 다른 서버로 요청이 나가는 것을 막는다.
+pub fn clean_local_aws_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let s = if trimmed.is_empty() { DEFAULT_LOCAL_AWS_ENDPOINT } else { trimmed };
+    let rest = s.strip_prefix("http://").ok_or_else(|| "로컬 AWS 에뮬레이터 주소는 http://127.0.0.1:<포트> 또는 http://localhost:<포트> 여야 합니다".to_string())?;
+    if rest.contains(['/', '?', '#', '@', ' ']) {
+        return Err("에뮬레이터 주소에는 호스트와 포트만 적으십시오. 예: http://127.0.0.1:4566".into());
+    }
+    let (host, port_str) = rest.split_once(':').unwrap_or((rest, "4566"));
+    if !matches!(host, "127.0.0.1" | "localhost") {
+        return Err("로컬 AWS 에뮬레이터는 이 컴퓨터(127.0.0.1 / localhost) 주소만 허용합니다".into());
+    }
+    let port: u16 = port_str.parse().map_err(|_| "포트 번호가 올바르지 않습니다".to_string())?;
+    if port < 1024 {
+        return Err("에뮬레이터 포트는 1024 이상이어야 합니다".into());
+    }
+    Ok(format!("http://{host}:{port}"))
+}
+
+fn probe_tool(id: &str, label: &str, bin: &str, args: &[&str]) -> RuntimeTool {
+    match Command::new(bin).args(args).output() {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let ver: String = text.lines().next().unwrap_or("").trim().chars().take(80).collect();
+            RuntimeTool { id: id.into(), label: label.into(), available: true, version: ver }
+        }
+        _ => RuntimeTool { id: id.into(), label: label.into(), available: false, version: String::new() },
+    }
+}
+
+/// 이 컴퓨터에서 로컬 AWS 인프라 프로비저닝에 쓸 수 있는 도구(내장 에뮬레이터 · Docker · LocalStack · Terraform/OpenTofu · AWS CLI)를 점검한다.
+pub fn detect_local_aws_tools() -> Vec<RuntimeTool> {
+    let docker_cli = probe_tool("docker", "Docker CLI", "docker", &["--version"]);
+    let docker_daemon_ok = docker_cli.available && Command::new("docker").arg("info").output().is_ok_and(|o| o.status.success());
+    let docker = RuntimeTool {
+        id: "docker".into(),
+        label: "Docker (LocalStack 컨테이너)".into(),
+        available: docker_daemon_ok,
+        version: if docker_daemon_ok {
+            docker_cli.version
+        } else if docker_cli.available {
+            format!("{} (데몬 중지됨 — Docker Desktop 실행 필요)", docker_cli.version)
+        } else {
+            String::new()
+        },
+    };
+    vec![
+        RuntimeTool {
+            id: "builtin".into(),
+            label: "FEEDEV 내장 AWS 에뮬레이터".into(),
+            available: true,
+            version: "설치 불필요 · S3/SQS/SNS/Secrets/SSM/KMS/Logs/Events/SES/DynamoDB/ECR/STS".into(),
+        },
+        docker,
+        probe_tool("localstack", "LocalStack CLI", "localstack", &["--version"]),
+        probe_tool("terraform", "Terraform", "terraform", &["version"]),
+        probe_tool("tofu", "OpenTofu", "tofu", &["version"]),
+        probe_tool("aws", "AWS CLI", "aws", &["--version"]),
+        probe_tool("awslocal", "awslocal CLI", "awslocal", &["--version"]),
+    ]
+}
+
+fn sh_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn env_key(raw: &str) -> String {
+    let k: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .collect();
+    let trimmed = k.trim_matches('_');
+    if trimmed.is_empty() { "ITEM".into() } else { trimmed.to_string() }
+}
+
+/// `model.json` 과 `InfraSpec` 에서 로컬 AWS 에뮬레이터(LocalStack · 내장 에뮬레이터)용 리소스 계획과 실행 파일 묶음을 생성한다.
+pub fn derive_local_aws_bundle(model: &Value, spec: &InfraSpec) -> LocalAwsBundle {
+    let endpoint = DEFAULT_LOCAL_AWS_ENDPOINT.to_string();
+    let region = spec.region.clone();
+    let slug = &spec.project_slug;
+
+    let mut resources: Vec<LocalAwsResource> = Vec::new();
+    let mut svc_set: BTreeSet<String> = BTreeSet::new();
+    svc_set.insert("sts".into());
+    let mut env_vars: BTreeMap<String, String> = BTreeMap::new();
+    let mut seen_res: BTreeSet<(String, String)> = BTreeSet::new();
+
+    let mut push_res = |service: &str, name: String, description: String, config: BTreeMap<String, String>| {
+        if seen_res.insert((service.to_string(), name.clone())) {
+            svc_set.insert(service.to_string());
+            resources.push(LocalAwsResource { service: service.to_string(), name, description, config });
+        }
+    };
+
+    // 기본 인증·엔드포인트 환경변수(LocalStack / 내장 에뮬레이터 공용, 실 운영 키 금지)
+    env_vars.insert("AWS_ENDPOINT_URL".into(), endpoint.clone());
+    env_vars.insert("AWS_ENDPOINT_URL_S3".into(), endpoint.clone());
+    env_vars.insert("AWS_REGION".into(), region.clone());
+    env_vars.insert("AWS_DEFAULT_REGION".into(), region.clone());
+    env_vars.insert("AWS_ACCESS_KEY_ID".into(), "test".into());
+    env_vars.insert("AWS_SECRET_ACCESS_KEY".into(), "test".into());
+    env_vars.insert("S3_FORCE_PATH_STYLE".into(), "true".into());
+
+    // 1. KMS 데이터 암호화 키
+    let kms_alias = format!("alias/{slug}-local-data");
+    let mut kms_cfg = BTreeMap::new();
+    kms_cfg.insert("alias".into(), kms_alias.clone());
+    push_res("kms", format!("{slug}-local-data-key"), "저장 데이터 암호화용 로컬 KMS 키".into(), kms_cfg);
+
+    // 2. model.resources 와 spec.datastores 에서 S3 / SQS / SNS / EventBridge / SES / DynamoDB 유도
+    let mut has_s3 = false;
+    let mut has_sqs = false;
+    let mut has_events = false;
+    let mut has_ses = false;
+    let mut has_pg = false;
+    let mut has_redis = false;
+
+    for ds in &spec.datastores {
+        match ds.kind.as_str() {
+            "postgres" => has_pg = true,
+            "redis" => has_redis = true,
+            "s3" => {
+                has_s3 = true;
+                let bucket = format!("{slug}-local-{}", ds.id);
+                env_vars.insert(format!("S3_BUCKET_{}", env_key(&ds.id)), bucket.clone());
+                let mut cfg = BTreeMap::new();
+                cfg.insert("encrypted".into(), ds.encrypted.to_string());
+                push_res("s3", bucket, format!("{} 로컬 S3 버킷", ds.name), cfg);
+            }
+            "queue" => {
+                has_sqs = true;
+                let q = format!("{slug}-local-{}", ds.id);
+                let dlq = format!("{q}-dlq");
+                env_vars.insert(format!("SQS_QUEUE_URL_{}", env_key(&ds.id)), format!("{endpoint}/000000000000/{q}"));
+                push_res("sqs", dlq, format!("{} 실패 재처리 DLQ", ds.name), BTreeMap::new());
+                let mut cfg = BTreeMap::new();
+                cfg.insert("dlq".into(), format!("{q}-dlq"));
+                push_res("sqs", q, format!("{} 비동기 작업 큐", ds.name), cfg);
+            }
+            _ => {}
+        }
+    }
+
+    for res in list(model, "resources") {
+        let rid = s(res, "id");
+        let label = s(res, "label");
+        let sub = s(res, "sub");
+        let combined = format!("{rid} {label} {sub}").to_ascii_lowercase();
+        let clean_id = slugify(rid.trim_start_matches("db:").trim_start_matches("store:"));
+
+        if combined.contains("s3") || combined.contains("storage") || combined.contains("bucket") || combined.contains("객체 저장") || combined.contains("파일 저장") {
+            has_s3 = true;
+            let bucket = format!("{slug}-local-{clean_id}");
+            env_vars.entry(format!("S3_BUCKET_{}", env_key(&clean_id))).or_insert_with(|| bucket.clone());
+            push_res("s3", bucket, format!("{} 로컬 S3 버킷", if label.is_empty() { rid } else { label }), BTreeMap::new());
+        }
+        if combined.contains("sqs") || combined.contains("queue") || combined.contains("bull") || combined.contains("작업 큐") || combined.contains("비동기") {
+            has_sqs = true;
+            let q = format!("{slug}-local-{clean_id}");
+            env_vars.entry(format!("SQS_QUEUE_URL_{}", env_key(&clean_id))).or_insert_with(|| format!("{endpoint}/000000000000/{q}"));
+            push_res("sqs", format!("{q}-dlq"), format!("{} DLQ", if label.is_empty() { rid } else { label }), BTreeMap::new());
+            let mut cfg = BTreeMap::new();
+            cfg.insert("dlq".into(), format!("{q}-dlq"));
+            push_res("sqs", q, format!("{} 비동기 메시지 큐", if label.is_empty() { rid } else { label }), cfg);
+        }
+        if combined.contains("event") || combined.contains("sns") || combined.contains("webhook") || combined.contains("알림") {
+            has_events = true;
+        }
+        if combined.contains("ses") || combined.contains("mail") || combined.contains("smtp") || combined.contains("메일") {
+            has_ses = true;
+        }
+        if combined.contains("dynamo") || combined.contains("nosql") {
+            let tbl = format!("{slug}-local-{clean_id}");
+            env_vars.entry(format!("DYNAMODB_TABLE_{}", env_key(&clean_id))).or_insert_with(|| tbl.clone());
+            push_res("dynamodb", tbl, format!("{} 로컬 DynamoDB 테이블", if label.is_empty() { rid } else { label }), BTreeMap::new());
+        }
+        if combined.contains("redis") || combined.contains("캐시") {
+            has_redis = true;
+        }
+        if combined.contains("rds") || combined.contains("postgres") || combined.contains("데이터베이스") {
+            has_pg = true;
+        }
+    }
+
+    // 모든 리빌드 프로젝트가 최소 1개 로컬 S3 버킷과 비동기 작업 큐를 바로 테스트할 수 있게 기본 제공
+    if !has_s3 {
+        let bucket = format!("{slug}-local-assets");
+        env_vars.insert("S3_BUCKET_ASSETS".into(), bucket.clone());
+        push_res("s3", bucket, "로컬 파일·산출물 저장용 기본 S3 버킷".into(), BTreeMap::new());
+    }
+    if !has_sqs {
+        let q = format!("{slug}-local-jobs");
+        env_vars.insert("SQS_QUEUE_URL_JOBS".into(), format!("{endpoint}/000000000000/{q}"));
+        push_res("sqs", format!("{q}-dlq"), "로컬 비동기 작업 실패 DLQ".into(), BTreeMap::new());
+        let mut cfg = BTreeMap::new();
+        cfg.insert("dlq".into(), format!("{q}-dlq"));
+        push_res("sqs", q, "로컬 비동기 작업 처리 SQS 큐".into(), cfg);
+    }
+    if has_events {
+        let topic = format!("{slug}-local-events");
+        env_vars.insert("SNS_TOPIC_EVENTS".into(), format!("arn:aws:sns:{region}:000000000000:{topic}"));
+        push_res("sns", topic, "도메인 이벤트 발행 SNS 토픽".into(), BTreeMap::new());
+        push_res("events", format!("{slug}-local-event-rule"), "도메인 이벤트 라우팅 EventBridge 규칙".into(), BTreeMap::new());
+    }
+    if has_ses {
+        let addr = format!("no-reply@{slug}.local.test");
+        env_vars.insert("SES_FROM_EMAIL".into(), addr.clone());
+        push_res("ses", addr, "로컬 이메일 발송 검증 발신자(SES)".into(), BTreeMap::new());
+    }
+
+    // 3. Secrets Manager (로컬 개발 전용 더미 값)
+    let mut app_sec_cfg = BTreeMap::new();
+    app_sec_cfg.insert("secretString".into(), format!(r#"{{"jwtSecret":"local-dev-jwt-secret-{slug}","env":"local"}}"#));
+    let app_secret = format!("{slug}/local/app-secret");
+    env_vars.insert("AWS_SECRET_APP".into(), app_secret.clone());
+    push_res("secretsmanager", app_secret, "애플리케이션 JWT·서명 비밀값(로컬 전용)".into(), app_sec_cfg);
+
+    if has_pg {
+        let db_url = format!("postgres://app:dev-local-only@127.0.0.1:5432/{}", slug.replace('-', "_"));
+        env_vars.insert("DATABASE_URL".into(), db_url.clone());
+        let mut db_sec_cfg = BTreeMap::new();
+        db_sec_cfg.insert("secretString".into(), format!(r#"{{"username":"app","password":"dev-local-only","host":"127.0.0.1","port":5432,"database":"{}","url":"{db_url}"}}"#, slug.replace('-', "_")));
+        let db_secret = format!("{slug}/local/db-credentials");
+        env_vars.insert("AWS_SECRET_DB".into(), db_secret.clone());
+        push_res("secretsmanager", db_secret, "로컬 PostgreSQL 접속 정보(Secrets Manager)".into(), db_sec_cfg);
+    }
+    if has_redis {
+        env_vars.insert("REDIS_URL".into(), "redis://127.0.0.1:6379".into());
+    }
+
+    // 4. SSM Parameter Store (기본 + model.settings 반영)
+    let mut reg_cfg = BTreeMap::new();
+    reg_cfg.insert("value".into(), region.clone());
+    push_res("ssm", format!("/{slug}/local/region"), "배포 리전 파라미터".into(), reg_cfg);
+    for st in list(model, "settings").iter().take(12) {
+        let raw_k = s(st, "key");
+        if raw_k.is_empty() {
+            continue;
+        }
+        let clean_k = slugify(raw_k);
+        let val = match st.get("value") {
+            Some(Value::String(v)) => v.clone(),
+            Some(other) => other.to_string(),
+            None => "default".into(),
+        };
+        let mut p_cfg = BTreeMap::new();
+        p_cfg.insert("value".into(), val);
+        push_res("ssm", format!("/{slug}/local/{clean_k}"), format!("설계 설정값({raw_k})"), p_cfg);
+    }
+
+    // 5. 서비스별 CloudWatch Log Group & ECR Repository
+    for sv in &spec.services {
+        push_res("logs", format!("/feedev/{slug}/{}", sv.id), format!("{} 서비스 로그 그룹", sv.name), BTreeMap::new());
+        push_res("ecr", format!("{slug}-{}", sv.id), format!("{} 컨테이너 이미지 저장소(ECR)", sv.name), BTreeMap::new());
+    }
+
+    let services: Vec<String> = svc_set.into_iter().collect();
+
+    // 6. 실행 가능한 로컬 AWS 파일 묶음 6종 생성
+    let compose = render_local_aws_compose(spec, &services, has_pg, has_redis);
+    let provider_tf = render_localstack_provider_tf(&region, &endpoint);
+    let local_tf = render_localstack_resources_tf(spec, &resources);
+    let init_sh = render_local_aws_init_sh(&region, &endpoint, &resources);
+    let provision_sh = render_local_aws_provision_sh(slug, &endpoint);
+    let env_file = render_local_aws_env(slug, &env_vars);
+
+    let files = vec![
+        SpecFile { path: "infra/local-aws/docker-compose.local-aws.yml".into(), content: compose },
+        SpecFile { path: "infra/local-aws/provider.localstack.tf".into(), content: provider_tf },
+        SpecFile { path: "infra/local-aws/local.tf".into(), content: local_tf },
+        SpecFile { path: "infra/local-aws/init-aws.sh".into(), content: init_sh },
+        SpecFile { path: "infra/local-aws/provision.sh".into(), content: provision_sh },
+        SpecFile { path: "infra/local-aws/.env.local-aws".into(), content: env_file },
+    ];
+    let summary = format!("로컬 AWS 에뮬레이터 구성 완료: 서비스 {}종({}) · 리소스 {}개", services.len(), services.join(", "), resources.len());
+    LocalAwsBundle { endpoint, region, services, resources, env_vars, files, summary }
+}
+
+fn render_local_aws_compose(spec: &InfraSpec, services: &[String], has_pg: bool, has_redis: bool) -> String {
+    let svc_csv = services.join(",");
+    let db_name = spec.project_slug.replace('-', "_");
+    let mut lines = vec![
+        format!("# {} 로컬 AWS 에뮬레이터 스택 (LocalStack + 로컬 데이터저장소)", spec.project_slug),
+        "services:".into(),
+        "  localstack:".into(),
+        "    image: localstack/localstack:3.8".into(),
+        "    ports:".into(),
+        "      - \"127.0.0.1:4566:4566\"".into(),
+        "    environment:".into(),
+        format!("      SERVICES: {svc_csv}"),
+        format!("      DEFAULT_REGION: {}", spec.region),
+        "      DEBUG: \"0\"".into(),
+        "      PERSISTENCE: \"1\"".into(),
+        "    volumes:".into(),
+        "      - ./init-aws.sh:/etc/localstack/init/ready.d/01-init-aws.sh:ro".into(),
+        "      - localstack-data:/var/lib/localstack".into(),
+        "    healthcheck:".into(),
+        "      test: [\"CMD\", \"curl\", \"-sf\", \"http://localhost:4566/_localstack/health\"]".into(),
+        "      interval: 5s".into(),
+        "      timeout: 5s".into(),
+        "      retries: 20".into(),
+    ];
+    if has_pg {
+        lines.extend([
+            "  postgres:".into(),
+            "    image: postgres:16-alpine".into(),
+            "    environment:".into(),
+            format!("      POSTGRES_DB: {db_name}"),
+            "      POSTGRES_USER: app".into(),
+            "      POSTGRES_PASSWORD: dev-local-only".into(),
+            "    ports:".into(),
+            "      - \"127.0.0.1:5432:5432\"".into(),
+            "    healthcheck:".into(),
+            format!("      test: [\"CMD-SHELL\", \"pg_isready -U app -d {db_name}\"]"),
+            "      interval: 5s".into(),
+            "      retries: 10".into(),
+        ]);
+    }
+    if has_redis {
+        lines.extend([
+            "  redis:".into(),
+            "    image: redis:7-alpine".into(),
+            "    ports:".into(),
+            "      - \"127.0.0.1:6379:6379\"".into(),
+        ]);
+    }
+    lines.extend(["volumes:".into(), "  localstack-data: {}".into(), String::new()]);
+    lines.join("\n")
+}
+
+fn render_localstack_provider_tf(region: &str, endpoint: &str) -> String {
+    format!(
+        r#"# LocalStack / 로컬 AWS 에뮬레이터용 Terraform·OpenTofu 프로바이더
+terraform {{
+  required_version = ">= 1.6.0"
+  required_providers {{
+    aws = {{ source = "hashicorp/aws", version = "~> 5.0" }}
+  }}
+}}
+
+variable "aws_region" {{
+  type    = string
+  default = "{region}"
+}}
+
+variable "localstack_endpoint" {{
+  type    = string
+  default = "{endpoint}"
+}}
+
+provider "aws" {{
+  region                      = var.aws_region
+  access_key                  = "test"
+  secret_key                  = "test"
+  skip_credentials_validation = true
+  skip_metadata_api_check     = true
+  skip_requesting_account_id  = true
+  s3_use_path_style           = true
+
+  endpoints {{
+    s3             = var.localstack_endpoint
+    sqs            = var.localstack_endpoint
+    sns            = var.localstack_endpoint
+    kms            = var.localstack_endpoint
+    secretsmanager = var.localstack_endpoint
+    ssm            = var.localstack_endpoint
+    cloudwatchlogs = var.localstack_endpoint
+    cloudwatchevents = var.localstack_endpoint
+    ses            = var.localstack_endpoint
+    dynamodb       = var.localstack_endpoint
+    ecr            = var.localstack_endpoint
+    sts            = var.localstack_endpoint
+    iam            = var.localstack_endpoint
+  }}
+}}
+"#
+    )
+}
+
+fn render_localstack_resources_tf(spec: &InfraSpec, resources: &[LocalAwsResource]) -> String {
+    let mut lines = vec![format!("# {} 로컬 AWS 에뮬레이터 리소스 정의 (Terraform / OpenTofu / tflocal 공용)", spec.project_slug), String::new()];
+    let mut seen_tf = BTreeSet::new();
+    let mut uniq = |prefix: &str, name: &str| -> String {
+        let base = format!("{prefix}_{}", tf_ident(&slugify(name)));
+        if seen_tf.insert(base.clone()) {
+            return base;
+        }
+        let mut n = 2usize;
+        loop {
+            let cand = format!("{base}_{n}");
+            if seen_tf.insert(cand.clone()) {
+                return cand;
+            }
+            n += 1;
+        }
+    };
+    for r in resources {
+        let id = uniq(&r.service, &r.name);
+        let safe_name = hcl_escape(&r.name);
+        let safe_desc = hcl_escape(&r.description);
+        match r.service.as_str() {
+            "kms" => {
+                lines.extend([
+                    format!("resource \"aws_kms_key\" \"{id}\" {{"),
+                    format!("  description         = \"{safe_desc}\""),
+                    "  enable_key_rotation = true".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "s3" => {
+                lines.extend([
+                    format!("resource \"aws_s3_bucket\" \"{id}\" {{"),
+                    format!("  bucket        = \"{safe_name}\""),
+                    "  force_destroy = true".into(),
+                    "}".into(),
+                    format!("resource \"aws_s3_bucket_public_access_block\" \"{id}\" {{"),
+                    format!("  bucket                  = aws_s3_bucket.{id}.id"),
+                    "  block_public_acls       = true".into(),
+                    "  block_public_policy     = true".into(),
+                    "  ignore_public_acls      = true".into(),
+                    "  restrict_public_buckets = true".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "sqs" => {
+                lines.extend([
+                    format!("resource \"aws_sqs_queue\" \"{id}\" {{"),
+                    format!("  name                       = \"{safe_name}\""),
+                    "  visibility_timeout_seconds = 30".into(),
+                    "  message_retention_seconds  = 86400".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "sns" => {
+                lines.extend([
+                    format!("resource \"aws_sns_topic\" \"{id}\" {{"),
+                    format!("  name = \"{safe_name}\""),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "events" => {
+                lines.extend([
+                    format!("resource \"aws_cloudwatch_event_rule\" \"{id}\" {{"),
+                    format!("  name          = \"{safe_name}\""),
+                    format!("  description   = \"{safe_desc}\""),
+                    "  event_pattern = jsonencode({ source = [\"feedev.local\"] })".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "secretsmanager" => {
+                let sec_val = hcl_escape(r.config.get("secretString").map(String::as_str).unwrap_or(r#"{"env":"local"}"#));
+                lines.extend([
+                    format!("resource \"aws_secretsmanager_secret\" \"{id}\" {{"),
+                    format!("  name                    = \"{safe_name}\""),
+                    format!("  description             = \"{safe_desc}\""),
+                    "  recovery_window_in_days = 0".into(),
+                    "}".into(),
+                    format!("resource \"aws_secretsmanager_secret_version\" \"{id}\" {{"),
+                    format!("  secret_id     = aws_secretsmanager_secret.{id}.id"),
+                    format!("  secret_string = \"{sec_val}\""),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "ssm" => {
+                let val = hcl_escape(r.config.get("value").map(String::as_str).unwrap_or("local"));
+                lines.extend([
+                    format!("resource \"aws_ssm_parameter\" \"{id}\" {{"),
+                    format!("  name  = \"{safe_name}\""),
+                    "  type  = \"String\"".into(),
+                    format!("  value = \"{val}\""),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "logs" => {
+                lines.extend([
+                    format!("resource \"aws_cloudwatch_log_group\" \"{id}\" {{"),
+                    format!("  name              = \"{safe_name}\""),
+                    "  retention_in_days = 7".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "ecr" => {
+                lines.extend([
+                    format!("resource \"aws_ecr_repository\" \"{id}\" {{"),
+                    format!("  name         = \"{safe_name}\""),
+                    "  force_delete = true".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "ses" => {
+                lines.extend([
+                    format!("resource \"aws_ses_email_identity\" \"{id}\" {{"),
+                    format!("  email = \"{safe_name}\""),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            "dynamodb" => {
+                lines.extend([
+                    format!("resource \"aws_dynamodb_table\" \"{id}\" {{"),
+                    format!("  name         = \"{safe_name}\""),
+                    "  billing_mode = \"PAY_PER_REQUEST\"".into(),
+                    "  hash_key     = \"pk\"".into(),
+                    "  attribute { name = \"pk\" type = \"S\" }".into(),
+                    "}".into(),
+                    String::new(),
+                ]);
+            }
+            _ => {}
+        }
+    }
+    lines.join("\n")
+}
+
+fn render_local_aws_init_sh(region: &str, endpoint: &str, resources: &[LocalAwsResource]) -> String {
+    let mut lines = vec![
+        "#!/bin/sh".into(),
+        "# LocalStack 부팅 시(/etc/localstack/init/ready.d/) 또는 호스트에서 로컬 AWS 리소스를 멱등 생성한다.".into(),
+        "set -eu".into(),
+        format!("export AWS_DEFAULT_REGION=\"${{AWS_DEFAULT_REGION:-{region}}}\""),
+        "export AWS_ACCESS_KEY_ID=\"${AWS_ACCESS_KEY_ID:-test}\"".into(),
+        "export AWS_SECRET_ACCESS_KEY=\"${AWS_SECRET_ACCESS_KEY:-test}\"".into(),
+        format!("ENDPOINT=\"${{AWS_ENDPOINT_URL:-{endpoint}}}\""),
+        "if command -v awslocal >/dev/null 2>&1; then".into(),
+        "  AWS=\"awslocal\"".into(),
+        "else".into(),
+        "  AWS=\"aws --endpoint-url=$ENDPOINT\"".into(),
+        "fi".into(),
+        String::new(),
+    ];
+    for r in resources {
+        let q = sh_quote(&r.name);
+        match r.service.as_str() {
+            "s3" => lines.push(format!("$AWS s3api create-bucket --bucket {q} >/dev/null 2>&1 || true")),
+            "sqs" => lines.push(format!("$AWS sqs create-queue --queue-name {q} >/dev/null 2>&1 || true")),
+            "sns" => lines.push(format!("$AWS sns create-topic --name {q} >/dev/null 2>&1 || true")),
+            "events" => lines.push(format!("$AWS events put-rule --name {q} --event-pattern '{{\"source\":[\"feedev.local\"]}}' >/dev/null 2>&1 || true")),
+            "kms" => lines.push(format!("$AWS kms create-key --description {} >/dev/null 2>&1 || true", sh_quote(&r.description))),
+            "secretsmanager" => {
+                let sv = sh_quote(r.config.get("secretString").map(String::as_str).unwrap_or(r#"{"env":"local"}"#));
+                lines.push(format!("$AWS secretsmanager create-secret --name {q} --secret-string {sv} >/dev/null 2>&1 || $AWS secretsmanager put-secret-value --secret-id {q} --secret-string {sv} >/dev/null 2>&1 || true"));
+            }
+            "ssm" => {
+                let pv = sh_quote(r.config.get("value").map(String::as_str).unwrap_or("local"));
+                lines.push(format!("$AWS ssm put-parameter --name {q} --type String --value {pv} --overwrite >/dev/null 2>&1 || true"));
+            }
+            "logs" => lines.push(format!("$AWS logs create-log-group --log-group-name {q} >/dev/null 2>&1 || true")),
+            "ecr" => lines.push(format!("$AWS ecr create-repository --repository-name {q} >/dev/null 2>&1 || true")),
+            "ses" => lines.push(format!("$AWS ses verify-email-identity --email-address {q} >/dev/null 2>&1 || true")),
+            "dynamodb" => lines.push(format!("$AWS dynamodb create-table --table-name {q} --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH --billing-mode PAY_PER_REQUEST >/dev/null 2>&1 || true")),
+            _ => {}
+        }
+    }
+    lines.push("echo '로컬 AWS 리소스 초기화 완료'".into());
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+fn render_local_aws_provision_sh(slug: &str, endpoint: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+# {slug} 로컬 AWS 에뮬레이터 인프라 제어 스크립트
+# 사용법: ./provision.sh up | apply | status | destroy
+set -eu
+DIR=$(cd "$(dirname "$0")" && pwd)
+CMD="${{1:-up}}"
+ENDPOINT="${{AWS_ENDPOINT_URL:-{endpoint}}}"
+
+wait_health() {{
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if curl -sf "$ENDPOINT/_localstack/health" >/dev/null 2>&1; then
+      echo "AWS 에뮬레이터 준비 완료: $ENDPOINT"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "오류: $ENDPOINT 에뮬레이터가 응답하지 않습니다" >&2
+  return 1
+}}
+
+case "$CMD" in
+  up)
+    docker compose -f "$DIR/docker-compose.local-aws.yml" up -d
+    wait_health
+    ;;
+  apply)
+    wait_health
+    if command -v tofu >/dev/null 2>&1; then
+      (cd "$DIR" && tofu init -input=false && tofu apply -auto-approve -input=false)
+    elif command -v terraform >/dev/null 2>&1; then
+      (cd "$DIR" && terraform init -input=false && terraform apply -auto-approve -input=false)
+    else
+      sh "$DIR/init-aws.sh"
+    fi
+    ;;
+  status)
+    curl -s "$ENDPOINT/_localstack/health" && echo ""
+    ;;
+  destroy)
+    docker compose -f "$DIR/docker-compose.local-aws.yml" down -v
+    ;;
+  *)
+    echo "사용법: $0 up | apply | status | destroy" >&2
+    exit 1
+    ;;
+esac
+"#
+    )
+}
+
+fn render_local_aws_env(slug: &str, env_vars: &BTreeMap<String, String>) -> String {
+    let mut lines = vec![format!("# {slug} 로컬 AWS 에뮬레이터 접속 변수 (로컬 개발·시험 전용)")];
+    for (k, v) in env_vars {
+        lines.push(format!("{k}={v}"));
+    }
+    lines.push(String::new());
+    lines.join("\n")
+}
+
 pub fn generate_bundle_from_model(model: &Value) -> InfraBundle {
     let spec = derive_infra_spec(model);
     let files = vec![
@@ -663,7 +1372,8 @@ pub fn generate_bundle_from_model(model: &Value) -> InfraBundle {
         SpecFile { path: "Dockerfile".into(), content: render_starter_dockerfile(&spec) },
     ];
     let audit = audit_infra(&spec, &files);
-    InfraBundle { spec, files, audit }
+    let local_aws = derive_local_aws_bundle(model, &spec);
+    InfraBundle { spec, files, audit, local_aws }
 }
 
 pub fn generate_bundle(base: &Path) -> Result<InfraBundle, String> {
@@ -704,5 +1414,44 @@ mod tests {
         });
         let bad = generate_bundle_from_model(&unsafe_model);
         assert!(!bad.audit.passed && bad.audit.findings.len() >= 3, "{:?}", bad.audit);
+    }
+
+    #[test]
+    fn derives_local_aws_emulator_bundle_and_blocks_non_loopback_endpoints() {
+        let model = json!({
+            "meta": { "project": "OrderHub" },
+            "services": [
+                { "id": "core-api", "label": "핵심 API" },
+                { "id": "worker", "label": "정산 워커" }
+            ],
+            "resources": [
+                { "id": "rds", "label": "PostgreSQL", "group": "데이터" },
+                { "id": "s3", "label": "문서 저장소", "group": "데이터" },
+                { "id": "sqs", "label": "정산 큐", "group": "연계" },
+                { "id": "ses", "label": "메일 발송", "group": "연계" },
+                { "id": "events", "label": "도메인 이벤트", "group": "연계" }
+            ],
+            "settings": [{ "key": "retry.max", "value": "3" }]
+        });
+        let b = generate_bundle_from_model(&model);
+        assert_eq!(b.local_aws.files.len(), 6);
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "s3"));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "sqs" && r.name.ends_with("-dlq")));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "secretsmanager"));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "ssm" && r.name.contains("retry-max")));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "ses"));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "events"));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "logs"));
+        assert!(b.local_aws.resources.iter().any(|r| r.service == "ecr"));
+        let compose = b.local_aws.files.iter().find(|f| f.path.ends_with("docker-compose.local-aws.yml")).unwrap();
+        assert!(compose.content.contains("localstack/localstack:3.8") && compose.content.contains("127.0.0.1:4566:4566"));
+        let prov = b.local_aws.files.iter().find(|f| f.path.ends_with("provider.localstack.tf")).unwrap();
+        assert!(prov.content.contains("s3_use_path_style           = true"));
+
+        assert_eq!(clean_local_aws_endpoint("").unwrap(), "http://127.0.0.1:4566");
+        assert_eq!(clean_local_aws_endpoint("http://localhost:4567/").unwrap(), "http://localhost:4567");
+        assert!(clean_local_aws_endpoint("https://s3.amazonaws.com").is_err());
+        assert!(clean_local_aws_endpoint("http://10.0.0.5:4566").is_err());
+        assert!(clean_local_aws_endpoint("http://127.0.0.1:80").is_err());
     }
 }

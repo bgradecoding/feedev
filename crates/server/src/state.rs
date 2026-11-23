@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{error::{AppError, AppResult}, gitcmd::Git, githost::HostClient, secrets::SecretBox, storage::Storage};
+use crate::{aws_emulator::AwsEmulatorManager, error::{AppError, AppResult}, gitcmd::Git, githost::HostClient, secrets::SecretBox, storage::Storage};
 
 pub const COOKIE: &str = "feedev_session";
 
@@ -33,6 +33,7 @@ pub struct AppState {
     pub secrets: SecretBox,
     pub git: Git,
     pub hosts: HostClient,
+    pub aws_emulator: AwsEmulatorManager,
     /// 프로젝트마다 하나. 읽는 요청은 함께 들어오고, 세션 파일을 고쳐 쓰거나 받아 온 저장소를 새로 펴는 동안에는 혼자 들어온다
     locks: Mutex<HashMap<Uuid, Arc<tokio::sync::RwLock<()>>>>,
     /// 저장소마다 하나: 같은 사본에서 git 을 둘 이상 함께 돌리지 않는다(동기화와 올리기)
@@ -45,7 +46,8 @@ pub type Shared = Arc<AppState>;
 
 impl AppState {
     pub fn new(db: PgPool, cfg: Config, storage: Storage, secrets: SecretBox, git: Git, hosts: HostClient) -> Self {
-        Self { db, cfg, storage, secrets, git, hosts, locks: Mutex::default(), repo_locks: Mutex::default(), failures: Mutex::default() }
+        let aws_emulator = AwsEmulatorManager::new(cfg.data_dir.clone());
+        Self { db, cfg, storage, secrets, git, hosts, aws_emulator, locks: Mutex::default(), repo_locks: Mutex::default(), failures: Mutex::default() }
     }
 
     pub fn project_lock(&self, id: Uuid) -> Arc<tokio::sync::RwLock<()>> {

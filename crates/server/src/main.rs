@@ -2,6 +2,7 @@
 //! 데스크톱 앱(개발자, 관리자)과 브라우저(고객)가 같은 서버에 붙는다.
 
 mod api;
+mod aws_emulator;
 mod design;
 mod error;
 mod gitapi;
@@ -127,6 +128,13 @@ enum Command {
         #[command(subcommand)]
         command: design::DesignCommand,
     },
+    /// DB 없이 단독으로 띄우는 로컬 AWS 에뮬레이터(S3 · SQS · SNS · Secrets · SSM · KMS · Logs · Events · SES · DynamoDB · ECR · STS)
+    AwsEmulator {
+        #[arg(long, default_value = "127.0.0.1:4566")]
+        bind: String,
+        #[arg(long, default_value = ".feedev-data/aws-emulator")]
+        data_dir: PathBuf,
+    },
     /// 프로젝트에 구성원을 넣거나 역할을 바꾼다
     MemberAdd {
         #[arg(long)]
@@ -236,6 +244,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/versions/{version}/model", get(pipeline::version_model))
         .route("/api/projects/{slug}/versions/{version}/spec", get(pipeline::version_spec))
         .route("/api/projects/{slug}/versions/{version}/infra", get(pipeline::version_infra))
+        .route("/api/projects/{slug}/infra/local/status", get(pipeline::local_aws_status))
+        .route("/api/projects/{slug}/infra/local/apply", post(pipeline::local_aws_apply))
+        .route("/api/projects/{slug}/infra/local/destroy", post(pipeline::local_aws_destroy))
         .route("/api/projects/{slug}/versions/{version}/devenv", get(pipeline::version_devenv))
         .route("/api/projects/{slug}/versions/{version}/docs", get(design::export_docs))
         .route("/api/projects/{slug}/versions/{version}/docs/html", get(design::export_html))
@@ -265,12 +276,16 @@ fn router(state: Arc<AppState>) -> Router {
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).init();
     let cli = Cli::parse();
-    // 설계 도구는 DB 없이 폴더만 다룬다
+    // 설계 도구와 로컬 AWS 에뮬레이터는 DB 없이 실행한다
     let command = match cli.command {
         Command::Design { command } => {
             if !design::run_cli(command)? {
                 std::process::exit(1);
             }
+            return Ok(());
+        }
+        Command::AwsEmulator { bind, data_dir } => {
+            aws_emulator::serve_standalone(bind, data_dir).await?;
             return Ok(());
         }
         other => other,
@@ -279,7 +294,7 @@ async fn main() -> Result<()> {
     let db = connect(&cli.database_url, create_db).await?;
 
     match command {
-        Command::Design { .. } => unreachable!("위에서 끝났다"),
+        Command::Design { .. } | Command::AwsEmulator { .. } => unreachable!("위에서 끝났다"),
         Command::Serve { bind, shell_dir, storage, data_dir, secret_key, s3_bucket, s3_prefix, s3_endpoint, cookie_secure, create_db: _, exit_with_parent, setup_token } => {
             // 서버를 띄운 프로그램(데스크톱 앱)이 끝나면 따라 끝난다. 앱이 갑자기 죽어도 서버가 혼자 남지 않게
             #[cfg(unix)]
