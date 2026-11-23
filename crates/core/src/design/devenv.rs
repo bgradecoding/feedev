@@ -2,7 +2,7 @@
 //! `model.json` 에서 `.devcontainer/devcontainer.json`, `docker-compose.dev.yml`, `.env.example`,
 //! 예시 데이터 시드(`seed.sql`, 실제 개인정보 금지)를 생성한다.
 
-use std::{fs, path::Path, process::Command};
+use std::{collections::HashSet, fs, path::Path, process::Command};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -66,12 +66,16 @@ fn render_seed_sql(model: &Value) -> String {
         "-- 개발환경 예시 시드 데이터 (실제 개인정보 금지: 예시·시험·가상 값만 사용)".to_string(),
         String::new(),
     ];
+    let mut seen_tables: HashSet<String> = HashSet::new();
     for ent in spec::topo_sort_entities(list(model, "entities")) {
         let raw_table = if !s(ent, "table").is_empty() { s(ent, "table") } else { s(ent, "name") };
         if raw_table.is_empty() {
             continue;
         }
         let safe_table = spec::safe_ident(raw_table);
+        if !seen_tables.insert(safe_table.clone()) {
+            continue;
+        }
         let table = spec::quote_ident(raw_table);
         let person_table = is_person_table(&safe_table);
         let cols = list(ent, "columns");
@@ -80,12 +84,16 @@ fn render_seed_sql(model: &Value) -> String {
         }
         let mut names = Vec::new();
         let mut vals = Vec::new();
+        let mut seen_cols: HashSet<String> = HashSet::new();
         for c in cols {
             let raw_cname = s(c, "name");
             if raw_cname.is_empty() {
                 continue;
             }
             let safe_col = spec::safe_ident(raw_cname);
+            if !seen_cols.insert(safe_col.clone()) {
+                continue;
+            }
             let cname = spec::quote_ident(raw_cname);
             let ctype = s(c, "type").to_ascii_lowercase();
             let low = safe_col.to_ascii_lowercase();
@@ -205,6 +213,10 @@ pub fn generate_bundle_from_model(model: &Value, probe_runtimes: bool) -> DevEnv
         "PORT=8080".to_string(),
         "DATABASE_URL=postgres://dev:dev-local-only@127.0.0.1:5432/app_dev".to_string(),
         "JWT_SECRET=local-dev-placeholder-do-not-use-in-prod".to_string(),
+        "AWS_ENDPOINT_URL=http://127.0.0.1:4566".to_string(),
+        "AWS_REGION=ap-northeast-2".to_string(),
+        "AWS_ACCESS_KEY_ID=test".to_string(),
+        "AWS_SECRET_ACCESS_KEY=test".to_string(),
     ];
     for st in list(model, "settings") {
         let key: String = s(st, "key")

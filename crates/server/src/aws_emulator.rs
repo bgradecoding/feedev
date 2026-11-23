@@ -24,7 +24,8 @@ use axum::{
 };
 use chrono::Utc;
 use feedev_core::design::infra::{
-    AwsSmokeCheck, LocalAwsBundle, LocalAwsResource, LocalAwsStatus, ProvisionedAwsItem, clean_local_aws_endpoint,
+    AwsBucketSnapshot, AwsEmailSnapshot, AwsLogGroupSnapshot, AwsParamSnapshot, AwsQueueSnapshot, AwsSecretSnapshot, AwsSmokeCheck,
+    LocalAwsBundle, LocalAwsInspectorSnapshot, LocalAwsResource, LocalAwsStatus, ProvisionedAwsItem, clean_local_aws_endpoint,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -271,9 +272,39 @@ async fn em_health() -> Response {
 
 async fn em_state(State(store): State<Arc<EmulatorStore>>) -> Response {
     let st = store.state.lock().unwrap();
-    let buckets: Vec<Value> = st.buckets.iter().map(|b| json!({ "name": b, "objects": store.list_objects(b).len() })).collect();
-    let queues: Vec<Value> = st.queues.iter().map(|(k, v)| json!({ "name": k, "messages": v.len() })).collect();
+    let buckets: Vec<Value> = st
+        .buckets
+        .iter()
+        .map(|b| {
+            let objs = store.list_objects(b);
+            let sample: Vec<String> = objs.iter().take(12).map(|(k, sz)| format!("{k} ({sz}B)")).collect();
+            json!({ "name": b, "objects": objs.len(), "sampleKeys": sample })
+        })
+        .collect();
+    let queues: Vec<Value> = st
+        .queues
+        .iter()
+        .map(|(k, v)| {
+            let sample: Vec<String> = v.iter().rev().take(6).map(|m| m.body.chars().take(120).collect()).collect();
+            json!({ "name": k, "messages": v.len(), "sampleBodies": sample })
+        })
+        .collect();
     let tables: Vec<Value> = st.dynamodb_tables.iter().map(|(k, v)| json!({ "name": k, "items": v.len() })).collect();
+    let secret_meta: Vec<Value> = st
+        .secrets
+        .iter()
+        .map(|(k, v)| json!({ "name": k, "description": v.description, "hasValue": !v.value.is_empty() }))
+        .collect();
+    let param_items: Vec<Value> = st.parameters.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect();
+    let log_items: Vec<Value> = st
+        .log_groups
+        .iter()
+        .map(|(k, v)| {
+            let recent: Vec<String> = v.iter().rev().take(6).map(|m| m.chars().take(140).collect()).collect();
+            json!({ "name": k, "events": v.len(), "recent": recent })
+        })
+        .collect();
+    let email_items: Vec<Value> = st.sent_emails.iter().rev().take(10).cloned().collect();
     let val = json!({
         "edition": "feedev-builtin",
         "endpoint": store.endpoint,
@@ -281,12 +312,16 @@ async fn em_state(State(store): State<Arc<EmulatorStore>>) -> Response {
         "queues": queues,
         "topics": st.topics.keys().collect::<Vec<_>>(),
         "secrets": st.secrets.keys().collect::<Vec<_>>(),
+        "secretMeta": secret_meta,
         "parameters": st.parameters.keys().collect::<Vec<_>>(),
+        "parameterItems": param_items,
         "kmsKeys": st.kms_keys.values().map(|k| json!({"keyId": k.key_id, "description": k.description})).collect::<Vec<_>>(),
         "logGroups": st.log_groups.keys().collect::<Vec<_>>(),
+        "logGroupItems": log_items,
         "eventRules": st.event_rules.keys().collect::<Vec<_>>(),
         "sesIdentities": st.ses_identities.iter().collect::<Vec<_>>(),
         "sentEmails": st.sent_emails.len(),
+        "sentEmailItems": email_items,
         "dynamodbTables": tables,
         "ecrRepos": st.ecr_repos.iter().collect::<Vec<_>>(),
     });
@@ -814,7 +849,15 @@ fn handle_query(store: &EmulatorStore, form: &BTreeMap<String, String>) -> Respo
         }
         "SendEmail" => {
             let id = Uuid::new_v4().to_string();
-            st.sent_emails.push(json!({ "id": id, "from": get("Source"), "to": get("Destination.ToAddresses.member.1"), "subject": get("Message.Subject.Data"), "at": Utc::now().to_rfc3339() }));
+            let body_txt: String = get("Message.Body.Text.Data").chars().take(160).collect();
+            st.sent_emails.push(json!({
+                "id": id,
+                "from": get("Source"),
+                "to": get("Destination.ToAddresses.member.1"),
+                "subject": get("Message.Subject.Data"),
+                "body": body_txt,
+                "at": Utc::now().to_rfc3339()
+            }));
             store.save_locked(&st);
             xml_resp(StatusCode::OK, format!(r#"<SendEmailResponse><SendEmailResult><MessageId>{id}</MessageId></SendEmailResult></SendEmailResponse>"#))
         }
@@ -1442,6 +1485,305 @@ pub async fn destroy_local_aws(manager: &AwsEmulatorManager, endpoint: &str, bun
     Ok(st)
 }
 
+/// 실행 중인 로컬 AWS 에뮬레이터의 내부 데이터(S3 오브젝트 · SQS 메시지 · SES 개발 메일 · CloudWatch 로그 · SSM 파라미터)를 조회한다.
+pub async fn snapshot_local_aws(endpoint: &str, bundle: &LocalAwsBundle) -> Result<LocalAwsInspectorSnapshot, String> {
+    let clean = clean_local_aws_endpoint(endpoint)?;
+    let client = AwsClient::new(&clean, &bundle.region)?;
+    let Some((mode, _)) = client.health().await else {
+        return Ok(LocalAwsInspectorSnapshot {
+            running: false,
+            mode: "stopped".into(),
+            endpoint: clean,
+            summary: "로컬 AWS 에뮬레이터가 실행 중이 아닙니다. 먼저 인프라를 생성·적용하십시오.".into(),
+            ..Default::default()
+        });
+    };
+
+    if mode == "builtin" {
+        let resp = client
+            .http
+            .get(format!("{clean}/_feedev/state"))
+            .send()
+            .await
+            .map_err(|e| format!("에뮬레이터 상태를 읽지 못했습니다: {e}"))?;
+        let raw: Value = resp.json().await.map_err(|e| format!("에뮬레이터 상태 JSON 파싱 실패: {e}"))?;
+        let buckets: Vec<AwsBucketSnapshot> = raw
+            .get("buckets")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|b| AwsBucketSnapshot {
+                        name: b.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        object_count: b.get("objects").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        sample_keys: b
+                            .get("sampleKeys")
+                            .and_then(Value::as_array)
+                            .map(|xs| xs.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let queues: Vec<AwsQueueSnapshot> = raw
+            .get("queues")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|q| AwsQueueSnapshot {
+                        name: q.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        message_count: q.get("messages").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        sample_bodies: q
+                            .get("sampleBodies")
+                            .and_then(Value::as_array)
+                            .map(|xs| xs.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let topics: Vec<String> = raw
+            .get("topics")
+            .and_then(Value::as_array)
+            .map(|xs| xs.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let secrets: Vec<AwsSecretSnapshot> = raw
+            .get("secretMeta")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| AwsSecretSnapshot {
+                        name: s.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        description: s.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+                        has_value: s.get("hasValue").and_then(Value::as_bool).unwrap_or(true),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parameters: Vec<AwsParamSnapshot> = raw
+            .get("parameterItems")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| AwsParamSnapshot {
+                        name: p.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        value: p.get("value").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let log_groups: Vec<AwsLogGroupSnapshot> = raw
+            .get("logGroupItems")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|g| AwsLogGroupSnapshot {
+                        name: g.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        event_count: g.get("events").and_then(Value::as_u64).unwrap_or(0) as usize,
+                        recent_events: g
+                            .get("recent")
+                            .and_then(Value::as_array)
+                            .map(|xs| xs.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sent_emails: Vec<AwsEmailSnapshot> = raw
+            .get("sentEmailItems")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|m| AwsEmailSnapshot {
+                        from: m.get("from").and_then(Value::as_str).unwrap_or("").to_string(),
+                        to: m.get("to").and_then(Value::as_str).unwrap_or("").to_string(),
+                        subject: m.get("subject").and_then(Value::as_str).unwrap_or("").to_string(),
+                        body_preview: m.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+                        sent_at: m.get("at").and_then(Value::as_str).unwrap_or("").to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut dynamodb_tables = BTreeMap::new();
+        if let Some(arr) = raw.get("dynamodbTables").and_then(Value::as_array) {
+            for t in arr {
+                if let Some(n) = t.get("name").and_then(Value::as_str) {
+                    dynamodb_tables.insert(n.to_string(), t.get("items").and_then(Value::as_u64).unwrap_or(0) as usize);
+                }
+            }
+        }
+        let total_objs: usize = buckets.iter().map(|b| b.object_count).sum();
+        let total_msgs: usize = queues.iter().map(|q| q.message_count).sum();
+        let total_logs: usize = log_groups.iter().map(|g| g.event_count).sum();
+        let summary = format!(
+            "S3 버킷 {}개(객체 {}건) · SQS 큐 {}개(메시지 {}건) · SES 메일 {}건 · 로그 {}건 · 시크릿 {}개",
+            buckets.len(),
+            total_objs,
+            queues.len(),
+            total_msgs,
+            sent_emails.len(),
+            total_logs,
+            secrets.len()
+        );
+        return Ok(LocalAwsInspectorSnapshot {
+            running: true,
+            mode,
+            endpoint: clean,
+            buckets,
+            queues,
+            topics,
+            secrets,
+            parameters,
+            log_groups,
+            sent_emails,
+            dynamodb_tables,
+            summary,
+        });
+    }
+
+    // 외부 LocalStack 일 경우 표준 AWS List API 로 버킷·오브젝트·큐·로그 조회
+    let mut buckets = Vec::new();
+    if let Ok((st, txt)) = client.send_raw(reqwest::Method::GET, "/", "", "s3", None, None, Vec::new()).await
+        && (200..300).contains(&st)
+    {
+        for name in xml_tags(&txt, "Name") {
+            let mut sample_keys = Vec::new();
+            if let Ok((os, otxt)) = client.send_raw(reqwest::Method::GET, &format!("/{name}"), "", "s3", None, None, Vec::new()).await
+                && (200..300).contains(&os)
+            {
+                sample_keys = xml_tags(&otxt, "Key").into_iter().take(12).collect();
+            }
+            buckets.push(AwsBucketSnapshot { name, object_count: sample_keys.len(), sample_keys });
+        }
+    }
+    let mut queues = Vec::new();
+    if let Ok((st, txt)) = client.query_rpc("sqs", "/", &[("Action", "ListQueues")]).await
+        && (200..300).contains(&st)
+    {
+        for url in xml_tags(&txt, "QueueUrl") {
+            let name = url.rsplit('/').next().unwrap_or(&url).to_string();
+            queues.push(AwsQueueSnapshot { name, message_count: 0, sample_bodies: Vec::new() });
+        }
+    }
+    let mut log_groups = Vec::new();
+    if let Ok((st, v)) = client.json_rpc("logs", "Logs_20140328.DescribeLogGroups", json!({}), false).await
+        && (200..300).contains(&st)
+        && let Some(arr) = v.get("logGroups").and_then(Value::as_array)
+    {
+        for g in arr {
+            if let Some(n) = g.get("logGroupName").and_then(Value::as_str) {
+                log_groups.push(AwsLogGroupSnapshot { name: n.to_string(), event_count: 0, recent_events: Vec::new() });
+            }
+        }
+    }
+    let summary = format!("LocalStack({clean}) 조회: S3 버킷 {}개 · SQS 큐 {}개 · 로그 그룹 {}개", buckets.len(), queues.len(), log_groups.len());
+    Ok(LocalAwsInspectorSnapshot {
+        running: true,
+        mode,
+        endpoint: clean,
+        buckets,
+        queues,
+        topics: Vec::new(),
+        secrets: Vec::new(),
+        parameters: Vec::new(),
+        log_groups,
+        sent_emails: Vec::new(),
+        dynamodb_tables: BTreeMap::new(),
+        summary,
+    })
+}
+
+/// 라이브 AWS 에뮬레이터에 실제 SigV4 테스트 이벤트(S3 업로드 · SQS 메시지 · SES 개발 메일 · CloudWatch 로그)를 발생시키고 최신 스냅샷을 돌려준다.
+pub async fn fire_local_aws_test_event(endpoint: &str, bundle: &LocalAwsBundle, kind: &str, payload: &str) -> Result<LocalAwsInspectorSnapshot, String> {
+    let clean = clean_local_aws_endpoint(endpoint)?;
+    let client = AwsClient::new(&clean, &bundle.region)?;
+    if client.health().await.is_none() {
+        return Err("로컬 AWS 에뮬레이터가 실행 중이 아닙니다. 먼저 [로컬 AWS 인프라 생성·적용]을 실행하십시오.".into());
+    }
+    let msg = if payload.trim().is_empty() {
+        format!("FEEDEV 로컬 인프라 테스트 이벤트 ({})", Utc::now().format("%H:%M:%S"))
+    } else {
+        payload.trim().chars().take(400).collect()
+    };
+    let k = kind.trim().to_ascii_lowercase();
+    let run_all = k.is_empty() || k == "all";
+
+    if run_all || k == "s3" {
+        if let Some(bucket) = bundle.resources.iter().find(|r| r.service == "s3").map(|r| r.name.as_str()) {
+            let key = format!("samples/demo-{}.json", Utc::now().timestamp_millis());
+            let body = json!({ "source": "feedev-playground", "message": msg, "createdAt": Utc::now().to_rfc3339() }).to_string();
+            let (st, txt) = client.send_raw(reqwest::Method::PUT, &format!("/{bucket}/{key}"), "", "s3", Some("application/json"), None, body.into_bytes()).await?;
+            if !(200..300).contains(&st) {
+                return Err(format!("S3 테스트 업로드 실패 ({st}): {txt}"));
+            }
+        } else if !run_all {
+            return Err("이 프로젝트에 프로비저닝된 S3 버킷이 없습니다".into());
+        }
+    }
+
+    if run_all || k == "sqs" {
+        if let Some(queue) = bundle.resources.iter().find(|r| r.service == "sqs").map(|r| r.name.as_str()) {
+            let body = json!({ "event": "feedev.test", "payload": msg, "at": Utc::now().to_rfc3339() }).to_string();
+            let (st, txt) = client
+                .query_rpc("sqs", &format!("/{ACCOUNT_ID}/{queue}"), &[("Action", "SendMessage"), ("MessageBody", &body)])
+                .await?;
+            if !(200..300).contains(&st) {
+                return Err(format!("SQS 테스트 메시지 발송 실패 ({st}): {txt}"));
+            }
+        } else if !run_all {
+            return Err("이 프로젝트에 프로비저닝된 SQS 큐가 없습니다".into());
+        }
+    }
+
+    if run_all || k == "ses" {
+        let sender = bundle
+            .resources
+            .iter()
+            .find(|r| r.service == "ses")
+            .map(|r| r.name.as_str())
+            .unwrap_or("noreply@demo.local");
+        let (st, txt) = client
+            .query_rpc(
+                "ses",
+                "/",
+                &[
+                    ("Action", "SendEmail"),
+                    ("Source", sender),
+                    ("Destination.ToAddresses.member.1", "dev-inbox@demo.local"),
+                    ("Message.Subject.Data", "[FEEDEV 로컬] 테스트 알림 메일"),
+                    ("Message.Body.Text.Data", &msg),
+                ],
+            )
+            .await?;
+        if !(200..300).contains(&st) {
+            return Err(format!("SES 테스트 메일 발송 실패 ({st}): {txt}"));
+        }
+    }
+
+    if run_all || k == "logs" {
+        if let Some(lg) = bundle.resources.iter().find(|r| r.service == "logs").map(|r| r.name.as_str()) {
+            let (st, val) = client
+                .json_rpc(
+                    "logs",
+                    "Logs_20140328.PutLogEvents",
+                    json!({
+                        "logGroupName": lg,
+                        "logStreamName": "local-dev",
+                        "logEvents": [{ "timestamp": Utc::now().timestamp_millis(), "message": format!("[INFO] {msg}") }]
+                    }),
+                    false,
+                )
+                .await?;
+            if !(200..300).contains(&st) {
+                return Err(format!("CloudWatch Logs 테스트 기록 실패 ({st}): {val}"));
+            }
+        } else if !run_all {
+            return Err("이 프로젝트에 프로비저닝된 CloudWatch Logs 그룹이 없습니다".into());
+        }
+    }
+
+    snapshot_local_aws(&clean, bundle).await
+}
+
 #[cfg(test)]
 mod tests {
     use feedev_core::design::infra;
@@ -1488,6 +1830,14 @@ mod tests {
         // 3. 실제 List API 로 모든 리소스 존재 확인
         let live = inspect_local_aws(&mgr, &ep, la).await.unwrap();
         assert!(live.running && live.healthy && live.provisioned.iter().all(|p| p.status == "ready"), "{:?}", live.provisioned);
+
+        // 3.5 라이브 테스트 이벤트(S3·SQS·SES·Logs) 발행 및 내부 데이터 탐색기 스냅샷 확인
+        let snap = fire_local_aws_test_event(&ep, la, "all", "주문 이벤트 점검").await.unwrap();
+        assert!(snap.running && snap.mode == "builtin");
+        assert!(snap.buckets.iter().any(|b| b.object_count >= 1), "{snap:?}");
+        assert!(snap.queues.iter().any(|q| q.message_count >= 1), "{snap:?}");
+        assert!(!snap.sent_emails.is_empty(), "{snap:?}");
+        assert!(snap.log_groups.iter().any(|g| g.event_count >= 1), "{snap:?}");
 
         // 4. 리소스 정리 + 내장 에뮬레이터 중지
         let destroyed = destroy_local_aws(&mgr, &ep, la, true).await.unwrap();

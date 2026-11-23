@@ -10,7 +10,7 @@ use feedev_core::{
     design::{
         analyze::SynthesizedDraft,
         devenv::DevEnvBundle,
-        infra::{InfraBundle, LocalAwsActionRequest, LocalAwsStatus},
+        infra::{InfraBundle, LocalAwsActionRequest, LocalAwsInspectorSnapshot, LocalAwsStatus, LocalAwsTestEventRequest},
         spec::SpecBundle,
         trace::TraceReport,
         version::{Manifest, NewVersion},
@@ -285,6 +285,12 @@ impl Api {
     }
     pub fn local_aws_destroy(&self, slug: &str, body: &LocalAwsActionRequest) -> Res<LocalAwsStatus> {
         read(self.req("POST", &format!("/api/projects/{slug}/infra/local/destroy")).timeout(Duration::from_secs(120)).send_json(body))
+    }
+    pub fn local_aws_inspect(&self, slug: &str, version: &str, endpoint: &str) -> Res<LocalAwsInspectorSnapshot> {
+        self.get(&format!("/api/projects/{slug}/infra/local/inspect?version={}&endpoint={}", encode(version), encode(endpoint)))
+    }
+    pub fn local_aws_test_event(&self, slug: &str, body: &LocalAwsTestEventRequest) -> Res<LocalAwsInspectorSnapshot> {
+        read(self.req("POST", &format!("/api/projects/{slug}/infra/local/test-event")).timeout(Duration::from_secs(60)).send_json(body))
     }
     pub fn version_devenv(&self, slug: &str, version: &str) -> Res<DevEnvBundle> {
         self.get(&format!("/api/projects/{slug}/versions/{}/devenv", encode(version)))

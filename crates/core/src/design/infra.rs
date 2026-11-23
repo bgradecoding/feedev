@@ -145,6 +145,82 @@ pub struct LocalAwsStatus {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsBucketSnapshot {
+    pub name: String,
+    pub object_count: usize,
+    pub sample_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsQueueSnapshot {
+    pub name: String,
+    pub message_count: usize,
+    pub sample_bodies: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsEmailSnapshot {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body_preview: String,
+    pub sent_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsLogGroupSnapshot {
+    pub name: String,
+    pub event_count: usize,
+    pub recent_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsParamSnapshot {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AwsSecretSnapshot {
+    pub name: String,
+    pub description: String,
+    pub has_value: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalAwsInspectorSnapshot {
+    pub running: bool,
+    pub mode: String,
+    pub endpoint: String,
+    pub buckets: Vec<AwsBucketSnapshot>,
+    pub queues: Vec<AwsQueueSnapshot>,
+    pub topics: Vec<String>,
+    pub secrets: Vec<AwsSecretSnapshot>,
+    pub parameters: Vec<AwsParamSnapshot>,
+    pub log_groups: Vec<AwsLogGroupSnapshot>,
+    pub sent_emails: Vec<AwsEmailSnapshot>,
+    pub dynamodb_tables: BTreeMap<String, usize>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LocalAwsTestEventRequest {
+    pub version: String,
+    pub endpoint: String,
+    /// `s3` · `sqs` · `ses` · `logs` · `all`
+    pub kind: String,
+    pub payload: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InfraBundle {

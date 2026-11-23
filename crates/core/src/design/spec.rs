@@ -107,9 +107,118 @@ pub(crate) fn safe_ident(raw: &str) -> String {
 
 pub(crate) fn quote_ident(ident: &str) -> String {
     let s = safe_ident(ident);
+    // PostgreSQL 예약어 전체 집합(DDL·시드 실행 시 구문 오류 방지)
     let reserved = matches!(
         s.as_str(),
-        "user" | "order" | "group" | "table" | "select" | "where" | "from" | "join" | "limit" | "offset" | "check" | "default" | "index" | "primary" | "references" | "grant" | "role" | "session" | "all" | "and" | "or" | "not" | "null" | "true" | "false"
+        "all"
+            | "analyse"
+            | "analyze"
+            | "and"
+            | "any"
+            | "array"
+            | "as"
+            | "asc"
+            | "asymmetric"
+            | "authorization"
+            | "between"
+            | "binary"
+            | "both"
+            | "by"
+            | "case"
+            | "cast"
+            | "check"
+            | "collate"
+            | "collation"
+            | "column"
+            | "concurrently"
+            | "constraint"
+            | "create"
+            | "cross"
+            | "current_catalog"
+            | "current_date"
+            | "current_role"
+            | "current_schema"
+            | "current_time"
+            | "current_timestamp"
+            | "current_user"
+            | "default"
+            | "deferrable"
+            | "desc"
+            | "distinct"
+            | "do"
+            | "else"
+            | "end"
+            | "except"
+            | "exists"
+            | "false"
+            | "fetch"
+            | "for"
+            | "foreign"
+            | "freeze"
+            | "from"
+            | "full"
+            | "grant"
+            | "group"
+            | "having"
+            | "ilike"
+            | "in"
+            | "index"
+            | "initially"
+            | "inner"
+            | "intersect"
+            | "into"
+            | "is"
+            | "isnull"
+            | "join"
+            | "lateral"
+            | "leading"
+            | "left"
+            | "like"
+            | "limit"
+            | "localtime"
+            | "localtimestamp"
+            | "natural"
+            | "not"
+            | "notnull"
+            | "null"
+            | "offset"
+            | "on"
+            | "only"
+            | "or"
+            | "order"
+            | "outer"
+            | "overlaps"
+            | "placing"
+            | "primary"
+            | "references"
+            | "returning"
+            | "right"
+            | "role"
+            | "select"
+            | "session"
+            | "session_user"
+            | "set"
+            | "similar"
+            | "some"
+            | "symmetric"
+            | "system_user"
+            | "table"
+            | "tablesample"
+            | "then"
+            | "to"
+            | "trailing"
+            | "true"
+            | "union"
+            | "unique"
+            | "user"
+            | "using"
+            | "values"
+            | "variadic"
+            | "verbose"
+            | "when"
+            | "where"
+            | "window"
+            | "with"
     );
     if reserved { format!("\"{s}\"") } else { s }
 }
@@ -536,23 +645,44 @@ pub fn generate_ddl(model: &Value) -> String {
     if entities.is_empty() {
         lines.push("-- model.json 에 entities 정의가 아직 없습니다. 분석·설계 단계에서 데이터 계약을 추가하십시오.".into());
     }
+    let known_tables: HashSet<String> = entities
+        .iter()
+        .map(|ent| safe_ident(if !s(ent, "table").is_empty() { s(ent, "table") } else { s(ent, "name") }))
+        .collect();
+    let mut seen_tables: HashSet<String> = HashSet::new();
     for ent in entities {
+        let raw_table = if !s(ent, "table").is_empty() { s(ent, "table") } else { s(ent, "name") };
+        let safe_t = safe_ident(raw_table);
+        if !seen_tables.insert(safe_t) {
+            continue;
+        }
         let id = sql_comment(s(ent, "id"));
         let name = sql_comment(s(ent, "name"));
-        let table = quote_ident(if !s(ent, "table").is_empty() { s(ent, "table") } else { s(ent, "name") });
+        let table = quote_ident(raw_table);
         let desc = sql_comment(s(ent, "desc"));
         lines.push(format!("-- {id} · {name}{}", if desc.is_empty() { String::new() } else { format!(" - {desc}") }));
         lines.push(format!("CREATE TABLE IF NOT EXISTS {table} ("));
         let cols = list(ent, "columns");
         let mut col_defs = Vec::new();
+        let mut seen_cols: HashSet<String> = HashSet::new();
         let mut inline_unique_cols: HashSet<String> = HashSet::new();
+        let mut has_pk = false;
         for col in cols {
-            let cname = quote_ident(s(col, "name"));
+            let raw_cname = s(col, "name");
+            if raw_cname.is_empty() {
+                continue;
+            }
+            let safe_c = safe_ident(raw_cname);
+            if !seen_cols.insert(safe_c) {
+                continue;
+            }
+            let cname = quote_ident(raw_cname);
             let ctype = sql_type(s(col, "type"));
             let mut def = format!("  {cname} {ctype}");
-            if col.get("pk").and_then(Value::as_bool).unwrap_or(false) {
+            if col.get("pk").and_then(Value::as_bool).unwrap_or(false) && !has_pk {
                 def.push_str(" PRIMARY KEY");
                 inline_unique_cols.insert(cname.clone());
+                has_pk = true;
             } else {
                 if !col.get("nullable").and_then(Value::as_bool).unwrap_or(false) {
                     def.push_str(" NOT NULL");
@@ -572,7 +702,11 @@ pub fn generate_ddl(model: &Value) -> String {
             if let Some(ref_to) = col.get("ref").and_then(Value::as_str).filter(|r| !r.trim().is_empty()) {
                 let parts: Vec<&str> = ref_to.split('.').collect();
                 if parts.len() == 2 {
-                    def.push_str(&format!(" REFERENCES {}({})", quote_ident(parts[0]), quote_ident(parts[1])));
+                    if known_tables.contains(&safe_ident(parts[0])) {
+                        def.push_str(&format!(" REFERENCES {}({})", quote_ident(parts[0]), quote_ident(parts[1])));
+                    } else {
+                        def.push_str(&format!(" /* TODO: 외부 참조 {}.{} */", sql_comment(parts[0]), sql_comment(parts[1])));
+                    }
                 }
             }
             col_defs.push(def);
@@ -869,6 +1003,10 @@ mod tests {
         assert!(!b.ddl_sql.contains("DEFAULT 0); DROP TABLE"), "{}", b.ddl_sql);
         assert!(b.ddl_sql.contains("DEFAULT 'open'"), "{}", b.ddl_sql);
         assert!(b.ddl_sql.contains("text''); DROP TABLE"), "{}", b.ddl_sql);
+        assert_eq!(quote_ident("else"), "\"else\"");
+        assert_eq!(quote_ident("case"), "\"case\"");
+        assert_eq!(quote_ident("constraint"), "\"constraint\"");
+        assert_eq!(quote_ident("window"), "\"window\"");
     }
 
     #[test]

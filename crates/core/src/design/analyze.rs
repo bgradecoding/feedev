@@ -106,23 +106,38 @@ pub struct AsIsReport {
 // 라우트 정규식 (Express/Fastify/Hono/Koa, NestJS, Next.js App Router, Axum, FastAPI/Flask/Django, Spring, Go)
 static RE_JS_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(?:app|router|api|r|server|fastify)\.(get|post|put|patch|delete)\s*\(\s*['"`]([^'"`]+)['"`]"#));
 static RE_AXUM_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"\.route\(\s*"([^"]+)"\s*,\s*(get|post|put|patch|delete)\s*\("#));
-static RE_PY_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)@(?:app|router|bp)\.(get|post|put|patch|delete)\s*\(\s*['"]([^'"]+)['"]"#));
-static RE_DJANGO_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"\bpath\(\s*['"]([^'"]+)['"]\s*,"#));
-static RE_SPRING_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"@(Get|Post|Put|Patch|Delete)Mapping\s*\(\s*(?:value\s*=\s*)?["']([^"']+)["']"#));
+static RE_PY_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)@(?:app|router|bp)\.(get|post|put|patch|delete)\s*\(\s*['"]([^'"]*)['"]"#));
+static RE_PY_ROUTER_PREFIX: LazyLock<Regex> = LazyLock::new(|| re(r#"APIRouter\s*\([^)]*\bprefix\s*=\s*['"]([^'"]+)['"]"#));
+static RE_DJANGO_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"\b(?:path|re_path|url)\s*\(\s*r?['"]([^'"]*)['"]\s*,"#));
+static RE_DJANGO_NAMED_GROUP: LazyLock<Regex> = LazyLock::new(|| re(r#"\(\?P<([A-Za-z_][A-Za-z0-9_]*)>[^)]+\)"#));
+static RE_DJANGO_ROUTER_REG: LazyLock<Regex> = LazyLock::new(|| re(r#"\.register\s*\(\s*r?['"]([^'"]+)['"]"#));
+static RE_SPRING_METHOD_MAP: LazyLock<Regex> = LazyLock::new(|| re(r#"@(Get|Post|Put|Patch|Delete)Mapping(?:\s*\(\s*(?:(?:path|value)\s*=\s*)?["']([^"']*)["'][^)]*\)|\s*\(\s*\)|\b)"#));
+static RE_SPRING_REQ_MAP: LazyLock<Regex> = LazyLock::new(|| re(r#"@RequestMapping\s*\(([^)]*)\)"#));
+static RE_SPRING_PATH_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:(?:path|value)\s*=\s*)?["']([^"']+)["']"#));
+static RE_SPRING_METHOD_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r#"method\s*=\s*(?:RequestMethod\.)?(GET|POST|PUT|PATCH|DELETE)\b"#));
 static RE_NEST_CTRL: LazyLock<Regex> = LazyLock::new(|| re(r#"@Controller\(\s*['"]([^'"]*)['"]\s*\)"#));
 static RE_NEST_METHOD: LazyLock<Regex> = LazyLock::new(|| re(r#"@(Get|Post|Put|Patch|Delete)\(\s*(?:['"]([^'"]*)['"])?\s*\)"#));
-static RE_NEXT_METHOD: LazyLock<Regex> = LazyLock::new(|| re(r#"export\s+(?:async\s+)?function\s+(GET|POST|PUT|PATCH|DELETE)\b"#));
-static RE_GO_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"\b(?:r|e|g|router|api|app)\.(GET|POST|PUT|PATCH|DELETE)\s*\(\s*"([^"]+)""#));
+static RE_NEXT_METHOD: LazyLock<Regex> = LazyLock::new(|| re(r#"export\s+(?:(?:async\s+)?function|const)\s+(GET|POST|PUT|PATCH|DELETE)\b"#));
+static RE_NEXT_REEXPORT: LazyLock<Regex> = LazyLock::new(|| re(r#"export\s*\{([^}]+)\}"#));
+static RE_GO_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"\b(?:r|e|g|router|api|app|v1|v2|group)\.(GET|POST|PUT|PATCH|DELETE)\s*\(\s*"([^"]*)""#));
 static RE_GO_HTTP: LazyLock<Regex> = LazyLock::new(|| re(r#"\bHandleFunc\(\s*"([^"]+)""#));
+static RE_GO_PKG: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)^\s*package\s+([a-zA-Z_][a-zA-Z0-9_]*)"#));
+static RE_GO_FUNC: LazyLock<Regex> = LazyLock::new(|| re(r#"^\s*func\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("#));
 static RE_REACT_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"<Route[^>]*\bpath\s*=\s*['"]([^'"]+)['"]"#));
 
-// 데이터 모델 정규식 (SQL, Prisma, Drizzle, TypeORM, Mongoose, SQLAlchemy)
-static RE_SQL_TABLE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)create\s+table\s+(?:if\s+not\s+exists\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^;]{1,2000})\)"#));
+// 데이터 모델 정규식 (SQL, Prisma, Drizzle, TypeORM, Mongoose, SQLAlchemy, SQLModel, Django, GORM)
+static RE_SQL_TABLE: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?i)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`\[]?[a-zA-Z_][a-zA-Z0-9_]*["`\]]?\.)?["`\[]?([a-zA-Z_][a-zA-Z0-9_]*)["`\]]?\s*\(([^;]{1,2000})\)"#)
+});
 static RE_PRISMA_MODEL: LazyLock<Regex> = LazyLock::new(|| re(r#"model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]{1,2000})\}"#));
 static RE_DRIZZLE_TABLE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:pgTable|mysqlTable|sqliteTable)\s*\(\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]\s*,\s*\{([^}]{1,2000})\}"#));
 static RE_TYPEORM_ENTITY: LazyLock<Regex> = LazyLock::new(|| re(r#"@Entity\(\s*(?:['"]([a-zA-Z_][a-zA-Z0-9_]*)['"])?\s*\)\s*(?:export\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)"#));
 static RE_MONGOOSE_MODEL: LazyLock<Regex> = LazyLock::new(|| re(r#"mongoose\.model\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]"#));
 static RE_SQLALCHEMY_TABLE: LazyLock<Regex> = LazyLock::new(|| re(r#"__tablename__\s*=\s*['"]([a-zA-Z_][a-zA-Z0-9_]*)['"]"#));
+static RE_PY_CLASS: LazyLock<Regex> = LazyLock::new(|| re(r#"^class\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:"#));
+static RE_PY_TYPED_FIELD: LazyLock<Regex> = LazyLock::new(|| re(r#"^\s+([a-z_][a-z0-9_]*)\s*:\s*([^=\n]+)"#));
+static RE_DJANGO_FIELD: LazyLock<Regex> = LazyLock::new(|| re(r#"^\s+([a-z_][a-z0-9_]*)\s*=\s*models\.[A-Za-z0-9_]*Field\s*\("#));
+static RE_GO_STRUCT: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)type\s+([A-Za-z_][A-Za-z0-9_]*)\s+struct\s*\{([^}]{1,2500})\}"#));
 
 static RE_ENV_VAR: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:process\.env\.|std::env::var\(\s*"|os\.environ(?:\.get)?\(\s*['"]|os\.Getenv\(\s*"|env\s*=\s*")([A-Z][A-Z0-9_]{2,})"#));
 static RE_TODO: LazyLock<Regex> = LazyLock::new(|| re(r#"(?i)\b(TODO|FIXME|HACK|XXX)\b"#));
@@ -207,8 +222,11 @@ fn infer_app_group(text: &str) -> &'static str {
 
 fn next_app_route_from_path(rel: &str, suffix: &str) -> Option<String> {
     let norm = rel.replace('\\', "/");
-    let stripped = norm.strip_prefix("src/").unwrap_or(&norm);
-    let body = stripped.strip_prefix("app/")?;
+    let body = norm
+        .strip_prefix("src/app/")
+        .or_else(|| norm.strip_prefix("app/"))
+        .or_else(|| norm.split_once("/src/app/").map(|(_, r)| r))
+        .or_else(|| norm.split_once("/app/").map(|(_, r)| r))?;
     let trimmed = body.strip_suffix(suffix)?;
     let segs: Vec<String> = trimmed
         .split('/')
@@ -224,14 +242,159 @@ fn next_app_route_from_path(rel: &str, suffix: &str) -> Option<String> {
     Some(if segs.is_empty() { "/".into() } else { format!("/{}", segs.join("/")) })
 }
 
+fn is_valid_sql_table_ident(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    if low.len() < 2 || !low.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return false;
+    }
+    !matches!(
+        low.as_str(),
+        "else"
+            | "if"
+            | "then"
+            | "end"
+            | "select"
+            | "from"
+            | "where"
+            | "table"
+            | "exists"
+            | "null"
+            | "true"
+            | "false"
+            | "return"
+            | "default"
+            | "format"
+            | "string"
+            | "self"
+            | "this"
+            | "let"
+            | "var"
+            | "const"
+            | "fn"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "type"
+            | "match"
+            | "for"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "unnamed"
+            | "name"
+            | "value"
+            | "values"
+            | "create"
+            | "insert"
+            | "update"
+            | "delete"
+            | "drop"
+            | "alter"
+            | "index"
+            | "temp"
+            | "temporary"
+    )
+}
+
+fn camel_to_snake(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+            let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+            if i > 0 && (prev_lower || (chars[i - 1].is_ascii_uppercase() && next_lower)) {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c.to_ascii_lowercase());
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn normalize_route_path(prefix: &str, sub: &str) -> String {
+    let p = prefix.trim().trim_matches('/');
+    let s = sub.trim().trim_matches('/');
+    match (p.is_empty(), s.is_empty()) {
+        (true, true) => "/".into(),
+        (false, true) => format!("/{p}"),
+        (true, false) => format!("/{s}"),
+        (false, false) => {
+            if s == p || s.starts_with(&format!("{p}/")) {
+                format!("/{s}")
+            } else {
+                format!("/{p}/{s}")
+            }
+        }
+    }
+}
+
+fn clean_django_url_pattern(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_string();
+    if let Some(rest) = s.strip_prefix('^') {
+        s = rest.to_string();
+    }
+    for suf in ["/?$", "/$", "$"] {
+        if let Some(rest) = s.strip_suffix(suf) {
+            s = rest.to_string();
+        }
+    }
+    let replaced = RE_DJANGO_NAMED_GROUP.replace_all(&s, "{$1}").to_string();
+    let cleaned = replaced.replace('\\', "").trim().trim_matches('/').to_string();
+    if cleaned.is_empty() { None } else { Some(format!("/{cleaned}")) }
+}
+
+fn infer_go_func_prefix(func_name: &str, pkg_name: &str) -> String {
+    if let Some(stem) = func_name.strip_suffix("Register") {
+        let trimmed = stem
+            .trim_end_matches("Anonymous")
+            .trim_end_matches("Retrieve")
+            .trim_end_matches("Auth")
+            .trim_end_matches("Public")
+            .trim_end_matches("Admin");
+        let low = trimmed.to_ascii_lowercase();
+        if !low.is_empty() && !matches!(low.as_str(), "route" | "routes" | "router" | "api" | "http" | "server" | "app") {
+            return if low == "profile" { "/profiles".into() } else { format!("/{low}") };
+        }
+    }
+    let pkg = pkg_name.to_ascii_lowercase();
+    if !pkg.is_empty()
+        && !matches!(
+            pkg.as_str(),
+            "main" | "api" | "server" | "router" | "routers" | "routes" | "handlers" | "handler" | "http" | "rest" | "common" | "app" | "pkg" | "cmd" | "internal"
+        )
+    {
+        format!("/{pkg}")
+    } else {
+        String::new()
+    }
+}
+
+fn strip_rust_test_module(text: &str) -> &str {
+    text.find("\n#[cfg(test)]").map(|i| &text[..i]).unwrap_or(text)
+}
+
 fn domain_key_of_path(path: &str) -> String {
     for seg in path.split('/').filter(|s| !s.is_empty()) {
         let low = seg.to_ascii_lowercase();
-        if matches!(low.as_str(), "api" | "v1" | "v2" | "v3" | "rest" | "public" | "internal") || seg.starts_with(':') || seg.starts_with('{') {
+        if seg.starts_with(':')
+            || seg.starts_with('{')
+            || seg.starts_with('[')
+            || low.starts_with('_')
+            || low.len() <= 1
+            || matches!(
+                low.as_str(),
+                "api" | "v1" | "v2" | "v3" | "rest" | "public" | "internal" | "static" | "assets" | "health" | "healthz" | "ready" | "metrics" | "ping" | "utils" | "common" | "shared"
+            )
+        {
             continue;
         }
         let clean: String = low.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
-        if !clean.is_empty() {
+        if clean.len() >= 2 && !clean.starts_with('_') {
             return clean;
         }
     }
@@ -313,24 +476,40 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
     merged
 }
 
+fn canonical_domain_key(map: &BTreeMap<String, (usize, usize, usize)>, raw: &str) -> String {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || matches!(clean.as_str(), "home" | "index" | "root" | "app" | "main" | "default") {
+        return "core".into();
+    }
+    let stem = clean.strip_suffix('s').filter(|s| s.len() >= 3).unwrap_or(&clean);
+    if let Some(existing) = map.keys().find(|k| {
+        let ks = k.strip_suffix('s').filter(|s| s.len() >= 3).unwrap_or(k.as_str());
+        ks == stem
+    }) {
+        return existing.clone();
+    }
+    clean
+}
+
 fn compute_domains(endpoints: &[DiscoveredEndpoint], entities: &[DiscoveredEntity], screens: &[DiscoveredScreen]) -> Vec<DiscoveredDomain> {
     let mut map: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
     for ep in endpoints {
-        let key = domain_key_of_path(&ep.path);
+        let key = canonical_domain_key(&map, &domain_key_of_path(&ep.path));
         map.entry(key).or_default().0 += 1;
     }
     for ent in entities {
-        let key = ent.table.to_ascii_lowercase().trim_end_matches('s').to_string();
-        let target = map.keys().find(|k| k.trim_end_matches('s') == key).cloned().unwrap_or_else(|| ent.table.to_ascii_lowercase());
+        let raw = ent.table.to_ascii_lowercase();
+        let target = canonical_domain_key(&map, &raw);
         map.entry(target).or_default().1 += 1;
     }
     for sc in screens {
-        let key = if !sc.route.is_empty() && sc.route != "/" {
+        let raw = if !sc.route.is_empty() && sc.route != "/" {
             domain_key_of_path(&sc.route)
         } else {
             let low = sc.name.to_ascii_lowercase().replace("page", "").replace("screen", "").replace("view", "");
             if low.is_empty() { "core".into() } else { low }
         };
+        let key = canonical_domain_key(&map, &raw);
         map.entry(key).or_default().2 += 1;
     }
     let mut out: Vec<DiscoveredDomain> = map
@@ -389,7 +568,18 @@ pub fn analyze_codebase(root: &Path) -> AsIsReport {
             *rep.languages.entry(l.into()).or_insert(0) += 1;
         }
         let low = rel.to_ascii_lowercase();
-        let is_test_file = low.contains("test") || low.contains("spec") || low.contains("__tests__");
+        let is_test_file = low.contains("__tests__")
+            || low.starts_with("tests/")
+            || low.contains("/tests/")
+            || low.starts_with("test/")
+            || low.contains("/test/")
+            || low.contains(".test.")
+            || low.contains(".spec.")
+            || low.contains("_test.")
+            || low.ends_with("_tests.rs")
+            || fname.starts_with("test_")
+            || fname.ends_with("test.java")
+            || fname.ends_with("tests.py");
         if is_test_file {
             rep.test_files.push(rel.clone());
         }
@@ -474,7 +664,16 @@ pub fn analyze_codebase(root: &Path) -> AsIsReport {
                 }
             }
         } else if rel.ends_with("requirements.txt") || rel.ends_with("pyproject.toml") {
-            for (needle, fw) in [("fastapi", "FastAPI"), ("django", "Django"), ("flask", "Flask"), ("sqlalchemy", "SQLAlchemy"), ("celery", "Celery")] {
+            for (needle, fw) in [
+                ("fastapi", "FastAPI"),
+                ("sqlmodel", "SQLModel"),
+                ("pydantic", "Pydantic"),
+                ("django", "Django"),
+                ("djangorestframework", "DRF"),
+                ("flask", "Flask"),
+                ("sqlalchemy", "SQLAlchemy"),
+                ("celery", "Celery"),
+            ] {
                 if low_text.contains(needle) {
                     frameworks.insert(fw.to_string());
                 }
@@ -488,6 +687,12 @@ pub fn analyze_codebase(root: &Path) -> AsIsReport {
         } else if rel.ends_with("pom.xml") || rel.ends_with("build.gradle") || rel.ends_with("build.gradle.kts") {
             if low_text.contains("spring-boot") || low_text.contains("springframework") {
                 frameworks.insert("Spring Boot".into());
+            }
+            if low_text.contains("mybatis") {
+                frameworks.insert("MyBatis".into());
+            }
+            if low_text.contains("spring-boot-starter-data-jpa") || low_text.contains("hibernate") {
+                frameworks.insert("JPA/Hibernate".into());
             }
         }
 
@@ -570,139 +775,394 @@ pub fn analyze_codebase(root: &Path) -> AsIsReport {
             }
         }
 
-        // Next.js App Router API (app/api/.../route.ts)
+        if is_test_file {
+            continue;
+        }
+        let scan_text = if ext == "rs" { strip_rust_test_module(&text) } else { text.as_str() };
+
+        // Next.js App Router API (app/api/.../route.ts) — 함수·상수·재수출(export { GET, POST }) 모두 지원
         if matches!(fname.as_str(), "route.ts" | "route.js")
             && let Some(route_path) = next_app_route_from_path(rel, &format!("/{fname}"))
         {
-            for (idx, line) in text.lines().enumerate() {
+            for (idx, line) in scan_text.lines().enumerate() {
                 for cap in RE_NEXT_METHOD.captures_iter(line) {
                     let m = cap[1].to_ascii_uppercase();
                     if seen_ep.insert((m.clone(), route_path.clone())) {
                         rep.endpoints.push(DiscoveredEndpoint { method: m, path: route_path.clone(), file: rel.clone(), line: idx + 1, summary: String::new() });
                     }
                 }
+                for cap in RE_NEXT_REEXPORT.captures_iter(line) {
+                    for part in cap[1].split(',') {
+                        let exported = part.split(" as ").last().unwrap_or(part).trim();
+                        if matches!(exported, "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+                            let m = exported.to_string();
+                            if seen_ep.insert((m.clone(), route_path.clone())) {
+                                rep.endpoints.push(DiscoveredEndpoint { method: m, path: route_path.clone(), file: rel.clone(), line: idx + 1, summary: String::new() });
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // NestJS Controller prefix
+        // 프레임워크별 파일 컨텍스트 (NestJS @Controller, FastAPI APIRouter prefix, Spring 클래스 @RequestMapping, Go package)
         let nest_prefix = RE_NEST_CTRL
-            .captures(&text)
+            .captures(scan_text)
             .map(|c| {
                 let p = c[1].trim().trim_matches('/');
                 if p.is_empty() { String::new() } else { format!("/{p}") }
             })
             .unwrap_or_default();
+        let py_router_prefix = if ext == "py" {
+            RE_PY_ROUTER_PREFIX.captures(scan_text).map(|c| c[1].trim().to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let go_pkg = if ext == "go" {
+            RE_GO_PKG.captures(scan_text).map(|c| c[1].to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut spring_class_prefix = String::new();
+        let mut in_spring_class = false;
+        let mut current_go_func = String::new();
+        let mut in_py_docstring = false;
 
         // 엔드포인트 추출
-        for (idx, line) in text.lines().enumerate() {
+        for (idx, line) in scan_text.lines().enumerate() {
             let line_no = idx + 1;
+            let trimmed = line.trim();
+            if ext == "py" {
+                let triple_dbl = trimmed.matches("\"\"\"").count();
+                let triple_sgl = trimmed.matches("'''").count();
+                if triple_dbl % 2 == 1 || triple_sgl % 2 == 1 {
+                    in_py_docstring = !in_py_docstring;
+                    continue;
+                }
+                if in_py_docstring || trimmed.starts_with('#') {
+                    continue;
+                }
+            }
             let mut push_ep = |method: &str, path: &str| {
                 let m = method.to_ascii_uppercase();
-                let p = path.trim().to_string();
+                let p = normalize_route_path("", path);
                 if p.starts_with('/') && seen_ep.insert((m.clone(), p.clone())) {
                     rep.endpoints.push(DiscoveredEndpoint { method: m, path: p, file: rel.clone(), line: line_no, summary: String::new() });
                 }
             };
-            for cap in RE_JS_ROUTE.captures_iter(line) {
-                push_ep(&cap[1], &cap[2]);
+            if matches!(ext.as_str(), "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") {
+                for cap in RE_JS_ROUTE.captures_iter(line) {
+                    push_ep(&cap[1], &cap[2]);
+                }
+                if !nest_prefix.is_empty() {
+                    for cap in RE_NEST_METHOD.captures_iter(line) {
+                        let sub = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let full_p = normalize_route_path(&nest_prefix, sub);
+                        push_ep(&cap[1], &full_p);
+                    }
+                }
             }
-            for cap in RE_AXUM_ROUTE.captures_iter(line) {
-                push_ep(&cap[2], &cap[1]);
+            if ext == "rs" {
+                for cap in RE_AXUM_ROUTE.captures_iter(line) {
+                    push_ep(&cap[2], &cap[1]);
+                }
             }
-            for cap in RE_PY_ROUTE.captures_iter(line) {
-                push_ep(&cap[1], &cap[2]);
-            }
-            for cap in RE_SPRING_ROUTE.captures_iter(line) {
-                push_ep(&cap[1], &cap[2]);
-            }
-            if !nest_prefix.is_empty() {
-                for cap in RE_NEST_METHOD.captures_iter(line) {
-                    let sub = cap.get(2).map(|m| m.as_str().trim().trim_matches('/')).unwrap_or("");
-                    let full_p = if sub.is_empty() { nest_prefix.clone() } else { format!("{nest_prefix}/{sub}") };
+            if ext == "py" {
+                for cap in RE_PY_ROUTE.captures_iter(line) {
+                    let full_p = normalize_route_path(&py_router_prefix, &cap[2]);
                     push_ep(&cap[1], &full_p);
+                }
+                if low.contains("url") {
+                    for cap in RE_DJANGO_ROUTER_REG.captures_iter(line) {
+                        let base = normalize_route_path("", &cap[1]);
+                        for (m, suffix) in [("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PUT", "/{id}"), ("DELETE", "/{id}")] {
+                            push_ep(m, &format!("{base}{suffix}"));
+                        }
+                    }
+                    if !trimmed.contains("include(") && !trimmed.contains("admin.site.urls") {
+                        for cap in RE_DJANGO_ROUTE.captures_iter(line) {
+                            if let Some(clean_p) = clean_django_url_pattern(&cap[1]) {
+                                let low_line = trimmed.to_ascii_lowercase();
+                                let m = if low_line.contains("login") || low_line.contains("register") || low_line.contains("registration") || low_line.contains("create") || clean_p.ends_with("/favorite") || clean_p.ends_with("/follow") {
+                                    "POST"
+                                } else if low_line.contains("delete") || low_line.contains("destroy") {
+                                    "DELETE"
+                                } else if low_line.contains("update") {
+                                    "PUT"
+                                } else {
+                                    "GET"
+                                };
+                                push_ep(m, &clean_p);
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(ext.as_str(), "java" | "kt") {
+                if !in_spring_class {
+                    if let Some(cap) = RE_SPRING_REQ_MAP.captures(line)
+                        && !RE_SPRING_METHOD_ATTR.is_match(&cap[1])
+                        && let Some(pc) = RE_SPRING_PATH_ATTR.captures(&cap[1])
+                    {
+                        spring_class_prefix = normalize_route_path("", &pc[1]);
+                    }
+                    if trimmed.contains("class ") || trimmed.contains("interface ") {
+                        in_spring_class = true;
+                    }
+                } else {
+                    for cap in RE_SPRING_METHOD_MAP.captures_iter(line) {
+                        let sub = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                        let full_p = normalize_route_path(&spring_class_prefix, sub);
+                        if !spring_class_prefix.is_empty() || !sub.is_empty() {
+                            push_ep(&cap[1], &full_p);
+                        }
+                    }
+                    if let Some(cap) = RE_SPRING_REQ_MAP.captures(line) {
+                        let args = &cap[1];
+                        let method = RE_SPRING_METHOD_ATTR.captures(args).map(|m| m[1].to_string()).unwrap_or_else(|| "GET".into());
+                        let sub = RE_SPRING_PATH_ATTR.captures(args).map(|p| p[1].to_string()).unwrap_or_default();
+                        if !spring_class_prefix.is_empty() || !sub.is_empty() {
+                            let full_p = normalize_route_path(&spring_class_prefix, &sub);
+                            push_ep(&method, &full_p);
+                        }
+                    }
                 }
             }
             if ext == "go" {
+                if let Some(cap) = RE_GO_FUNC.captures(line) {
+                    current_go_func = cap[1].to_string();
+                }
+                let go_prefix = infer_go_func_prefix(&current_go_func, &go_pkg);
                 for cap in RE_GO_ROUTE.captures_iter(line) {
-                    push_ep(&cap[1], &cap[2]);
+                    let full_p = normalize_route_path(&go_prefix, &cap[2]);
+                    push_ep(&cap[1], &full_p);
                 }
                 for cap in RE_GO_HTTP.captures_iter(line) {
                     push_ep("GET", &cap[1]);
                 }
             }
-            if ext == "py" && low.contains("url") {
-                for cap in RE_DJANGO_ROUTE.captures_iter(line) {
-                    let p = cap[1].trim().trim_start_matches('/');
-                    push_ep("GET", &format!("/{p}"));
+        }
+
+        // SQL 테이블 추출 (.sql 파일 우선; Rust 코드 생성 템플릿 오탐 방지를 위해 .rs 제외 + 키워드 검증)
+        if ext == "sql" || matches!(ext.as_str(), "ts" | "js" | "py" | "go" | "java" | "kt") {
+            for cap in RE_SQL_TABLE.captures_iter(scan_text) {
+                let table = cap[1].to_ascii_lowercase();
+                if !is_valid_sql_table_ident(&table) {
+                    continue;
+                }
+                if seen_ent.insert(table.clone()) {
+                    let cols: Vec<String> = cap[2]
+                        .lines()
+                        .filter_map(|l| {
+                            let t = l.trim().trim_end_matches(',');
+                            let up = t.to_ascii_uppercase();
+                            if t.is_empty()
+                                || t.starts_with("--")
+                                || up.starts_with("PRIMARY ")
+                                || up.starts_with("FOREIGN ")
+                                || up.starts_with("UNIQUE ")
+                                || up.starts_with("CONSTRAINT ")
+                                || up.starts_with("CHECK ")
+                            {
+                                return None;
+                            }
+                            let col = t.split_whitespace().next()?.trim_matches(['"', '`', '[', ']']);
+                            if col.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !col.is_empty() {
+                                Some(col.to_ascii_lowercase())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: cols });
                 }
             }
         }
-
-        // SQL 테이블 추출
-        for cap in RE_SQL_TABLE.captures_iter(&text) {
-            let table = cap[1].to_ascii_lowercase();
-            if seen_ent.insert(table.clone()) {
-                let cols: Vec<String> = cap[2]
-                    .lines()
-                    .filter_map(|l| {
-                        let t = l.trim().trim_end_matches(',');
-                        if t.is_empty() || t.starts_with("--") || t.to_ascii_uppercase().starts_with("PRIMARY ") || t.to_ascii_uppercase().starts_with("FOREIGN ") || t.to_ascii_uppercase().starts_with("UNIQUE ") || t.to_ascii_uppercase().starts_with("CONSTRAINT ") {
-                            return None;
-                        }
-                        t.split_whitespace().next().map(str::to_string)
-                    })
-                    .collect();
-                rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: cols });
-            }
-        }
         // Prisma 모델 추출
-        for cap in RE_PRISMA_MODEL.captures_iter(&text) {
-            let name = cap[1].to_string();
-            let table = name.to_ascii_lowercase();
-            if seen_ent.insert(table.clone()) {
-                let cols: Vec<String> = cap[2]
-                    .lines()
-                    .filter_map(|l| {
-                        let t = l.trim();
-                        if t.is_empty() || t.starts_with("//") || t.starts_with("@@") {
-                            return None;
-                        }
-                        t.split_whitespace().next().map(str::to_string)
-                    })
-                    .collect();
-                rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: cols });
+        if ext == "prisma" {
+            for cap in RE_PRISMA_MODEL.captures_iter(scan_text) {
+                let name = cap[1].to_string();
+                let table = name.to_ascii_lowercase();
+                if seen_ent.insert(table.clone()) {
+                    let cols: Vec<String> = cap[2]
+                        .lines()
+                        .filter_map(|l| {
+                            let t = l.trim();
+                            if t.is_empty() || t.starts_with("//") || t.starts_with("@@") {
+                                return None;
+                            }
+                            t.split_whitespace().next().map(str::to_string)
+                        })
+                        .collect();
+                    rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: cols });
+                }
             }
         }
         // Drizzle 테이블 추출
-        for cap in RE_DRIZZLE_TABLE.captures_iter(&text) {
-            let table = cap[1].to_ascii_lowercase();
-            if seen_ent.insert(table.clone()) {
-                let cols: Vec<String> = cap[2]
-                    .lines()
-                    .filter_map(|l| l.trim().split(':').next().map(str::trim).filter(|c| !c.is_empty() && !c.starts_with("//") && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).map(str::to_string))
-                    .collect();
-                rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: cols });
+        if matches!(ext.as_str(), "ts" | "js" | "mts" | "mjs") {
+            for cap in RE_DRIZZLE_TABLE.captures_iter(scan_text) {
+                let table = cap[1].to_ascii_lowercase();
+                if seen_ent.insert(table.clone()) {
+                    let cols: Vec<String> = cap[2]
+                        .lines()
+                        .filter_map(|l| l.trim().split(':').next().map(str::trim).filter(|c| !c.is_empty() && !c.starts_with("//") && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')).map(str::to_string))
+                        .collect();
+                    rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: cols });
+                }
+            }
+            for cap in RE_TYPEORM_ENTITY.captures_iter(scan_text) {
+                let name = cap[2].to_string();
+                let table = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_else(|| name.to_ascii_lowercase());
+                if seen_ent.insert(table.clone()) {
+                    rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
+                }
+            }
+            for cap in RE_MONGOOSE_MODEL.captures_iter(scan_text) {
+                let name = cap[1].to_string();
+                let table = name.to_ascii_lowercase();
+                if seen_ent.insert(table.clone()) {
+                    rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
+                }
             }
         }
-        // TypeORM / Mongoose / SQLAlchemy 추출
-        for cap in RE_TYPEORM_ENTITY.captures_iter(&text) {
-            let name = cap[2].to_string();
-            let table = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_else(|| name.to_ascii_lowercase());
-            if seen_ent.insert(table.clone()) {
-                rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
+        // Python 모델 추출: SQLAlchemy (__tablename__), SQLModel (table=True), Django (models.py)
+        if ext == "py" && !low.contains("migrations/") {
+            for cap in RE_SQLALCHEMY_TABLE.captures_iter(scan_text) {
+                let table = cap[1].to_ascii_lowercase();
+                if seen_ent.insert(table.clone()) {
+                    rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
+                }
+            }
+            // 클래스 블록 파싱 (SQLModel + Django Model)
+            let lines: Vec<&str> = scan_text.lines().collect();
+            let mut py_classes: Vec<(String, String, Vec<&str>)> = Vec::new();
+            let mut cur_class: Option<(String, String, Vec<&str>)> = None;
+            for line in &lines {
+                if let Some(cap) = RE_PY_CLASS.captures(line) {
+                    if let Some(prev) = cur_class.take() {
+                        py_classes.push(prev);
+                    }
+                    cur_class = Some((cap[1].to_string(), cap[2].to_string(), Vec::new()));
+                } else if let Some((_, _, body)) = cur_class.as_mut() {
+                    if !line.trim().is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+                        let finished = cur_class.take().unwrap();
+                        py_classes.push(finished);
+                    } else {
+                        body.push(line);
+                    }
+                }
+            }
+            if let Some(prev) = cur_class {
+                py_classes.push(prev);
+            }
+            // SQLModel Base 클래스 필드 인덱스 (예: UserBase -> [email, is_active, ...])
+            let mut base_fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (cname, _, body) in &py_classes {
+                let mut fields = Vec::new();
+                for bl in body {
+                    if bl.contains("Relationship(") {
+                        continue;
+                    }
+                    if let Some(fc) = RE_PY_TYPED_FIELD.captures(bl) {
+                        let f = fc[1].to_string();
+                        if !fields.contains(&f) {
+                            fields.push(f);
+                        }
+                    }
+                }
+                base_fields.insert(cname.clone(), fields);
+            }
+            let is_django_model_file = fname == "models.py" || low.contains("/models/") || scan_text.contains("from django.db import models");
+            for (cname, bases, body) in &py_classes {
+                let body_joined = body.join("\n");
+                if bases.contains("table=True") || bases.contains("table = True") {
+                    let table = camel_to_snake(cname);
+                    if is_valid_sql_table_ident(&table) && seen_ent.insert(table.clone()) {
+                        let mut cols = Vec::new();
+                        for b in bases.split(',').map(|s| s.trim()) {
+                            if let Some(bf) = base_fields.get(b) {
+                                for f in bf {
+                                    if !cols.contains(f) {
+                                        cols.push(f.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(own) = base_fields.get(cname) {
+                            for f in own {
+                                if !cols.contains(f) {
+                                    cols.push(f.clone());
+                                }
+                            }
+                        }
+                        if cols.is_empty() {
+                            cols = vec!["id".into(), "created_at".into()];
+                        }
+                        rep.entities.push(DiscoveredEntity { name: cname.clone(), table, file: rel.clone(), columns: cols });
+                    }
+                } else if is_django_model_file
+                    && !body_joined.contains("abstract = True")
+                    && !body_joined.contains("abstract=True")
+                    && body_joined.contains("models.")
+                {
+                    let mut cols: Vec<String> = Vec::new();
+                    for bl in body {
+                        if let Some(fc) = RE_DJANGO_FIELD.captures(bl) {
+                            let f = fc[1].to_string();
+                            if !cols.contains(&f) {
+                                cols.push(f);
+                            }
+                        }
+                    }
+                    if !cols.is_empty() {
+                        if !cols.iter().any(|c| c == "id") {
+                            cols.insert(0, "id".into());
+                        }
+                        let table = camel_to_snake(cname);
+                        if is_valid_sql_table_ident(&table) && seen_ent.insert(table.clone()) {
+                            rep.entities.push(DiscoveredEntity { name: cname.clone(), table, file: rel.clone(), columns: cols });
+                        }
+                    }
+                }
             }
         }
-        for cap in RE_MONGOOSE_MODEL.captures_iter(&text) {
-            let name = cap[1].to_string();
-            let table = name.to_ascii_lowercase();
-            if seen_ent.insert(table.clone()) {
-                rep.entities.push(DiscoveredEntity { name, table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
-            }
-        }
-        for cap in RE_SQLALCHEMY_TABLE.captures_iter(&text) {
-            let table = cap[1].to_ascii_lowercase();
-            if seen_ent.insert(table.clone()) {
-                rep.entities.push(DiscoveredEntity { name: to_pascal(&table), table, file: rel.clone(), columns: vec!["id".into(), "created_at".into()] });
+        // Go GORM struct 모델 추출
+        if ext == "go" && (scan_text.contains("gorm.Model") || scan_text.contains("`gorm:")) {
+            for cap in RE_GO_STRUCT.captures_iter(scan_text) {
+                let raw_name = &cap[1];
+                let body = &cap[2];
+                if !body.contains("gorm.Model") && !body.contains("`gorm:") {
+                    continue;
+                }
+                let clean_name = raw_name.strip_suffix("Model").filter(|s| !s.is_empty()).unwrap_or(raw_name);
+                let table = camel_to_snake(clean_name);
+                if !is_valid_sql_table_ident(&table) || !seen_ent.insert(table.clone()) {
+                    continue;
+                }
+                let mut cols: Vec<String> = Vec::new();
+                if body.contains("gorm.Model") {
+                    cols.extend(["id".into(), "created_at".into(), "updated_at".into()]);
+                }
+                for fline in body.lines() {
+                    let ft = fline.trim();
+                    if ft.is_empty() || ft.starts_with("//") || ft == "gorm.Model" {
+                        continue;
+                    }
+                    let mut parts = ft.split_whitespace();
+                    let Some(fname_go) = parts.next() else { continue };
+                    let Some(ftype_go) = parts.next() else { continue };
+                    if !fname_go.chars().next().is_some_and(|c| c.is_ascii_uppercase()) || ftype_go.starts_with("[]") {
+                        continue;
+                    }
+                    let col = camel_to_snake(fname_go);
+                    if !col.is_empty() && !cols.contains(&col) {
+                        cols.push(col);
+                    }
+                }
+                if cols.is_empty() {
+                    cols = vec!["id".into(), "created_at".into()];
+                }
+                rep.entities.push(DiscoveredEntity { name: clean_name.to_string(), table, file: rel.clone(), columns: cols });
             }
         }
     }
@@ -2427,6 +2887,149 @@ mod tests {
         let trace_doc = docs::build_trace(&model, &prose_docs);
         assert_eq!(trace_doc.no, "11");
         assert!(!trace_doc.sections[0].rows.is_empty() && !trace_doc.sections[1].rows.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn analyzes_spring_django_fastapi_sqlmodel_gin_gorm_and_nextjs_reexports() {
+        let dir = std::env::temp_dir().join(format!("feedev-multistack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("spring/src/main/java/api")).unwrap();
+        fs::create_dir_all(dir.join("django/apps/articles")).unwrap();
+        fs::create_dir_all(dir.join("fastapi/app/routes")).unwrap();
+        fs::create_dir_all(dir.join("gin/articles")).unwrap();
+        fs::create_dir_all(dir.join("next/app/api/auth/[...nextauth]")).unwrap();
+
+        // Spring Boot: class-level @RequestMapping + bare @GetMapping/@PostMapping + method @RequestMapping
+        fs::write(
+            dir.join("spring/src/main/java/api/CommentsApi.java"),
+            r#"@RestController
+@RequestMapping(path = "/articles/{slug}/comments")
+public class CommentsApi {
+  @GetMapping
+  public void list() {}
+  @PostMapping
+  public void create() {}
+  @RequestMapping(path = "{id}", method = RequestMethod.DELETE)
+  public void remove() {}
+}
+"#,
+        )
+        .unwrap();
+        let sp = analyze_codebase(&dir.join("spring"));
+        assert!(sp.endpoints.iter().any(|e| e.method == "GET" && e.path == "/articles/{slug}/comments"), "{:?}", sp.endpoints);
+        assert!(sp.endpoints.iter().any(|e| e.method == "POST" && e.path == "/articles/{slug}/comments"), "{:?}", sp.endpoints);
+        assert!(sp.endpoints.iter().any(|e| e.method == "DELETE" && e.path == "/articles/{slug}/comments/{id}"), "{:?}", sp.endpoints);
+
+        // Django + DRF: router.register + url(r'^...') + models.py
+        fs::write(
+            dir.join("django/apps/articles/urls.py"),
+            r#""""
+Example: url(r'^$', views.home)
+"""
+router.register(r'articles', ArticleViewSet)
+urlpatterns = [
+    url(r'^', include(router.urls)),
+    url(r'^articles/(?P<slug>[-\w]+)/favorite/?$', FavoriteView.as_view()),
+]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("django/apps/articles/models.py"),
+            r#"from django.db import models
+class Base(models.Model):
+    created_at = models.DateTimeField(auto_now_add=True)
+    class Meta:
+        abstract = True
+
+class Article(Base):
+    slug = models.SlugField(unique=True)
+    title = models.CharField(max_length=255)
+"#,
+        )
+        .unwrap();
+        let dj = analyze_codebase(&dir.join("django"));
+        assert!(dj.endpoints.iter().any(|e| e.method == "GET" && e.path == "/articles"), "{:?}", dj.endpoints);
+        assert!(dj.endpoints.iter().any(|e| e.method == "POST" && e.path == "/articles/{slug}/favorite"), "{:?}", dj.endpoints);
+        assert_eq!(dj.entities.len(), 1, "{:?}", dj.entities);
+        assert_eq!(dj.entities[0].table, "article");
+        assert!(dj.entities[0].columns.contains(&"slug".to_string()));
+
+        // FastAPI APIRouter(prefix=...) + SQLModel(table=True) with Base class inheritance
+        fs::write(
+            dir.join("fastapi/app/routes/items.py"),
+            r#"from fastapi import APIRouter
+router = APIRouter(prefix="/items", tags=["items"])
+@router.get("/")
+def list_items(): pass
+@router.post("/")
+def create_item(): pass
+@router.get("/{id}")
+def get_item(): pass
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fastapi/app/models.py"),
+            r#"class ItemBase(SQLModel):
+    title: str
+    description: str | None = None
+
+class Item(ItemBase, table=True):
+    id: uuid.UUID
+    owner_id: uuid.UUID
+"#,
+        )
+        .unwrap();
+        let fa = analyze_codebase(&dir.join("fastapi"));
+        assert!(fa.endpoints.iter().any(|e| e.method == "GET" && e.path == "/items"), "{:?}", fa.endpoints);
+        assert!(fa.endpoints.iter().any(|e| e.method == "GET" && e.path == "/items/{id}"), "{:?}", fa.endpoints);
+        assert_eq!(fa.entities.len(), 1, "{:?}", fa.entities);
+        assert!(fa.entities[0].columns.contains(&"title".to_string()) && fa.entities[0].columns.contains(&"owner_id".to_string()));
+
+        // Go Gin func prefix + empty path + GORM struct
+        fs::write(
+            dir.join("gin/articles/routers.go"),
+            r#"package articles
+func ArticlesRegister(router *gin.RouterGroup) {
+    router.GET("/feed", ArticleFeed)
+    router.POST("", ArticleCreate)
+    router.DELETE("/:slug", ArticleDelete)
+}
+func TagsAnonymousRegister(router *gin.RouterGroup) {
+    router.GET("", TagList)
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("gin/articles/models.go"),
+            r#"package articles
+type ArticleModel struct {
+    gorm.Model
+    Slug string `gorm:"uniqueIndex"`
+    AuthorID uint
+    Tags []TagModel
+}
+"#,
+        )
+        .unwrap();
+        let go = analyze_codebase(&dir.join("gin"));
+        assert!(go.endpoints.iter().any(|e| e.method == "POST" && e.path == "/articles"), "{:?}", go.endpoints);
+        assert!(go.endpoints.iter().any(|e| e.method == "GET" && e.path == "/tags"), "{:?}", go.endpoints);
+        assert_eq!(go.entities.len(), 1, "{:?}", go.entities);
+        assert_eq!(go.entities[0].table, "article");
+        assert!(go.entities[0].columns.contains(&"slug".to_string()) && go.entities[0].columns.contains(&"author_id".to_string()));
+
+        // Next.js App Router re-export + quoted PostgreSQL table DDL
+        fs::write(dir.join("next/app/api/auth/[...nextauth]/route.ts"), "export { GET, POST } from 'app/auth';\n").unwrap();
+        fs::write(dir.join("next/schema.sql"), "CREATE TABLE IF NOT EXISTS \"user\" (id uuid PRIMARY KEY, email text NOT NULL);\nCREATE TABLE public.\"order\" (id uuid PRIMARY KEY);\n").unwrap();
+        let nx = analyze_codebase(&dir.join("next"));
+        assert!(nx.endpoints.iter().any(|e| e.method == "GET" && e.path == "/api/auth/{nextauth}"), "{:?}", nx.endpoints);
+        assert!(nx.endpoints.iter().any(|e| e.method == "POST" && e.path == "/api/auth/{nextauth}"), "{:?}", nx.endpoints);
+        assert!(nx.entities.iter().any(|e| e.table == "user") && nx.entities.iter().any(|e| e.table == "order"), "{:?}", nx.entities);
 
         let _ = fs::remove_dir_all(&dir);
     }

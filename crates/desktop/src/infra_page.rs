@@ -6,7 +6,7 @@ use feedev_core::{
     DesignStatus, ProjectDetail,
     design::{
         devenv::{self, DevEnvBundle, RuntimeTool},
-        infra::{self, DEFAULT_LOCAL_AWS_ENDPOINT, InfraBundle, LocalAwsActionRequest, LocalAwsStatus},
+        infra::{self, DEFAULT_LOCAL_AWS_ENDPOINT, InfraBundle, LocalAwsActionRequest, LocalAwsInspectorSnapshot, LocalAwsStatus, LocalAwsTestEventRequest},
     },
     perm,
 };
@@ -47,6 +47,7 @@ pub struct InfraView {
     endpoint: Entity<InputState>,
     use_builtin: bool,
     local_aws_status: Option<LocalAwsStatus>,
+    inspector: Option<LocalAwsInspectorSnapshot>,
     local_tab: usize,
     docker_log: String,
     busy: bool,
@@ -74,6 +75,7 @@ impl InfraView {
             endpoint,
             use_builtin: true,
             local_aws_status: None,
+            inspector: None,
             local_tab: 0,
             docker_log: String::new(),
             busy: false,
@@ -92,15 +94,17 @@ impl InfraView {
                 };
                 let bundle = api2.version_infra(&slug2, &ver).ok();
                 let aws_status = api2.local_aws_status(&slug2, &ver, &ep2).ok();
+                let insp = aws_status.as_ref().filter(|s| s.running).and_then(|_| api2.local_aws_inspect(&slug2, &ver, &ep2).ok());
                 let tools = infra::detect_local_aws_tools();
-                Ok((st, ver, bundle, aws_status, tools))
+                Ok((st, ver, bundle, aws_status, insp, tools))
             },
             |this, res, cx| {
-                if let Ok((st, ver, bundle, aws_status, tools)) = res {
+                if let Ok((st, ver, bundle, aws_status, insp, tools)) = res {
                     this.status = st;
                     this.version = ver;
                     this.bundle = bundle;
                     this.local_aws_status = aws_status;
+                    this.inspector = insp;
                     this.aws_tools = tools;
                     #[cfg(debug_assertions)]
                     if std::env::var("FEEDEV_DEV_INFRA").as_deref() == Ok("apply") && this.can_work {
@@ -156,15 +160,17 @@ impl InfraView {
             cx,
             move || {
                 let st = api.local_aws_status(&slug, &ver, &ep)?;
+                let insp = if st.running { api.local_aws_inspect(&slug, &ver, &ep).ok() } else { None };
                 let tools = infra::detect_local_aws_tools();
-                Ok((st, tools))
+                Ok((st, insp, tools))
             },
             |this, res, _| {
                 this.busy = false;
                 match res {
-                    Ok((st, tools)) => {
+                    Ok((st, insp, tools)) => {
                         this.notice = Some(st.summary.clone());
                         this.local_aws_status = Some(st);
+                        this.inspector = insp;
                         this.aws_tools = tools;
                     }
                     Err(err) => this.error = Some(err),
@@ -174,30 +180,68 @@ impl InfraView {
     }
 
     fn apply_local_aws(&mut self, cx: &mut Context<Self>) {
-        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let (api, slug, ver, ep) = (self.api.clone(), self.slug.clone(), self.version.clone(), self.current_endpoint(cx));
         let body = LocalAwsActionRequest {
-            version: self.version.clone(),
-            endpoint: self.current_endpoint(cx),
+            version: ver.clone(),
+            endpoint: ep.clone(),
             use_builtin_emulator: self.use_builtin,
             stop_emulator: false,
         };
         self.busy = true;
         self.error = None;
         self.notice = Some("로컬 AWS 에뮬레이터에 백엔드 인프라를 프로비저닝하고 스모크 검증하는 중…".into());
-        ui::run(cx, move || api.local_aws_apply(&slug, &body), |this, res, _| {
+        ui::run(
+            cx,
+            move || {
+                let st = api.local_aws_apply(&slug, &body)?;
+                let insp = if st.running { api.local_aws_inspect(&slug, &ver, &ep).ok() } else { None };
+                Ok((st, insp))
+            },
+            |this, res, cx| {
+                this.busy = false;
+                match res {
+                    Ok((st, insp)) => {
+                        #[cfg(debug_assertions)]
+                        eprintln!("[dev] 로컬 AWS 적용 완료: {} · 리소스 {} · 스모크 {}", st.summary, st.provisioned.len(), st.smoke_checks.len());
+                        this.notice = Some(st.summary.clone());
+                        this.local_aws_status = Some(st);
+                        this.inspector = insp;
+                        #[cfg(debug_assertions)]
+                        if std::env::var("FEEDEV_DEV_INFRA").as_deref() == Ok("apply") {
+                            this.fire_test_event("all", cx);
+                        }
+                        let _ = cx;
+                    }
+                    Err(err) => {
+                        #[cfg(debug_assertions)]
+                        eprintln!("[dev] 로컬 AWS 적용 실패: {err}");
+                        this.error = Some(err);
+                    }
+                }
+            },
+        );
+    }
+
+    fn fire_test_event(&mut self, kind: &'static str, cx: &mut Context<Self>) {
+        let (api, slug) = (self.api.clone(), self.slug.clone());
+        let body = LocalAwsTestEventRequest {
+            version: self.version.clone(),
+            endpoint: self.current_endpoint(cx),
+            kind: kind.into(),
+            payload: format!("FEEDEV 데스크톱 라이브 테스트 ({kind})"),
+        };
+        self.busy = true;
+        self.error = None;
+        ui::run(cx, move || api.local_aws_test_event(&slug, &body), move |this, res, _| {
             this.busy = false;
             match res {
-                Ok(st) => {
+                Ok(snap) => {
                     #[cfg(debug_assertions)]
-                    eprintln!("[dev] 로컬 AWS 적용 완료: {} · 리소스 {} · 스모크 {}", st.summary, st.provisioned.len(), st.smoke_checks.len());
-                    this.notice = Some(st.summary.clone());
-                    this.local_aws_status = Some(st);
+                    eprintln!("[dev] 로컬 AWS 테스트 이벤트 완료 ({kind}): {}", snap.summary);
+                    this.notice = Some(format!("테스트 이벤트 발행 완료 — {}", snap.summary));
+                    this.inspector = Some(snap);
                 }
-                Err(err) => {
-                    #[cfg(debug_assertions)]
-                    eprintln!("[dev] 로컬 AWS 적용 실패: {err}");
-                    this.error = Some(err);
-                }
+                Err(err) => this.error = Some(err),
             }
         });
     }
@@ -218,6 +262,7 @@ impl InfraView {
                 Ok(st) => {
                     this.notice = Some(st.summary.clone());
                     this.local_aws_status = Some(st);
+                    this.inspector = None;
                 }
                 Err(err) => this.error = Some(err),
             }
@@ -520,6 +565,89 @@ impl Render for InfraView {
                 }
             }
             c2 = c2.child(status_box);
+
+            if st.running {
+                let mut explorer = v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().font_semibold().child("에뮬레이터 내부 데이터 탐색기 & 라이브 테스트 이벤트"))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(self.can_work.then(|| Button::new("aws-evt-s3").xsmall().label("S3 업로드").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.fire_test_event("s3", cx)))))
+                                    .children(self.can_work.then(|| Button::new("aws-evt-sqs").xsmall().label("SQS 메시지").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.fire_test_event("sqs", cx)))))
+                                    .children(self.can_work.then(|| Button::new("aws-evt-ses").xsmall().label("SES 메일").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.fire_test_event("ses", cx)))))
+                                    .children(self.can_work.then(|| Button::new("aws-evt-all").xsmall().primary().label("전체 테스트 이벤트").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.fire_test_event("all", cx))))),
+                            ),
+                    );
+                if let Some(insp) = &self.inspector {
+                    explorer = explorer.child(div().text_xs().text_color(muted).child(insp.summary.clone()));
+                    for b in &insp.buckets {
+                        let preview = if b.sample_keys.is_empty() { "비어 있음".into() } else { b.sample_keys.iter().take(4).cloned().collect::<Vec<_>>().join(", ") };
+                        explorer = explorer.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(chip("S3", cx))
+                                .child(div().text_xs().font_semibold().child(format!("{} ({}개)", b.name, b.object_count)))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(preview)),
+                        );
+                    }
+                    for q in &insp.queues {
+                        let preview = q.sample_bodies.first().cloned().unwrap_or_else(|| "대기 메시지 없음".into());
+                        explorer = explorer.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(chip("SQS", cx))
+                                .child(div().text_xs().font_semibold().child(format!("{} ({}건)", q.name, q.message_count)))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(preview)),
+                        );
+                    }
+                    for mail in insp.sent_emails.iter().take(5) {
+                        explorer = explorer.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(chip("SES 메일함", cx))
+                                .child(div().text_xs().font_semibold().child(format!("{} -> {}", mail.from, mail.to)))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(format!("{} | {}", mail.subject, mail.body_preview))),
+                        );
+                    }
+                    for lg in insp.log_groups.iter().filter(|g| g.event_count > 0).take(4) {
+                        let recent = lg.recent_events.first().cloned().unwrap_or_default();
+                        explorer = explorer.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(chip("Logs", cx))
+                                .child(div().text_xs().font_semibold().child(format!("{} ({}건)", lg.name, lg.event_count)))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(recent)),
+                        );
+                    }
+                    if !insp.parameters.is_empty() {
+                        let param_line = insp.parameters.iter().take(6).map(|p| format!("{}={}", p.name, p.value)).collect::<Vec<_>>().join("  ·  ");
+                        explorer = explorer.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(chip(format!("SSM {}개", insp.parameters.len()), cx))
+                                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(param_line)),
+                        );
+                    }
+                }
+                c2 = c2.child(explorer);
+            }
         }
 
         if !self.docker_log.is_empty() {
@@ -634,6 +762,75 @@ impl DevEnvView {
         });
     }
 
+    fn verify_postgres_ddl_seed(&mut self, cx: &mut Context<Self>) {
+        let (api, slug, ver) = (self.api.clone(), self.slug.clone(), self.version.clone());
+        self.busy = true;
+        self.error = None;
+        self.notice = Some("임시 로컬 PostgreSQL DB에서 schema.sql + seed.sql 드라이런 검증을 실행하는 중…".into());
+        ui::run(
+            cx,
+            move || {
+                let spec = api.version_spec(&slug, &ver)?;
+                let devenv = api.version_devenv(&slug, &ver)?;
+                let seed = devenv.files.iter().find(|f| f.path.ends_with("seed.sql")).map(|f| f.content.clone()).unwrap_or_default();
+                let tmp = std::env::temp_dir().join(format!("feedev-pg-verify-{}", std::process::id()));
+                let _ = std::fs::create_dir_all(&tmp);
+                let ddl_path = tmp.join("schema.sql");
+                let seed_path = tmp.join("seed.sql");
+                std::fs::write(&ddl_path, &spec.ddl_sql).map_err(|e| format!("schema.sql 기록 실패: {e}"))?;
+                std::fs::write(&seed_path, &seed).map_err(|e| format!("seed.sql 기록 실패: {e}"))?;
+                let db_name = format!("feedev_dryrun_{}", std::process::id());
+                let _ = std::process::Command::new("dropdb").args(["--if-exists", &db_name]).output();
+                let created = std::process::Command::new("createdb").arg(&db_name).output().map_err(|e| format!("createdb 실행 실패(PostgreSQL CLI 확인): {e}"))?;
+                if !created.status.success() {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    return Err(format!("임시 DB 생성 실패: {}", String::from_utf8_lossy(&created.stderr).trim()));
+                }
+                let ddl_out = std::process::Command::new("psql")
+                    .args(["-d", &db_name, "-v", "ON_ERROR_STOP=1", "-f"])
+                    .arg(&ddl_path)
+                    .output();
+                let res = match ddl_out {
+                    Ok(o) if o.status.success() => {
+                        let seed_out = std::process::Command::new("psql")
+                            .args(["-d", &db_name, "-v", "ON_ERROR_STOP=1", "-f"])
+                            .arg(&seed_path)
+                            .output();
+                        match seed_out {
+                            Ok(so) if so.status.success() => {
+                                let cnt_out = std::process::Command::new("psql")
+                                    .args(["-d", &db_name, "-tAc", "SELECT count(*) FROM information_schema.tables WHERE table_schema='public';"])
+                                    .output();
+                                let tables = cnt_out.ok().map(|c| String::from_utf8_lossy(&c.stdout).trim().to_string()).unwrap_or_else(|| "?".into());
+                                Ok(format!("PostgreSQL 드라이런 통과: 테이블 {tables}개 생성 + 예시 시드 입력 성공 (임시 DB 정리 완료)"))
+                            }
+                            Ok(so) => Err(format!("seed.sql 실행 오류: {}", String::from_utf8_lossy(&so.stderr).trim())),
+                            Err(e) => Err(format!("psql 시드 실행 실패: {e}")),
+                        }
+                    }
+                    Ok(o) => Err(format!("schema.sql 실행 오류: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                    Err(e) => Err(format!("psql DDL 실행 실패: {e}")),
+                };
+                let _ = std::process::Command::new("dropdb").args(["--if-exists", &db_name]).output();
+                let _ = std::fs::remove_dir_all(&tmp);
+                res
+            },
+            |this, res, _| {
+                this.busy = false;
+                match res {
+                    Ok(msg) => {
+                        this.notice = Some(msg.clone());
+                        this.sandbox_out = msg;
+                    }
+                    Err(err) => {
+                        this.sandbox_out = err.clone();
+                        this.error = Some(err);
+                    }
+                }
+            },
+        );
+    }
+
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(bundle) = self.bundle.clone() else { return };
         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("개발환경 파일을 쓸 폴더".into()) });
@@ -728,9 +925,12 @@ impl Render for DevEnvView {
                 cx.notify();
             }))
         }));
+        let psql_ready = self.runtimes.iter().any(|r| r.id == "psql" && r.available);
         let mut c2 = card("표준 개발환경 파일 생성 (.devcontainer · Compose · .env.example · seed.sql)", cx).child(ver_row).child(
             ui::row()
+                .flex_wrap()
                 .child(Button::new("devenv-gen").small().primary().label(if self.busy { "생성 중" } else { "개발환경 구성 생성" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.generate(cx))))
+                .children(psql_ready.then(|| Button::new("devenv-pg-verify").small().label("PostgreSQL 스키마+시드 드라이런 검증").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.verify_postgres_ddl_seed(cx)))))
                 .children(self.bundle.is_some().then(|| Button::new("devenv-export").small().label("폴더에 내보내기").on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))),
         );
         if let Some(b) = &self.bundle {

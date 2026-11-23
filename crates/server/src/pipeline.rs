@@ -667,6 +667,32 @@ pub async fn local_aws_destroy(State(state): State<Shared>, user: AuthUser, Path
     Ok(Json(status))
 }
 
+pub async fn local_aws_inspect(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Query(q): Query<LocalAwsQuery>) -> AppResult<Json<infra::LocalAwsInspectorSnapshot>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_INTERNAL, "로컬 AWS 에뮬레이터 데이터 탐색")?;
+    let local_aws = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        load_local_aws_bundle(&ctx, &user, &q.version)?
+    };
+    let snap = crate::aws_emulator::snapshot_local_aws(&q.endpoint, &local_aws)
+        .await
+        .map_err(AppError::bad)?;
+    Ok(Json(snap))
+}
+
+pub async fn local_aws_test_event(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<infra::LocalAwsTestEventRequest>) -> AppResult<Json<infra::LocalAwsInspectorSnapshot>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_WORK, "로컬 AWS 에뮬레이터 테스트 이벤트 발행")?;
+    let local_aws = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        load_local_aws_bundle(&ctx, &user, &body.version)?
+    };
+    let snap = crate::aws_emulator::fire_local_aws_test_event(&body.endpoint, &local_aws, &body.kind, &body.payload)
+        .await
+        .map_err(AppError::bad)?;
+    Ok(Json(snap))
+}
+
 pub async fn version_devenv(State(state): State<Shared>, user: AuthUser, Path((slug, ver)): Path<(String, String)>) -> AppResult<Json<devenv::DevEnvBundle>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
     ctx.require(perm::DESIGN_INTERNAL, "개발환경 구성 보기")?;

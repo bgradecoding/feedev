@@ -247,6 +247,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/infra/local/status", get(pipeline::local_aws_status))
         .route("/api/projects/{slug}/infra/local/apply", post(pipeline::local_aws_apply))
         .route("/api/projects/{slug}/infra/local/destroy", post(pipeline::local_aws_destroy))
+        .route("/api/projects/{slug}/infra/local/inspect", get(pipeline::local_aws_inspect))
+        .route("/api/projects/{slug}/infra/local/test-event", post(pipeline::local_aws_test_event))
         .route("/api/projects/{slug}/versions/{version}/devenv", get(pipeline::version_devenv))
         .route("/api/projects/{slug}/versions/{version}/docs", get(design::export_docs))
         .route("/api/projects/{slug}/versions/{version}/docs/html", get(design::export_html))
