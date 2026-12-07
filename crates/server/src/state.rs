@@ -1,6 +1,6 @@
 //! 서버 상태, 로그인 확인, 프로젝트 접근 확인.
 
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, net::SocketAddr, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::{SaltString, rand_core::OsRng}};
 use axum::{extract::FromRequestParts, http::{header, request::Parts}};
@@ -24,6 +24,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// 처음 설정(첫 관리자 계정 만들기)을 앱에서 할 수 있게 하는 표. 데스크톱 앱이 이 컴퓨터에 서버를 띄울 때만 준다
     pub setup_token: Option<String>,
+    /// 서버가 듣는 주소. 이 컴퓨터에서만 접속되는지 보고, 로컬 백엔드 실호출이 서버 자신의 포트로 가지 않게 막는다
+    pub bind: SocketAddr,
+    /// 서버가 다른 컴퓨터에서도 접속되게 떠 있을 때(공유 서버)도 '로컬 백엔드 실호출'을 허용한다. 호출은 서버 컴퓨터의 127.0.0.1 로 간다
+    pub allow_live_backend: bool,
 }
 
 pub struct AppState {

@@ -1,19 +1,24 @@
 // 설계 검토 화면 동작.
 // 화면 시연본(iframe)은 같은 출처라서 문서를 직접 읽는다. 사용자가 적은 글은 모두 텍스트로만 넣는다.
+import { API_COMMENT_PRESETS, createBackendController } from './backend-mode.js';
 import { DOC_OF_TARGET, buildDocs, buildTrace, composeDocs } from './docs-model.js';
 import { inlineTokens, parseProse } from './prose-model.js';
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, props, ...children) => {
   const el = document.createElement(tag);
+  // 펼침 목록(select)의 값은 선택지(option)를 다 붙인 뒤에 넣는다. 먼저 넣으면 빈 목록이라 아무것도 골라지지 않고, 선택지가 붙으며 첫 항목이 골라진다
+  let selectValue;
   for (const [k, v] of Object.entries(props ?? {})) {
     if (v == null || v === false) continue;
     if (k === 'class') el.className = v;
     else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (tag === 'select' && k === 'value') selectValue = v;
     else if (k in el) el[k] = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
   for (const c of children.flat(Infinity)) if (c != null && c !== false) el.append(c);
+  if (selectValue !== undefined) el.value = selectValue;
   return el;
 };
 // 이 화면이 놓인 주소. 프로젝트별 주소(/p/<프로젝트>/)로 띄운 서버에서는 그 앞부분이고, 한 프로젝트만 띄운 서버에서는 비어 있다.
@@ -46,7 +51,22 @@ const DEVICES = { phone: { w: 390, h: 780, label: '휴대폰' }, pc: { w: 1280, 
 const STATUS_LABEL = { open: '진행 중', shared: '확정 · 공유됨', discarded: '폐기' };
 const KINDS = ['의견', '합의', '결정 필요', '질문'];
 const SPEAKERS = ['고객', '우리'];
-const TYPE_LABEL = { element: '화면 항목', screen: '화면', step: '프로세스 단계', function: '기능', rule: '동작 조건', interface: '인터페이스', service: '서비스', resource: '구성 요소', 'flow-step': '호출 단계', requirement: '요구사항', section: '문서 항목', general: '전체' };
+const TYPE_LABEL = {
+  element: '화면 항목',
+  screen: '화면',
+  step: '프로세스 단계',
+  function: '기능',
+  rule: '동작 조건',
+  interface: '인터페이스',
+  'api-field': 'API 항목',
+  entity: '데이터 모델',
+  service: '서비스',
+  resource: '구성 요소',
+  'flow-step': '호출 단계',
+  requirement: '요구사항',
+  section: '문서 항목',
+  general: '전체',
+};
 
 const S = {
   versions: [],
@@ -94,13 +114,14 @@ const savePrefs = () => {
 };
 
 let toastTimer = null;
-const toast = (text) => {
+// 긴 안내(확인할 일이 있는 알림)는 ms 를 늘려 읽을 틈을 준다
+const toast = (text, ms = 2600) => {
   const el = $('toast');
   el.textContent = text;
   el.hidden = false;
   tell({ type: 'toast', text });
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (el.hidden = true), 2600);
+  toastTimer = setTimeout(() => (el.hidden = true), ms);
 };
 const guard = (fn) => async (...args) => {
   try {
@@ -229,7 +250,17 @@ const onFrameMove = (e) => {
   if (S.mode !== 'comment') return;
   showHover(e.target.closest?.('[data-rid]')?.dataset.rid ?? null);
 };
+let backend = null;
+
 const blockInComment = (e) => {
+  if (S.mode === 'backend') {
+    if (e.type === 'click') backend?.handleFrameClick(e);
+    else if (e.target.closest?.('[data-rid]')) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    return;
+  }
   if (S.mode !== 'comment') return;
   e.preventDefault();
   e.stopPropagation();
@@ -240,13 +271,15 @@ const blockInComment = (e) => {
 const onKey = (e) => {
   const typing = e.target.closest?.('input, textarea, select, [contenteditable]');
   if (EMBED) {
-    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && ['1', '2', '[', ']', 'Escape'].includes(e.key)) tell({ type: 'key', key: e.key });
+    if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && ['1', '2', '3', 'b', 'B', '[', ']', 'Escape'].includes(e.key)) tell({ type: 'key', key: e.key });
     return;
   }
   if (e.key === 'Escape' && S.target && !document.querySelector('dialog[open]')) return setTarget(null);
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === '1') setMode('demo');
   if (e.key === '2') setMode('comment');
+  if (e.key === '3') setMode('backend');
+  if (e.key === 'b' || e.key === 'B') setMode(S.mode === 'backend' ? 'demo' : 'backend');
   if (e.key === '[') $('toggle-left').click();
   if (e.key === ']') $('toggle-right').click();
 };
@@ -263,6 +296,7 @@ frame.addEventListener('load', () => {
   doc.head.append(style);
   doc.documentElement.classList.toggle('rv-comment', S.mode === 'comment');
   showHover(null);
+  backend?.onFrameLoaded();
   renderStageBar();
   renderNav();
   renderComments();
@@ -300,6 +334,7 @@ const layoutPins = () => {
   }
   const st = currentState();
   if ($('sel-state').value !== st && st) $('sel-state').value = st;
+  backend?.tickLayout();
 };
 setInterval(layoutPins, 250);
 
@@ -309,50 +344,112 @@ const setMode = (mode) => {
     toast(S.session ? '확정했거나 폐기한 세션에는 코멘트를 달 수 없습니다' : '피드백 세션을 시작하면 코멘트를 달 수 있습니다');
     mode = 'demo';
   }
+  const prev = S.mode;
   S.mode = mode;
   $('mode-demo').setAttribute('aria-pressed', String(mode === 'demo'));
   $('mode-comment').setAttribute('aria-pressed', String(mode === 'comment'));
+  $('mode-backend')?.setAttribute('aria-pressed', String(mode === 'backend'));
   $('body').classList.toggle('is-comment', mode === 'comment');
+  $('body').classList.toggle('is-backend', mode === 'backend');
   frameDoc()?.documentElement.classList.toggle('rv-comment', mode === 'comment');
-  $('mode-hint').textContent = mode !== 'comment' ? '' : S.stepId ? '코멘트 모드 · [이 단계에 코멘트]나 처리 흐름 단계의 [코멘트]를 누르면 그 항목에 코멘트' : S.docId ? '코멘트 모드 · 표의 행이나 문단을 누르면 그 항목에 코멘트' : '코멘트 모드 · 요소를 누르면 그 요소에, 빈 곳을 누르면 화면 전체에 코멘트';
-  if (mode === 'demo') showHover(null);
+  $('mode-hint').textContent =
+    mode === 'backend'
+      ? '백엔드 API 모드 · 화면 요소를 누르면 연동 API 를 열고, 필드·테이블을 눌러 코멘트를 남깁니다'
+      : mode !== 'comment'
+        ? ''
+        : S.stepId
+          ? '코멘트 모드 · [이 단계에 코멘트]나 처리 흐름 단계의 [코멘트]를 누르면 그 항목에 코멘트'
+          : S.docId
+            ? '코멘트 모드 · 표의 행이나 문단을 누르면 그 항목에 코멘트'
+            : '코멘트 모드 · 요소를 누르면 그 요소에, 빈 곳을 누르면 화면 전체에 코멘트';
+  // 안내문은 좁은 폭에서 말줄임으로 줄어드므로 전체 글을 툴팁으로 둔다(백엔드 모드에서는 인스펙터가 고쳐 쓴다)
+  $('mode-hint').title = $('mode-hint').textContent;
+  if (mode !== 'comment') showHover(null);
+  backend?.onModeChanged(prev, mode);
   tell({ type: 'mode', mode });
 };
-const setTarget = (target) => {
+// 고치던 코멘트에 저장하지 않은 수정이 있는지(글·종류·발언자·내부 메모 표시)
+const editChanged = () => {
+  if (!S.editing) return false;
+  const c = S.session?.comments.find((x) => x.id === S.editing);
+  if (!c) return Boolean(S.draft.text.trim());
+  return S.draft.text !== c.text || S.draft.kind !== c.kind || S.draft.speaker !== c.speaker || Boolean(S.draft.internal) !== Boolean(c.internal);
+};
+// 미리 채울 글을 쓰던 글에 넣는다(데스크톱 앱의 next_draft 와 같은 규칙).
+// 쓰던 글이 없으면 넣고, 있으면 줄을 바꿔 뒤에 붙인다(말없이 버리지 않는다). 이미 들어 있으면 그대로 둔다. 종류는 글을 넣거나 붙였을 때만 바꾼다
+const mergeDraft = (current, text) => {
+  const cur = current.trim();
+  if (!text) return { text: current, changed: false, appended: false };
+  if (!cur) return { text, changed: true, appended: false };
+  if (cur.includes(text.trim())) return { text: current, changed: false, appended: false };
+  return { text: `${cur}\n${text}`, changed: true, appended: true };
+};
+// preset 은 미리 채울 글과 종류({ text, kind })다. 없어도 된다(백엔드 인스펙터의 '코멘트로 기록' 등이 준다)
+const setTarget = async (target, preset) => {
   if (target && !isOpen()) return toast('피드백 세션을 시작하면 코멘트를 달 수 있습니다');
+  const text = target && typeof preset?.text === 'string' && preset.text.trim() ? preset.text : '';
+  const kind = target && KINDS.includes(preset?.kind) ? preset.kind : '';
   if (EMBED) {
-    // 코멘트는 앱의 오른쪽 패널에서 쓴다. 여기서는 고른 대상을 알리고 강조만 한다
+    // 코멘트는 앱의 오른쪽 패널에서 쓴다. 여기서는 고른 대상(과 미리 채울 글)을 알리고 강조만 한다
     S.focusId = target?.id ?? null;
-    tell({ type: 'target', target });
+    tell(text || kind ? { type: 'target', target, draft: { text, kind } } : { type: 'target', target });
     return renderComments();
   }
+  // 고치던 코멘트에 저장하지 않은 수정이 있으면 다른 대상을 고르기 전에 묻는다(표의 행 한 번 누름으로 사라지지 않게). 취소는 묻지 않는다
+  if (target && editChanged()) {
+    const answer = await confirmBox({ title: '고치던 코멘트', text: `${S.editing} 코멘트를 고치던 글을 버리고 다른 대상을 고릅니다.`, ok: '버리고 고르기' });
+    if (!answer.ok) return;
+  }
+  // 고치던 코멘트에서 다른 대상으로 옮기거나 취소하면 그 글은 버린다(새 코멘트로 넘어가지 않게)
+  if (S.editing) S.draft = { kind: '의견', speaker: S.draft.speaker, internal: false, text: '' };
   S.target = target;
   S.editing = null;
   S.focusId = target?.id ?? null;
+  const merged = mergeDraft(S.draft.text, text);
+  if (merged.changed) {
+    S.draft.text = merged.text;
+    if (kind) S.draft.kind = kind;
+  }
   if (target) setRightTab('comments');
   renderComposer();
   renderComments();
   if (target) $('composer').querySelector('textarea')?.focus();
+  if (merged.appended) toast('쓰던 글 뒤에 미리 채운 글을 붙였습니다');
 };
+const API_TARGETS = ['interface', 'api-field', 'entity'];
 const focusTarget = (t) => {
   tell({ type: 'focus', target: t });
   S.focusId = t.id;
   setRightTab('comments');
+  // API·필드·데이터 모델 대상은 백엔드 API 모드일 때만 인스펙터에서 보인다. 다른 모드에서는 모드를 바꾸지 않고 아래의 예전 길(문서·화면)로 간다
+  if (API_TARGETS.includes(t.type) && S.mode === 'backend') {
+    if (t.screen && t.screen !== S.screenId) go(t.screen, t.state);
+    else if (t.state && t.state !== currentState()) setState(t.state);
+    if (!t.screen) S.scope = 'all';
+    backend?.onFocusTarget(t);
+    renderComments();
+    document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    return;
+  }
   if (t.type === 'step' && S.ix.steps.get(t.id) && !S.ix.steps.get(t.id).screen) {
     openStep(t.id);
     document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     return;
   }
+  // API 항목(IF-…:response.x)은 문서에서 그 인터페이스의 행으로 간다
+  const docTarget = t.type === 'api-field' ? { ...t, type: 'interface', id: t.id.split(':')[0] } : t;
   // 화면에 묶이지 않은 대상(요구사항·기능·동작 조건·인터페이스)과, 문서를 보던 중에 고른 대상은 문서에서 보여 준다.
-  const inOpenDoc = Boolean(S.docId) && currentDoc().sections.some((s) => s.rows.some((r) => r.target.id === t.id));
+  const inOpenDoc = Boolean(S.docId) && currentDoc().sections.some((s) => s.rows.some((r) => r.target.id === docTarget.id));
   // 글 문서의 항목은 번호 앞머리(D01-…)로 문서를 찾는다.
   const proseDoc = t.type === 'section' ? S.docs.find((d) => d.prose && t.id.startsWith(`${d.proseId ?? d.id}-`))?.id : null;
-  const docId = inOpenDoc ? S.docId : (proseDoc ?? (!t.screen || S.docId ? DOC_OF_TARGET[t.type] : null));
+  const docId = inOpenDoc ? S.docId : (proseDoc ?? (!t.screen || S.docId ? DOC_OF_TARGET[docTarget.type] : null));
   if (docId) {
-    openDoc(docId, t.id);
+    openDoc(docId, docTarget.id);
     document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     return;
   }
+  // 화면에도 문서에도 묶이지 않은 데이터 모델 코멘트는 볼 곳을 알린다
+  if (t.type === 'entity' && !t.screen) toast('데이터 모델은 백엔드 API 모드(3)의 [데이터 · 규칙]에서 볼 수 있습니다');
   if (t.screen && t.screen !== S.screenId) go(t.screen, t.state);
   else if (t.state && t.state !== currentState()) setState(t.state);
   if (t.type === 'element') setTimeout(() => showHover(t.id), 350);
@@ -449,6 +546,7 @@ const openDoc = (docId, focusId) => {
   renderStageBar();
   renderDoc();
   renderComments();
+  backend?.onModelOrScreenChanged(false);
   if (focusId) $('doc').querySelector(`[data-target="${CSS.escape(focusId)}"]`)?.scrollIntoView({ block: 'center' });
   else $('doc-area').scrollTop = 0;
 };
@@ -469,6 +567,7 @@ const openStep = (stepId) => {
   renderStageBar();
   renderStep();
   renderComments();
+  backend?.onModelOrScreenChanged(false);
   $('doc-area').scrollTop = 0;
 };
 const renderStep = () => {
@@ -574,7 +673,7 @@ const renderProse = (doc, open) => [
   ]),
 ];
 // 표 안의 번호(RQ-BK-01 등)는 줄 중간에서 끊기지 않게 한 덩어리로 넣는다. 글자는 그대로 두고 감싸기만 한다.
-const ID_IN_TEXT = /\b(?:RQ|FN|RL|PR|IF|UI|ACT)-[A-Z]{2}-\d{2,3}(?:-\d{2})?\b/g;
+const ID_IN_TEXT = /\b(?:RQ|FN|RL|PR|IF|UI|ACT|ENT)-[A-Z]{2}-\d{2,3}(?:-\d{2})?\b/g;
 const withIds = (value) => {
   const text = String(value ?? '');
   const parts = [];
@@ -629,22 +728,27 @@ const renderDoc = () => {
   $('doc-area').scrollTop = keep;
 };
 
+// 무대 막대의 제목. 좁은 폭에서는 안내문 다음으로 말줄임으로 줄어드므로 전체 이름은 툴팁으로 보인다
+const setStageTitle = (text) => {
+  $('screen-title').textContent = text;
+  $('screen-title').title = text;
+};
 const renderStageBar = () => {
   if (S.stepId) {
     const st = S.ix.steps.get(S.stepId);
     $('screen-id').textContent = '시스템 단계';
-    $('screen-title').textContent = st ? `${st.id} ${st.text}` : '';
+    setStageTitle(st ? `${st.id} ${st.text}` : '');
     return;
   }
   if (S.docId) {
     $('screen-id').textContent = '문서';
-    $('screen-title').textContent = currentDoc() ? `${currentDoc().no} ${currentDoc().title}` : '';
+    setStageTitle(currentDoc() ? `${currentDoc().no} ${currentDoc().title}` : '');
     return;
   }
   const sc = screen();
   if (!sc) return;
   $('screen-id').textContent = sc.id;
-  $('screen-title').textContent = sc.title;
+  setStageTitle(sc.title);
   const widths = S.model.apps.find((a) => a.id === sc.app).widths;
   $('width-seg').replaceChildren(...widths.map((w) => h('button', { type: 'button', 'aria-pressed': String(S.width === w), onclick: () => ((S.width = w), (S.widthByApp[sc.app] = w), renderStageBar(), fit()) }, DEVICES[w].label)));
   $('sel-state').replaceChildren(...sc.states.map((st) => h('option', { value: st.id }, st.label)));
@@ -664,13 +768,47 @@ const picker = (options, value, onPick) => h('span', { class: 'pick', role: 'gro
 
 const renderComposer = () => {
   const host = $('composer');
-  if (!S.session) return host.replaceChildren(h('div', { class: 'card empty' }, '피드백 세션을 선택하거나 새로 시작하면 코멘트를 달 수 있습니다.', h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb primary', onclick: openNewSession }, '새 세션'))));
+  if (!S.session)
+    return host.replaceChildren(
+      h(
+        'div',
+        { class: 'card empty' },
+        S.mode === 'backend'
+          ? // 회의용 보기·고객에게도 보이므로 계약을 고칠 수 있다는 말과 도구 이름을 쓰지 않는다
+            '백엔드 API 보기에서 API 데이터와 계약을 볼 수 있습니다. 코멘트를 남기려면 세션을 시작하십시오.'
+          : '피드백 세션을 선택하거나 새로 시작하면 코멘트를 달 수 있습니다.',
+        h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb primary', onclick: openNewSession }, '새 세션')),
+      ),
+    );
   if (!isOpen()) return host.replaceChildren(h('div', { class: 'card empty' }, S.session.status === 'shared' ? '확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다.' : '폐기한 세션입니다. 코멘트는 읽기만 할 수 있습니다.'));
-  if (!S.target) return host.replaceChildren(h('div', { class: 'card empty' }, '코멘트 모드에서 화면 요소를 누르거나, 프로세스 · 호출 흐름 · 화면 항목의 [코멘트]를 누르십시오.', h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget(targetOfScreen()) }, '이 화면 전체에 코멘트'), h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget({ type: 'general', id: 'GENERAL', label: '화면에 속하지 않는 의견', screen: '', state: '' }) }, '전체 의견'))));
+  if (!S.target)
+    return host.replaceChildren(
+      h(
+        'div',
+        { class: 'card empty' },
+        S.mode === 'backend'
+          ? '백엔드 API 보기에서 API · 입출력 필드 · DB 테이블/컬럼의 [코멘트]를 누르십시오.'
+          : '코멘트 모드에서 화면 요소를 누르거나, 프로세스 · 호출 흐름 · 화면 항목의 [코멘트]를 누르십시오.',
+        h(
+          'div',
+          { class: 'row' },
+          h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget(targetOfScreen()) }, '이 화면 전체에 코멘트'),
+          h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget({ type: 'general', id: 'GENERAL', label: '화면에 속하지 않는 의견', screen: '', state: '' }) }, '전체 의견'),
+        ),
+      ),
+    );
 
   const d = S.draft;
   const el = S.target.type === 'element' ? S.ix.elements.get(S.target.id) : null;
-  const text = h('textarea', { placeholder: '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 환자 정보는 적지 않습니다.', value: d.text, oninput: (e) => (d.text = e.target.value), onkeydown: (e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && submit() });
+  const isApiTarget = API_TARGETS.includes(S.target.type) || S.mode === 'backend';
+  const text = h('textarea', {
+    placeholder: isApiTarget
+      ? 'API 입출력 필드, 검증 조건, 응답 형식, 데이터 모델 변경 사항을 적습니다 (⌘+Enter 등록). 실제 환자 정보는 적지 않습니다.'
+      : '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 환자 정보는 적지 않습니다.',
+    value: d.text,
+    oninput: (e) => (d.text = e.target.value),
+    onkeydown: (e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && submit(),
+  });
   const submit = guard(async () => {
     if (!d.text.trim()) return toast('내용을 적어 주십시오');
     const body = { kind: d.kind, speaker: d.speaker, internal: d.internal, text: d.text };
@@ -691,6 +829,28 @@ const renderComposer = () => {
       h('div', { class: 'row' }, h('strong', {}, S.editing ? `${S.editing} 수정` : '새 코멘트'), targetLine(S.target, false)),
       el ? h('p', { class: 'note' }, el.desc) : S.target.context ? h('p', { class: 'note' }, S.target.context) : null,
       h('div', { class: 'row' }, picker(KINDS, d.kind, (v) => ((d.kind = v), renderComposer())), picker(SPEAKERS, d.speaker, (v) => ((d.speaker = v), renderComposer()))),
+      isApiTarget
+        ? h(
+            'div',
+            { class: 'preset-bar' },
+            API_COMMENT_PRESETS.map((pr) =>
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'preset-chip',
+                  onclick: () => {
+                    d.kind = pr.kind;
+                    d.text = d.text.trim() ? `${d.text.trim()}\n${pr.text}` : pr.text;
+                    renderComposer();
+                    $('composer').querySelector('textarea')?.focus();
+                  },
+                },
+                pr.label,
+              ),
+            ),
+          )
+        : null,
       text,
       h('div', { class: 'row' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모(회의용 보기에서 숨김)'), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb', onclick: () => setTarget(null) }, '취소'), h('button', { type: 'button', class: 'tb primary', onclick: submit }, S.editing ? '저장' : '등록')),
     ),
@@ -728,6 +888,7 @@ const renderComments = () => {
   );
   if (S.docId) renderDoc();
   if (S.stepId) renderStep();
+  backend?.onCommentsChanged();
 };
 const editComment = (c) => {
   S.target = c.target;
@@ -942,11 +1103,13 @@ const renderAll = () => {
   renderDoc();
   lastPins = '';
 };
+// 원본과 글 문서를 다 받은 뒤에 바꾼다(하나라도 받지 못하면 보던 원본을 그대로 두어 selectVersion 이 보던 버전으로 되돌릴 수 있게)
 const loadModel = async () => {
-  S.model = await api('GET', `/api/versions/${S.versionId}/model?view=${S.view}`);
-  S.ix = buildIndex(S.model);
+  const model = await api('GET', `/api/versions/${S.versionId}/model?view=${S.view}`);
   // 설계 문서 10종: 원본에서 뽑는 문서와 글로 쓴 문서를 번호 순으로 함께 둔다.
   const prose = await api('GET', `/api/versions/${S.versionId}/prose?view=${S.view}`);
+  S.model = model;
+  S.ix = buildIndex(S.model);
   const proseDocs = prose.map((p) => parseProse(p.text, { no: p.no }));
   // 11 요구사항 추적표는 위 문서들의 연결을 다시 모은 표다. 글 문서가 있는 버전에서만 보인다.
   // 원본에서 뽑는 문서에 같은 번호의 글이 있으면 한 문서로 합쳐 보인다(글의 '@표' 자리에 뽑은 표가 들어간다).
@@ -972,15 +1135,25 @@ const loadModel = async () => {
   });
 };
 const selectVersion = async (id, keepScreen = true) => {
+  // 원본을 받지 못하면(없는 버전 등) 보던 버전으로 되돌리고 고르기 칸도 맞춘다. 그대로 두면 고르기 칸은 보던 버전인데
+  // 버전 번호만 없는 버전에 남아, 인스펙터가 없는 버전의 번들을 기다리며 '불러오는 중'에 갇힌다
+  const prev = S.versionId;
   S.versionId = id;
-  await loadModel();
+  try {
+    await loadModel();
+  } catch (err) {
+    S.versionId = prev;
+    renderSelectors();
+    throw err;
+  }
   if (S.session && S.session.versionId !== id) S.session = null;
   S.target = null;
   // 화면을 아직 하나도 그리지 않은 원본이면 문서만 볼 수 있다
   const first = keepScreen && S.ix.screens.has(S.screenId) ? S.screenId : S.model.screens[0]?.id;
   if (first) go(first);
   else S.screenId = null;
-  if (!isOpen()) setMode('demo');
+  if (!isOpen() && S.mode === 'comment') setMode('demo');
+  backend?.onModelOrScreenChanged(true);
   renderAll();
   savePrefs();
 };
@@ -1000,11 +1173,33 @@ const refreshState = async () => {
 };
 // 여럿이 함께 코멘트를 다는 동안 다른 사람의 코멘트를 10초마다 받아 온다. 바뀐 것이 있을 때만 목록을 다시 그린다(작성 중인 글은 그대로).
 const signature = (s) => (s ? `${s.status}|${s.comments.map((c) => `${c.id}:${c.updatedAt ?? ''}`).join(',')}` : '');
+// 버전 목록이 바뀌었는지 보는 표시(작업본 보이기를 켜고 끄면 '작업본'이 생기거나 빠진다)
+const versionsSignature = () => JSON.stringify(S.versions.map((v) => [v.id, v.title, v.basedOn ?? null, Boolean(v.work)]));
 setInterval(async () => {
   if (document.hidden) return;
   try {
     const before = S.meetingSession;
+    const versionsBefore = versionsSignature();
     await refreshState();
+    // 버전 목록이 바뀌면 고르기 칸을 다시 그린다. 백엔드 번들은 목록이 바뀌었거나 번들의 작업본 여부가 목록과 어긋나면 다시 받는다
+    // (작업본 여부·근거 단추가 새 설정을 따르게)
+    const versionsChanged = versionsSignature() !== versionsBefore;
+    // 보던 버전이 목록에서 빠졌으면(작업본 보이기가 꺼짐) 마지막 고정 버전으로 옮기고 알린다(처음 열 때 고르는 버전과 같다).
+    // 그대로 두면 고르기 칸이 빈 칸이 되고, 없는 버전의 원본·번들을 다시 받다 404 가 되풀이된다. 앱 안(끼워 넣기)에서는 버전을 앱이 고른다
+    // 옮길 고정 버전이 없으면 보던 내용을 두고 볼 수 없게 되었다고만 알린다(번들은 한 번 받아 보고 까닭을 인스펙터에 남긴다)
+    const fixedVersions = S.versions.filter((v) => !v.work);
+    const gone = versionsChanged && !EMBED && S.versionId && !S.versions.some((v) => v.id === S.versionId) ? S.versionId : null;
+    if (gone && fixedVersions.length) {
+      const next = fixedVersions.at(-1).id;
+      // 받아 둔 백엔드 번들은 작업본이 보이던 때의 것이다. 백엔드 모드가 아니면 받은 표시를 지워 들어올 때 새로 받게 한다(백엔드 모드면 옮기며 받는다)
+      backend?.forgetBundle();
+      await selectVersion(next);
+      toast(gone === 'work' ? `작업본을 볼 수 없게 되어 ${next} 버전을 엽니다` : `${gone} 버전을 볼 수 없게 되어 ${next} 버전을 엽니다`, 6000);
+    } else {
+      if (gone) toast(`${gone === 'work' ? '작업본을' : `${gone} 버전을`} 볼 수 없게 되었습니다. 볼 수 있는 다른 버전이 없습니다`, 6000);
+      if (versionsChanged) renderSelectors();
+      backend?.onVersionsPolled(versionsChanged);
+    }
     if (S.meetingSession !== before) {
       if (!EMBED && S.meetingSession && !isOwner() && S.session?.id !== S.meetingSession && !S.target && !S.draft.text) {
         await selectSession(S.meetingSession);
@@ -1037,7 +1232,7 @@ const selectSession = async (id) => {
   S.target = null;
   S.focusId = null;
   if (S.session && S.session.versionId !== S.versionId) await selectVersion(S.session.versionId);
-  if (!isOpen()) setMode('demo');
+  if (!isOpen() && S.mode === 'comment') setMode('demo');
   renderAll();
   savePrefs();
 };
@@ -1046,6 +1241,7 @@ const setView = async (view) => {
   $('view-external').setAttribute('aria-pressed', String(view === 'external'));
   $('view-internal').setAttribute('aria-pressed', String(view === 'internal'));
   await loadModel();
+  backend?.onModelOrScreenChanged(true);
   renderAll();
   if ($('dlg-review').open) renderReview();
 };
@@ -1071,7 +1267,8 @@ $('form-session').addEventListener('submit', async (e) => {
     $('ns-attendees').value = '';
     await refreshState();
     await selectSession(s.id);
-    setMode('comment');
+    // 세션을 시작하면 곧바로 코멘트를 달 수 있게 코멘트 모드로 둔다. 백엔드 API 모드에서는 인스펙터를 닫지 않는다(데스크톱 앱과 같음)
+    if (S.mode !== 'backend') setMode('comment');
     toast(`${s.id} 세션을 시작했습니다. 구성원 화면도 이 세션으로 열립니다`);
   } catch (err) {
     $('ns-error').textContent = err.message;
@@ -1147,7 +1344,8 @@ $('rv-share').addEventListener(
     if (!answer.ok) return;
     await api('POST', `/api/sessions/${s.id}/share`);
     await reloadSession();
-    setMode('demo');
+    // 확정한 세션에는 코멘트를 달 수 없으므로 코멘트 모드만 시연으로 돌린다(백엔드 API 모드는 그대로)
+    if (S.mode === 'comment') setMode('demo');
     renderReview();
     toast('피드백을 확정해 공유했습니다');
   }),
@@ -1169,7 +1367,7 @@ $('rv-discard').addEventListener(
     if (!answer.ok) return;
     await api('POST', `/api/sessions/${S.session.id}/discard`, { reason: answer.value });
     await reloadSession();
-    setMode('demo');
+    if (S.mode === 'comment') setMode('demo');
     renderReview();
   }),
 );
@@ -1191,6 +1389,7 @@ $('btn-meeting').addEventListener(
 );
 $('mode-demo').addEventListener('click', () => setMode('demo'));
 $('mode-comment').addEventListener('click', () => setMode('comment'));
+$('mode-backend')?.addEventListener('click', () => setMode('backend'));
 $('view-external').addEventListener('click', guard(() => setView('external')));
 $('view-internal').addEventListener('click', guard(() => setView('internal')));
 $('sel-state').addEventListener('change', (e) => setState(e.target.value));
@@ -1221,12 +1420,42 @@ new ResizeObserver(fit).observe($('stage-area'));
 
 // ---- 데스크톱 앱이 시키는 일 --------------------------------------------------
 // 앱이 window.__feedev.cmd({ type, … }) 로 부른다. 받은 번호는 여기서 원본과 맞춰 본 뒤에 쓴다(없는 화면·문서·단계는 아무 일도 하지 않는다).
+backend = createBackendController({
+  $,
+  h,
+  api,
+  S,
+  toast,
+  guard,
+  isOpen,
+  comments,
+  countFor,
+  frameDoc,
+  findVisible,
+  currentState,
+  setState,
+  setTarget,
+  focusTarget,
+  playAction,
+  fit,
+  setMode,
+  selectVersion,
+  confirmBox,
+  EMBED,
+  tell,
+  reloadModelAndRender: async () => {
+    await refreshState();
+    await loadModel();
+    renderAll();
+  },
+});
+
 if (EMBED) {
   const commands = {
     version: (c) => S.versions.some((v) => v.id === c.id) && selectVersion(c.id),
     session: (c) => selectSession(c.id || null),
     view: (c) => ['external', 'internal'].includes(c.view) && !(S.meeting && c.view === 'internal') && setView(c.view),
-    mode: (c) => ['demo', 'comment'].includes(c.mode) && setMode(c.mode),
+    mode: (c) => ['demo', 'comment', 'backend'].includes(c.mode) && setMode(c.mode),
     screen: (c) => go(String(c.id), c.state ? String(c.state) : undefined),
     state: (c) => screen()?.states.some((st) => st.id === c.state) && setState(c.state),
     doc: (c) => openDoc(String(c.id), c.focus ? String(c.focus) : undefined),

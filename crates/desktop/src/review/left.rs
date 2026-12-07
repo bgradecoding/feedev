@@ -216,9 +216,9 @@ impl ReviewView {
                     .children(count_pill(n, cx));
                 if can_comment {
                     let target = Target { screen: st.screen.clone(), ..self.target_of("step", st.id.clone(), st.text.clone(), "") };
-                    row = row.child(Button::new(("step-add", ix)).xsmall().ghost().label("＋").tooltip("이 단계에 코멘트").on_click(cx.listener(move |this, _, _, cx| {
+                    row = row.child(Button::new(("step-add", ix)).xsmall().ghost().label("＋").tooltip("이 단계에 코멘트").on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.set_target(target.clone(), cx);
+                        this.pick_target(target.clone(), None, window, cx);
                     })));
                 }
                 list = list.child(row);
@@ -290,7 +290,9 @@ impl ReviewView {
                     .child(kind_badge(&screen.status, cx));
                 if can_comment {
                     let target = self.target_of("screen", screen.id.clone(), screen.title.clone(), format!("화면 목록 · {}", screen.status));
-                    row = row.child(Button::new(("planned-add", px_ix)).xsmall().ghost().label("＋").tooltip("이 화면에 코멘트").on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx))));
+                    row = row.child(Button::new(("planned-add", px_ix)).xsmall().ghost().label("＋").tooltip("이 화면에 코멘트").on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_target(target.clone(), None, window, cx);
+                    })));
                 }
                 list = list.child(row);
                 px_ix += 1;

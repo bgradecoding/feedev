@@ -15,9 +15,10 @@
       <button type="button" class="tb" id="btn-meeting" hidden title="구성원 화면이 이 세션을 기본으로 엽니다">모두에게 이 세션 열기</button>
       <span class="pill" id="session-status" hidden></span>
       <div class="spacer"></div>
-      <div class="seg" role="group" aria-label="모드">
+      <div class="seg mode-seg" role="group" aria-label="모드">
         <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
         <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
+        <button type="button" id="mode-backend" class="mode-backend-btn" aria-pressed="false" title="백엔드 API · 화면에 연동된 API 와 데이터 보기 (단축키 3 또는 B)">백엔드 API</button>
       </div>
       <div class="seg" role="group" aria-label="보기">
         <button type="button" id="view-external" aria-pressed="true">회의용</button>
@@ -42,7 +43,10 @@
         <div class="left-foot"><button type="button" class="tb ghost" id="btn-reset-demo">시연 데이터 처음으로</button></div>
       </nav>
 
-      <main class="stage">
+      <main class="stage" id="stage">
+        <canvas id="matrix-rain" class="matrix-rain" aria-hidden="true"></canvas>
+        <div class="matrix-crt-grid" aria-hidden="true"></div>
+        <div class="matrix-scanbeam" id="matrix-scanbeam" aria-hidden="true"></div>
         <div class="stage-bar">
           <button type="button" class="tb ghost icon" id="toggle-left" title="왼쪽 패널 접기·펴기" aria-label="왼쪽 패널 접기·펴기">◧</button>
           <span class="mono" id="screen-id"></span>
@@ -53,15 +57,21 @@
           <span class="hint" id="mode-hint"></span>
           <button type="button" class="tb ghost icon" id="toggle-right" title="오른쪽 패널 접기·펴기" aria-label="오른쪽 패널 접기·펴기">◨</button>
         </div>
-        <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
-        <div class="stage-area" id="stage-area">
-          <div class="frame-box" id="frame-box">
-            <div class="frame" id="frame">
-              <iframe id="screen" title="화면 시연"></iframe>
-              <div class="hover-box" id="hover-box" hidden><span id="hover-label"></span></div>
-              <div class="pins" id="pins"></div>
+        <div class="stage-split" id="stage-split">
+          <div class="stage-primary" id="stage-primary">
+            <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
+            <div class="stage-area" id="stage-area">
+              <div class="frame-box" id="frame-box">
+                <div class="frame" id="frame">
+                  <iframe id="screen" title="화면 시연"></iframe>
+                  <div class="xray-layer" id="xray-layer" hidden></div>
+                  <div class="hover-box" id="hover-box" hidden><span id="hover-label"></span></div>
+                  <div class="pins" id="pins"></div>
+                </div>
+              </div>
             </div>
           </div>
+          <section class="backend-inspector" id="backend-inspector" aria-label="백엔드 API 및 데이터 보기" inert aria-hidden="true"></section>
         </div>
       </main>
 

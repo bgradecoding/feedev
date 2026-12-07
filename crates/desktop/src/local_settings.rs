@@ -8,7 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use feedev_core::llm::Connection;
+use feedev_core::llm::{Connection, ModelInfo, ReasoningEffort};
+use gpui_kit::{
+    App, WindowAppearance,
+    component::{scroll::ScrollbarMode, theme::{Theme, ThemeMode}},
+    px,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::local_server::app_dir;
@@ -25,6 +30,174 @@ pub struct AgentSettings {
     pub extra_args: String,
     /// 이 에이전트를 돌릴 LLM 연결. 비어 있으면 에이전트 자신의 로그인을 쓴다
     pub llm: String,
+    /// 추론(생각하기) 강도 기본값
+    pub effort: ReasoningEffort,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: &[Self] = &[Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "시스템 설정",
+            Self::Light => "라이트",
+            Self::Dark => "다크",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollbarPreference {
+    #[default]
+    Scrolling,
+    Hover,
+    Always,
+}
+
+impl ScrollbarPreference {
+    pub const ALL: &[Self] = &[Self::Scrolling, Self::Hover, Self::Always];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scrolling => "스크롤할 때",
+            Self::Hover => "마우스 올릴 때",
+            Self::Always => "항상 표시",
+        }
+    }
+
+    pub fn to_mode(self) -> ScrollbarMode {
+        match self {
+            Self::Scrolling => ScrollbarMode::Scrolling,
+            Self::Hover => ScrollbarMode::Hover,
+            Self::Always => ScrollbarMode::Always,
+        }
+    }
+}
+
+/// 외관 · 화면 표시 설정 (Zed / Antigravity 스타일)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppearanceSettings {
+    pub theme: ThemePreference,
+    /// 0 이면 기본값(16px)
+    pub font_size: u32,
+    /// 0 이면 기본값(13px)
+    pub mono_font_size: u32,
+    /// 좌측 사이드바 아이콘 레일 축소 여부(`⌘B`)
+    pub sidebar_collapsed: bool,
+    pub scrollbar: ScrollbarPreference,
+}
+
+impl AppearanceSettings {
+    pub fn effective_font_size(&self) -> f32 {
+        match self.font_size {
+            13..=20 => self.font_size as f32,
+            _ => 16.0,
+        }
+    }
+
+    pub fn effective_mono_font_size(&self) -> f32 {
+        match self.mono_font_size {
+            11..=18 => self.mono_font_size as f32,
+            _ => 13.0,
+        }
+    }
+}
+
+/// 코드 에이전트가 구현 저장소(`code`)에서 사용할 수 있는 도구 범위 정책 (Antigravity 권한 정책 참고)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CodeToolPolicy {
+    /// 작업 가지 안에서 파일 편집과 테스트/빌드 쉘 실행 허용(기본)
+    #[default]
+    WorkspaceWrite,
+    /// 쉘(Bash) 도구 제외, 파일 읽기·검색·편집만 허용(검증 명령은 앱이 별도 실행)
+    StrictEditOnly,
+}
+
+impl CodeToolPolicy {
+    pub const ALL: &[Self] = &[Self::WorkspaceWrite, Self::StrictEditOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceWrite => "작업 공간 쓰기 + 빌드·테스트 허용 (권장)",
+            Self::StrictEditOnly => "엄격 제한 (쉘 제외 · 파일 편집만 허용)",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_timeout_mins() -> u32 {
+    40
+}
+
+/// 에이전트 실행 정책 · 보안 관문 설정 (Antigravity Global/Agent Settings 참고)
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExecutionPolicy {
+    /// 에이전트 실행 전 `.feedev/checkpoint/` 에 자동 백업
+    #[serde(default = "default_true")]
+    pub auto_checkpoint: bool,
+    /// 에이전트 작업 종료 직후 자동으로 정적 정합성 검사 실행
+    #[serde(default = "default_true")]
+    pub auto_check_after_work: bool,
+    /// 코드 구현(`develop`) 단계의 에이전트 권한 범위
+    pub code_tool_policy: CodeToolPolicy,
+    /// 에이전트 1회 최대 실행 시간(분)
+    #[serde(default = "default_timeout_mins")]
+    pub agent_timeout_mins: u32,
+    /// 독립 리뷰 시 작성 에이전트와 다른 모델 계열을 우선 선택
+    #[serde(default = "default_true")]
+    pub prefer_cross_family_reviewer: bool,
+    /// 외부 모델 전송뿐 아니라 로컬 모델 리뷰에서도 작업자 승인 문구를 요구할지(엄격 감사 모드)
+    #[serde(default)]
+    pub strict_local_review_approval: bool,
+}
+
+impl Default for ExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            auto_checkpoint: true,
+            auto_check_after_work: true,
+            code_tool_policy: CodeToolPolicy::WorkspaceWrite,
+            agent_timeout_mins: 40,
+            prefer_cross_family_reviewer: true,
+            strict_local_review_approval: false,
+        }
+    }
+}
+
+impl ExecutionPolicy {
+    pub fn effective_timeout_mins(&self) -> u64 {
+        match self.agent_timeout_mins {
+            5..=180 => u64::from(self.agent_timeout_mins),
+            _ => 40,
+        }
+    }
+}
+
+/// 즐겨찾기 모델 (`★` 표시 및 `⌥M` 빠른 순환용 — Zed favorite_models 참고)
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FavoriteModel {
+    /// 대상 코드 에이전트(`claude`, `codex` 등). 비어 있으면 순수 LLM 연결 즐겨찾기
+    pub agent_id: String,
+    /// 라우팅할 LLM 연결 ID. 비어 있으면 에이전트 자체 로그인 사용
+    pub llm_id: String,
+    pub model: String,
+    pub effort: ReasoningEffort,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -34,6 +207,16 @@ pub struct LocalSettings {
     pub default_llm: String,
     pub agents: BTreeMap<String, AgentSettings>,
     pub default_agent: String,
+    /// 기본 추론 강도
+    pub default_effort: ReasoningEffort,
+    /// 즐겨찾기한 모델 목록 (`★`)
+    pub favorite_models: Vec<FavoriteModel>,
+    /// 공급자 연결별로 [모델 불러오기]로 받아 둔 모델 목록 캐시
+    pub cached_models: BTreeMap<String, Vec<ModelInfo>>,
+    /// 외관 · 화면 설정
+    pub ui: AppearanceSettings,
+    /// 에이전트 실행 · 보안 정책
+    pub policy: ExecutionPolicy,
     /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 설계 작업 폴더(Git 저장소 프로젝트·원격 서버용)
     pub workspaces: BTreeMap<String, String>,
     /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 개발 코드(`code`) 저장소 폴더
@@ -48,6 +231,75 @@ impl LocalSettings {
     }
     pub fn agent(&self, id: &str) -> AgentSettings {
         self.agents.get(id).cloned().unwrap_or_default()
+    }
+    pub fn is_favorite(&self, agent_id: &str, llm_id: &str, model: &str) -> bool {
+        let model = model.trim();
+        !model.is_empty()
+            && self
+                .favorite_models
+                .iter()
+                .any(|f| f.agent_id == agent_id && f.llm_id == llm_id && f.model == model)
+    }
+    /// 즐겨찾기를 토글한다. 새로 추가됐으면 `true`, 해제됐으면 `false` 반환
+    pub fn toggle_favorite(&mut self, mut fav: FavoriteModel) -> bool {
+        fav.model = fav.model.trim().to_string();
+        if fav.model.is_empty() {
+            return false;
+        }
+        let before = self.favorite_models.len();
+        self.favorite_models
+            .retain(|f| !(f.agent_id == fav.agent_id && f.llm_id == fav.llm_id && f.model == fav.model));
+        if self.favorite_models.len() < before {
+            false
+        } else {
+            self.favorite_models.push(fav);
+            true
+        }
+    }
+    /// 지정한 에이전트에 쓸 수 있는 즐겨찾기 모델을 순서대로 순환(`⌥M`)
+    pub fn next_favorite_for_agent(&self, agent_id: &str, cur_llm: &str, cur_model: &str) -> Option<FavoriteModel> {
+        let candidates: Vec<&FavoriteModel> = self
+            .favorite_models
+            .iter()
+            .filter(|f| (f.agent_id == agent_id || f.agent_id.is_empty()) && !f.model.trim().is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let pos = candidates
+            .iter()
+            .position(|f| f.llm_id == cur_llm && f.model == cur_model.trim());
+        let next_ix = pos.map(|i| (i + 1) % candidates.len()).unwrap_or(0);
+        Some(candidates[next_ix].clone())
+    }
+    /// 현재 기본 에이전트와 활성 모델을 상태 표시줄·푸터용 한 줄 요약으로 돌려준다
+    pub fn active_ai_summary(&self) -> String {
+        let agent_label = match self.default_agent.as_str() {
+            "claude" => "Claude Code",
+            "codex" => "Codex CLI",
+            "opencode" => "OpenCode",
+            "gemini" => "Gemini CLI",
+            "cline" => "Cline CLI",
+            "aider" => "Aider",
+            "" => "",
+            other => other,
+        };
+        if !agent_label.is_empty() {
+            let cfg = self.agent(&self.default_agent);
+            let model = if !cfg.model.trim().is_empty() {
+                cfg.model.trim().to_string()
+            } else if let Some(conn) = self.connection(&cfg.llm) {
+                if conn.model.trim().is_empty() { conn.label.clone() } else { conn.model.clone() }
+            } else {
+                "기본 모델".to_string()
+            };
+            return format!("{agent_label} · {model}");
+        }
+        if let Some(conn) = self.connection(&self.default_llm).or_else(|| self.llm.first()) {
+            let model = if conn.model.trim().is_empty() { "모델 미지정" } else { conn.model.as_str() };
+            return format!("{} · {model}", conn.label);
+        }
+        "AI 모델 · 에이전트 설정".to_string()
     }
     pub fn workspace_key(server: &str, slug: &str) -> String {
         format!("{}|{slug}", server.trim_end_matches('/'))
@@ -132,6 +384,28 @@ pub fn load() -> LocalSettings {
 }
 pub fn save(settings: &LocalSettings) -> Result<(), String> {
     save_to(&app_dir(), settings)
+}
+
+/// 저장된 외관 설정(테마 모드, 기본 글꼴 크기, 고정폭 글꼴 크기, 스크롤바 동작)을 GPUI 전역 테마에 반영한다
+pub fn apply_appearance(settings: &LocalSettings, window_appearance: Option<WindowAppearance>, cx: &mut App) {
+    let target_mode = match settings.ui.theme {
+        ThemePreference::Light => ThemeMode::Light,
+        ThemePreference::Dark => ThemeMode::Dark,
+        ThemePreference::System => match window_appearance {
+            Some(WindowAppearance::Dark | WindowAppearance::VibrantDark) => ThemeMode::Dark,
+            Some(WindowAppearance::Light | WindowAppearance::VibrantLight) => ThemeMode::Light,
+            None => cx.window_appearance().into(),
+        },
+    };
+    Theme::change(target_mode, None, cx);
+    let font_px = settings.ui.effective_font_size();
+    let mono_px = settings.ui.effective_mono_font_size();
+    let scrollbar = settings.ui.scrollbar.to_mode();
+    Theme::update(cx, |theme| {
+        theme.font_size = px(font_px);
+        theme.mono_font_size = px(mono_px);
+        theme.scrollbar_mode = scrollbar;
+    });
 }
 
 // ---- API 키 ---------------------------------------------------------------
@@ -278,6 +552,27 @@ mod tests {
         // 깨진 설정 파일은 빈 설정으로 읽는다(앱이 멈추지 않게)
         std::fs::write(settings_file(&dir), "{ 깨진 파일").unwrap();
         assert_eq!(load_from(&dir), LocalSettings::default());
+        // 이전 버전 설정 파일(새 필드가 없는 JSON)도 안전한 기본값으로 읽는다
+        std::fs::write(settings_file(&dir), r#"{"defaultAgent":"claude"}"#).unwrap();
+        let legacy = load_from(&dir);
+        assert_eq!(legacy.default_agent, "claude");
+        assert!(legacy.policy.auto_checkpoint && legacy.policy.auto_check_after_work);
+        assert_eq!(legacy.policy.effective_timeout_mins(), 40);
+        assert_eq!(legacy.ui.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn favorite_models_toggle_and_cycle_in_order() {
+        let mut settings = LocalSettings::default();
+        let f1 = FavoriteModel { agent_id: "claude".into(), llm_id: String::new(), model: "sonnet".into(), effort: ReasoningEffort::Medium };
+        let f2 = FavoriteModel { agent_id: "claude".into(), llm_id: "ollama1".into(), model: "qwen3-coder:30b".into(), effort: ReasoningEffort::High };
+        assert!(settings.toggle_favorite(f1.clone()));
+        assert!(settings.toggle_favorite(f2.clone()));
+        assert!(settings.is_favorite("claude", "", "sonnet"));
+        assert_eq!(settings.next_favorite_for_agent("claude", "", "sonnet"), Some(f2.clone()));
+        assert_eq!(settings.next_favorite_for_agent("claude", "ollama1", "qwen3-coder:30b"), Some(f1.clone()));
+        assert!(!settings.toggle_favorite(f1));
+        assert!(!settings.is_favorite("claude", "", "sonnet"));
     }
 
     #[test]

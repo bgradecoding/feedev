@@ -532,6 +532,7 @@ pub struct SettingsView {
     slug: String,
     system_admin: bool,
     initial_root_path: String,
+    available_versions: Vec<String>,
     root_path: Entity<InputState>,
     name: Entity<InputState>,
     description: Entity<InputState>,
@@ -553,32 +554,60 @@ impl SettingsView {
             slug: slug.clone(),
             system_admin,
             initial_root_path: initial_root.clone(),
+            available_versions: Vec::new(),
             root_path: cx.new(|cx| InputState::new(window, cx).placeholder("비우면 연결한 Git 저장소를 설계 원본으로 씁니다").default_value(initial_root)),
             name: cx.new(|cx| InputState::new(window, cx).default_value(project.summary.name)),
             description: cx.new(|cx| InputState::new(window, cx).default_value(project.summary.description)),
-            customer_versions: cx.new(|cx| InputState::new(window, cx).placeholder("예: v0.1, v0.2 (비우면 모든 버전)").default_value(settings.customer_versions.join(", "))),
+            customer_versions: cx.new(|cx| InputState::new(window, cx).placeholder("비우면 모든 고정 버전 공개 (예: v0.1, v0.2)").default_value(settings.customer_versions.join(", "))),
             show_work: settings.show_work,
             archived: project.summary.archived,
             error: None,
             notice: None,
             busy: false,
         };
-        // 탭을 다시 열 때마다 최신 서버 설정을 불러와 이전 저장 값이 덮어쓰이지 않게 한다
-        ui::run_in(window, cx, move || api.project(&slug), |this, res, window, cx| {
-            if let Ok(fresh) = res {
-                let st = fresh.settings.unwrap_or_default();
-                let root = fresh.root_path.unwrap_or_default();
-                this.initial_root_path = root.clone();
-                this.root_path.update(cx, |s, cx| s.set_value(root, window, cx));
-                this.name.update(cx, |s, cx| s.set_value(fresh.summary.name, window, cx));
-                this.description.update(cx, |s, cx| s.set_value(fresh.summary.description, window, cx));
-                this.customer_versions.update(cx, |s, cx| s.set_value(st.customer_versions.join(", "), window, cx));
-                this.show_work = st.show_work;
-                this.archived = fresh.summary.archived;
-                cx.notify();
-            }
-        });
+        // 탭을 다시 열 때마다 최신 서버 설정과 발행된 버전 목록을 불러온다
+        ui::run_in(
+            window,
+            cx,
+            move || Ok((api.project(&slug)?, api.design_status(&slug).ok())),
+            |this, res, window, cx| {
+                if let Ok((fresh, ds)) = res {
+                    let st = fresh.settings.unwrap_or_default();
+                    let root = fresh.root_path.unwrap_or_default();
+                    this.initial_root_path = root.clone();
+                    this.root_path.update(cx, |s, cx| s.set_value(root, window, cx));
+                    this.name.update(cx, |s, cx| s.set_value(fresh.summary.name, window, cx));
+                    this.description.update(cx, |s, cx| s.set_value(fresh.summary.description, window, cx));
+                    this.customer_versions.update(cx, |s, cx| s.set_value(st.customer_versions.join(", "), window, cx));
+                    this.show_work = st.show_work;
+                    this.archived = fresh.summary.archived;
+                    if let Some(status) = ds {
+                        this.available_versions = status.versions.into_iter().map(|v| v.id).collect();
+                    }
+                    cx.notify();
+                }
+            },
+        );
         this
+    }
+
+    fn selected_customer_versions(&self, cx: &App) -> Vec<String> {
+        value(&self.customer_versions, cx)
+            .split(',')
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .collect()
+    }
+
+    fn toggle_customer_version(&mut self, ver: String, window: &mut Window, cx: &mut Context<Self>) {
+        let mut cur = self.selected_customer_versions(cx);
+        if let Some(pos) = cur.iter().position(|v| v == &ver) {
+            cur.remove(pos);
+        } else {
+            cur.push(ver);
+        }
+        self.customer_versions.update(cx, |s, cx| s.set_value(cur.join(", "), window, cx));
+        cx.notify();
     }
 
     fn pick_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -596,7 +625,7 @@ impl SettingsView {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let versions: Vec<String> = value(&self.customer_versions, cx).split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect();
+        let versions = self.selected_customer_versions(cx);
         let next_root = value(&self.root_path, cx);
         let root_path = (self.system_admin && next_root != self.initial_root_path).then(|| next_root.clone());
         let body = UpdateProject {
@@ -617,7 +646,7 @@ impl SettingsView {
                     if this.system_admin {
                         this.initial_root_path = next_root;
                     }
-                    this.notice = Some("저장했습니다. 이름과 설계 폴더 변경은 프로젝트를 다시 열면 반영됩니다.".into());
+                    this.notice = Some("프로젝트 설정을 저장했습니다. 이름과 설계 폴더 변경은 프로젝트를 다시 열면 반영됩니다.".into());
                 }
                 Err(err) => this.error = Some(err),
             }
@@ -627,40 +656,102 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let radius = cx.theme().radius;
+        let card = |title: &str, subtitle: &str| {
+            v_flex()
+                .max_w(px(720.))
+                .gap_3()
+                .p_4()
+                .border_1()
+                .border_color(border)
+                .rounded(radius)
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .child(div().font_semibold().child(title.to_string()))
+                        .child(div().text_xs().text_color(cx.theme().muted_foreground).child(subtitle.to_string())),
+                )
+        };
+
         let root_field = if self.system_admin {
             v_flex()
                 .gap_2()
-                .child(field("설계 저장소 폴더(서버 컴퓨터, 시스템 관리자)", Input::new(&self.root_path), cx))
+                .child(field("설계 저장소 폴더 (서버 컴퓨터 · 시스템 관리자 전용)", Input::new(&self.root_path), cx))
                 .children(self.api.is_local().then(|| {
                     ui::row()
                         .child(Button::new("settings-pick-root").xsmall().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_root(window, cx))))
-                        .child(Button::new("settings-clear-root").xsmall().ghost().label("비우기(Git 전환)").on_click(cx.listener(|this, _, window, cx| {
+                        .child(Button::new("settings-clear-root").xsmall().ghost().label("비우기 (Git 저장소 모드 전환)").on_click(cx.listener(|this, _, window, cx| {
                             this.root_path.update(cx, |state, cx| state.set_value("", window, cx));
                             cx.notify();
                         })))
                 }))
         } else {
-            field("설계 저장소 폴더(서버 컴퓨터)", div().text_sm().child(if self.initial_root_path.is_empty() { "(지정 안 함 · Git 저장소 사용)".to_string() } else { self.initial_root_path.clone() }), cx)
+            field("설계 저장소 폴더 (서버 컴퓨터)", div().text_sm().child(if self.initial_root_path.is_empty() { "(지정 안 함 · 연결된 Git 저장소 사용)".to_string() } else { self.initial_root_path.clone() }), cx)
         };
+
+        let cur_vers = self.selected_customer_versions(cx);
+        let mut ver_picker = h_flex().gap_1().flex_wrap().items_center();
+        if !self.available_versions.is_empty() {
+            ver_picker = ver_picker.child(
+                Button::new("cv-all")
+                    .xsmall()
+                    .label("모든 버전 공개")
+                    .selected(cur_vers.is_empty())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.customer_versions.update(cx, |s, cx| s.set_value("", window, cx));
+                        cx.notify();
+                    })),
+            );
+            for (ix, v) in self.available_versions.iter().enumerate() {
+                let vid = v.clone();
+                let picked = cur_vers.iter().any(|x| x == v);
+                ver_picker = ver_picker.child(
+                    Button::new(("cv-chip", ix))
+                        .xsmall()
+                        .label(vid.clone())
+                        .selected(picked)
+                        .on_click(cx.listener(move |this, _, window, cx| this.toggle_customer_version(vid.clone(), window, cx))),
+                );
+            }
+        }
+
         ui::page("settings", "프로젝트 설정", cx)
+            .child(note("이 프로젝트에 속한 팀원과 고객 화면에 공통으로 적용되는 서버 측 프로젝트 정책입니다. 이 컴퓨터의 AI·외관 설정은 좌측 하단 [환경설정 (⌘,)]에 있습니다.", cx))
             .children(self.error.as_ref().map(|e| error_banner(e, cx)))
-            .children(self.notice.as_ref().map(|n| note(n.clone(), cx)))
+            .children(self.notice.as_ref().map(|n| ui::info_banner(n.clone(), cx)))
             .child(
-                form_box(cx)
+                card("기본 정보 · 프로젝트 상태", "프로젝트 표시 이름, 설명, 목록 보관 여부를 관리합니다.")
                     .child(field("이름", Input::new(&self.name), cx))
                     .child(field("설명", Input::new(&self.description), cx))
-                    .child(root_field)
-                    .child(field("고객에게 보일 버전", Input::new(&self.customer_versions), cx))
-                    .child(note("고객 역할에는 여기 적은 버전과 그 버전의 세션만 보입니다. 나머지는 목록에 없고 주소로도 열리지 않습니다.", cx))
-                    .child(Switch::new("show-work").label("작업본(design/)을 내부용 보기에 '작업본' 버전으로 보이기").checked(self.show_work).on_change(cx.listener(|this, v: &bool, _, cx| {
+                    .child(Switch::new("archived").label("프로젝트 보관 (활성 목록 뒤로 보내고 웹 포털 기본 목록에서 숨김)").checked(self.archived).on_change(cx.listener(|this, v: &bool, _, cx| {
+                        this.archived = *v;
+                        cx.notify();
+                    }))),
+            )
+            .child(
+                card("설계 원본 소스", "서버 컴퓨터의 로컬 폴더를 직접 쓸지, [Git 저장소]에 연결한 원격 저장소를 설계 원본으로 쓸지 정합니다.")
+                    .child(root_field),
+            )
+            .child(
+                card("검토 공개 범위 · 작업본 노출 정책", "내부 팀의 작업본 미리보기와 고객 역할에 노출할 버전을 세밀하게 제한합니다.")
+                    .child(Switch::new("show-work").label("작업본(design/)을 내부용 보기에 '작업본' 버전으로 노출").checked(self.show_work).on_change(cx.listener(|this, v: &bool, _, cx| {
                         this.show_work = *v;
                         cx.notify();
                     })))
-                    .child(Switch::new("archived").label("보관(목록에서 뒤로 보냄)").checked(self.archived).on_change(cx.listener(|this, v: &bool, _, cx| {
-                        this.archived = *v;
-                        cx.notify();
-                    })))
-                    .child(ui::row().child(Button::new("save-settings").primary().label("저장").loading(self.busy).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.save(cx))))),
+                    .children((!self.available_versions.is_empty()).then(|| field("고객 공개 버전 빠른 선택", ver_picker, cx)))
+                    .child(field("고객에게 보일 버전 목록 (쉼표 구분, 비우면 전체 공개)", Input::new(&self.customer_versions), cx))
+                    .child(note("고객 역할에는 여기 지정한 버전과 그 버전의 피드백 세션만 보입니다. 가린 버전은 직접 주소로도 열 수 없습니다.", cx)),
+            )
+            .child(
+                ui::row().child(
+                    Button::new("save-settings")
+                        .primary()
+                        .label("프로젝트 설정 저장")
+                        .loading(self.busy)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                ),
             )
     }
 }

@@ -15,7 +15,11 @@ use std::{
 };
 
 use chrono::{DateTime, FixedOffset, Timelike, Utc};
-use feedev_core::{ProjectSettings, review::{KINDS, SPEAKERS, TARGET_TYPES}};
+use feedev_core::{
+    ProjectSettings,
+    design::check::CheckPolicy,
+    review::{KINDS, SPEAKERS, TARGET_TYPES},
+};
 use serde_json::{Map, Value, json};
 
 use crate::error::{AppError, AppResult};
@@ -286,6 +290,35 @@ impl Rv {
         self.present(self.load(id)?)
     }
 
+    /// 피드백 코멘트를 설계 원본 항목의 근거(`basis`)로 쓸 때의 값 `{ session, comment, label }`.
+    /// 근거는 회의용 보기와 고객 원본(versions/)에 그대로 나오므로 서버가 정한다:
+    /// - 없는 세션·코멘트, 폐기한 세션, 내부 메모로 적은 코멘트는 근거로 받지 않는다(400)
+    /// - 이름은 코멘트 본문이 아니라 세션 이름·회의 일자·발언자로 만든다(`화면 협의 1차(2026-11-17) 발주처 의견`)
+    /// - 세션 이름에 회의 화면에 쓸 수 없는 낱말(`policy` 의 내부 표기)이 있으면 세션 번호로 만든다
+    ///   (`피드백 세션 S-20261117-01(2026-11-17) 발주처 의견`). 그 이름을 원본에 쓰면 편집마다 검사에 걸려 반영되지 않는다
+    pub fn comment_basis(&self, session_id: &str, comment_id: &str, policy: &CheckPolicy) -> AppResult<Value> {
+        let missing = || AppError::bad(format!("근거로 고른 코멘트를 세션 기록에서 찾지 못했습니다: {session_id} · {comment_id}"));
+        if !valid_id(session_id) || !valid_id(comment_id) {
+            return Err(missing());
+        }
+        let session = self.load(session_id).map_err(|e| if e.status == axum::http::StatusCode::NOT_FOUND { missing() } else { e })?;
+        if s(&session, "status") == "discarded" {
+            return Err(AppError::bad("폐기한 세션의 코멘트는 근거로 쓸 수 없습니다"));
+        }
+        let comment = session.get("comments").and_then(Value::as_array).and_then(|list| list.iter().find(|c| s(c, "id") == comment_id)).ok_or_else(missing)?;
+        if comment.get("internal").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(AppError::bad("내부 메모로 적은 코멘트는 근거로 쓸 수 없습니다(근거는 회의용 보기와 고객이 보는 원본에 나옵니다)"));
+        }
+        let who = if s(comment, "speaker") == "고객" { "발주처" } else { "우리" };
+        let date = s(&session, "date");
+        let named = format!("{}({date}) {who} 의견", s(&session, "title").trim());
+        let label = if policy.visible_text_hit(&named).is_none() { named } else { format!("피드백 세션 {session_id}({date}) {who} 의견") };
+        if let Some(hit) = policy.visible_text_hit(&label) {
+            return Err(AppError::bad(format!("근거 이름 '{label}'에 회의 화면에 쓸 수 없는 낱말({hit})이 있어 근거로 쓸 수 없습니다")));
+        }
+        Ok(json!({ "session": session_id, "comment": comment_id, "label": label }))
+    }
+
     pub fn list_sessions(&self) -> AppResult<Vec<Value>> {
         let mut list = Vec::new();
         for name in self.names("sessions") {
@@ -530,7 +563,17 @@ impl Rv {
                     .map(|st| s(st, "label"))
                     .unwrap_or(state);
                 let state_part = if state.is_empty() { String::new() } else { format!("상태 {state_label}") };
-                let place = [s(t, "id"), s(t, "label"), state_part.as_str(), s(t, "context")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+                let kind_tag = match s(t, "type") {
+                    "interface" => "인터페이스",
+                    "api-field" => "API 항목",
+                    "entity" => "데이터 모델",
+                    _ => "",
+                };
+                let place = [kind_tag, s(t, "id"), s(t, "label"), state_part.as_str(), s(t, "context")]
+                    .into_iter()
+                    .filter(|x| !x.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
                 let author = c.get("author").and_then(|a| a.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty()).map(|n| format!(" · {n}")).unwrap_or_default();
                 let internal = if c.get("internal").and_then(Value::as_bool).unwrap_or(false) { " · 내부" } else { "" };
                 lines.push(format!("### {} [{} · {}{author}{internal}] {place}", s(c, "id"), s(c, "kind"), s(c, "speaker")));

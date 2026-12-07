@@ -94,24 +94,27 @@ struct MenuDef {
 }
 
 const PROJECT_MENU: &[MenuDef] = &[
-    MenuDef { id: "overview", label: "개요", section: "프로젝트", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
-    MenuDef { id: "review", label: "설계 검토", section: "설계", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
-    MenuDef { id: "feedback", label: "확정된 피드백", section: "설계", any_of: &[perm::FEEDBACK_READ], stage: "ready" },
-    MenuDef { id: "work", label: "설계 작업", section: "설계", any_of: &[perm::DESIGN_WORK], stage: "ready" },
-    MenuDef { id: "files", label: "자료실", section: "설계", any_of: &[perm::FILES_READ], stage: "ready" },
-    MenuDef { id: "repos", label: "저장소", section: "개발", any_of: &[perm::REPO_VIEW], stage: "ready" },
-    MenuDef { id: "analysis", label: "분석 · 설계", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
-    MenuDef { id: "develop", label: "구현 · 추적", section: "개발", any_of: &[perm::DESIGN_WORK], stage: "ready" },
-    MenuDef { id: "infra", label: "인프라", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
-    MenuDef { id: "devenv", label: "개발환경", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
-    MenuDef { id: "members", label: "구성원", section: "관리", any_of: &[perm::MEMBER_MANAGE], stage: "ready" },
+    // 1→4단계 핵심 리빌드·설계 흐름 순서로 배치한다(고객에게는 overview·review 만 노출)
+    MenuDef { id: "overview", label: "개요 · 허브", section: "워크플로", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
+    MenuDef { id: "analysis", label: "분석 · 설계", section: "워크플로", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "review", label: "설계 검토", section: "워크플로", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
+    MenuDef { id: "feedback", label: "확정된 피드백", section: "워크플로", any_of: &[perm::FEEDBACK_READ], stage: "ready" },
+    MenuDef { id: "work", label: "설계 작업", section: "워크플로", any_of: &[perm::DESIGN_WORK], stage: "ready" },
+    MenuDef { id: "develop", label: "구현 · 추적", section: "워크플로", any_of: &[perm::DESIGN_WORK], stage: "ready" },
+    // 참고 저장소·자료 및 실행 인프라
+    MenuDef { id: "repos", label: "Git 저장소", section: "컨텍스트 · 환경", any_of: &[perm::REPO_VIEW], stage: "ready" },
+    MenuDef { id: "files", label: "자료실", section: "컨텍스트 · 환경", any_of: &[perm::FILES_READ], stage: "ready" },
+    MenuDef { id: "infra", label: "인프라 · IaC", section: "컨텍스트 · 환경", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "devenv", label: "개발환경", section: "컨텍스트 · 환경", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    // 프로젝트 운영·권한
+    MenuDef { id: "members", label: "구성원 · 권한", section: "관리", any_of: &[perm::MEMBER_MANAGE], stage: "ready" },
     MenuDef { id: "settings", label: "프로젝트 설정", section: "관리", any_of: &[perm::PROJECT_SETTINGS], stage: "ready" },
 ];
 
 const GLOBAL_MENU: &[MenuDef] = &[
-    MenuDef { id: "projects", label: "프로젝트", section: "", any_of: &[], stage: "ready" },
-    MenuDef { id: "users", label: "계정 관리", section: "시스템", any_of: &[sysperm::USERS], stage: "ready" },
-    MenuDef { id: "git-hosts", label: "Git 호스트", section: "시스템", any_of: &[sysperm::GIT_HOSTS], stage: "ready" },
+    MenuDef { id: "projects", label: "프로젝트 허브", section: "워크스페이스", any_of: &[], stage: "ready" },
+    MenuDef { id: "users", label: "계정 관리", section: "시스템 관리", any_of: &[sysperm::USERS], stage: "ready" },
+    MenuDef { id: "git-hosts", label: "Git 호스트", section: "시스템 관리", any_of: &[sysperm::GIT_HOSTS], stage: "ready" },
 ];
 
 fn menu_of(defs: &[MenuDef], permissions: &[String]) -> Vec<MenuItem> {
@@ -920,4 +923,34 @@ pub struct RunTraceRequest {
     /// 지정하지 않으면 연결된 `code` 저장소 중 첫 준비된 저장소 사용
     #[serde(default)]
     pub repo_id: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_menus_preserve_role_boundaries_and_pipeline_order() {
+        let roles = builtin_roles();
+        let perms = |id: &str| roles.iter().find(|r| r.id == id).unwrap().permissions.clone();
+        let ids = |items: Vec<MenuItem>| items.into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        // 고객은 개요와 설계 검토만 본다
+        assert_eq!(ids(project_menu(&perms("customer"))), vec!["overview", "review"]);
+
+        // 개발자는 1→4단계 파이프라인 순서대로 보고 관리 메뉴는 보지 않는다
+        let dev_menu = project_menu(&perms("developer"));
+        let dev_ids = ids(dev_menu.clone());
+        assert_eq!(&dev_ids[..6], &["overview", "analysis", "review", "feedback", "work", "develop"]);
+        assert!(!dev_ids.contains(&"members".to_string()) && !dev_ids.contains(&"settings".to_string()));
+        assert!(dev_menu.iter().all(|m| !m.section.is_empty()));
+
+        // 관리자는 관리 묶음까지 모두 본다
+        let admin_ids = ids(project_menu(&perms("admin")));
+        assert!(admin_ids.contains(&"members".to_string()) && admin_ids.contains(&"settings".to_string()));
+
+        // 시스템 메뉴 순서 보존
+        assert_eq!(ids(global_menu(&[])), vec!["projects"]);
+        assert_eq!(ids(global_menu(&[sysperm::USERS.into(), sysperm::GIT_HOSTS.into()])), vec!["projects", "users", "git-hosts"]);
+    }
 }

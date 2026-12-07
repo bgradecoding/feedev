@@ -59,8 +59,13 @@ pub const DEFAULT_LEAK_TERMS: &[&str] = &[
 
 pub const DEFAULT_EXPORT_LEAK_TERMS: &[&str] = &[r"구현됨", r"이미 구현", r"작업 브랜치"];
 
+/// 도구가 설명 대신 지어 넣던 문구(작업 방식을 적은 말). 내부 표기 목록과 따로 두어 기존 도구(Node)와 같은 결과를 지킨다.
+/// 백엔드 API 모드가 예전에 '실호출 응답에서 감지된 항목', '백엔드 모드에서 추가한 데이터 모델'을 원본에 썼다
+pub const TOOL_PHRASES: &[&str] = &[r"응답에서 감지된 항목", r"백엔드 모드에서 추가한"];
+
 /// 회의에서 보이는 글에 남으면 안 되는 표기(기본)
 static LEAK: LazyLock<Regex> = LazyLock::new(|| re(&DEFAULT_LEAK_TERMS.join("|")));
+static TOOL_PHRASE: LazyLock<Regex> = LazyLock::new(|| re(&TOOL_PHRASES.join("|")));
 /// 내보내는 문서에서 더 보는 표기(진행 상황을 적은 말)
 static LEAK_EXPORT: LazyLock<Regex> = LazyLock::new(|| re(&DEFAULT_EXPORT_LEAK_TERMS.join("|")));
 
@@ -180,6 +185,12 @@ impl CheckPolicy {
 
     pub fn leak_in<'a>(&self, line: &'a str) -> Option<&'a str> {
         self.leak.as_ref()?.find(line).map(|m| m.as_str())
+    }
+
+    /// 회의에 보이는 글 한 줄에서 검사가 '내부 표기'로 잡는 첫 글자(내부 표기 목록, 도구가 지어 넣던 설명).
+    /// 서버가 원본에 글을 넣기 전에 검사에 걸릴지 미리 본다
+    pub fn visible_text_hit<'a>(&self, line: &'a str) -> Option<&'a str> {
+        self.leak_in(line).or_else(|| TOOL_PHRASE.find(line).map(|m| m.as_str()))
     }
 
     pub fn export_leak_in<'a>(&self, line: &'a str) -> Option<&'a str> {
@@ -315,6 +326,8 @@ impl Checker {
         for (i, line) in text.split('\n').enumerate() {
             if let Some(hit) = self.policy.leak_in(line) {
                 self.fail(format!("{name}:{}: 내부 표기 '{hit}'", i + 1));
+            } else if let Some(hit) = TOOL_PHRASE.find(line) {
+                self.fail(format!("{name}:{}: 내부 표기(도구가 지어 넣은 설명) '{}'", i + 1, hit.as_str()));
             }
         }
     }
@@ -377,6 +390,8 @@ pub fn check_with_policy(base: &Path, options: Options, policy: CheckPolicy) -> 
     let interface_ids = ids(interfaces);
     let action_ids = ids(actions);
     let screen_ids = ids(screens);
+    // 확장 구현 계약의 엔티티. 원본에 목록이 없으면 비어 있어, 엔티티를 가리키는 인터페이스는 모두 오류가 된다
+    let entity_ids = ids(list(&model, "entities"));
     let app_ids = ids(list(&model, "apps"));
     let service_nodes: Vec<String> = list(&model, "services").iter().map(|sv| format!("svc:{}", s(sv, "id"))).collect();
     let nodes: HashSet<&str> = list(&model, "resources").iter().map(|r| s(r, "id")).chain(service_nodes.iter().map(String::as_str)).collect();
@@ -412,6 +427,10 @@ pub fn check_with_policy(base: &Path, options: Options, policy: CheckPolicy) -> 
         let service = format!("svc:{}", i.get("service").and_then(Value::as_str).unwrap_or("undefined"));
         if !nodes.contains(service.as_str()) {
             c.fail(format!("{}: 없는 번호 {service}", s(i, "id")));
+        }
+        // 인터페이스가 다루는 엔티티는 원본 entities 에 있어야 한다. 없는 번호는 백엔드 모드에서 말없이 빠지고 경로로 짐작한 엔티티가 대신 쓰인다
+        for e in list(i, "entities") {
+            c.need(&entity_ids, Some(e), s(i, "id"));
         }
     }
     // 화면이 없는 단계(시스템이 하는 처리)는 그 처리가 들어 있는 호출 흐름(actions)이나, 그 기능을 보이는 화면 항목이 있어야 한다.
@@ -872,7 +891,81 @@ pub fn check_with_policy(base: &Path, options: Options, policy: CheckPolicy) -> 
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    /// 검사를 통과하는 가장 작은 설계 폴더를 `change` 로 고쳐 임시 폴더에 쓰고 검사한다.
+    /// 인터페이스 하나가 엔티티 하나를 가리킨다. 설계 폴더는 `<임시>/design/` 이라 윗폴더의 feedev.json 을 줍지 않는다
+    fn check_small_design(name: &str, change: impl Fn(&mut Value)) -> Report {
+        let root = std::env::temp_dir().join(format!("feedev-check-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("design/screens")).unwrap();
+        let mut model = json!({
+            "apps": [{ "id": "web", "label": "사용자", "widths": ["pc"] }],
+            "requirements": [{ "id": "RQ-CK-01", "text": "공지 목록을 보고 읽을 공지를 고름", "source": "계약 1조" }],
+            "functions": [{ "id": "FN-CK-01", "name": "공지 목록 조회", "actor": "사용자", "requirements": ["RQ-CK-01"] }],
+            "rules": [{ "id": "RL-CK-01", "name": "목록 정렬", "text": "올린 날이 늦은 공지부터 보임", "status": "설계 기준" }],
+            "processes": [{ "id": "PR-CK-01", "name": "공지 확인", "steps": [{ "id": "PR-CK-01-01", "actor": "사용자", "text": "공지 목록에서 읽을 공지를 고름", "screen": "UI-CK-010", "functions": ["FN-CK-01"] }] }],
+            "interfaces": [{ "id": "IF-CK-01", "name": "공지 목록", "method": "GET", "path": "/notices", "service": "api", "function": "FN-CK-01", "entities": ["ENT-CK-01"] }],
+            "entities": [{ "id": "ENT-CK-01", "name": "Notice", "table": "notices", "columns": [{ "name": "id", "type": "uuid", "pk": true }] }],
+            "services": [{ "id": "api", "label": "업무 서비스" }],
+            "resources": [{ "id": "browser", "label": "사용자 브라우저" }],
+            "actions": [{ "id": "ACT-CK-01", "label": "공지 목록 조회", "trigger": "화면 진입", "function": "FN-CK-01", "interface": "IF-CK-01", "access": "로그인한 사용자",
+                "steps": [{ "node": "browser", "text": "공지 목록 요청" }, { "node": "svc:api", "text": "공지를 올린 날 순으로 조회" }], "result": "공지 목록 표시" }],
+            "screens": [{ "id": "UI-CK-010", "app": "web", "title": "공지 목록", "file": "screens/ck-010.html", "desc": "로그인한 사용자가 공지를 올린 날 순으로 보는 화면",
+                "states": [{ "id": "normal", "label": "기본" }], "onLoad": "ACT-CK-01",
+                "elements": [{ "id": "UI-CK-010-01", "label": "공지 목록", "type": "목록", "desc": "공지를 올린 날이 늦은 것부터 나열함", "function": "FN-CK-01", "rules": ["RL-CK-01"] }] }],
+        });
+        change(&mut model);
+        fs::write(root.join("design/model.json"), serde_json::to_string(&model).unwrap()).unwrap();
+        fs::write(
+            root.join("design/screens/ck-010.html"),
+            r#"<body data-screen="UI-CK-010"><section class="state" data-state="normal"><ul data-rid="UI-CK-010-01"></ul></section><script>Demo.emit('ACT-CK-01')</script></body>"#,
+        )
+        .unwrap();
+        let report = check(&root.join("design"), Options { work: true });
+        let _ = fs::remove_dir_all(&root);
+        report
+    }
+
+    #[test]
+    fn interface_entities_must_be_declared_in_the_model() {
+        // 원본에 있는 엔티티를 가리키면 통과한다
+        let ok = check_small_design("entity-ok", |_| {});
+        assert!(ok.passed(), "{:#?}", ok.errors);
+        assert_eq!(ok.counts.interfaces, 1);
+        // 없는 엔티티를 가리키면 그 인터페이스 번호로 알린다
+        let missing = check_small_design("entity-missing", |m| m["interfaces"][0]["entities"] = json!(["ENT-CK-01", "ENT-NOPE-99"]));
+        assert_eq!(missing.errors, ["IF-CK-01: 없는 번호 ENT-NOPE-99"]);
+        // 원본에 entities 가 아예 없어도 엔티티를 가리키는 인터페이스는 오류다
+        let undeclared = check_small_design("entity-undeclared", |m| {
+            m.as_object_mut().unwrap().remove("entities");
+        });
+        assert_eq!(undeclared.errors, ["IF-CK-01: 없는 번호 ENT-CK-01"]);
+        // 엔티티를 가리키지 않는 인터페이스는 예전처럼 본다(entities 를 쓰지 않는 기존 원본의 모양)
+        let unlinked = check_small_design("entity-unlinked", |m| {
+            m.as_object_mut().unwrap().remove("entities");
+            m["interfaces"][0].as_object_mut().unwrap().remove("entities");
+        });
+        assert!(unlinked.passed(), "{:#?}", unlinked.errors);
+    }
+
+    #[test]
+    fn tool_generated_descriptions_are_internal_notation() {
+        // 회의 화면·OpenAPI 에 그대로 나오는 계약 설명과 엔티티 설명에 도구의 작업 방식을 적은 말이 들어가면 떨어진다
+        let auto = check_small_design("tool-phrase", |m| {
+            m["interfaces"][0]["contract"] = json!({ "response": [{ "name": "readingTime", "type": "integer", "desc": "실호출 응답에서 감지된 항목(integer)" }] });
+            m["entities"][0]["desc"] = json!("백엔드 모드에서 추가한 데이터 모델");
+        });
+        assert_eq!(auto.errors.len(), 2, "{:#?}", auto.errors);
+        assert!(auto.errors.iter().all(|e| e.starts_with("model.json:") && e.contains("도구가 지어 넣은 설명")), "{:#?}", auto.errors);
+        // 출처를 내부 메모에 적은 것은 회의에 나오지 않으므로 통과
+        let noted = check_small_design("tool-phrase-internal", |m| {
+            m["interfaces"][0]["contract"] = json!({ "response": [{ "name": "readingTime", "type": "integer", "desc": "", "internal": { "note": "실호출 응답에서 감지된 항목" } }] });
+        });
+        assert!(noted.passed(), "{:#?}", noted.errors);
+    }
 
     #[test]
     fn leak_words_follow_ascii_word_boundaries() {

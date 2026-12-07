@@ -1760,6 +1760,81 @@ pub fn synthesize_rebuild_design(project_name: &str, as_is: &AsIsReport, extract
         "group": "연계"
     }));
 
+    // 5-0. 엔티티 우선 구성 (AS-IS 테이블 → TO-BE 엔티티, API 입출력 계약과 연결)
+    let infer_col_type = |ci: usize, col: &str| -> &'static str {
+        let low = col.to_ascii_lowercase();
+        // id 는 어느 자리든, *_id 는 첫 컬럼일 때만 uuid 로 본다
+        if low == "id" || (ci == 0 && low.ends_with("_id")) {
+            "uuid"
+        } else if low == "email" {
+            "email"
+        } else if low.ends_with("_at") || low.ends_with("at") && (low.starts_with("created") || low.starts_with("updated") || low.starts_with("published") || low.starts_with("deleted")) {
+            "timestamptz"
+        } else if low == "order" || low.ends_with("_count") || low.ends_with("count") || low == "amount" || low == "totalamount" || low == "total_amount" || low == "price" || low == "stock" {
+            "integer"
+        } else if low.starts_with("is_") || low.starts_with("has_") || low == "favorited" || low == "following" || low == "pinned" || low == "active" {
+            "boolean"
+        } else {
+            "string"
+        }
+    };
+    let mut ent_json = Vec::new();
+    for (idx, e) in as_is.entities.iter().take(12).enumerate() {
+        let cols: Vec<Value> = if e.columns.is_empty() {
+            vec![json!({ "name": "id", "type": "uuid", "pk": true, "desc": "식별자" })]
+        } else {
+            e.columns
+                .iter()
+                .enumerate()
+                .map(|(ci, c)| json!({ "name": c, "type": infer_col_type(ci, c), "pk": ci == 0 || c == "id", "desc": sanitize_public(c) }))
+                .collect()
+        };
+        ent_json.push(json!({
+            "id": format!("ENT-AN-{:02}", idx + 1),
+            "name": e.name,
+            "table": e.table,
+            "desc": format!("기존 코드 {} 에서 추출한 데이터 모델", sanitize_public(&e.file)),
+            "columns": cols
+        }));
+    }
+    if ent_json.is_empty() {
+        ent_json.push(json!({
+            "id": "ENT-AN-01",
+            "name": "Item",
+            "table": "items",
+            "desc": "핵심 도메인 레코드",
+            "columns": [
+                { "name": "id", "type": "uuid", "pk": true, "desc": "고유 식별자" },
+                { "name": "title", "type": "string", "desc": "제목" },
+                { "name": "created_at", "type": "timestamptz", "desc": "생성 시각" }
+            ]
+        }));
+    }
+
+    let match_entities_for_path = |path: &str| -> Vec<&Value> {
+        let segs: Vec<String> = path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != "api" && *s != "v1" && *s != "v2" && !s.starts_with(':') && !s.starts_with('{'))
+            .map(|s| s.to_ascii_lowercase().trim_end_matches('s').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut matched: Vec<&Value> = ent_json
+            .iter()
+            .filter(|ent| {
+                let tbl = ent.get("table").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let nm = ent.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                let stem = tbl.trim_end_matches('s');
+                segs.iter().any(|sg| sg == stem || sg == &tbl || sg == &nm)
+            })
+            .collect();
+        if matched.is_empty()
+            && let Some(first) = ent_json.first()
+        {
+            matched.push(first);
+        }
+        matched
+    };
+
     // 5. 요구사항 · 기능 · 규칙 · 인터페이스 · 호출 흐름 · 시나리오 구축
     let mut req_json = Vec::new();
     let mut fn_json = Vec::new();
@@ -1789,6 +1864,121 @@ pub fn synthesize_rebuild_design(project_name: &str, as_is: &AsIsReport, extract
             "status": "기본안",
             "ask": format!("{} 의 기존 예외 기준을 그대로 유지할지 개선할지 확인 필요", it.short_name)
         }));
+
+        let linked_ents = match_entities_for_path(&it.path);
+        let linked_ent_ids: Vec<String> = linked_ents.iter().filter_map(|e| e.get("id").and_then(Value::as_str).map(str::to_string)).collect();
+        let primary_cols: Vec<&Value> = linked_ents
+            .last()
+            .and_then(|e| e.get("columns"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter(|c| {
+                        let low = c.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                        !low.contains("password") && !low.contains("secret") && !low.ends_with("_hash") && low != "salt"
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut contract_params = Vec::new();
+        for seg in it.path.split('/') {
+            let param_name = seg
+                .strip_prefix(':')
+                .map(|s| s.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect::<String>())
+                .or_else(|| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(str::to_string));
+            if let Some(pname) = param_name.filter(|p| !p.is_empty()) {
+                contract_params.push(json!({
+                    "name": pname,
+                    "in": "path",
+                    "type": "string",
+                    "required": true,
+                    "desc": format!("대상 {} 식별자", sanitize_public(&pname))
+                }));
+            }
+        }
+        let is_collection_get = it.method == "GET" && contract_params.is_empty() && !it.path.ends_with("/user") && !it.path.ends_with("/me") && !it.path.ends_with("/health");
+        if is_collection_get {
+            contract_params.push(json!({ "name": "limit", "in": "query", "type": "integer", "required": false, "desc": "조회 건수(기본 20)" }));
+            contract_params.push(json!({ "name": "offset", "in": "query", "type": "integer", "required": false, "desc": "시작 오프셋(기본 0)" }));
+        }
+
+        let action_less_body = it.method == "POST"
+            && (it.path.ends_with("/favorite") || it.path.ends_with("/follow") || it.path.ends_with("/logout"));
+        let req_fields: Vec<Value> = if !it.is_write || it.method == "DELETE" || action_less_body {
+            Vec::new()
+        } else if it.path.ends_with("/login") {
+            vec![
+                json!({ "name": "email", "type": "email", "required": true, "desc": "로그인 이메일" }),
+                json!({ "name": "password", "type": "string", "required": true, "desc": "비밀번호" }),
+            ]
+        } else {
+            let writable: Vec<Value> = primary_cols
+                .iter()
+                .filter(|c| {
+                    let nm = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    let low = nm.to_ascii_lowercase();
+                    !c.get("pk").and_then(Value::as_bool).unwrap_or(false)
+                        && low != "id"
+                        && low != "created_at"
+                        && low != "createdat"
+                        && low != "updated_at"
+                        && low != "updatedat"
+                })
+                .take(5)
+                .map(|c| {
+                    json!({
+                        "name": c.get("name").and_then(Value::as_str).unwrap_or("value"),
+                        "type": c.get("type").and_then(Value::as_str).unwrap_or("string"),
+                        "required": it.method == "POST",
+                        "desc": format!("{} 입력 항목", sanitize_public(c.get("name").and_then(Value::as_str).unwrap_or("입력")))
+                    })
+                })
+                .collect();
+            if writable.is_empty() {
+                vec![json!({ "name": "payload", "type": "string", "required": true, "desc": "요청 입력 값" })]
+            } else {
+                writable
+            }
+        };
+
+        let res_fields: Vec<Value> = if it.method == "DELETE" && !it.path.ends_with("/favorite") && !it.path.ends_with("/follow") {
+            vec![json!({ "name": "deleted", "type": "boolean", "required": true, "desc": "삭제 완료 여부" })]
+        } else if is_collection_get {
+            let mut list_res = vec![
+                json!({ "name": "items", "type": "array", "required": true, "desc": format!("{} 결과 목록", it.short_name) }),
+                json!({ "name": "totalCount", "type": "integer", "required": true, "desc": "전체 건수" }),
+            ];
+            for c in primary_cols.iter().take(4) {
+                let nm = c.get("name").and_then(Value::as_str).unwrap_or("");
+                if !nm.is_empty() {
+                    list_res.push(json!({
+                        "name": format!("item.{}", nm),
+                        "type": c.get("type").and_then(Value::as_str).unwrap_or("string"),
+                        "required": c.get("pk").and_then(Value::as_bool).unwrap_or(false),
+                        "desc": format!("목록 원소 {} 필드", sanitize_public(nm))
+                    }));
+                }
+            }
+            list_res
+        } else if !primary_cols.is_empty() {
+            primary_cols
+                .iter()
+                .take(6)
+                .map(|c| {
+                    let nm = c.get("name").and_then(Value::as_str).unwrap_or("id");
+                    json!({
+                        "name": nm,
+                        "type": c.get("type").and_then(Value::as_str).unwrap_or("string"),
+                        "required": true,
+                        "desc": format!("응답 {} 항목", sanitize_public(nm))
+                    })
+                })
+                .collect()
+        } else {
+            vec![json!({ "name": "id", "type": "string", "required": true, "desc": "결과 식별자" })]
+        };
+
         if_json.push(json!({
             "id": it.if_id,
             "name": it.short_name,
@@ -1796,6 +1986,7 @@ pub fn synthesize_rebuild_design(project_name: &str, as_is: &AsIsReport, extract
             "path": it.path,
             "service": it.service_id,
             "function": it.fn_id,
+            "entities": linked_ent_ids,
             "asIs": {
                 "method": it.method,
                 "path": it.path,
@@ -1805,12 +1996,9 @@ pub fn synthesize_rebuild_design(project_name: &str, as_is: &AsIsReport, extract
             "contract": {
                 "auth": if it.is_public { "public" } else { "bearer" },
                 "roles": [it.actor],
-                "request": if it.is_write {
-                    json!([{ "name": "payload", "type": "string", "required": true, "desc": "입력 값" }])
-                } else {
-                    json!([])
-                },
-                "response": [{ "name": "id", "type": "string", "required": true, "desc": "결과 식별자" }],
+                "params": contract_params,
+                "request": req_fields,
+                "response": res_fields,
                 "errors": [
                     { "status": 400, "code": "INVALID_INPUT", "when": "필수 입력 누락 또는 형식 오류 시" },
                     { "status": 403, "code": "FORBIDDEN", "when": "호출 권한이 없을 때" }
@@ -2041,39 +2229,7 @@ pub fn synthesize_rebuild_design(project_name: &str, as_is: &AsIsReport, extract
         }));
     }
 
-    // 8. 엔티티 (AS-IS 테이블 → TO-BE 엔티티)
-    let mut ent_json = Vec::new();
-    for (idx, e) in as_is.entities.iter().take(12).enumerate() {
-        let cols: Vec<Value> = if e.columns.is_empty() {
-            vec![json!({ "name": "id", "type": "uuid", "pk": true, "desc": "식별자" })]
-        } else {
-            e.columns
-                .iter()
-                .enumerate()
-                .map(|(ci, c)| json!({ "name": c, "type": if ci == 0 || c == "id" { "uuid" } else { "string" }, "pk": ci == 0 || c == "id", "desc": c }))
-                .collect()
-        };
-        ent_json.push(json!({
-            "id": format!("ENT-AN-{:02}", idx + 1),
-            "name": e.name,
-            "table": e.table,
-            "desc": format!("기존 코드 {} 에서 추출한 데이터 모델", sanitize_public(&e.file)),
-            "columns": cols
-        }));
-    }
-    if ent_json.is_empty() {
-        ent_json.push(json!({
-            "id": "ENT-AN-01",
-            "name": "Item",
-            "table": "items",
-            "desc": "핵심 도메인 레코드",
-            "columns": [
-                { "name": "id", "type": "uuid", "pk": true, "desc": "고유 식별자" },
-                { "name": "title", "type": "string", "desc": "제목" },
-                { "name": "created_at", "type": "timestamptz", "desc": "생성 시각" }
-            ]
-        }));
-    }
+    // 8. 엔티티는 5-0 단계에서 구성 완료됨
 
     // 9. 설정값 (발견된 환경 변수 포함)
     let mut settings_json = vec![json!({ "key": "app.page_size", "value": "20", "type": "integer", "desc": "목록 기본 조회 건수" })];

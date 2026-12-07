@@ -6,7 +6,40 @@ use serde_json::Value;
 
 pub const KINDS: &[&str] = &["의견", "합의", "결정 필요", "질문"];
 pub const SPEAKERS: &[&str] = &["고객", "우리"];
-pub const TARGET_TYPES: &[&str] = &["element", "screen", "step", "function", "rule", "interface", "service", "resource", "flow-step", "requirement", "section", "general"];
+pub const TARGET_TYPES: &[&str] = &[
+    "element",
+    "screen",
+    "step",
+    "function",
+    "rule",
+    "interface",
+    "api-field",
+    "entity",
+    "service",
+    "resource",
+    "flow-step",
+    "requirement",
+    "section",
+    "general",
+];
+
+/// API·필드·데이터 모델에 코멘트를 달 때 누르는 빠른 문구. 종류(`kind`)는 `KINDS` 중 하나이고,
+/// 회의에서 합의한 것처럼 보이지 않게 '합의'는 쓰지 않는다.
+/// 웹 검토 화면(`shell/backend-mode.js`의 `API_COMMENT_PRESETS`)과 같아야 한다(시험이 맞춰 본다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiCommentPreset {
+    pub label: &'static str,
+    pub kind: &'static str,
+    pub text: &'static str,
+}
+
+pub const API_COMMENT_PRESETS: &[ApiCommentPreset] = &[
+    ApiCommentPreset { label: "+ 응답 필드 추가", kind: "의견", text: "응답 데이터에 [필드명]([타입]) 항목을 추가하고 화면 표시에 반영 필요" },
+    ApiCommentPreset { label: "요청 검증 강화", kind: "의견", text: "필수 입력 범위 및 형식 오류 시 400 응답 사유 코드를 명확히 분리 필요" },
+    ApiCommentPreset { label: "권한·인증 조건", kind: "결정 필요", text: "호출 가능한 역할 범위와 본인 소유 리소스 검증 기준 확정 필요" },
+    ApiCommentPreset { label: "페이지네이션·성능", kind: "의견", text: "대량 조회 대비 기본 조회 건수 제한 및 인덱스 기준 점검 필요" },
+    ApiCommentPreset { label: "기존 API 호환", kind: "의견", text: "기존 클라이언트 호환을 위해 경로 및 응답 필드 이름을 현행과 동일하게 유지" },
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -172,6 +205,8 @@ pub fn target_label(kind: &str) -> &'static str {
         "function" => "기능",
         "rule" => "동작 조건",
         "interface" => "인터페이스",
+        "api-field" => "API 항목",
+        "entity" => "데이터 모델",
         "service" => "서비스",
         "resource" => "구성 요소",
         "flow-step" => "호출 단계",
@@ -206,6 +241,8 @@ pub struct Model {
     pub actions: Vec<Action>,
     pub services: Vec<Service>,
     pub resources: Vec<Resource>,
+    #[serde(default)]
+    pub entities: Vec<EntityDef>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -328,6 +365,36 @@ pub struct Interface {
     /// 기존 코드 리빌드 시 원본 AS-IS 엔드포인트·파일 매핑(선택)
     #[serde(default)]
     pub as_is: Option<Value>,
+    /// API 입출력·권한·오류 계약(선택)
+    #[serde(default)]
+    pub contract: Option<Value>,
+    /// 연결된 데이터 모델 ID 목록(선택)
+    #[serde(default)]
+    pub entities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct EntityDef {
+    pub id: String,
+    pub name: String,
+    pub table: String,
+    pub desc: String,
+    pub columns: Vec<EntityColumn>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct EntityColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub col_type: String,
+    pub pk: bool,
+    pub nullable: bool,
+    pub unique: bool,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub desc: String,
 }
 
 /// 서버를 부르는 동작과 그 호출 흐름
@@ -483,5 +550,52 @@ mod tests {
         let groups: Vec<String> = model.diagram().into_iter().map(|(g, _)| g).collect();
         assert_eq!(groups, ["사용자", "서비스", "데이터", "연계", "기타"]);
         assert_eq!(target_label("flow-step"), "호출 단계");
+    }
+
+    /// 데스크톱 앱과 웹 검토 화면이 같은 빠른 문구를 쓴다. 한쪽만 고치면 이 시험이 떨어진다
+    #[test]
+    fn api_comment_presets_match_the_web_review_page() {
+        for p in API_COMMENT_PRESETS {
+            assert!(KINDS.contains(&p.kind), "{}: 없는 종류 {}", p.label, p.kind);
+            assert_ne!(p.kind, "합의", "{}: 빠른 문구가 합의로 기록되면 안 됨", p.label);
+        }
+        let js_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/backend-mode.js");
+        let Ok(js) = std::fs::read_to_string(js_path) else {
+            eprintln!("웹 검토 화면 파일이 없어 맞춰 보기를 건너뜀: {js_path}");
+            return;
+        };
+        let start = js.find("export const API_COMMENT_PRESETS").expect("backend-mode.js 에 API_COMMENT_PRESETS 가 있어야 함");
+        let block = &js[start..start + js[start..].find("];").expect("배열 끝")];
+        // 작은·큰따옴표 글자, 여러 줄에 걸쳐 쓴 원소, 글 안의 역빗금 이스케이프까지 읽는다
+        let quoted = r#"(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")"#;
+        let row = regex::Regex::new(&format!(r"\{{\s*label:\s*{quoted},\s*kind:\s*{quoted},\s*text:\s*{quoted},?\s*\}}")).unwrap();
+        let unescape = |s: &str| {
+            let mut out = String::new();
+            let mut chars = s.chars();
+            while let Some(c) = chars.next() {
+                out.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+            }
+            out
+        };
+        let field = |c: &regex::Captures, i: usize| unescape(c.get(i).or_else(|| c.get(i + 1)).map_or("", |m| m.as_str()));
+        let web: Vec<(String, String, String)> = row.captures_iter(block).map(|c| (field(&c, 1), field(&c, 3), field(&c, 5))).collect();
+        // 정해진 꼴로 읽지 못한 원소가 있으면 맞춰 보지 못한 것이다: 배열 안에서 읽은 원소를 지운 나머지는 쉼표와 빈칸뿐이어야 한다
+        // (따옴표로 감싼 키 { 'label': … }, 다른 배열 펼치기 ...EXTRA, 주석 등은 남아서 떨어진다)
+        let leftover = |inner: &str| row.replace_all(inner, "").chars().filter(|c| !c.is_whitespace() && *c != ',').collect::<String>();
+        let inner = &block[block.find('[').expect("배열 시작") + 1..];
+        assert_eq!(leftover(inner), "", "backend-mode.js 의 API_COMMENT_PRESETS 원소 가운데 읽지 못한 것이 있음:\n{block}");
+        assert_eq!(web.len(), block.matches("label:").count(), "backend-mode.js 의 API_COMMENT_PRESETS 원소 가운데 읽지 못한 것이 있음:\n{block}");
+        let ours: Vec<(String, String, String)> = API_COMMENT_PRESETS.iter().map(|p| (p.label.to_string(), p.kind.to_string(), p.text.to_string())).collect();
+        assert_eq!(web, ours, "shell/backend-mode.js 의 API_COMMENT_PRESETS 와 core::review::API_COMMENT_PRESETS 가 다름");
+        // 이 읽기 방식이 여러 줄 원소와 다른 따옴표도 읽는지(웹에만 '합의' 원소를 여러 줄로 더한 꼴)
+        let sample = "[\n  { label: 'a', kind: '의견', text: 'x' },\n  {\n    label: \"b\",\n    kind: '합의',\n    text: 'it\\'s',\n  },\n";
+        let got: Vec<(String, String, String)> = row.captures_iter(sample).map(|c| (field(&c, 1), field(&c, 3), field(&c, 5))).collect();
+        assert_eq!(got.len(), sample.matches("label:").count());
+        assert_eq!(got[1], ("b".to_string(), "합의".to_string(), "it's".to_string()));
+        assert_eq!(leftover(&sample[1..]), "");
+        // 읽지 못하는 꼴(웹에만 '합의' 원소를 더함)은 나머지가 남아 이 시험이 떨어진다
+        for odd in ["\n  { 'label': '합의 확인', 'kind': '합의', 'text': '회의에서 합의한 내용으로 확정' },\n", "\n  ...EXTRA_PRESETS,\n", "\n  // { label: 'x' }\n"] {
+            assert_ne!(leftover(&format!("{}{odd}", &sample[1..])), "", "{odd}");
+        }
     }
 }

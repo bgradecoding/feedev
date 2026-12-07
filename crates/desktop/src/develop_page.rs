@@ -21,10 +21,10 @@ use gpui_kit::*;
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 
 use crate::{
-    agents::{self, Detected},
     client::Api,
     code_runner,
     local_settings::{self, SecretStore},
+    model_picker::{ModelPicker, ModelPickerEvent},
     ui::{self, chip, error_banner, field, note},
 };
 
@@ -43,9 +43,10 @@ pub struct DevelopView {
     task_filter: Option<&'static str>,
     test_runs: Vec<TestRunRecord>,
     expanded_run: Option<String>,
-    // 로컬 코드 저장소 + 코딩 파이프라인
+    // 로컬 코드 저장소 + 코딩 파이프라인 + 인라인 모델 선택기
     code_folder: Option<PathBuf>,
-    found: Vec<(&'static str, Detected)>,
+    model_picker: Entity<ModelPicker>,
+    _picker_sub: Subscription,
     agent: Option<&'static str>,
     verify_cmd: Entity<InputState>,
     max_retries: usize,
@@ -60,6 +61,11 @@ pub struct DevelopView {
 impl DevelopView {
     pub fn new(api: Api, project: ProjectDetail, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved_code = local_settings::load().code_workspace_for(&api.server, &project.summary.slug);
+        let model_picker = cx.new(|cx| ModelPicker::new(false, window, cx));
+        let _picker_sub = cx.subscribe(&model_picker, |this, picker, _: &ModelPickerEvent, cx| {
+            this.agent = picker.read(cx).selected_agent();
+            cx.notify();
+        });
         let this = Self {
             api,
             slug: project.summary.slug,
@@ -72,7 +78,8 @@ impl DevelopView {
             test_runs: Vec::new(),
             expanded_run: None,
             code_folder: saved_code,
-            found: Vec::new(),
+            model_picker,
+            _picker_sub,
             agent: None,
             verify_cmd: cx.new(|cx| InputState::new(window, cx).placeholder("예: npm test · cargo test · pytest").default_value("npm test")),
             max_retries: 1,
@@ -83,8 +90,17 @@ impl DevelopView {
             notice: None,
         };
         this.load(cx);
-        this.scan_agents(cx);
         this
+    }
+
+    pub fn cycle_favorite_model(&mut self, cx: &mut Context<Self>) {
+        self.model_picker.update(cx, |mp, cx| {
+            let _ = mp.cycle_favorite(cx);
+        });
+    }
+
+    pub fn reload_local_settings(&mut self, cx: &mut Context<Self>) {
+        self.model_picker.update(cx, |mp, cx| mp.reload_settings(cx));
     }
 
     fn load(&self, cx: &mut Context<Self>) {
@@ -108,25 +124,6 @@ impl DevelopView {
                             this.design_versions = vers;
                         }
                     }
-                }
-            },
-        );
-    }
-
-    fn scan_agents(&self, cx: &mut Context<Self>) {
-        ui::run(
-            cx,
-            || {
-                let settings = local_settings::load();
-                let dirs = agents::search_dirs();
-                let found: Vec<(&'static str, Detected)> = agents::AGENTS.iter().map(|def| (def.id, agents::detect(def, &settings.agent(def.id), &dirs))).collect();
-                Ok((found, settings.default_agent))
-            },
-            |this, res, _| {
-                if let Ok((found, default)) = res {
-                    let usable = |id: &str| found.iter().any(|(a, d)| *a == id && d.path.is_some() && d.problem.is_empty());
-                    this.agent = found.iter().map(|(id, _)| *id).find(|id| *id == default && usable(id)).or_else(|| found.iter().map(|(id, _)| *id).find(|id| usable(id)));
-                    this.found = found;
                 }
             },
         );
@@ -242,17 +239,20 @@ impl DevelopView {
             self.error = Some("먼저 [로컬 코드 폴더 고르기]로 개발 코드 저장소를 지정하십시오".into());
             return cx.notify();
         };
-        let Some(agent_id) = self.agent else {
-            self.error = Some("실행할 코드 에이전트를 찾지 못했습니다".into());
-            return cx.notify();
+        let resolved = match self.model_picker.read(cx).resolve_for_run() {
+            Ok(r) => r,
+            Err(err) => {
+                self.error = Some(err);
+                return cx.notify();
+            }
         };
-        let Some(program) = self.found.iter().find(|(id, _)| *id == agent_id).and_then(|(_, d)| d.path.clone()) else {
-            self.error = Some("선택한 에이전트 실행 파일이 없습니다".into());
-            return cx.notify();
-        };
+        let agent_id = resolved.agent_id;
+        let program = resolved.program;
+        let agent_cfg = resolved.settings;
+        let conn = resolved.connection;
         let settings = local_settings::load();
-        let agent_cfg = settings.agent(agent_id);
-        let conn = settings.connection(&agent_cfg.llm).cloned();
+        let tool_policy = settings.policy.code_tool_policy;
+        let agent_timeout = Duration::from_secs(settings.policy.effective_timeout_mins() * 60);
         let key = match &conn {
             Some(c) => match local_settings::key_for(&SecretStore::current(), c) {
                 Ok((k, _)) => k,
@@ -274,7 +274,7 @@ impl DevelopView {
             move || {
                 let _ = api.update_task(&slug, &task.id, &UpdateImplTask { status: Some("running".into()), ..Default::default() });
                 let llm_ref = conn.as_ref().map(|c| (c, key.as_str()));
-                let outcome = match code_runner::run_task_pipeline(&code_root, &task, agent_id, &program, &agent_cfg, llm_ref, &verify_cmd, retries) {
+                let outcome = match code_runner::run_task_pipeline_with_policy(&code_root, &task, agent_id, &program, &agent_cfg, llm_ref, &verify_cmd, retries, tool_policy, agent_timeout) {
                     Ok(out) => out,
                     Err(err) => {
                         let _ = api.update_task(
@@ -462,21 +462,7 @@ impl Render for DevelopView {
                     .child(div().w(px(280.)).child(field("검증 명령(테스트/빌드)", Input::new(&self.verify_cmd), cx)))
                     .child(Button::new("run-verify-only").small().ghost().label("검증 명령만 실행").disabled(self.busy || self.code_folder.is_none()).on_click(cx.listener(|this, _, _, cx| this.run_verify_only(cx)))),
             );
-        let usable_agents: Vec<&'static str> = self.found.iter().filter(|(_, d)| d.path.is_some() && d.problem.is_empty()).map(|(id, _)| *id).collect();
-        if usable_agents.is_empty() {
-            c2 = c2.child(note("사용 가능한 코딩 에이전트가 감지되지 않았습니다([에이전트 설정]에서 설치 확인). [지시문 복사]로 외부 도구에 전달할 수 있습니다.", cx));
-        } else {
-            let mut agent_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("코딩 에이전트"));
-            for (ix, aid) in usable_agents.iter().enumerate() {
-                let id_copy = *aid;
-                let label = agents::agent(id_copy).map(|d| d.label).unwrap_or(id_copy);
-                agent_row = agent_row.child(Button::new(("dev-agent", ix)).xsmall().label(label).selected(self.agent == Some(id_copy)).on_click(cx.listener(move |this, _, _, cx| {
-                    this.agent = Some(id_copy);
-                    cx.notify();
-                })));
-            }
-            c2 = c2.child(agent_row);
-        }
+        c2 = c2.child(self.model_picker.clone());
         let mut retry_row = h_flex().gap_1().items_center().child(div().text_xs().text_color(muted).child("실패 시 자동 재시도"));
         for n in [0usize, 1, 2] {
             retry_row = retry_row.child(Button::new(("retry", n)).xsmall().label(format!("{n}회")).selected(self.max_retries == n).on_click(cx.listener(move |this, _, _, cx| {

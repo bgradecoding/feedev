@@ -3,6 +3,7 @@
 
 mod api;
 mod aws_emulator;
+mod backend_ade;
 mod design;
 mod error;
 mod gitapi;
@@ -76,6 +77,9 @@ enum Command {
         /// https 뒤에 둘 때 켠다
         #[arg(long, env = "FEEDEV_COOKIE_SECURE")]
         cookie_secure: bool,
+        /// 서버가 다른 컴퓨터에서도 접속되게 떠 있을 때(공유 서버)도 '로컬 백엔드 실호출'을 허용한다. 호출은 서버 컴퓨터의 127.0.0.1 로 간다
+        #[arg(long, env = "FEEDEV_ALLOW_LIVE_BACKEND")]
+        allow_live_backend: bool,
         /// DB가 없으면 만든다(데스크톱 앱이 이 컴퓨터에 서버를 띄울 때)
         #[arg(long)]
         create_db: bool,
@@ -196,6 +200,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/state", get(web::state))
         .route("/api/versions/{version}/model", get(web::model))
         .route("/api/versions/{version}/prose", get(web::prose))
+        .route("/api/versions/{version}/backend", get(backend_ade::version_backend))
+        .route("/api/backend/contract", patch(backend_ade::patch_contract))
+        .route("/api/backend/simulate", post(backend_ade::simulate_api))
         .route("/api/meeting-session", post(web::meeting_session))
         .route("/api/sessions", post(web::create_session))
         .route("/api/sessions/{id}", get(web::session))
@@ -297,7 +304,7 @@ async fn main() -> Result<()> {
 
     match command {
         Command::Design { .. } | Command::AwsEmulator { .. } => unreachable!("위에서 끝났다"),
-        Command::Serve { bind, shell_dir, storage, data_dir, secret_key, s3_bucket, s3_prefix, s3_endpoint, cookie_secure, create_db: _, exit_with_parent, setup_token } => {
+        Command::Serve { bind, shell_dir, storage, data_dir, secret_key, s3_bucket, s3_prefix, s3_endpoint, cookie_secure, allow_live_backend, create_db: _, exit_with_parent, setup_token } => {
             // 서버를 띄운 프로그램(데스크톱 앱)이 끝나면 따라 끝난다. 앱이 갑자기 죽어도 서버가 혼자 남지 않게
             #[cfg(unix)]
             if exit_with_parent {
@@ -333,7 +340,7 @@ async fn main() -> Result<()> {
                 println!("계정이 없습니다. 먼저 시스템 관리자를 만드십시오: feedev-server user-add --email … --name … --system-admin");
             }
             let setup_token = setup_token.filter(|t| t.len() >= 20);
-            let state = Arc::new(AppState::new(db, Config { shell_dir, cookie_secure, data_dir, setup_token }, storage, secrets, git, HostClient::new()?));
+            let state = Arc::new(AppState::new(db, Config { shell_dir, cookie_secure, data_dir, setup_token, bind, allow_live_backend }, storage, secrets, git, HostClient::new()?));
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("{bind} 에서 들을 수 없습니다"))?;
             println!("FEEDEV 서버: http://{bind}");
             // git 이 있는지는 뒤에서 알아본다. 처음 부를 때 오래 걸리는 컴퓨터가 있어 서버가 뜨는 것을 기다리게 하지 않는다

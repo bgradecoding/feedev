@@ -50,7 +50,50 @@ pub fn note(message: impl Into<SharedString>, cx: &App) -> Div {
 
 /// 작은 표식(역할, 상태)
 pub fn chip(label: impl Into<SharedString>, cx: &App) -> Div {
-    div().px_2().rounded(px(999.)).border_1().border_color(cx.theme().border).text_xs().text_color(cx.theme().muted_foreground).child(label.into())
+    div().px_2().py_0p5().rounded(px(999.)).border_1().border_color(cx.theme().border).text_xs().text_color(cx.theme().muted_foreground).child(label.into())
+}
+
+/// 강조 표식(활성 상태, 추천, 세션 오버라이드 표시)
+pub fn accent_chip(label: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(999.))
+        .bg(cx.theme().accent)
+        .border_1()
+        .border_color(cx.theme().primary)
+        .text_xs()
+        .font_semibold()
+        .text_color(cx.theme().foreground)
+        .child(label.into())
+}
+
+/// 단축키 배지(`⌘K`, `⌘,`, `⌘B`, `⌥M` 등)
+pub fn shortcut_badge(keys: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(4.))
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(keys.into())
+}
+
+/// 성공·안내 배너
+pub fn info_banner(message: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(cx.theme().border)
+        .text_sm()
+        .text_color(cx.theme().foreground)
+        .child(message.into())
 }
 
 /// 제목이 있는 한 쪽. 내용이 길면 세로로 민다.

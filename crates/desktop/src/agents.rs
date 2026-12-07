@@ -17,9 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use feedev_core::llm::{Connection, Wire};
+use feedev_core::llm::{Connection, ModelTier, ReasoningEffort, Wire};
 
-use crate::local_settings::AgentSettings;
+use crate::local_settings::{AgentSettings, CodeToolPolicy};
 
 /// 에이전트를 다른 LLM 연결로 돌리는 방법
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -179,6 +179,46 @@ pub const AGENTS: &[AgentDef] = &[
 
 pub fn agent(id: &str) -> Option<&'static AgentDef> {
     AGENTS.iter().find(|a| a.id == id)
+}
+
+/// CLI 에이전트별 추천 모델 별칭·식별자 카탈로그 (모델 선택기에서 원클릭으로 고른다)
+#[derive(Debug, Clone, Copy)]
+pub struct AgentModelPreset {
+    pub agent_id: &'static str,
+    pub model: &'static str,
+    pub label: &'static str,
+    pub tier: ModelTier,
+    pub reasoning: bool,
+    pub summary: &'static str,
+}
+
+pub const AGENT_MODEL_PRESETS: &[AgentModelPreset] = &[
+    // Claude Code
+    AgentModelPreset { agent_id: "claude", model: "sonnet", label: "Claude Sonnet (권장 별칭)", tier: ModelTier::Balanced, reasoning: true, summary: "속도·설계 정밀도 균형 기본형" },
+    AgentModelPreset { agent_id: "claude", model: "opus", label: "Claude Opus (심층 설계)", tier: ModelTier::Deep, reasoning: true, summary: "복합 도메인 리빌드·교차 검증" },
+    AgentModelPreset { agent_id: "claude", model: "claude-opus-5-5", label: "Claude Opus 5.5", tier: ModelTier::Deep, reasoning: true, summary: "1M 컨텍스트 고정밀 아키텍처" },
+    AgentModelPreset { agent_id: "claude", model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", tier: ModelTier::Balanced, reasoning: true, summary: "표준 화면·문서·코드 작성" },
+    AgentModelPreset { agent_id: "claude", model: "haiku", label: "Claude Haiku (경량·고속)", tier: ModelTier::Fast, reasoning: false, summary: "빠른 오타·레이아웃·검사 오류 수정" },
+    // Codex CLI
+    AgentModelPreset { agent_id: "codex", model: "gpt-5-codex", label: "GPT-5 Codex", tier: ModelTier::Balanced, reasoning: true, summary: "Codex 전용 에이전틱 코딩 표준" },
+    AgentModelPreset { agent_id: "codex", model: "o3", label: "OpenAI o3", tier: ModelTier::Deep, reasoning: true, summary: "심층 추론·계약 정합성 검증" },
+    AgentModelPreset { agent_id: "codex", model: "o4-mini", label: "OpenAI o4-mini", tier: ModelTier::Fast, reasoning: true, summary: "빠른 반복 수정·테스트 통과" },
+    // Gemini CLI
+    AgentModelPreset { agent_id: "gemini", model: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro", tier: ModelTier::Deep, reasoning: true, summary: "대규모 코드베이스·다중 문서 합성" },
+    AgentModelPreset { agent_id: "gemini", model: "gemini-2.5-pro", label: "Gemini 2.5 Pro", tier: ModelTier::Balanced, reasoning: true, summary: "1M 컨텍스트 설계·코드 반영" },
+    AgentModelPreset { agent_id: "gemini", model: "gemini-2.5-flash", label: "Gemini 2.5 Flash", tier: ModelTier::Fast, reasoning: true, summary: "빠른 초안·단순 수정" },
+    // OpenCode
+    AgentModelPreset { agent_id: "opencode", model: "anthropic/claude-sonnet-5-5", label: "Anthropic / Sonnet 5.5", tier: ModelTier::Balanced, reasoning: true, summary: "OpenCode 경유 Claude 표준" },
+    AgentModelPreset { agent_id: "opencode", model: "openai/gpt-5.4", label: "OpenAI / GPT-5.4", tier: ModelTier::Balanced, reasoning: true, summary: "OpenCode 경유 OpenAI 표준" },
+    AgentModelPreset { agent_id: "opencode", model: "ollama/qwen3-coder:30b", label: "Ollama / Qwen3 Coder 30B", tier: ModelTier::Deep, reasoning: true, summary: "로컬 Ollama 코딩 모델" },
+    // Aider
+    AgentModelPreset { agent_id: "aider", model: "sonnet", label: "Claude Sonnet (Aider)", tier: ModelTier::Balanced, reasoning: true, summary: "Aider 기본 권장 모델" },
+    AgentModelPreset { agent_id: "aider", model: "o3", label: "OpenAI o3 (Aider)", tier: ModelTier::Deep, reasoning: true, summary: "심층 아키텍처 리팩터링" },
+    AgentModelPreset { agent_id: "aider", model: "ollama_chat/qwen2.5-coder:14b", label: "Ollama / Qwen2.5 Coder", tier: ModelTier::Balanced, reasoning: false, summary: "로컬 Aider 실행" },
+];
+
+pub fn presets_for_agent(agent_id: &str) -> Vec<&'static AgentModelPreset> {
+    AGENT_MODEL_PRESETS.iter().filter(|p| p.agent_id == agent_id).collect()
 }
 
 // ---- 실행 파일 찾기 ---------------------------------------------------------
@@ -464,8 +504,23 @@ pub fn plan_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Op
 }
 
 /// 코드 구현 저장소(`code`) 작업용 명령을 짠다.
-/// 설계 작업과 달리 빌드·테스트 실행이 필요하므로 Claude Code 에 Bash 도구를 허용한다(격리된 작업 가지에서 실행).
+/// 설계 작업과 달리 빌드·테스트 실행이 필요하므로 기본 정책(`WorkspaceWrite`)에서는 Claude Code 에 Bash 도구를 허용한다.
 pub fn plan_code_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>) -> Result<RunPlan, String> {
+    plan_code_work_with_policy(def, settings, prompt, llm, CodeToolPolicy::WorkspaceWrite)
+}
+
+/// 실행 정책(`CodeToolPolicy`)에 맞춰 코드 구현 에이전트 명령을 짠다.
+/// `StrictEditOnly` 이면 에이전트의 직접 쉘(Bash) 실행을 차단하고 파일 편집만 허용한다(검증 명령은 앱이 따로 돌린다).
+pub fn plan_code_work_with_policy(
+    def: &AgentDef,
+    settings: &AgentSettings,
+    prompt: &str,
+    llm: Option<(&Connection, &str)>,
+    policy: CodeToolPolicy,
+) -> Result<RunPlan, String> {
+    if policy == CodeToolPolicy::StrictEditOnly {
+        return plan_work(def, settings, prompt, llm, None);
+    }
     if def.id == "claude" {
         const CLAUDE_CODE_ARGS: &[&str] = &[
             "-p",
@@ -533,6 +588,18 @@ fn plan_with_extra(def: &AgentDef, template: &[&str], settings: &AgentSettings, 
     }
     if !model.is_empty() && !def.model_flag.is_empty() {
         args.extend([def.model_flag.to_string(), model]);
+    }
+    if let Some(level) = settings.effort.wire_value() {
+        match def.id {
+            "codex" => {
+                args.extend(["-c".to_string(), format!("model_reasoning_effort=\"{level}\"")]);
+            }
+            "claude" => {
+                env.push(("CLAUDE_CODE_EFFORT_LEVEL".into(), level.into()));
+                shown_env.push(format!("CLAUDE_CODE_EFFORT_LEVEL={level}"));
+            }
+            _ => {}
+        }
     }
     if include_extra {
         args.extend(split_args(&settings.extra_args)?);
@@ -1082,6 +1149,26 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
         let done = run(&bad, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(5));
         assert_eq!((done.ok, done.code, done.output.as_str()), (false, Some(3), "답의 일부\nNot logged in"));
         assert!(run(&dir.join("없는-도구"), &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(1)).output.contains("실행 파일이 없습니다"));
+    }
+
+    #[test]
+    fn effort_and_strict_code_policy_are_wired_cleanly() {
+        assert!(!presets_for_agent("claude").is_empty() && !presets_for_agent("codex").is_empty());
+        let high = AgentSettings { model: "o3".into(), effort: ReasoningEffort::High, ..Default::default() };
+        let codex_plan = plan_run(agent("codex").unwrap(), &high, "q", None).unwrap();
+        assert!(codex_plan.args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"high\""]), "{:?}", codex_plan.args);
+
+        let claude_high = AgentSettings { model: "opus".into(), effort: ReasoningEffort::High, ..Default::default() };
+        let claude_plan = plan_run(agent("claude").unwrap(), &claude_high, "q", None).unwrap();
+        assert!(claude_plan.env.contains(&("CLAUDE_CODE_EFFORT_LEVEL".into(), "high".into())));
+
+        let strict = plan_code_work_with_policy(agent("claude").unwrap(), &AgentSettings::default(), "구현", None, CodeToolPolicy::StrictEditOnly).unwrap();
+        let blocked = &strict.args[strict.args.iter().position(|a| a == "--disallowedTools").unwrap() + 1];
+        assert!(blocked.split(',').any(|t| t == "Bash"), "{blocked}");
+
+        let normal = plan_code_work_with_policy(agent("claude").unwrap(), &AgentSettings::default(), "구현", None, CodeToolPolicy::WorkspaceWrite).unwrap();
+        let allowed = &normal.args[normal.args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
+        assert!(allowed.split(',').any(|t| t == "Bash"), "{allowed}");
     }
 
     /// 이 컴퓨터에 설치된 에이전트를 실제로 찾아 버전을 물어본다(모델에는 아무것도 보내지 않는다):

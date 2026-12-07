@@ -334,6 +334,7 @@ enum Page {
 }
 
 struct NewProject {
+    show_options: bool,
     slug: Entity<InputState>,
     name: Entity<InputState>,
     root: Entity<InputState>,
@@ -358,6 +359,8 @@ struct OverviewStats {
 }
 
 pub struct MainView {
+    settings_open: bool,
+    overview_details: bool,
     api: Api,
     me: Me,
     project: Option<ProjectDetail>,
@@ -399,7 +402,7 @@ impl MainView {
             });
         }
         let _ = (&window, &cx);
-        Self { api, me, project: None, overview: OverviewStats::default(), active: "projects".into(), page: Page::Projects, _page_sub: None, error: None, busy: false, new_project: None }
+        Self { settings_open: false, overview_details: false, api, me, project: None, overview: OverviewStats::default(), active: "projects".into(), page: Page::Projects, _page_sub: None, error: None, busy: false, new_project: None }
     }
 
     fn load_overview(&mut self, slug: String, cx: &mut Context<Self>) {
@@ -459,6 +462,8 @@ impl MainView {
     }
 
     fn close_project(&mut self, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.overview_details = false;
         self.project = None;
         self.page = Page::Projects;
         self.active = "projects".into();
@@ -469,6 +474,7 @@ impl MainView {
     /// 메뉴를 연다. 화면을 만들기 전에 그 메뉴가 이 사람의 메뉴에 있는지 다시 본다(서버도 요청마다 권한을 본다).
     /// 이 컴퓨터의 연결 설정을 연다. 프로젝트 안팎 어디서나 열 수 있고, 서버가 준 메뉴와 무관하다
     fn open_local(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
         self.error = None;
         self.page = match id {
             "local-agents" => Page::LocalAgents(cx.new(|cx| AgentSettingsView::new(window, cx))),
@@ -479,6 +485,7 @@ impl MainView {
     }
 
     fn open_menu(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
         if id.starts_with("local-") {
             return self.open_local(id, window, cx);
         }
@@ -531,6 +538,7 @@ impl MainView {
 
     /// 내 계정(비밀번호 바꾸기). 프로젝트 안팎 어디서나 연다
     fn open_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
         let (api, me) = (self.api.clone(), self.me.user.clone());
         self.error = None;
         self.page = Page::Account(cx.new(|cx| AccountView::new(api, me, window, cx)));
@@ -565,6 +573,7 @@ impl MainView {
         self.new_project = match self.new_project {
             Some(_) => None,
             None => Some(NewProject {
+                show_options: false,
                 slug: cx.new(|cx| InputState::new(window, cx).placeholder("영문 소문자·숫자·붙임표. 예: booking")),
                 name: cx.new(|cx| InputState::new(window, cx).placeholder("프로젝트 이름")),
                 root: cx.new(|cx| InputState::new(window, cx).placeholder("비우면 프로젝트의 [저장소]에서 Git 저장소를 연결")),
@@ -604,7 +613,8 @@ impl MainView {
         let menu: &[MenuItem] = self.project.as_ref().map(|p| p.menu.as_slice()).unwrap_or(&self.me.menu);
         // 묶음 제목이 처음 나온 순서대로 묶는다
         let mut sections: Vec<(String, Vec<SidebarMenuItem>)> = Vec::new();
-        for m in menu {
+        let is_setting = |m: &MenuItem| matches!(m.id.as_str(), "members" | "users" | "git-hosts" | "settings");
+        for m in menu.iter().filter(|m| !is_setting(m)) {
             let built = item(m, &self.active, cx);
             match sections.iter_mut().find(|(name, _)| *name == m.section) {
                 Some((_, list)) => list.push(built),
@@ -622,21 +632,26 @@ impl MainView {
         }
         // 이 컴퓨터의 설정: 서버가 준 메뉴가 아니라 앱이 늘 보인다
         let local = [("local-llm", "LLM 연결", IconName::Bot), ("local-agents", "코드 에이전트 연결", IconName::SquareTerminal)].map(|(id, label, icon)| {
-            SidebarMenuItem::new(label).icon(icon).active(self.active == id).on_click(cx.listener(move |this, _, window, cx| this.open_local(id, window, cx)))
+            Button::new(id).ghost().small().icon(icon).label(label).on_click(cx.listener(move |this, _, window, cx| this.open_local(id, window, cx)))
         });
-        sidebar = sidebar.child(SidebarGroup::new("이 컴퓨터").child(SidebarMenu::new().children(local)));
         sidebar.footer(
             SidebarFooter::new().child(
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(v_flex().child(div().text_sm().child(self.me.user.name.clone())).child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.me.user.email.clone())))
-                    .child(
-                        h_flex()
-                            .gap_1()
+                    .when(self.settings_open, |panel| panel
+                        .children(menu.iter().filter(|m| is_setting(m)).map(|m| {
+                            let id = m.id.clone();
+                            Button::new(SharedString::from(id.clone())).ghost().small().icon(icon_of(&id)).label(m.label.clone()).on_click(cx.listener(move |this, _, window, cx| this.open_menu(&id, window, cx)))
+                        }))
+                        .children(local)
+                        .child(ui::row()
                             .child(Button::new("account").ghost().small().label("내 계정").on_click(cx.listener(|this, _, window, cx| this.open_account(window, cx))))
-                            .child(Button::new("logout").ghost().small().label("로그아웃").on_click(cx.listener(|this, _, _, cx| this.logout(cx)))),
-                    ),
+                            .child(Button::new("logout").ghost().small().label("로그아웃").on_click(cx.listener(|this, _, _, cx| this.logout(cx))))))
+                    .child(Button::new("user-settings").ghost().icon(IconName::Settings).label(format!("{} · 설정", self.me.user.name)).on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        cx.notify();
+                    }))),
             ),
         )
     }
@@ -645,7 +660,8 @@ impl MainView {
         let can_create = feedev_core::has(&self.me.system_permissions, sysperm::PROJECTS);
         let mut page = ui::page("projects", "프로젝트", cx);
         if can_create {
-            page = page.child(ui::row().child(Button::new("new-project").small().label(if self.new_project.is_some() { "닫기" } else { "새 프로젝트" }).on_click(cx.listener(|this, _, window, cx| this.toggle_new_project(window, cx)))));
+            let button = Button::new("new-project").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.toggle_new_project(window, cx)));
+            page = page.child(ui::row().child(if self.new_project.is_some() { button.ghost().label("취소") } else { button.primary().label("새 프로젝트") }));
         }
         if let Some(form) = &self.new_project {
             page = page.child(
@@ -656,16 +672,21 @@ impl MainView {
                     .border_1()
                     .border_color(cx.theme().border)
                     .rounded(cx.theme().radius)
-                    .child(field("프로젝트 주소", Input::new(&form.slug), cx))
                     .child(field("이름", Input::new(&form.name), cx))
-                    .child(field("설계 저장소 폴더(서버 컴퓨터, 선택)", Input::new(&form.root), cx))
-                    .children(self.api.is_local().then(|| ui::row().child(Button::new("pick-root").small().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_root(window, cx)))).child(note("design/, versions/, data/ 가 있는 폴더", cx))))
-                    .child(field("설명", Input::new(&form.description), cx))
+                    .child(field("프로젝트 주소", Input::new(&form.slug), cx))
+                    .child(ui::row().child(Button::new("project-options").ghost().small().label(if form.show_options { "폴더·설명 접기" } else { "폴더·설명 추가" }).on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(form) = &mut this.new_project { form.show_options = !form.show_options; }
+                        cx.notify();
+                    }))))
+                    .when(form.show_options, |panel| panel
+                        .child(field("설계 폴더 (서버 경로)", Input::new(&form.root), cx))
+                        .children(self.api.is_local().then(|| ui::row().child(Button::new("pick-root").small().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_root(window, cx))))))
+                        .child(field("설명", Input::new(&form.description), cx)))
                     .child(ui::row().child(Button::new("create-project").primary().label("만들기").loading(self.busy).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_project(cx))))),
             );
         }
-        if self.me.projects.is_empty() {
-            page = page.child(note(if can_create { "아직 프로젝트가 없습니다. [새 프로젝트]로 만드십시오." } else { "참여 중인 프로젝트가 없습니다. 프로젝트 관리자에게 등록을 요청하십시오." }, cx));
+        if self.me.projects.is_empty() && self.new_project.is_none() {
+            page = page.child(note(if can_create { "첫 프로젝트를 만들어 시작하세요." } else { "참여 중인 프로젝트가 없습니다. 관리자에게 초대를 요청하세요." }, cx));
         }
         let list = self.me.projects.iter().enumerate().map(|(ix, p)| {
             let slug = p.slug.clone();
@@ -714,7 +735,7 @@ impl MainView {
             c
         };
 
-        let mut page = ui::page("overview", format!("{} · 기존 코드 리빌드 허브", p.summary.name), cx)
+        let mut page = ui::page("overview", p.summary.name.clone(), cx)
             .child(
                 h_flex()
                     .gap_2()
@@ -745,9 +766,9 @@ impl MainView {
                     .rounded(radius)
                     .border_1()
                     .border_color(cx.theme().primary)
-                    .child(div().font_semibold().child("기존 코드에서 리빌드 시작하기"))
-                    .child(note("1) [분석 · 설계]에서 기존 코드(AS-IS) 로컬 폴더나 Git 저장소를 지정해 정적 역공학 분석을 실행하십시오. 2) 분석 결과로 11종 설계 문서·다중 화면 시연·시스템 단계·SVG 4종이 포함된 리빌드 초안을 합성하고 첫 버전(v0.1)을 만드십시오. 3) [설계 검토]에서 팀·고객 피드백을 확정한 뒤 [구현 · 추적]에서 AS-IS 동등성을 검증하며 리빌드하십시오.", cx))
-                    .child(ui::row().child(Button::new("start-rebuild-guide").small().primary().label("1단계: 기존 코드 분석 시작 →").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx))))),
+                    .child(div().font_semibold().child("기존 코드로 설계 초안 만들기"))
+                    .child(note("분석할 폴더나 Git 저장소를 선택하세요.", cx))
+                    .child(ui::row().child(Button::new("start-rebuild-guide").small().primary().label("기존 코드 분석").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx))))),
             );
         }
 
@@ -767,7 +788,7 @@ impl MainView {
                 (rep.summary.clone(), b)
             }
             None => (
-                "기존 코드(로컬 폴더 또는 AS-IS Git)와 자료실 문서를 정적 역공학 분석해 리빌드 초안 SSOT와 구현 계약을 합성합니다.".into(),
+                "분석 결과 없음".into(),
                 ov.filter(|o| o.asis_repos > 0).map(|o| vec![format!("AS-IS Git {}개", o.asis_repos)]).unwrap_or_default(),
             ),
         };
@@ -782,19 +803,19 @@ impl MainView {
                 if let Some(m) = &rv.meeting_session {
                     b.push(format!("회의 세션 {m}"));
                 }
-                ("화면 시연·11종 설계 문서·시스템 단계·호출 흐름을 검토하고 코멘트를 확정·공유합니다.".into(), b)
+                ("검토 현황".into(), b)
             }
-            None => ("화면 시연과 11종 설계 문서, 호출 흐름을 검토하고 회의 피드백을 확정합니다.".into(), Vec::new()),
+            None => ("검토 정보 없음".into(), Vec::new()),
         };
 
         let (s3_sum, s3_badges) = match ov.and_then(|o| o.design.as_ref()) {
             Some(ds) => {
                 let state_txt = if !ds.has_design {
-                    "작업본(design/)이 아직 없습니다. [분석 · 설계]에서 초안을 생성하거나 [설계 작업]에서 초기화하십시오."
+                    "작업본 없음"
                 } else if ds.same_as.is_some() {
-                    "작업본이 최신 고정 버전과 일치합니다. 피드백 반영·독립 리뷰 후 새 버전을 발행하십시오."
+                    "작업본이 발행 버전과 일치합니다."
                 } else {
-                    "작업본(design/)에 아직 버전으로 남기지 않은 변경 사항이 있습니다. 정합성 검사 후 버전을 발행하십시오."
+                    "발행 전 변경 사항을 확인하세요."
                 };
                 let mut b = vec![format!("원본: {}", ds.source), format!("버전 {}개", ds.versions.len())];
                 if let Some(same) = &ds.same_as {
@@ -804,12 +825,12 @@ impl MainView {
                 }
                 (state_txt.into(), b)
             }
-            None => ("정합성 검사·SVG 그림 재생성·버전 발행·AI 설계 고도화·독립 리뷰를 수행합니다.".into(), Vec::new()),
+            None => ("작업본 정보 없음".into(), Vec::new()),
         };
 
         let (s4_sum, s4_badges) = match ov {
             Some(o) if o.tasks_total > 0 || o.test_runs_total > 0 => (
-                "설계 Diff 기반 구현 태스크 DAG, AI 코딩·검증, 양방향 추적, AS-IS→TO-BE 동등성(Parity) 및 Drift를 관리합니다.".into(),
+                "구현 현황".into(),
                 vec![
                     format!("태스크 완료 {}/{}", o.tasks_done, o.tasks_total),
                     format!("리뷰 대기 {}건", o.tasks_review),
@@ -817,7 +838,7 @@ impl MainView {
                 ],
             ),
             _ => (
-                "확정된 리빌드 설계에서 태스크 DAG를 생성하고 기존 코드(AS-IS) 대비 구현 동등성과 Drift를 검증합니다.".into(),
+                "구현 기록 없음".into(),
                 ov.filter(|o| o.code_repos > 0).map(|o| vec![format!("코드 Git {}개", o.code_repos)]).unwrap_or_default(),
             ),
         };
@@ -826,7 +847,7 @@ impl MainView {
             .gap_3()
             .flex_wrap()
             .items_stretch()
-            .child(stage_card("1단계", "기존 코드 역공학 · 초안 합성", s1_sum, s1_badges, "go-analysis", "분석 · 설계 열기", "analysis", !has_design_live, cx))
+            .child(stage_card("1단계", "코드 분석", s1_sum, s1_badges, "go-analysis", "분석 · 설계 열기", "analysis", false, cx))
             .child(stage_card("2단계", "설계 검토 · 피드백 확정", s2_sum, s2_badges, "go-review", "설계 검토 열기", "review", has_design_live, cx));
         let row2 = h_flex()
             .gap_3()
@@ -854,7 +875,26 @@ impl MainView {
         let slug_reload = p.summary.slug.clone();
         quick = quick.child(Button::new("reload-overview").small().ghost().label("현황 새로고침").on_click(cx.listener(move |this, _, _, cx| this.load_overview(slug_reload.clone(), cx))));
 
-        page.child(row1).child(row2).child(quick).into_any_element()
+        if has_design_live && has_menu("review") {
+            page = page.child(ui::row().child(Button::new("review-current").primary().label("설계 검토").on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx)))));
+        }
+        if let Some(o) = ov {
+            let risks = o.latest_analysis.as_ref().map_or(0, |rep| rep.as_is.rebuild_risks.iter().filter(|r| r.severity == "P0").count());
+            let failed = o.test_runs_total - o.test_runs_passed;
+            let mut attention = Vec::new();
+            if risks > 0 { attention.push(format!("P0 위험 {risks}건")); }
+            if o.tasks_review > 0 { attention.push(format!("리뷰 대기 {}건", o.tasks_review)); }
+            if failed > 0 { attention.push(format!("시험 실패 {failed}건")); }
+            if o.design.as_ref().is_some_and(|d| d.has_design && d.same_as.is_none()) { attention.push("미발행 변경 있음".into()); }
+            if !attention.is_empty() {
+                page = page.child(ui::row().flex_wrap().child(div().font_semibold().child("확인 필요")).children(attention.into_iter().map(|s| chip(s, cx))));
+            }
+        }
+        page.child(ui::row().child(Button::new("overview-details").small().ghost().label(if self.overview_details { "단계별 현황 접기" } else { "단계별 현황 보기" }).on_click(cx.listener(|this, _, _, cx| {
+            this.overview_details = !this.overview_details;
+            cx.notify();
+        }))))
+        .when(self.overview_details, |page| page.child(row1).child(row2).child(quick)).into_any_element()
     }
 }
 

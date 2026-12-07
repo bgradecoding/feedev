@@ -12,6 +12,7 @@ pub mod export;
 pub mod figures;
 pub mod html;
 pub mod infra;
+pub mod json_edit;
 pub mod prose;
 pub mod review_gate;
 pub mod spec;

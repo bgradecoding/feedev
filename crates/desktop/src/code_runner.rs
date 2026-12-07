@@ -16,7 +16,10 @@ use std::{
 
 use feedev_core::{ImplTaskRecord, llm::Connection};
 
-use crate::{agents, local_settings::AgentSettings};
+use crate::{
+    agents,
+    local_settings::{AgentSettings, CodeToolPolicy},
+};
 
 #[derive(Debug, Clone)]
 pub struct VerifyOutcome {
@@ -150,6 +153,32 @@ pub fn run_task_pipeline(
     verify_cmd: &str,
     max_retries: usize,
 ) -> Result<PipelineOutcome, String> {
+    run_task_pipeline_with_policy(
+        code_root,
+        task,
+        agent_id,
+        program,
+        agent_settings,
+        llm,
+        verify_cmd,
+        max_retries,
+        CodeToolPolicy::WorkspaceWrite,
+        Duration::from_secs(20 * 60),
+    )
+}
+
+pub fn run_task_pipeline_with_policy(
+    code_root: &Path,
+    task: &ImplTaskRecord,
+    agent_id: &'static str,
+    program: &Path,
+    agent_settings: &AgentSettings,
+    llm: Option<(&Connection, &str)>,
+    verify_cmd: &str,
+    max_retries: usize,
+    policy: CodeToolPolicy,
+    agent_timeout: Duration,
+) -> Result<PipelineOutcome, String> {
     if !code_root.is_dir() {
         return Err("로컬 코드 저장소 폴더가 없습니다".into());
     }
@@ -181,9 +210,9 @@ pub fn run_task_pipeline(
 
     for attempt in 1..=total_tries {
         let prompt = task_coding_prompt(task, retry_err.as_deref());
-        let plan = agents::plan_code_work(def, agent_settings, &prompt, llm)?;
+        let plan = agents::plan_code_work_with_policy(def, agent_settings, &prompt, llm, policy)?;
         logs.push(format!("=== 시도 {attempt}/{total_tries} ({}) ===", def.label));
-        let run_out = agents::run(program, &plan.args, &plan.env, code_root, &dirs, Duration::from_secs(20 * 60));
+        let run_out = agents::run(program, &plan.args, &plan.env, code_root, &dirs, agent_timeout);
         let out_tail: String = run_out.output.chars().rev().take(3000).collect::<String>().chars().rev().collect();
         logs.push(out_tail.clone());
 

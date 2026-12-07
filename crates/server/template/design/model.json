@@ -21,7 +21,30 @@
     ]}
   ],
   "interfaces": [
-    {"id":"IF-EX-01","name":"공지 목록","method":"GET","path":"/notices","service":"api","function":"FN-EX-01"}
+    {"id":"IF-EX-01","name":"공지 목록","method":"GET","path":"/notices","service":"api","function":"FN-EX-01","entities":["ENT-EX-01"],"contract":{"auth":"bearer","roles":["사용자"],
+      "params":[
+        {"name":"cursor","in":"query","type":"string","required":false,"desc":"다음 목록 시작 기준값"},
+        {"name":"limit","in":"query","type":"integer","required":false,"desc":"한 번에 불러올 건수(RL-EX-02)"}
+      ],
+      "request":[],
+      "response":[
+        {"name":"items","type":"array","required":true,"desc":"올린 날 역순 공지 목록"},
+        {"name":"nextCursor","type":"string","required":false,"desc":"이어서 불러올 다음 기준값"},
+        {"name":"totalCount","type":"integer","required":true,"desc":"전체 공지 건수"}
+      ],
+      "errors":[
+        {"status":401,"code":"AUTH_REQUIRED","when":"로그인이 만료되었거나 토큰이 없을 때"},
+        {"status":500,"code":"UPSTREAM_FAILURE","when":"데이터베이스 조회 중 일시 오류가 발생했을 때"}
+      ]}}
+  ],
+  "entities": [
+    {"id":"ENT-EX-01","name":"Notice","table":"notices","desc":"서비스 이용 안내 및 점검 공지 내역","columns":[
+      {"name":"id","type":"uuid","pk":true,"desc":"공지 고유 식별자"},
+      {"name":"title","type":"string","desc":"공지 제목"},
+      {"name":"body","type":"string","desc":"공지 본문 내용"},
+      {"name":"published_at","type":"date","desc":"게시 일자"},
+      {"name":"pinned","type":"boolean","nullable":true,"desc":"상단 고정 여부"}
+    ]}
   ],
   "services": [
     {"id":"api","label":"업무 서비스","desc":"화면이 부르는 업무 처리"}

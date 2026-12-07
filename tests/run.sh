@@ -19,6 +19,7 @@ SERVER_PID=""
 
 cleanup() {
   [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  [ -n "${GATE_PID:-}" ] && kill "$GATE_PID" 2>/dev/null || true
   [ -n "${WRAPPER_PID:-}" ] && kill "$WRAPPER_PID" 2>/dev/null || true
   [ -f "$WORK/setup-server.pid" ] && kill "$(cat "$WORK/setup-server.pid")" 2>/dev/null || true
   dropdb --if-exists "$DB" 2>/dev/null || true
@@ -26,6 +27,22 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT INT TERM
+
+# 시험 하나를 돌린다. 통과 줄은 숨기고 나머지(실패 줄·요약)는 보인다.
+# 시험 자체의 종료 코드로 성패를 본다(파이프 끝의 grep 종료 코드로는 실패를 놓친다. 요약 줄이 늘 찍히기 때문)
+# 시험이 3으로 끝나면(시험 재료가 없어 일부를 건너뜀, 예: 크롬이 없어 브라우저 단계를 건너뜀) 실패로 세지 않고 건너뜀으로 남긴다
+run_suite() {
+  rc=0
+  "$@" >"$WORK/suite.out" 2>&1 || rc=$?
+  grep -v '^통과' "$WORK/suite.out" || true
+  if [ "$rc" -eq 3 ]; then
+    echo "건너뜀 · 시험 일부를 돌리지 못함(종료 코드 3): $*" | cut -c1-200
+    skipped=1
+  elif [ "$rc" -ne 0 ]; then
+    echo "실패 · 시험이 $rc 로 끝남: $*" | cut -c1-200
+    status=1
+  fi
+}
 
 (cd "$PLATFORM" && cargo build -q -p feedev-server)
 BIN="${CARGO_TARGET_DIR:-$PLATFORM/target}/debug/feedev-server"
@@ -40,6 +57,7 @@ if [ -d "$LEGACY/versions/v0.1" ] && [ -d "$LEGACY/versions/v0.25" ] && [ -d "$L
 fi
 
 status=0
+skipped=""
 if [ -n "$MATERIAL" ]; then
   # 폴더로 등록하는 프로젝트의 사본
   mkdir -p "$WORK/isos/versions" "$WORK/isos/data" "$WORK/empty"
@@ -64,13 +82,31 @@ if [ -n "$MATERIAL" ]; then
     sleep 0.25
   done
 
-  python3 "$HERE/smoke.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
-  FEEDEV_LEGACY_REPO="$LEGACY" python3 "$HERE/git_smoke.py" "http://127.0.0.1:$PORT" --data-dir "$WORK/data" --db "$DB" | grep -v '^통과' || status=1
-  python3 "$HERE/design_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
-  python3 "$HERE/phase1_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty" | grep -v '^통과' || status=1
-  python3 "$HERE/phase2_3_smoke.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
-  python3 "$HERE/rebuild_e2e.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
-  python3 "$HERE/multi_stack_e2e.py" "http://127.0.0.1:$PORT" | grep -v '^통과' || status=1
+  run_suite python3 "$HERE/smoke.py" "http://127.0.0.1:$PORT"
+  run_suite env FEEDEV_LEGACY_REPO="$LEGACY" python3 "$HERE/git_smoke.py" "http://127.0.0.1:$PORT" --data-dir "$WORK/data" --db "$DB"
+  run_suite python3 "$HERE/design_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty"
+  run_suite python3 "$HERE/phase1_smoke.py" "http://127.0.0.1:$PORT" "$WORK/empty"
+  run_suite python3 "$HERE/phase2_3_smoke.py" "http://127.0.0.1:$PORT"
+  run_suite python3 "$HERE/rebuild_e2e.py" "http://127.0.0.1:$PORT"
+  run_suite python3 "$HERE/multi_stack_e2e.py" "http://127.0.0.1:$PORT"
+  run_suite python3 "$HERE/backend_ade_e2e.py" "http://127.0.0.1:$PORT" --db "$DB"
+
+  # 로컬 백엔드 실호출 관문: 같은 DB 로 관리자 스위치(--allow-live-backend)와 https 프록시 설정(--cookie-secure)을 켠 서버를 한 번씩 띄운다
+  GATE_PORT=$((PORT + 2))
+  for gate in open closed; do
+    if [ "$gate" = open ]; then gate_flag=--allow-live-backend; else gate_flag=--cookie-secure; fi
+    "$BIN" serve --bind "127.0.0.1:$GATE_PORT" --shell-dir "$SHELL_DIR" --data-dir "$WORK/data-gate-$gate" "$gate_flag" >"$WORK/gate-$gate.log" 2>&1 &
+    GATE_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+      curl -s -o /dev/null "http://127.0.0.1:$GATE_PORT/" && break
+      sleep 0.25
+    done
+    run_suite python3 "$HERE/live_gate_smoke.py" "http://127.0.0.1:$GATE_PORT" "$gate"
+    kill "$GATE_PID" 2>/dev/null || true
+    wait "$GATE_PID" 2>/dev/null || true
+    GATE_PID=""
+    cat "$WORK/gate-$gate.log" >>"$WORK/server.log"
+  done
 else
   echo "시험 재료(버전과 세션 기록이 쌓인 설계 저장소)가 없어 검토·Git·설계 작업 시험을 건너뜁니다: $LEGACY"
   echo "FEEDEV_LEGACY_REPO=<그 폴더> tests/run.sh 로 다시 돌리십시오. 지금은 첫 설정 시험만 돌립니다."
@@ -90,7 +126,7 @@ for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24; do
   curl -s -o /dev/null "http://127.0.0.1:$SETUP_PORT/api/setup" && break
   sleep 0.25
 done
-python3 "$HERE/setup_smoke.py" "http://127.0.0.1:$SETUP_PORT" "$SETUP_TOKEN" | grep -v '^통과' || status=1
+run_suite python3 "$HERE/setup_smoke.py" "http://127.0.0.1:$SETUP_PORT" "$SETUP_TOKEN"
 if psql -d postgres -Atc "select 1 from pg_database where datname = '${DB}_setup'" | grep -q 1; then
   echo "통과로 셈 · 없던 DB를 서버가 만듦" >/dev/null
 else
@@ -114,9 +150,9 @@ if grep -i -E 'panicked|처리 중 오류| → 500' "$WORK/server.log" | grep -q
   grep -i -E 'panicked|처리 중 오류| → 5' "$WORK/server.log" | cut -c1-240 | head -20
   status=1
 fi
-# 결과 줄은 '실패 0'이어야 한다(위의 grep 은 통과 줄만 걸러서 실패 여부를 알려 주지 않는다)
-# 시험 재료가 없어 건너뛴 시험이 있으면, 돌린 시험이 모두 통과했어도 3으로 끝낸다(다 돌린 것으로 읽히지 않게)
-if [ -z "$MATERIAL" ] && [ "$status" -eq 0 ]; then
+# 시험마다 그 시험의 종료 코드로 성패를 본다(run_suite). 결과 줄('N건 · 통과 · 실패')도 함께 남는다
+# 시험 재료가 없어 건너뛴 시험이 있으면(재료 폴더가 없음, 시험이 3으로 끝남), 돌린 시험이 모두 통과했어도 3으로 끝낸다(다 돌린 것으로 읽히지 않게)
+if [ "$status" -eq 0 ] && { [ -z "$MATERIAL" ] || [ -n "$skipped" ]; }; then
   status=3
 fi
 exit $status

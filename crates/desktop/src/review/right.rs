@@ -1,5 +1,6 @@
 //! 오른쪽 패널: 코멘트 · 호출 흐름 · 화면 항목.
 
+use feedev_core::review::API_COMMENT_PRESETS;
 use gpui_kit::component::{input::Textarea, switch::Switch};
 
 use super::*;
@@ -55,7 +56,11 @@ impl ReviewView {
 
     /// 그 항목에 코멘트를 다는 단추. 코멘트를 달 수 있을 때만 있다
     fn comment_button(&self, id: impl Into<ElementId>, label: &'static str, target: Target, cx: &mut Context<Self>) -> Option<Button> {
-        self.can_comment().then(|| Button::new(id).xsmall().ghost().label(label).tooltip("이 항목에 코멘트").on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx))))
+        self.can_comment().then(|| {
+            Button::new(id).xsmall().ghost().label(label).tooltip("이 항목에 코멘트").on_click(cx.listener(move |this, _, window, cx| {
+                this.pick_target(target.clone(), None, window, cx);
+            }))
+        })
     }
 
     fn state_label(&self, t: &Target) -> Option<String> {
@@ -112,15 +117,38 @@ impl ReviewView {
             Some(target.context.clone())
         }
         .filter(|a| !a.is_empty());
+        let is_api_target = matches!(target.kind.as_str(), "interface" | "api-field" | "entity") || self.mode == ReviewMode::Backend;
         let mut b = card()
             .child(div().text_xs().font_semibold().child(match &self.editing {
-                Some(id) => format!("{id} 수정"),
+                Some(e) => format!("{} 수정", e.comment),
                 None => "새 코멘트".into(),
             }))
             .child(self.target_row(target, cx))
+            // 고치던 글을 저장하지 않은 채 다른 대상을 골랐을 때: 버리고 옮길지 묻는다(같은 대상을 한 번 더 눌러도 옮긴다)
+            .children(self.pending_target.as_ref().map(|(t, _)| {
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(div().text_xs().text_color(muted).child(format!("새로 고른 대상 {} · 고치던 글은 아직 저장하지 않았습니다", t.id)))
+                    .child(Button::new("take-pending-target").xsmall().label("고치던 글 버리고 옮기기").on_click(cx.listener(|this, _, window, cx| this.take_pending_target(window, cx))))
+            }))
             .children(about.map(|a| div().text_xs().text_color(muted).child(a)))
             .child(choice("kind", KINDS, self.kind, |this, ix| this.kind = ix, cx))
             .child(choice("speaker", SPEAKERS, self.speaker, |this, ix| this.speaker = ix, cx))
+            // API·필드·데이터 모델 빠른 문구. 웹 검토 화면과 같은 목록(core)을 쓴다
+            .children(is_api_target.then(|| {
+                h_flex().gap_1().flex_wrap().children(API_COMMENT_PRESETS.iter().enumerate().map(|(ix, preset)| {
+                    Button::new(("api-preset", ix)).xsmall().ghost().label(preset.label).on_click(cx.listener(move |this, _, window, cx| {
+                        this.kind = KINDS.iter().position(|k| *k == preset.kind).unwrap_or(0);
+                        // 쓰던 글이 있으면 줄을 바꿔 덧붙인다
+                        let cur = this.text.read(cx).value().trim().to_string();
+                        let next = if cur.is_empty() { preset.text.to_string() } else { format!("{cur}\n{}", preset.text) };
+                        this.text.update(cx, |state, cx| state.set_value(next, window, cx));
+                        cx.notify();
+                    }))
+                }))
+            }))
             .child(Textarea::new(&self.text));
         if self.can(perm::DESIGN_INTERNAL) {
             b = b.child(Switch::new("internal").label("내부 메모(회의용 보기에서 숨김)").checked(self.internal).on_change(cx.listener(|this, value: &bool, _, cx| {
@@ -131,7 +159,7 @@ impl ReviewView {
         b.children(self.error.as_ref().map(|e| error_banner(e, cx))).child(
             ui::row()
                 .child(Button::new("submit-comment").small().primary().label(if self.editing.is_some() { "저장" } else { "등록" }).tooltip("⌘+Enter 로 바로 등록").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
-                .child(Button::new("cancel-comment").small().ghost().label("취소").on_click(cx.listener(|this, _, _, cx| this.cancel_draft(cx))))
+                .child(Button::new("cancel-comment").small().ghost().label("취소").on_click(cx.listener(|this, _, window, cx| this.cancel_draft(window, cx))))
                 .child(div().flex_1())
                 .child(div().text_xs().text_color(muted).child("⌘+Enter")),
         )
@@ -349,7 +377,9 @@ impl ReviewView {
                     cell = cell.child(div().text_xs().text_color(if is_on { on_sub } else { muted }).child(node.sub.clone()));
                 }
                 if can_comment {
-                    cell = cell.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.set_target(target.clone(), cx)));
+                    cell = cell.cursor_pointer().on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick_target(target.clone(), None, window, cx);
+                    }));
                 }
                 row = row.child(cell);
                 ix += 1;

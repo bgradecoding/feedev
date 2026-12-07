@@ -90,7 +90,7 @@ fn sql_type(ty: &str) -> &'static str {
     }
 }
 
-pub(crate) fn safe_ident(raw: &str) -> String {
+pub fn safe_ident(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' })
