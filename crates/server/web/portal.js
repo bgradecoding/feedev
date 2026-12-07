@@ -40,9 +40,26 @@ const showHome = (me) => {
   $('empty').hidden = list.children.length > 0;
 };
 
+// 방금 로그인할 때 적은 비밀번호. 처음 비밀번호를 바꾸는 칸에 미리 채운다(화면 밖에 남기지 않는다)
+let typedPassword = '';
+let meId = '';
+
+// 시스템 관리자가 정해 준 처음 비밀번호(또는 다시 정해 준 비밀번호)로 로그인했다. 바꾸기 전에는 설계 검토로 보내지 않는다
+const showFirstPassword = (me) => {
+  meId = me.user.id;
+  $('login').hidden = true;
+  $('home').hidden = true;
+  $('first-password').hidden = false;
+  $('current-password').value = typedPassword;
+  typedPassword = '';
+  (($('current-password').value ? $('new-password') : $('current-password'))).focus();
+};
+
 const start = async () => {
   try {
     const me = await api('GET', '/api/me');
+    if (me.mustChangePassword) return showFirstPassword(me);
+    $('first-password').hidden = true;
     if (next) return location.replace(next);
     showHome(me);
   } catch (err) {
@@ -58,6 +75,7 @@ $('login').addEventListener('submit', async (e) => {
   $('error').hidden = true;
   try {
     await api('POST', '/api/auth/login', { email: $('email').value, password: $('password').value, client: 'web' });
+    typedPassword = $('password').value;
     $('password').value = '';
     await start();
   } catch (err) {
@@ -65,9 +83,34 @@ $('login').addEventListener('submit', async (e) => {
     $('error').hidden = false;
   }
 });
-$('logout').addEventListener('click', async () => {
+$('first-password').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fail = (message) => {
+    $('password-error').textContent = message;
+    $('password-error').hidden = false;
+  };
+  $('password-error').hidden = true;
+  const password = $('new-password').value;
+  if (password !== $('new-password-again').value) return fail('새 비밀번호 두 칸이 서로 다릅니다. 같게 적으십시오');
+  if (password === $('current-password').value) return fail('지금 비밀번호와 다른 새 비밀번호를 적으십시오');
+  try {
+    await api('PATCH', `/api/users/${encodeURIComponent(meId)}`, { password, currentPassword: $('current-password').value });
+    for (const id of ['current-password', 'new-password', 'new-password-again']) $(id).value = '';
+    await start();
+  } catch (err) {
+    // 그 사이 로그인이 끊겼으면(관리자가 비밀번호를 다시 정해 열린 로그인이 닫힘 등) 로그인부터 다시 한다
+    if (err.status === 401) {
+      $('first-password').hidden = true;
+      return start();
+    }
+    fail(err.message);
+  }
+});
+const logout = async () => {
   await api('POST', '/api/auth/logout').catch(() => {});
   location.replace('/');
-});
+};
+$('logout').addEventListener('click', logout);
+$('first-logout').addEventListener('click', logout);
 
 start();

@@ -117,6 +117,83 @@ expect('시스템 관리자가 rootPath 를 다시 지정', 'admin', 'PATCH', '/
 detail2 = expect('다시 지정한 뒤 정보', 'admin', 'GET', '/api/projects/p1-root', 200)
 check('designSource 가 folder 로 복귀', detail2['designSource'] == 'folder' and detail2.get('rootPath') == tmp_root, detail2)
 
+# ---- 4-1. 기존 코드 폴더는 설계 작업 폴더로 쓰지 않는다(레거시 Git 저장소에 초안이 섞이지 않게) ----------
+code_root = os.path.join(WORK, 'legacy-code')
+os.makedirs(os.path.join(code_root, 'src'), exist_ok=True)
+open(os.path.join(code_root, 'pom.xml'), 'w').write('<project/>')
+blocked = expect('기존 코드 폴더(pom.xml)로는 프로젝트를 만들지 않음(400)', 'admin', 'POST', '/api/projects', 400, {'slug': 'p1-code', 'name': '코드 폴더', 'rootPath': code_root})
+check('막은 까닭과 다음 할 일을 알림', '기존 코드 저장소로 보입니다(예: pom.xml)' in str(blocked.get('error', '')) and '[분석 · 설계]에서 AS-IS 폴더로 연결' in str(blocked.get('error', '')), blocked)
+expect('기존 코드 폴더로는 설계 폴더를 바꾸지 않음(400)', 'admin', 'PATCH', '/api/projects/p1-root', 400, {'rootPath': code_root})
+git_root = os.path.join(WORK, 'legacy-git')
+os.makedirs(os.path.join(git_root, 'src'), exist_ok=True)
+git('init', '-q', cwd=git_root)
+git_blocked = expect('src/ 와 .git 이 함께 있는 폴더도 막음', 'admin', 'POST', '/api/projects', 400, {'slug': 'p1-git', 'name': 'Git 폴더', 'rootPath': git_root})
+# 판정은 코어 한 곳(feedev_core::design::code_folder_signal)에서 하므로 근거 글도 데스크톱 미리 검사와 같다
+check('근거를 데스크톱과 같은 글로 알림(src/와 .git)', '기존 코드 저장소로 보입니다(예: src/와 .git)' in str(git_blocked.get('error', '')), git_blocked)
+dotnet_root = os.path.join(WORK, 'legacy-dotnet')
+os.makedirs(dotnet_root, exist_ok=True)
+for name in ('Zeta.csproj', 'Shop.sln', 'Api.csproj'):
+    open(os.path.join(dotnet_root, name), 'w').write('')
+dotnet_blocked = expect('*.sln·*.csproj 가 있는 폴더도 막음', 'admin', 'POST', '/api/projects', 400, {'slug': 'p1-dotnet', 'name': '닷넷 폴더', 'rootPath': dotnet_root})
+check('근거는 폴더를 읽는 차례와 상관없이 이름 차례의 첫 파일', '(예: Api.csproj)' in str(dotnet_blocked.get('error', '')), dotnet_blocked)
+expect('allowCodeFolder 를 주면 일부러 쓸 수 있음(고급)', 'admin', 'POST', '/api/projects', 201, {'slug': 'p1-code', 'name': '코드 폴더', 'rootPath': code_root, 'allowCodeFolder': True})
+open(os.path.join(code_root, 'src', 'routes.js'), 'w').write("app.get('/api/items', list);\n")
+expect('코드 폴더를 AS-IS 로 분석', 'admin', 'POST', '/api/projects/p1-code/analysis', 201, {'localCodePaths': [code_root]})
+draft_blocked = expect('코드 폴더에 초안을 쓰는 것은 막음(409)', 'admin', 'POST', '/api/projects/p1-code/analysis/draft', 409, {'writeToFolder': True})
+check('초안을 막은 까닭(기존 코드 저장소)을 알림', '기존 코드 저장소로 보입니다' in str(draft_blocked.get('error', '')), draft_blocked)
+check('막았을 때 코드 폴더에 아무것도 쓰지 않음', not os.path.exists(os.path.join(code_root, 'design')) and not os.path.exists(os.path.join(code_root, 'AGENTS.md')), os.listdir(code_root))
+expect('allowCodeFolder 를 주면 초안을 씀(고급)', 'admin', 'POST', '/api/projects/p1-code/analysis/draft', 200, {'writeToFolder': True, 'allowCodeFolder': True})
+expect('design/ 이 있는 폴더는 기존 설계 폴더로 봄(막지 않음)', 'admin', 'PATCH', '/api/projects/p1-root', 200, {'rootPath': code_root})
+expect('설계 폴더를 원래대로', 'admin', 'PATCH', '/api/projects/p1-root', 200, {'rootPath': tmp_root})
+
+# ---- 4-2. 이 컴퓨터 서버(--auto-project-folders): 폴더를 비우면 앱 폴더 안에 설계 작업 폴더를 만든다 ----------
+import socket
+
+PLATFORM = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BIN = os.path.join(os.environ.get('CARGO_TARGET_DIR') or os.path.join(PLATFORM, 'target'), 'debug', 'feedev-server')
+if os.path.isfile(BIN) and os.environ.get('DATABASE_URL'):
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    auto_port = s.getsockname()[1]
+    s.close()
+    auto_data = os.path.join(WORK, 'auto-data')
+    auto_log = open(os.path.join(WORK, 'auto-server.log'), 'w')
+    # 데스크톱 앱처럼 환경 변수(FEEDEV_AUTO_PROJECT_FOLDERS=1)로 켠다
+    auto = subprocess.Popen([BIN, 'serve', '--bind', f'127.0.0.1:{auto_port}', '--shell-dir', os.path.join(PLATFORM, 'shell'), '--data-dir', auto_data],
+                            stdout=auto_log, stderr=subprocess.STDOUT, env={**os.environ, 'FEEDEV_AUTO_PROJECT_FOLDERS': '1'})
+    try:
+        c2 = Client(f'http://127.0.0.1:{auto_port}')
+        for _ in range(80):
+            try:
+                if c2.call(None, 'GET', '/api/setup')[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.1)
+        c2.tokens = dict(c.tokens)
+        made = c2.call('admin', 'POST', '/api/projects', {'slug': 'p1-auto', 'name': '자동 폴더'})
+        check('이 컴퓨터 서버는 폴더 없이도 프로젝트를 만듦(201)', made[0] == 201, made)
+        auto_detail = c2.call('admin', 'GET', '/api/projects/p1-auto')[1]
+        auto_dir = os.path.join(os.path.realpath(auto_data), 'projects', 'p1-auto')
+        check('<자료 폴더>/projects/<주소>/ 를 만들어 설계 폴더로 씀(designSource folder)',
+              auto_detail.get('designSource') == 'folder' and os.path.realpath(auto_detail.get('rootPath') or '') == auto_dir and os.path.isdir(auto_dir),
+              {'detail': auto_detail, 'expected': auto_dir})
+        st_auto = c2.call('admin', 'GET', '/api/projects/p1-auto/design')[1]
+        check('바로 설계 원본을 만들 수 있음(canInit)', st_auto.get('canInit') is True and st_auto.get('canWork') is True, st_auto)
+        c2.call('admin', 'PATCH', '/api/projects/p1-auto', {'rootPath': ''})
+        _, local_msg = c2.call('admin', 'GET', '/p/p1-auto/api/state')
+        check("이 컴퓨터 서버의 '설계 원본 없음' 안내는 [분석 · 설계]에서 폴더를 정하라고 함", '[분석 · 설계]에서 설계 작업 폴더를 정하십시오' in str((local_msg or {}).get('error', '')), local_msg)
+    finally:
+        auto.terminate()
+        try:
+            auto.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            auto.kill()
+        auto_log.close()
+    check('자동 폴더 서버 기록에 오류가 없음', 'panicked' not in open(os.path.join(WORK, 'auto-server.log')).read())
+else:
+    print('건너뜀 · 서버 실행 파일이나 DATABASE_URL 이 없어 이 컴퓨터 서버(자동 폴더) 시험을 돌리지 않음')
+
 # ---- 5. 실행 이력(agent_runs) · 독립 리뷰 기록(design_reviews) -----------------
 expect('고객은 실행 이력을 볼 수 없음', 'cust', 'GET', '/api/projects/isos/runs', 403)
 expect('고객은 리뷰 기록을 볼 수 없음', 'cust', 'GET', '/api/projects/isos/reviews', 403)

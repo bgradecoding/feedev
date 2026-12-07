@@ -6,6 +6,7 @@
 - design/check 100% 통과 · v0.1 발행 · 외부/내부 보기 분리 · 단일 HTML 내보내기
 - 피드백 세션 생성 · 코멘트 등록 · 종류/발언/공유 인라인 변경 · 확정/취소/폐기(discardReason 포함)
 - 신규 코드 저장소 대비 AS-IS → TO-BE 동등성(asIsParity) 및 인계 문서 검증
+- 레거시 운영 의존성(메일·환경 변수)마다 새 리소스(SES·SSM·이름만 있는 비밀값)를 만들고 로컬 AWS 에서 확인
 
 쓰는 법: python3 tests/rebuild_e2e.py http://127.0.0.1:4329
 """
@@ -160,12 +161,33 @@ check('엔드포인트·엔티티·화면(웹+관리자)·도메인·리빌드 �
       and len(as_is['domains']) >= 2
       and len(as_is['rebuildRisks']) >= 1,
       {'eps': len(as_is['endpoints']), 'ents': len(as_is['entities']), 'screens': as_is['screens'], 'domains': as_is['domains'], 'risks': as_is['rebuildRisks']})
+check('연계는 의존성 좌표로 판정하고 위치를 남김(메일·캐시·큐·결제, 거짓 신호 없음)',
+      {'이메일/SMTP/SES', 'Redis', '메시지 큐/SQS/Kafka', '결제/PG'}.issubset(set(as_is['integrations']))
+      and 'PostgreSQL' not in as_is['integrations']
+      and any(o['kind'] == '메일' and o['file'] == 'package.json' and o['line'] > 0 for o in as_is['opsDependencies']),
+      {'integrations': as_is['integrations'], 'ops': as_is['opsDependencies']})
+check('레거시 스택(빌드 도구·프레임워크 버전)과 결정 필요 질문(목표 스택)을 담음',
+      any(st['kind'] == '빌드 도구' and st['name'] == 'npm' for st in as_is['stack'])
+      and any(st['name'] == 'Next.js' and st['version'] == '^14.2.0' for st in as_is['stack'])
+      and any(q.startswith('목표 스택') for q in as_is['openQuestions'])
+      and as_is['partial'] is False,
+      {'stack': as_is['stack'], 'questions': as_is['openQuestions'], 'skipped': as_is['skipped']})
+check('환경 변수는 처음 나온 파일:줄과 함께 남음',
+      any(o['kind'] == '환경 변수' and o['name'] == 'DATABASE_URL' and o['file'] == 'src/server/orders.ts' and o['line'] == 9 for o in as_is['opsDependencies']),
+      [o for o in as_is['opsDependencies'] if o['kind'] == '환경 변수'])
+
+check('서버 컴퓨터의 폴더를 분석하면 그 폴더 이름을 원천으로 남김(git 이 아니면 커밋 없음)',
+      (rep_admin.get('source') or {}).get('folder') == 'legacy-commerce' and rep_admin['source'].get('commit') is None,
+      rep_admin.get('source'))
 
 # 개발자(비시스템관리자)가 데스크톱 앱에서 로컬 분석한 clientAsIs 를 전달하는 경로 검증
+client_source = {'folder': 'legacy-commerce', 'commit': 'a5ac5b2', 'branch': 'main', 'dirty': True}
 rep_dev = expect('비시스템관리자 개발자가 clientAsIs 로 로컬 분석 결과 제출', 'dev', 'POST', '/api/projects/rebuild-hub/analysis', 201, {
     'clientAsIs': as_is,
+    'clientSource': client_source,
 })
 check('clientAsIs 결과가 리포트에 보존됨', len(rep_dev['asIs']['endpoints']) == len(as_is['endpoints']) and len(rep_dev['asIs']['domains']) == len(as_is['domains']))
+check('앱이 보낸 원천(폴더·커밋·가지·커밋하지 않은 변경)이 분석 기록에 남고 응답에 source 로 나옴', rep_dev.get('source') == client_source, rep_dev.get('source'))
 
 # 4. 리빌드 설계 SSOT 초안 합성(11종 문서 · 다중 화면 · 시스템 단계 · 보류 화면 · 4종 SVG)
 draft = expect('리빌드 SSOT 초안 생성 및 폴더 적용', 'dev', 'POST', '/api/projects/rebuild-hub/analysis/draft', 200, {
@@ -201,12 +223,27 @@ check('다중 앱·다중 화면·보류 화면·시스템 단계·AS-IS 매핑�
       and len(model_int['screens']) >= 3
       and any(pl.get('status') == '보류' for pl in model_int.get('planned', []))
       and any(st.get('actor') == '시스템' and not st.get('screen') and st.get('actions') for p in model_int['processes'] for st in p['steps'])
-      and any(sc.get('asIsSource') for sc in model_int['screens'])
+      and any((sc.get('internal') or {}).get('asIsSource') for sc in model_int['screens'])
       and any(itf.get('asIs') for itf in model_int['interfaces']),
       {'apps': len(model_int['apps']), 'screens': len(model_int['screens']), 'planned': model_int.get('planned')})
 check('회의용 보기에서는 내부 메모(internal)가 제거됨',
       all('internal' not in el for sc in model_ext['screens'] for el in sc['elements'])
       and all('internal' not in st for a in model_ext['actions'] for st in a['steps']))
+ext_text = json.dumps(model_ext, ensure_ascii=False)
+check('회의용 원본에는 AS-IS 소스 경로·내부 낱말이 없음(AS-IS 출처는 내부용에만)',
+      all('internal' not in sc and 'asIsSource' not in sc for sc in model_ext['screens'])
+      and all('internal' not in (itf.get('asIs') or {}) for itf in model_ext['interfaces'])
+      and not any(bad in ext_text for bad in ('src/server/', 'app/orders/page.tsx', 'prisma/schema.prisma', '역공학', '정적 분석')),
+      [bad for bad in ('src/server/', 'app/orders/page.tsx', 'prisma/schema.prisma', '역공학', '정적 분석') if bad in ext_text])
+check('분석한 화면마다 초안 화면(주문 목록·주문 상세·관리자 화면), 고정 두 칸 제목 없음',
+      {'주문 목록', '주문 상세'}.issubset({sc['title'] for sc in model_int['screens']})
+      and any(sc['app'] == 'admin' for sc in model_int['screens'])
+      and not any('현황 목록' in sc['title'] or '상세 및 처리' in sc['title'] for sc in model_int['screens']),
+      [(sc['id'], sc['app'], sc['title']) for sc in model_int['screens']])
+check('목표 스택은 제안 + 확인 질문(RL-SY-02 기본안)',
+      model_int['infra']['services'][0].get('runtimeStatus') == '제안'
+      and any(r['id'] == 'RL-SY-02' and r['status'] == '기본안' and r['ask'].startswith('목표 스택 확인') for r in model_int['rules']),
+      model_int['infra'])
 
 prose_docs = expect('v0.1 글/혼합 문서 10종 조회(셸에서 11번 추적표까지 11종 표시)', 'dev', 'GET', '/p/rebuild-hub/api/versions/v0.1/prose?view=internal', 200)
 check('문서 번호 01~10 모두 응답', [d['no'] for d in prose_docs] == [f'{i:02d}' for i in range(1, 11)], [d['no'] for d in prose_docs])
@@ -215,6 +252,25 @@ st_code, html_raw = call('dev', 'GET', '/api/projects/rebuild-hub/versions/v0.1/
 html_doc = html_raw.decode('utf-8', errors='replace') if isinstance(html_raw, (bytes, bytearray)) else str(html_raw)
 check('단일 파일 HTML 내보내기에 11번 추적표와 SVG 그림 포함',
       st_code == 200 and '요구사항 추적표' in html_doc and 'data:image/svg+xml;base64,' in html_doc)
+
+# 5-1. 다시 분석해 초안을 덮어쓰면: 이전 design/ 은 지우지 않고 체크포인트로 옮기고, 같은 항목은 같은 번호를 이어받는다
+work_before = json.load(open(os.path.join(proj_dir, 'design', 'model.json'), encoding='utf-8'))
+expect('design/ 이 있으면 force 없이 덮어쓰지 않음(409)', 'dev', 'POST', '/api/projects/rebuild-hub/analysis/draft', 409, {'analysisId': rep_dev['id'], 'writeToFolder': True})
+redraft = expect('force 로 초안 다시 쓰기', 'dev', 'POST', '/api/projects/rebuild-hub/analysis/draft', 200, {'analysisId': rep_dev['id'], 'writeToFolder': True, 'force': True})
+backup_dir = os.path.join(proj_dir, redraft.get('backup') or '-')
+check('바꾸기 전 design/ 을 .feedev/checkpoint/draft-<시각>/ 에 옮겨 두고 응답에 그 자리를 알림',
+      (redraft.get('backup') or '').startswith('.feedev/checkpoint/draft-') and os.path.isfile(os.path.join(backup_dir, 'design', 'model.json'))
+      and json.load(open(os.path.join(backup_dir, 'design', 'model.json'), encoding='utf-8')) == work_before,
+      redraft.get('backup'))
+work_after = json.load(open(os.path.join(proj_dir, 'design', 'model.json'), encoding='utf-8'))
+ids_of = lambda m: {(i['method'], i['path']): (i['id'], i['function']) for i in m['interfaces']}
+screens_of = lambda m: {(s.get('internal') or {}).get('asIsSource') or s['title']: s['id'] for s in m['screens']}
+check('다시 써도 같은 API·화면은 같은 번호(고객 코멘트가 엉뚱한 항목을 가리키지 않게)',
+      ids_of(work_after) == ids_of(work_before) and screens_of(work_after) == screens_of(work_before)
+      and (redraft.get('carry') or {}).get('kept', 0) > 10 and (redraft.get('carry') or {}).get('retired') in (None, []),
+      {'carry': redraft.get('carry'), 'before': ids_of(work_before), 'after': ids_of(work_after)})
+chk2 = expect('다시 쓴 초안도 검사 통과', 'dev', 'POST', '/api/projects/rebuild-hub/design/check', 200, {})
+check('다시 쓴 초안 검사 오류 0건', chk2['passed'] is True, chk2)
 
 # 6. 피드백 세션 · 코멘트 · 종류/발언 인라인 수정 · 확정 · 공유 취소 · 폐기(discardReason)
 sess = expect('리빌드 검토 세션 시작', 'admin', 'POST', '/p/rebuild-hub/api/sessions', 201, {
@@ -251,6 +307,8 @@ discarded = expect('사유를 적어 세션 폐기', 'admin', 'POST', f'/p/rebui
 check('폐기 사유(discardReason)가 저장·반환됨', discarded.get('discardReason') == '2차 회의에 통합', discarded)
 
 # 7. 신규 리빌드 코드(부분 구현) 연결 후 AS-IS → TO-BE 동등성(Parity) 추적 검증
+no_code = expect('개발 코드 저장소가 없으면 서버 추적은 설계 폴더를 코드로 훑지 않고 멈춤(409)', 'dev', 'POST', '/api/projects/rebuild-hub/trace', 409, {'version': 'v0.1'})
+check('개발 코드 저장소 연결이나 [로컬 코드 추적]을 쓰라고 알림', '개발 코드 저장소' in str(no_code.get('error', '')) and '[로컬 코드 추적]' in str(no_code.get('error', '')), no_code)
 fake = FakeHost(os.path.join(WORK, 'hosts'))
 BASE = fake.start()
 make_bare(os.path.join(WORK, 'hosts'), 'gitlab', 'rb/new-order-hub', {
@@ -286,8 +344,14 @@ check('asIsParity 리포트가 계산되고 미구현 AS-IS API/테이블을 정
       and parity['entitiesTotal'] >= 3
       and parity['entitiesInNewCode'] >= 1
       and len(parity['missingEntitiesInNewCode']) >= 1
-      and '## 4-1. 기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증' in trace['handoverMarkdown'],
+      and '## 6. 기존 코드(AS-IS) 경로·테이블 이관률' in trace['handoverMarkdown']
+      and '동작 비교 아님' in trace['handoverMarkdown']
+      and '동등성' not in trace['handoverMarkdown'],
       parity)
+first_part = trace['handoverMarkdown'].split('## 2.')[0]
+check('인계 문서 맨 위에 반영되지 않은 기존 API·테이블이 기존 코드 위치 없이 나옴',
+      '## 1. 먼저 확인할 것' in first_part and '새 코드에 없는 기존 API' in first_part and 'src/server/' not in trace['handoverMarkdown'],
+      first_part)
 
 # 8. 로컬 AWS 에뮬레이터(LocalStack / 내장 에뮬레이터) 백엔드 인프라 프로비저닝 E2E
 import socket
@@ -301,8 +365,9 @@ aws_ep = f'http://127.0.0.1:{aws_port}'
 
 inf = expect('v0.1 인프라 + 로컬 AWS 에뮬레이터 구성 조회', 'dev', 'GET', '/api/projects/rebuild-hub/versions/v0.1/infra', 200)
 local_aws = inf.get('localAws') or {}
+infra_paths = {f['path'] for f in inf['files']}
 check('로컬 AWS 에뮬레이터 6종 실행 파일(LocalStack Compose·Terraform·init/provision/.env)과 리소스 유도',
-      len(inf['files']) == 5
+      infra_paths == {'infra/terraform/main.tf', 'infra/terraform/variables.tf', 'infra/k8s/deployment.yaml', 'docker-compose.yml', 'Dockerfile', 'infra/terraform/ops.tf'}
       and len(local_aws.get('files', [])) == 6
       and any(f['path'].endswith('docker-compose.local-aws.yml') for f in local_aws['files'])
       and any(f['path'].endswith('provider.localstack.tf') for f in local_aws['files'])
@@ -310,6 +375,29 @@ check('로컬 AWS 에뮬레이터 6종 실행 파일(LocalStack Compose·Terrafo
       and any(r['service'] == 'sqs' for r in local_aws.get('resources', []))
       and any(r['service'] == 'secretsmanager' for r in local_aws.get('resources', [])),
       local_aws.get('summary'))
+check('인프라 묶음에 만든 설계 기준(버전·내용 해시)이 실리고, 리소스 이름은 프로젝트 주소로 시작함(다른 프로젝트와 겹치지 않게)',
+      inf.get('version') == 'v0.1' and len(inf.get('treeHash') or '') == 64
+      and all(r['name'].startswith(('rebuild-hub', '/rebuild-hub', '/feedev/rebuild-hub', 'alias/rebuild-hub', 'no-reply@rebuild-hub')) for r in local_aws.get('resources', [])),
+      {'version': inf.get('version'), 'treeHash': inf.get('treeHash'), 'names': [r['name'] for r in local_aws.get('resources', [])]})
+cov = {c['kind']: c for c in inf.get('opsCoverage', [])}
+check('인프라가 레거시 운영 의존성 대응을 보임(메일·캐시·큐 대응, 결제는 확인 필요)',
+      cov.get('메일', {}).get('status') == '대응'
+      and cov.get('캐시', {}).get('status') == '대응'
+      and cov.get('메시지 큐', {}).get('status') == '대응'
+      and cov.get('결제', {}).get('status') == '확인 필요'
+      and inf['spec']['datastores'][0].get('engine') == 'PostgreSQL 16'
+      and inf['spec']['datastores'][0].get('kindStatus') == '제안',
+      {'coverage': inf.get('opsCoverage'), 'datastores': inf['spec']['datastores']})
+ops_tf = next((f['content'] for f in inf['files'] if f['path'] == 'infra/terraform/ops.tf'), '')
+env_cov = cov.get('환경 변수', {})
+check('운영 의존성 대응: 메일은 SES 보낸이, 환경 변수는 SSM 매개변수(DATABASE_URL)와 값 없는 비밀값(STRIPE_API_KEY)으로 만들고 대응으로 셈',
+      env_cov.get('status') == '대응'
+      and 'SSM 매개변수 /rebuild-hub/local/env/' in env_cov.get('target', '') and 'Secrets Manager rebuild-hub/local/env/' in env_cov.get('target', '')
+      and 'resource "aws_ses_email_identity" "mail_from"' in ops_tf
+      and 'name        = "/${var.project_name}/${var.env}/env/DATABASE_URL"' in ops_tf
+      and 'resource "aws_secretsmanager_secret" "env_stripe_api_key"' in ops_tf and 'aws_secretsmanager_secret_version' not in ops_tf
+      and not any(f['path'].startswith('infra/migration/') for f in inf['files']),
+      {'coverage': env_cov, 'ops.tf': ops_tf[:1500]})
 
 expect('고객은 로컬 AWS 프로비저닝 차단(403)', 'cust', 'POST', '/api/projects/rebuild-hub/infra/local/apply', 403, {
     'version': 'v0.1', 'endpoint': aws_ep, 'useBuiltinEmulator': True,
@@ -333,6 +421,13 @@ check('프로비저닝 리소스 전부 생성 및 STS/S3/SQS/Secrets 왕복 스
       and len(applied['smokeChecks']) >= 4
       and all(sc['passed'] is True for sc in applied['smokeChecks']),
       applied)
+r_prov = {(p['service'], p['name']) for p in applied['provisioned']}
+check('로컬 AWS 에 기존 환경 변수의 SSM 매개변수·이름만 있는 비밀값과 SES 보낸이를 만들고, 보낸 메일함·매개변수 확인이 통과',
+      ('ssm', '/rebuild-hub/local/env/DATABASE_URL') in r_prov and ('secretsmanager', 'rebuild-hub/local/env/STRIPE_API_KEY') in r_prov
+      and ('ses', 'no-reply@rebuild-hub.local.test') in r_prov
+      and any(sc['service'] == 'ses' and sc['operation'].startswith('신원·보낸 메일함') and sc['passed'] for sc in applied['smokeChecks'])
+      and any(sc['service'] == 'ssm' and sc['operation'] == 'GetParameter (/rebuild-hub/local/env/DATABASE_URL)' and sc['passed'] for sc in applied['smokeChecks']),
+      {'provisioned': sorted(r_prov), 'smoke': applied['smokeChecks']})
 
 # 실제 로컬 HTTP 에뮬레이터에 직접 S3 객체 Put/Get 및 /_localstack/health 확인
 with urllib.request.urlopen(f'{aws_ep}/_localstack/health', timeout=5) as resp:

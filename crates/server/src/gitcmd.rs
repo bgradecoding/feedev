@@ -47,6 +47,8 @@ pub enum GitError {
     Timeout,
     /// 올릴 내용이 저장소에 이미 그대로 있다
     NothingToPublish,
+    /// 올리려는 가지에 이미 다른 커밋이 있다(앞서 나가지 못함, 또는 그사이 바뀜)
+    NonFastForward,
     Missing,
     Other(String),
 }
@@ -61,6 +63,7 @@ impl GitError {
             Self::Network => "Git 호스트에 붙지 못했습니다. 호스트 주소와 연결을 확인하십시오".into(),
             Self::Timeout => "시간 안에 끝나지 않아 멈췄습니다. 저장소가 크면 잠시 뒤에 다시 동기화하십시오".into(),
             Self::NothingToPublish => "올릴 내용이 저장소에 이미 그대로 있습니다".into(),
+            Self::NonFastForward => "그 가지에 다른 커밋이 있어 올리지 못했습니다. 새 가지 이름을 쓰거나, 최신을 받아 합친 뒤 다시 올리십시오".into(),
             Self::Missing => "이 컴퓨터에 git 이 없습니다. 서버에 git 을 설치하십시오".into(),
             Self::Other(detail) => format!("git 이 일을 끝내지 못했습니다: {detail}"),
         }
@@ -75,6 +78,8 @@ fn classify(stderr: &str) -> GitError {
         GitError::Auth
     } else if has("Repository not found") || has("error: 404") || has("does not appear to be a git repository") || (has("repository") && has("not found")) {
         GitError::NotFound
+    } else if has("non-fast-forward") || has("(fetch first)") || has("(stale info)") || has("Updates were rejected because") {
+        GitError::NonFastForward
     } else if has("Could not resolve host") || has("Failed to connect") || has("Connection refused") || has("timed out") || has("SSL") || has("unable to access") {
         GitError::Network
     } else {
@@ -129,6 +134,21 @@ pub type PublishFile = (String, Option<Vec<u8>>);
 pub struct Git {
     home: PathBuf,
     tmp: PathBuf,
+}
+
+/// 커밋에 넣는 파일의 꼴. 셸 스크립트(`*.sh`, 예: 인프라 묶음의 `infra/local-aws/provision.sh`)는 받은 쪽에서 바로 돌릴 수 있게 실행 파일로 넣는다
+fn file_mode(path: &str) -> &'static str {
+    if path.ends_with(".sh") { "100755" } else { "100644" }
+}
+
+/// `diff-tree --name-status -z` 의 출력(`M\0경로\0A\0경로\0…`)을 (꼴, 경로)로 읽는다
+fn parse_name_status(out: &str) -> Vec<(String, String)> {
+    let mut parts = out.split('\0').filter(|p| !p.is_empty());
+    let mut list = Vec::new();
+    while let (Some(kind), Some(path)) = (parts.next(), parts.next()) {
+        list.push((kind.to_string(), path.to_string()));
+    }
+    list
 }
 
 fn parse_ls_remote(out: &str, branch: Option<&str>) -> RemoteHead {
@@ -293,30 +313,105 @@ impl Git {
         Ok(self.run(Some(dir), None, &["status", "--porcelain"], &[], None, LOCAL).await?.trim().is_empty())
     }
 
-    /// 원격 `base_branch` 최신 트리 안에 특정 경로(`versions/v0.2` 등)가 이미 있는지 확인한다
-    pub async fn remote_path_exists(&self, remote: &Remote, dir: &Path, base_branch: &str, rel_path: &str) -> Result<bool, GitError> {
+    /// 원격 `base_branch` 를 받아 오고 그 맨 끝 커밋을 알려 준다
+    pub async fn fetch_tip(&self, remote: &Remote, dir: &Path, base_branch: &str) -> Result<String, GitError> {
         self.fetch(remote, dir, base_branch, false).await?;
-        let base = self.rev_parse(dir, &format!("refs/remotes/origin/{base_branch}")).await?;
-        let out = self.run(Some(dir), None, &["ls-tree", "--name-only", &base, "--", rel_path], &[], None, LOCAL).await?;
+        self.rev_parse(dir, &format!("refs/remotes/origin/{base_branch}")).await
+    }
+
+    /// 커밋 `rev` 의 트리 안에 그 경로(`versions/v0.2` 등)가 있는지
+    pub async fn path_in(&self, dir: &Path, rev: &str, rel_path: &str) -> Result<bool, GitError> {
+        let out = self.run(Some(dir), None, &["ls-tree", "--name-only", rev, "--", rel_path], &[], None, LOCAL).await?;
         Ok(!out.trim().is_empty())
+    }
+
+    /// `<커밋>:<경로>` 가 가리키는 것의 종류(`tree`, `blob`). 없으면 `None`
+    async fn object_type(&self, dir: &Path, spec: &str) -> Option<String> {
+        self.run(Some(dir), None, &["cat-file", "-t", spec], &[], None, LOCAL).await.ok().map(|t| t.trim().to_string())
+    }
+
+    /// 커밋 `a` 가 `b` 의 이력 안에 있는지(`a` 가 이미 `b` 에 합쳐졌는지)
+    pub async fn is_ancestor(&self, dir: &Path, a: &str, b: &str) -> bool {
+        self.run(Some(dir), None, &["merge-base", "--is-ancestor", a, b], &[], None, LOCAL).await.is_ok()
+    }
+
+    /// 받아 둔 사본에 그 커밋이 있는지
+    pub async fn has_commit(&self, dir: &Path, rev: &str) -> bool {
+        self.rev_parse(dir, &format!("{rev}^{{commit}}")).await.is_ok_and(|c| !c.is_empty())
+    }
+
+    /// `from` 에서 `to` 사이에 바뀐 파일(저장소 맨 위 기준 경로). 이름 바꾸기는 지운 것과 더한 것 둘로 센다
+    pub async fn changed_between(&self, dir: &Path, from: &str, to: &str) -> Result<Vec<String>, GitError> {
+        let out = self.run(Some(dir), None, &["diff-tree", "-r", "--name-only", "--no-renames", "-z", from, to, "--"], &[], None, LOCAL).await?;
+        Ok(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+    }
+
+    /// `from` 에서 `to` 사이에 바뀐 파일과 바뀐 꼴(`A` 새로 만듦 · `M` 바뀜 · `D` 지움). 병합 요청 본문에 올린 파일을 알릴 때 쓴다
+    pub async fn changes_between(&self, dir: &Path, from: &str, to: &str) -> Result<Vec<(String, String)>, GitError> {
+        let out = self.run(Some(dir), None, &["diff-tree", "-r", "--name-status", "--no-renames", "-z", from, to, "--"], &[], None, LOCAL).await?;
+        Ok(parse_name_status(&out))
+    }
+
+    /// 두 커밋에서 그 경로들의 내용이 모두 같은지(`diff-tree --quiet`). 앞서 올린 가지의 변경이 기준 가지에 이미 들어갔는지 볼 때 쓴다.
+    /// 이력을 따라가지 않으므로 얕게 받아 둔 사본(개발 코드 저장소)에서도, 스쿼시 병합이어도 안다. 커밋이 없거나 경로가 없으면 `false`
+    pub async fn same_paths(&self, dir: &Path, a: &str, b: &str, paths: &[String]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let mut args = vec!["diff-tree", "--quiet", "-r", "--no-renames", a, b, "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.run(Some(dir), None, &args, &[], None, LOCAL).await.is_ok()
+    }
+
+    /// 커밋 `rev` 의 `<prefix>design/` 과 `<prefix>feedev.json` 을 `dest` 아래(`design/`, `feedev.json`)에 꺼낸다.
+    /// 받아 둔 사본의 작업 폴더와 색인은 건드리지 않는다(따로 만든 색인을 쓴다). 링크는 보통 파일로 풀린다
+    pub async fn export_design(&self, dir: &Path, rev: &str, prefix: &str, dest: &Path) -> Result<(), GitError> {
+        let index = self.tmp.join(format!("index-{}", uuid::Uuid::new_v4()));
+        let index_str = index.to_string_lossy().into_owned();
+        let with_index = [("GIT_INDEX_FILE", index_str.as_str())];
+        let out = format!("--prefix={}/", dest.to_string_lossy().trim_end_matches('/'));
+        let done = async {
+            let design = format!("{rev}:{prefix}design");
+            if self.object_type(dir, &design).await.as_deref() == Some("tree") {
+                self.run(Some(dir), None, &["read-tree", "--prefix=design/", &design], &with_index, None, LOCAL).await?;
+            }
+            let config = format!("{rev}:{prefix}feedev.json");
+            if self.object_type(dir, &config).await.as_deref() == Some("blob") {
+                let blob = self.rev_parse(dir, &config).await?;
+                self.run(Some(dir), None, &["update-index", "--add", "--cacheinfo", &format!("100644,{blob},feedev.json")], &with_index, None, LOCAL).await?;
+            }
+            if index.exists() {
+                self.run(Some(dir), None, &["checkout-index", "--all", "--force", &out], &with_index, None, LOCAL).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let _ = tokio::fs::remove_file(&index).await;
+        done
     }
 
     /// `base_branch` 의 맨 끝에 `files` 를 넣은 커밋을 만들어 새 가지 `new_branch` 로 올린다.
     /// 작업 폴더와 받아 둔 가지는 건드리지 않는다(따로 만든 색인에서 커밋을 짓는다).
     #[allow(clippy::too_many_arguments)]
     pub async fn publish(&self, remote: &Remote, dir: &Path, base_branch: &str, new_branch: &str, files: &[PublishFile], message: &str, author_name: &str, author_email: &str) -> Result<Published, GitError> {
-        self.fetch(remote, dir, base_branch, false).await?;
-        let base = self.rev_parse(dir, &format!("refs/remotes/origin/{base_branch}")).await?;
+        let base = self.fetch_tip(remote, dir, base_branch).await?;
+        let commit = self.commit_on(dir, &base, files, message, author_name, author_email).await?;
+        self.push_branch(remote, dir, &commit, new_branch, None).await?;
+        Ok(Published { commit })
+    }
+
+    /// 커밋 `base` 위에 `files` 를 넣은 커밋을 짓는다(따로 만든 색인에서). 트리가 `base` 와 같으면 `NothingToPublish`
+    pub async fn commit_on(&self, dir: &Path, base: &str, files: &[PublishFile], message: &str, author_name: &str, author_email: &str) -> Result<String, GitError> {
         let index = self.tmp.join(format!("index-{}", uuid::Uuid::new_v4()));
         let index_str = index.to_string_lossy().into_owned();
         let with_index = [("GIT_INDEX_FILE", index_str.as_str())];
         let built = async {
-            self.run(Some(dir), None, &["read-tree", &base], &with_index, None, LOCAL).await?;
+            self.run(Some(dir), None, &["read-tree", base], &with_index, None, LOCAL).await?;
             for (path, content) in files {
                 match content {
                     Some(bytes) => {
                         let blob = self.run(Some(dir), None, &["hash-object", "-w", "--stdin"], &[], Some(bytes), LOCAL).await?;
-                        self.run(Some(dir), None, &["update-index", "--add", "--cacheinfo", &format!("100644,{},{path}", blob.trim())], &with_index, None, LOCAL).await?;
+                        self.run(Some(dir), None, &["update-index", "--add", "--cacheinfo", &format!("{},{},{path}", file_mode(path), blob.trim())], &with_index, None, LOCAL).await?;
                     }
                     None => {
                         self.run(Some(dir), None, &["update-index", "--force-remove", "--", path], &with_index, None, LOCAL).await?;
@@ -331,14 +426,24 @@ impl Git {
             let clean = |value: &str| value.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>')).take(100).collect::<String>();
             let (name, email) = (clean(author_name), clean(author_email));
             let who = [("GIT_AUTHOR_NAME", name.as_str()), ("GIT_AUTHOR_EMAIL", email.as_str()), ("GIT_COMMITTER_NAME", name.as_str()), ("GIT_COMMITTER_EMAIL", email.as_str())];
-            let commit = self.run(Some(dir), None, &["commit-tree", &tree, "-p", &base, "-m", message], &who, None, LOCAL).await?.trim().to_string();
-            let refspec = format!("{commit}:refs/heads/{new_branch}");
-            self.run(Some(dir), Some(remote), &["push", "--", remote.url.as_str(), refspec.as_str()], &[], None, PUSH).await?;
-            Ok(Published { commit })
+            Ok(self.run(Some(dir), None, &["commit-tree", &tree, "-p", base, "-m", message], &who, None, LOCAL).await?.trim().to_string())
         }
         .await;
         let _ = tokio::fs::remove_file(&index).await;
         built
+    }
+
+    /// 지은 커밋을 가지 `branch` 로 올린다. `lease` 를 주면 원격 가지가 아직 그 커밋일 때만 새 커밋으로 바꾼다
+    /// (`--force-with-lease`: 그사이 다른 사람이 올린 커밋은 덮어쓰지 않는다)
+    pub async fn push_branch(&self, remote: &Remote, dir: &Path, commit: &str, branch: &str, lease: Option<&str>) -> Result<(), GitError> {
+        let refspec = format!("{commit}:refs/heads/{branch}");
+        let lease = lease.map(|expected| format!("--force-with-lease=refs/heads/{branch}:{expected}"));
+        let mut args = vec!["push"];
+        if let Some(lease) = &lease {
+            args.push(lease);
+        }
+        args.extend(["--", remote.url.as_str(), refspec.as_str()]);
+        self.run(Some(dir), Some(remote), &args, &[], None, PUSH).await.map(|_| ())
     }
 }
 
@@ -365,6 +470,85 @@ mod tests {
     }
 
     #[test]
+    fn name_status_output_and_script_modes_are_read() {
+        assert_eq!(parse_name_status("A\0infra/terraform/main.tf\0M\0Dockerfile\0D\0old.yml\0"), [("A".to_string(), "infra/terraform/main.tf".to_string()), ("M".into(), "Dockerfile".into()), ("D".into(), "old.yml".into())]);
+        assert!(parse_name_status("").is_empty());
+        // 경로에 빈칸·한글이 있어도 -z 덕에 그대로 읽는다
+        assert_eq!(parse_name_status("A\0문서/설명 파일.md\0"), [("A".to_string(), "문서/설명 파일.md".to_string())]);
+        assert_eq!((file_mode("infra/local-aws/provision.sh"), file_mode("infra/terraform/main.tf"), file_mode("data/sessions/S-1.json")), ("100755", "100644", "100644"));
+    }
+
+    /// 개발 코드 저장소는 얕게 받아 둔다. 앞서 올린 가지가 병합된 뒤 [저장소]에서 다시 받으면(--depth 1) 이력(is_ancestor)으로는
+    /// 병합을 모른다. 앞서 올린 파일이 기준 가지에 그대로 들어 있는지(same_paths)로는 안다. 네트워크 없이 이 컴퓨터의 저장소로만 본다
+    #[tokio::test]
+    async fn merged_changes_are_known_by_content_in_a_shallow_copy() {
+        let root = std::env::temp_dir().join(format!("feedev-shallow-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sh = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", NULL_FILE)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@test.example")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@test.example")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let seed = root.join("seed");
+        std::fs::create_dir_all(&seed).unwrap();
+        sh(&seed, &["init", "-q", "-b", "main"]);
+        std::fs::write(seed.join("README.md"), "a\n").unwrap();
+        sh(&seed, &["add", "-A"]);
+        sh(&seed, &["commit", "-q", "-m", "A"]);
+        std::fs::write(seed.join("README.md"), "b\n").unwrap();
+        sh(&seed, &["commit", "-q", "-am", "B"]);
+        let bare = root.join("remote.git");
+        sh(&root, &["clone", "-q", "--bare", seed.to_str().unwrap(), bare.to_str().unwrap()]);
+        let url = format!("file://{}", bare.display());
+        let copy = root.join("copy");
+        sh(&root, &["clone", "-q", "--single-branch", "--branch", "main", "--depth", "1", &url, copy.to_str().unwrap()]);
+        let fetch = |shallow: bool| {
+            let mut args = vec!["fetch", "-q", "--no-tags"];
+            if shallow {
+                args.extend(["--depth", "1"]);
+            }
+            args.extend(["--", url.as_str(), "+refs/heads/main:refs/remotes/origin/main"]);
+            sh(&copy, &args);
+            sh(&copy, &["rev-parse", "refs/remotes/origin/main"])
+        };
+        let git = Git::new(&root.join("data")).unwrap();
+        let base = fetch(false);
+        let paths = vec!["infra/main.tf".to_string()];
+        let ours = git.commit_on(&copy, &base, &[(paths[0].clone(), Some(b"resource \"x\" {}\n".to_vec()))], "infra", "t", "t@test.example").await.unwrap();
+        sh(&copy, &["push", "-q", &url, &format!("{ours}:refs/heads/feedev/infra-work")]);
+        assert!(!git.same_paths(&copy, &ours, &base, &paths).await, "아직 기준 가지에 없음");
+        // 호스트에서 병합 커밋으로 합친다(가지는 남긴다). 그 뒤 [저장소]에서 얕게 다시 받고, 올릴 때 기준 가지를 받는다
+        let host = root.join("host");
+        sh(&root, &["clone", "-q", &url, host.to_str().unwrap()]);
+        sh(&host, &["fetch", "-q", "origin", "feedev/infra-work"]);
+        sh(&host, &["merge", "-q", "--no-ff", "-m", "Merge infra", "FETCH_HEAD"]);
+        sh(&host, &["push", "-q", "origin", "main"]);
+        fetch(true);
+        let merged = fetch(false);
+        assert!(!git.is_ancestor(&copy, &ours, &merged).await, "얕게 다시 받은 사본에서는 이력으로 병합을 모름");
+        assert!(git.same_paths(&copy, &ours, &merged, &paths).await, "앞서 올린 파일이 기준 가지에 그대로 있음");
+        assert!(!git.same_paths(&copy, &ours, &merged, &[]).await, "볼 경로가 없으면 같다고 하지 않음");
+        assert!(!git.same_paths(&copy, &"0".repeat(40), &merged, &paths).await, "없는 커밋");
+        // 병합 뒤에 기준 가지에서 그 파일을 고쳤으면 같지 않다
+        std::fs::write(host.join("infra/main.tf"), "resource \"y\" {}\n").unwrap();
+        sh(&host, &["commit", "-q", "-am", "edit infra"]);
+        sh(&host, &["push", "-q", "origin", "main"]);
+        let edited = fetch(false);
+        assert!(!git.same_paths(&copy, &ours, &edited, &paths).await);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn subdir_stays_inside_the_repo() {
         assert!(valid_subdir("") && valid_subdir("design-review") && valid_subdir("docs/design"));
         for bad in ["..", "a/../b", "/abs", "a//b", "a/", "-x", "a b"] {
@@ -382,6 +566,12 @@ mod tests {
         assert_eq!(classify("fatal: couldn't find remote ref refs/heads/nope"), GitError::BranchNotFound);
         assert_eq!(classify("warning: Could not find remote branch nope to clone.\nfatal: Remote branch nope not found in upstream origin"), GitError::BranchNotFound);
         assert!(matches!(classify("! [remote rejected] abc -> x (pre-receive hook declined)"), GitError::Other(_)));
+        // 같은 가지에 앞서 나가지 못하는 커밋을 올리면 영어 힌트 대신 알아들을 말로 알린다
+        let rejected = "To http://127.0.0.1/gitlab/acme/design.git\n ! [rejected]        abc -> feedev/work (non-fast-forward)\nerror: failed to push some refs\nhint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.";
+        assert_eq!(classify(rejected), GitError::NonFastForward);
+        assert_eq!(classify(" ! [rejected]        abc -> x (fetch first)"), GitError::NonFastForward);
+        assert_eq!(classify(" ! [rejected]        abc -> x (stale info)"), GitError::NonFastForward);
+        assert!(GitError::NonFastForward.message().contains("새 가지 이름"));
     }
 
     /// 실제 호스트에 이름 없이 붙어 본다(공개 저장소, 읽기만). 네트워크가 필요해서 보통 때는 돌리지 않는다:

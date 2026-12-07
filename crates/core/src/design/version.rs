@@ -201,7 +201,31 @@ fn cleaned<T>(temp: &Path, result: Result<T, Error>) -> Result<T, Error> {
     result
 }
 
+/// 버전 기록에 적은 피드백 세션 가운데 이 폴더에 기록(`data/sessions/<세션>.json` 또는 확정본 `data/inbox/<세션>.md`)이 없는 것
+pub fn missing_sessions(root: &Path, sessions: &[String]) -> Vec<String> {
+    let data = root.join("data");
+    sessions
+        .iter()
+        .filter(|id| !valid_id(id) || !(data.join("sessions").join(format!("{id}.json")).is_file() || data.join("inbox").join(format!("{id}.md")).is_file()))
+        .cloned()
+        .collect()
+}
+
+/// 버전의 제목과 메모는 고객 화면(버전 고르기, 버전 기록)에 그대로 보인다. 회의에 보이는 글과 같은 내부 표기 검사를 한다
+fn check_visible(policy: &check::CheckPolicy, text: &str, what: &str) -> Result<(), Error> {
+    match policy.visible_text_hit(text) {
+        Some(hit) => Err(Error::Invalid(format!("{what}에 내부 표기 '{hit}' 가 있어 버전을 만들지 않았습니다. 이 글은 고객 화면에도 보이므로 다른 말로 쓰십시오"))),
+        None => Ok(()),
+    }
+}
+
+/// 버전 기록의 제목·메모에 내부 표기가 있으면 그 까닭(저장소에 올라오는 버전 기록을 서버가 다시 볼 때 쓴다)
+pub fn text_problem(policy: &check::CheckPolicy, title: &str, note: &str) -> Option<String> {
+    check_visible(policy, title.trim(), "버전 제목").and_then(|()| check_visible(policy, note.trim(), "버전 메모")).err().map(|e| e.to_string())
+}
+
 /// 작업본을 새 버전으로 남긴다. 검사를 통과해야 만든다. `created_at` 은 지금 시각(`2026-11-22T09:00:00.000Z`)
+/// 제목·메모에 내부 표기가 있거나, 작업본이 바로 앞 버전과 내용이 같으면(바뀐 것이 없으면) 만들지 않는다
 pub fn snapshot(root: &Path, new: &NewVersion, created_at: &str) -> Result<Manifest, Error> {
     if !valid_id(&new.id) {
         return Err(Error::Invalid("버전 이름이 필요합니다. 영문자·숫자로 시작하고 영문자, 숫자, 점, 밑줄, 줄표만 씁니다. 예: v0.1".into()));
@@ -227,6 +251,14 @@ pub fn snapshot(root: &Path, new: &NewVersion, created_at: &str) -> Result<Manif
         }
     if !design(root).join("model.json").is_file() {
         return Err(Error::Conflict("작업본(design/model.json)이 없습니다".into()));
+    }
+    if let Some(problem) = text_problem(&check::CheckPolicy::load(&design(root)), title, &new.note) {
+        return Err(Error::Invalid(problem));
+    }
+    if let Some(last) = manifests(root).last()
+        && hash_of(&design(root), true)? == last.tree_hash
+    {
+        return Err(Error::Conflict(format!("작업본이 바로 앞 버전 {} 과 내용이 같습니다. 바뀐 것이 없어 새 버전을 만들지 않았습니다. 설계를 고친 뒤 다시 만드십시오", last.id)));
     }
     let report = check::check(&design(root), check::Options { work: true });
     if !report.passed() {
@@ -337,6 +369,33 @@ mod tests {
     fn names_cannot_escape_the_folder() {
         assert!(valid_id("v0.1") && valid_id("2026-11-22_a"));
         assert!(!valid_id("../v") && !valid_id(".v") && !valid_id("a/b") && !valid_id(""));
+    }
+
+    #[test]
+    fn version_text_is_checked_and_unchanged_work_is_refused() {
+        let root = temp("visible");
+        fs::create_dir_all(root.join("design")).unwrap();
+        fs::write(root.join("design/model.json"), "{}").unwrap();
+        // 고객에게 보이는 제목·메모의 내부 표기는 검사 전에 막는다(작업본 검사 결과와 상관없이)
+        let err = snapshot(&root, &NewVersion { id: "v1".into(), title: "Claude 에이전트로 1차 반영".into(), ..Default::default() }, "2026-01-01T00:00:00.000Z").unwrap_err();
+        assert!(matches!(&err, Error::Invalid(m) if m.contains("버전 제목") && m.contains("'Claude'")), "{err}");
+        let err = snapshot(&root, &NewVersion { id: "v1".into(), title: "1차 반영".into(), note: "리뷰 대기, PR #12 참고".into(), ..Default::default() }, "2026-01-01T00:00:00.000Z").unwrap_err();
+        assert!(matches!(&err, Error::Invalid(m) if m.contains("버전 메모") && m.contains("PR #")), "{err}");
+        // 바로 앞 버전과 내용이 같으면 만들지 않는다
+        fs::create_dir_all(root.join("versions/v1")).unwrap();
+        let same = Manifest { id: "v1".into(), title: "첫 버전".into(), created_at: "2026-01-01T00:00:00.000Z".into(), based_on: None, sessions: vec![], note: String::new(), tree_hash: hash_of(&root.join("design"), true).unwrap() };
+        fs::write(root.join("versions/v1/manifest.json"), serde_json::to_string(&same).unwrap()).unwrap();
+        let err = snapshot(&root, &NewVersion { id: "v2".into(), title: "둘째".into(), based_on: Some("v1".into()), ..Default::default() }, "2026-01-02T00:00:00.000Z").unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("v1") && m.contains("바뀐 것이 없어")), "{err}");
+        assert!(!root.join("versions/v2").exists());
+        // 세션 기록은 data/sessions 나 확정본 data/inbox 에 있어야 한다
+        fs::create_dir_all(root.join("data/sessions")).unwrap();
+        fs::create_dir_all(root.join("data/inbox")).unwrap();
+        fs::write(root.join("data/sessions/S-20261117-01.json"), "{}").unwrap();
+        fs::write(root.join("data/inbox/S-20261118-01.md"), "# 확정본").unwrap();
+        let asked: Vec<String> = ["S-20261117-01", "S-20261118-01", "S-29991231-99", "../x"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(missing_sessions(&root, &asked), ["S-29991231-99", "../x"]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

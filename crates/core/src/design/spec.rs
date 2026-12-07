@@ -253,34 +253,139 @@ fn safe_sql_default(raw: &str) -> Option<String> {
     None
 }
 
+/// 배열 원소의 스키마. `array<글자>`·`string[]` 은 그 타입, 이름만 적은 `array<첨부>` 는 객체로 본다
+fn element_type_schema(ty: &str) -> Value {
+    let raw = ty.trim();
+    let generic = raw.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("array<")) && raw.ends_with('>');
+    let inner_raw = if generic {
+        raw.get(6..raw.len() - 1).unwrap_or("").trim()
+    } else if let Some(t) = raw.strip_suffix("[]") {
+        t.trim()
+    } else {
+        "string"
+    };
+    let inner = inner_raw.to_ascii_lowercase();
+    let (ety, efmt) = json_schema_type(&inner);
+    let known = matches!(ety, "integer" | "number" | "boolean" | "object" | "array") || efmt.is_some() || matches!(inner.as_str(), "string" | "text" | "str" | "");
+    if !known {
+        return json!({ "type": "object", "title": inner_raw });
+    }
+    let mut schema = json!({ "type": ety });
+    if let Some(f) = efmt {
+        schema["format"] = json!(f);
+    }
+    schema
+}
+
+/// 배열 타입인지(`array`·`list`·`string[]`·`array<…>`)
+fn is_array_field_type(ty: &str) -> bool {
+    let low = ty.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "array" | "list") || low.ends_with("[]") || low.starts_with("array<")
+}
+
+/// 목록 원소(`item.*`)를 담을 수 있는 배열인지. 글자 목록(`string[]`)은 담지 않는다(백엔드 모드의 계약 견주기와 같은 기준)
+fn is_record_list_type(ty: &str) -> bool {
+    matches!(ty.trim().to_ascii_lowercase().as_str(), "array" | "list")
+}
+
+fn with_name(field: &Value, name: &str) -> Value {
+    let mut f = field.clone();
+    if let Some(obj) = f.as_object_mut() {
+        obj.insert("name".into(), json!(name));
+    }
+    f
+}
+
+fn field_prop(f: &Value) -> Map<String, Value> {
+    let raw_ty = s(f, "type");
+    let mut prop = Map::new();
+    if is_array_field_type(raw_ty) {
+        prop.insert("type".into(), json!("array"));
+        prop.insert("items".into(), element_type_schema(raw_ty));
+    } else {
+        let (ty, fmt) = json_schema_type(raw_ty);
+        prop.insert("type".into(), json!(ty));
+        if let Some(format) = fmt {
+            prop.insert("format".into(), json!(format));
+        }
+    }
+    let desc = s(f, "desc");
+    if !desc.is_empty() {
+        prop.insert("description".into(), json!(desc));
+    }
+    if let Some(ex) = f.get("example").filter(|v| !v.is_null()) {
+        prop.insert("example".into(), ex.clone());
+    }
+    prop
+}
+
+/// 계약 필드 목록을 JSON Schema 로 옮긴다.
+/// - `item.x` 는 목록 원소의 필드다. 목록 필드(배열로 적은 `items`, 없으면 처음 나온 배열 필드)의 `items.properties` 에 넣고, 필수 여부도 원소 쪽에 둔다.
+///   목록 필드가 없으면 `items` 배열을 만들어 넣는다(백엔드 모드의 계약 견주기와 같은 해석)
+/// - `a.b` 는 `a` 객체의 `b` 속성이다
 fn fields_to_schema(fields: &[Value]) -> Value {
-    let mut props = Map::new();
-    let mut required = Vec::new();
+    let mut top: Vec<&Value> = Vec::new();
+    let mut element: Vec<Value> = Vec::new();
+    let mut nested: Vec<(String, Vec<Value>)> = Vec::new();
     for f in fields {
         let name = s(f, "name");
         if name.is_empty() {
             continue;
         }
-        let (ty, fmt) = json_schema_type(s(f, "type"));
-        let mut prop = Map::new();
-        prop.insert("type".into(), json!(ty));
-        if let Some(format) = fmt {
-            prop.insert("format".into(), json!(format));
+        if let Some(sub) = name.strip_prefix("item.").filter(|sub| !sub.is_empty()) {
+            element.push(with_name(f, sub));
+        } else if let Some((head, rest)) = name.split_once('.').filter(|(h, r)| !h.is_empty() && !r.is_empty()) {
+            match nested.iter_mut().find(|(h, _)| h == head) {
+                Some((_, v)) => v.push(with_name(f, rest)),
+                None => nested.push((head.to_string(), vec![with_name(f, rest)])),
+            }
+        } else {
+            top.push(f);
         }
-        if ty == "array" {
-            prop.insert("items".into(), json!({ "type": "string" }));
+    }
+    let holder: Option<String> = if element.is_empty() {
+        None
+    } else {
+        let lists: Vec<&str> = top.iter().filter(|f| is_record_list_type(s(f, "type"))).map(|f| s(f, "name")).collect();
+        Some(lists.iter().copied().find(|n| *n == "items").or_else(|| lists.first().copied()).unwrap_or("items").to_string())
+    };
+
+    let mut props = Map::new();
+    let mut required = Vec::new();
+    for f in &top {
+        let name = s(f, "name");
+        let mut prop = field_prop(f);
+        if holder.as_deref() == Some(name) {
+            prop.insert("type".into(), json!("array"));
+            prop.insert("items".into(), fields_to_schema(&element));
         }
-        let desc = s(f, "desc");
-        if !desc.is_empty() {
-            prop.insert("description".into(), json!(desc));
-        }
-        if let Some(ex) = f.get("example").filter(|v| !v.is_null()) {
-            prop.insert("example".into(), ex.clone());
+        if let Some((_, subs)) = nested.iter().find(|(h, _)| h == name) {
+            let inner = fields_to_schema(subs);
+            prop.insert("type".into(), json!("object"));
+            for key in ["properties", "required"] {
+                if let Some(v) = inner.get(key) {
+                    prop.insert(key.into(), v.clone());
+                }
+            }
         }
         props.insert(name.to_string(), Value::Object(prop));
         if f.get("required").and_then(Value::as_bool).unwrap_or(false) {
             required.push(json!(name));
         }
+    }
+    // 목록 필드 없이 원소 필드만 적은 계약: 원소를 담을 `items` 배열을 만든다
+    if let Some(h) = holder.as_deref()
+        && !props.contains_key(h)
+    {
+        props.insert(h.to_string(), json!({ "type": "array", "items": fields_to_schema(&element), "description": "목록(원소 필드만 적힌 계약이라 목록 필드를 더함)" }));
+        required.push(json!(h));
+    }
+    // 객체로 적지 않은 머리 이름(`author.name` 만 있음)은 객체 속성을 새로 만든다
+    for (head, subs) in &nested {
+        if props.contains_key(head) {
+            continue;
+        }
+        props.insert(head.clone(), fields_to_schema(subs));
     }
     let mut obj = Map::new();
     obj.insert("type".into(), json!("object"));
@@ -391,13 +496,18 @@ pub fn generate_openapi_json(model: &Value) -> Value {
                 if let Some(f) = fmt {
                     schema["format"] = json!(f);
                 }
-                params.push(json!({
+                let mut param = json!({
                     "name": pname,
                     "in": loc,
                     "required": loc == "path" || p.get("required").and_then(Value::as_bool).unwrap_or(false),
                     "description": s(p, "desc"),
                     "schema": schema,
-                }));
+                });
+                // 계약에 적은 예시 값(숫자 번호면 숫자). 실호출·시연이 계약 형식에 맞는 값을 쓰게 한다
+                if let Some(ex) = p.get("example").filter(|v| !v.is_null()) {
+                    param["example"] = ex.clone();
+                }
+                params.push(param);
             }
         }
         for pname in &path_params {
@@ -1007,6 +1117,56 @@ mod tests {
         assert_eq!(quote_ident("case"), "\"case\"");
         assert_eq!(quote_ident("constraint"), "\"constraint\"");
         assert_eq!(quote_ident("window"), "\"window\"");
+    }
+
+    #[test]
+    fn list_element_fields_go_under_the_list_items_not_the_top_level() {
+        let iface = |response: Value| {
+            json!({
+                "meta": { "project": "목록" },
+                "interfaces": [{ "id": "IF-01", "name": "주문 목록", "method": "GET", "path": "/api/orders/{id}/lines", "contract": {
+                    "params": [{ "name": "id", "in": "path", "type": "integer", "required": true, "example": 1 }],
+                    "response": response
+                } }]
+            })
+        };
+        let model = iface(json!([
+            { "name": "items", "type": "array", "required": true },
+            { "name": "totalCount", "type": "integer", "required": true },
+            { "name": "item.id", "type": "integer", "required": true },
+            { "name": "item.customer_id", "type": "string", "required": false },
+            { "name": "item.total_amount", "type": "integer", "required": false },
+            { "name": "item.tags", "type": "string[]" },
+            { "name": "item.files", "type": "array<AttachmentLink>" }
+        ]));
+        let b = generate_bundle_from_model(&model);
+        let op = &b.openapi_json["paths"]["/api/orders/{id}/lines"]["get"];
+        let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props.keys().collect::<Vec<_>>(), ["items", "totalCount"], "item.* 는 최상위 속성이 아니다: {schema}");
+        assert_eq!(schema["required"], json!(["items", "totalCount"]));
+        let element = &schema["properties"]["items"]["items"];
+        assert_eq!(element["type"], "object");
+        assert_eq!(element["properties"]["id"]["type"], "integer");
+        assert_eq!(element["properties"]["total_amount"]["type"], "integer");
+        assert_eq!(element["required"], json!(["id"]));
+        assert_eq!(element["properties"]["tags"]["items"]["type"], "string");
+        assert_eq!(element["properties"]["files"]["items"]["title"], "AttachmentLink");
+        // 경로 값의 예시는 계약 형식(숫자 번호)을 따른다
+        assert_eq!(op["parameters"][0]["schema"]["type"], "integer");
+        assert_eq!(op["parameters"][0]["example"], 1);
+
+        // 목록 필드가 없고 원소 필드만 있으면 items 배열을 만든다
+        let b = generate_bundle_from_model(&iface(json!([{ "name": "item.id", "type": "uuid", "required": true }, { "name": "nextCursor", "type": "string" }])));
+        let schema = &b.openapi_json["paths"]["/api/orders/{id}/lines"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["properties"]["items"]["type"], "array");
+        assert_eq!(schema["properties"]["items"]["items"]["properties"]["id"]["format"], "uuid");
+        assert!(schema["properties"].get("item.id").is_none() && schema["properties"].get("id").is_none(), "{schema}");
+        // 점으로 이은 이름(author.name)은 객체 속성이다
+        let b = generate_bundle_from_model(&iface(json!([{ "name": "author", "type": "object" }, { "name": "author.name", "type": "string", "required": true }])));
+        let schema = &b.openapi_json["paths"]["/api/orders/{id}/lines"]["get"]["responses"]["200"]["content"]["application/json"]["schema"];
+        assert_eq!(schema["properties"]["author"]["properties"]["name"]["type"], "string");
+        assert_eq!(schema["properties"]["author"]["required"], json!(["name"]));
     }
 
     #[test]

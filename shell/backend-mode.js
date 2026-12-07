@@ -37,6 +37,30 @@ const freshColDraft = (entityId = '') => ({ entityId, name: '', type: 'string', 
 const WORD_BREAK = /(?<=[_./<>,-])|(?<=\s)(?=\S)|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?=\()/;
 const wordParts = (text) => String(text ?? '').split(WORD_BREAK).filter((p) => p !== '');
 
+// 인터페이스가 대응하는 기존 API 한 줄: 'GET /api/orders/{id} (src/…/OrderController.java:42 · detail) · 현행 유지'.
+// 리빌드 초안은 코드 위치를 asIs.internal(file·line·handler)에 두고, 예전 원본은 asIs.file(그보다 앞은 source)에 둔다.
+// 회의용 보기의 원본에는 위치가 없으므로(서버가 뺀다) 그때는 위치 괄호를 붙이지 않는다. 글 한 줄로 적은 asIs 는 그대로 쓴다.
+// 화면의 호출 흐름 카드(내부용 보기)와 백엔드 지시문이 같은 꼴을 쓴다. 대응이 없으면 빈 글
+export const asIsSummary = (asIs) => {
+  if (!asIs) return '';
+  if (typeof asIs === 'string') return asIs.trim();
+  if (typeof asIs !== 'object') return '';
+  const inner = asIs.internal && typeof asIs.internal === 'object' ? asIs.internal : {};
+  const file = String(inner.file || asIs.file || asIs.source || '').trim();
+  const line = Number(inner.line ?? asIs.line);
+  const handler = String(inner.handler || asIs.handler || '').trim();
+  const where = file ? [Number.isInteger(line) && line > 0 ? `${file}:${line}` : file, handler].filter(Boolean).join(' · ') : '';
+  const api = [asIs.method, asIs.path].filter(Boolean).join(' ').trim();
+  if (!api && !where) return '';
+  return [api, where ? `(${where})` : '', asIs.disposition ? `· ${asIs.disposition}` : ''].filter(Boolean).join(' ');
+};
+
+// 글의 앞부분을 글자(코드 포인트) 단위로 딴다. 이모지를 반으로 잘라 깨진 글자를 보이지 않는다(앱의 chars().take(n) 과 같은 셈)
+const clipChars = (text, max) => {
+  const chars = Array.from(String(text ?? ''));
+  return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
+};
+
 // 오늘 날짜(이 컴퓨터 시각). 1-클릭 등록의 출처 메모에 쓴다
 const today = () => {
   const d = new Date();
@@ -78,6 +102,50 @@ export function createBackendController(ctx) {
     reqBodyForIf: '',
     simBusy: false,
     simResult: null,
+    // 실행 결과·입력값을 둔 열쇠('버전|보기'). 열쇠가 바뀌면 결과를 버리고, 보기가 바뀌면 입력값도 예시로 되돌린다
+    // (내부용에서 한 실호출의 주소·응답 본문·차이가 회의용 보기에 남지 않게)
+    runKey: '',
+    // 실호출에서 확인할 것: '' 은 성공 경로, 숫자는 일부러 보낸 오류 요청의 기대 상태(계약에 선언한 오류)
+    expectError: '',
+    // 계약에 없는 쿼리 행([{ name, value }]). 실호출에서만 보낸다
+    extraQuery: [],
+    // 동작 비교(같은 요청을 AS-IS·TO-BE 에 나란히 보내 응답끼리 견주기). 새 시스템(TO-BE) 주소와 값 비교에서 뺄 칸(null 이면 서버의 기본 칸)
+    toBeUrl: (() => {
+      try {
+        return localStorage.getItem('feedev-live-tobe-url') || '';
+      } catch {
+        return '';
+      }
+    })(),
+    ignoreText: (() => {
+      try {
+        return localStorage.getItem('feedev-compare-ignore');
+      } catch {
+        return null;
+      }
+    })(),
+    // 모든 API 비교에서 쓰기 요청(POST·PUT·PATCH·DELETE)도 보낼지(두 서버의 데이터가 바뀐다. 보내기 전에 묻는다)
+    includeWrites: false,
+    // 저장된 비교 결과({ key: '버전|보기', byIf: { API: 결과 }, summary, skipped }). 열쇠가 바뀌면 버리고 다시 받는다(내부용 보기의 설계 작업자에게만)
+    cmp: null,
+    // 받는 중인 열쇠와 한 번 받아 본 열쇠(받지 못했을 때 다시 그릴 때마다 또 받지 않게. [다시 불러오기]로 다시 받는다)
+    cmpLoading: '',
+    cmpTried: '',
+    cmpError: '',
+    // 비교 결과를 바꾼 차례. 받는 중에 새로 견준 결과가 오면 늦게 온 저장 결과(견주기 전의 것)로 덮지 않는다
+    cmpSeq: 0,
+    // 비교 중: '' · 'one'(이 API) · 'all'(이 버전의 모든 API)
+    cmpBusy: '',
+    // [비교 기록 지우기]를 보내는 중
+    cmpClearing: false,
+    // [작업본에서 계약에 반영]으로 작업본에 옮긴 뒤 같은 요청을 다시 실행할 API
+    rerunIf: null,
+    // 반영할 확정 세션(코멘트 근거·백엔드 지시문). 버전을 바꿔 세션이 닫혀도 남는다. 번호와 받아 둔 세션, 받는 중인 번호
+    refSessionId: '',
+    refSession: null,
+    refLoading: '',
+    // 마지막으로 본 지금 세션 번호(바뀌었을 때만 확정 세션으로 잡는다)
+    seenSession: '',
     // 계약 편집기 상태
     fieldDraft: freshFieldDraft(),
     colDraft: freshColDraft(),
@@ -289,6 +357,9 @@ export function createBackendController(ctx) {
 
   // 화면 배지·이 화면 API 는 지금 버전의 번들로만 그린다(받는 중에는 앞 버전의 묶음을 쓰지 않는다)
   const screenBinding = () => (bundleFresh() ? (B.bundle.screenBindings ?? []) : []).find((sb) => sb.screenId === S.screenId) ?? null;
+
+  // 인터페이스에 연결된 엔티티(지금 번들의 연결로)
+  const linkedOf = (itf) => (B.bundle?.interfaceEntities?.[itf.id] ?? []).map((eid) => (S.model?.entities ?? []).find((e) => e.id === eid)).filter(Boolean);
 
   const interfaceCountComments = (iid) =>
     countFor((c) => c.target.id === iid || c.target.id.startsWith(`${iid}:`) || c.target.id.startsWith(`${iid}.`));
@@ -567,9 +638,68 @@ export function createBackendController(ctx) {
     B.reqBodyForIf = bundleFresh() ? iid : '';
     B.pathParams = {};
     B.queryParams = {};
+    B.extraQuery = [];
+    B.expectError = '';
     for (const [k, v] of Object.entries(samp?.pathParams ?? {})) B.pathParams[k] = String(v ?? '');
     for (const [k, v] of Object.entries(samp?.queryParams ?? {})) B.queryParams[k] = String(v ?? '');
     B.reqBodyText = samp?.body != null ? JSON.stringify(samp.body, null, 2) : '';
+  };
+
+  // 실행 결과는 그 결과를 받은 버전·보기에서만 보인다. 열쇠가 바뀌면 결과를 버린다(다른 버전의 계약으로 판정한 결과, 내부용에서 한 실호출).
+  // 보기가 바뀌면(내부용 ↔ 회의용) 친 경로값·쿼리·본문도 그 API 의 예시로 되돌린다(내부용에서 넣은 실제 번호·본문이 회의용 보기에 남지 않게).
+  // 같은 보기에서 버전만 바꾸면 입력값은 둔다([작업본에서 계약에 반영]이 같은 요청을 작업본에서 다시 보내게)
+  const syncRunKey = () => {
+    const key = bundleKey();
+    if (B.runKey === key) return;
+    const prevView = B.runKey ? B.runKey.split('|').pop() : '';
+    B.runKey = key;
+    B.simResult = null;
+    // 동작 비교 결과(이 컴퓨터 주소·실제 응답 본문)도 그 버전·보기의 것만 둔다. 내부용으로 돌아오면 저장된 결과를 다시 받는다
+    if (B.cmp?.key !== key) B.cmp = null;
+    B.cmpTried = '';
+    B.cmpError = '';
+    if (prevView && prevView !== S.view && B.selectedIf) syncRunnerDefaults(B.selectedIf);
+  };
+
+  // 경로 템플릿에 실행 칸의 경로값을 넣는다({id}·:id). 값이 없으면 자리 표시를 그대로 둔다(빈 값을 보낸 것처럼 보이지 않게)
+  const fillPath = (path, values) =>
+    String(path ?? '')
+      .split('/')
+      .map((seg) => {
+        const name = seg.startsWith(':') ? (seg.slice(1).match(/^[A-Za-z0-9_]+/)?.[0] ?? '') : /^\{[^}]+\}$/.test(seg) ? seg.slice(1, -1) : '';
+        if (!name) return seg;
+        const v = String(values?.[name] ?? '').trim();
+        return v ? encodeURIComponent(v) + (seg.startsWith(':') ? seg.slice(1 + name.length) : '') : seg;
+      })
+      .join('/');
+  // 실행 칸이 보낼 쿼리: 계약의 쿼리 칸과, 실호출이면 계약에 없는 쿼리 행
+  const runQuery = (live) => {
+    const q = { ...B.queryParams };
+    if (live) for (const row of B.extraQuery) if (row.name.trim()) q[row.name.trim()] = row.value;
+    return q;
+  };
+  // 셸 작은따옴표 안에 넣을 글
+  const shq = (text) => String(text).replaceAll("'", "'\\''");
+  // cURL 명령: 실행 탭의 주소·경로값·쿼리·인증·본문을 그대로 채운다(본문이 있으면 Content-Type 도)
+  const curlCommand = (itf) => {
+    const qs = Object.entries(runQuery(true))
+      .filter(([k, v]) => k.trim() && String(v ?? '').trim())
+      .map(([k, v]) => `${encodeURIComponent(k.trim())}=${encodeURIComponent(String(v).trim())}`)
+      .join('&');
+    const base = (B.baseUrl.trim() || 'http://127.0.0.1:18080').replace(/\/+$/, '');
+    const url = `${base}${fillPath(itf.path, B.pathParams)}${qs ? `?${qs}` : ''}`;
+    const parts = [`curl -X ${itf.method.toUpperCase()} '${shq(url)}'`, `-H 'Accept: application/json'`];
+    if (B.authHeader.trim()) parts.push(`-H '${shq(`Authorization: ${B.authHeader.trim()}`)}'`);
+    if (['POST', 'PUT', 'PATCH'].includes(itf.method.toUpperCase()) && B.reqBodyText.trim()) {
+      let body = B.reqBodyText.trim();
+      try {
+        body = JSON.stringify(JSON.parse(body));
+      } catch {
+        // JSON 이 아니면 친 글 그대로 보낸다
+      }
+      parts.push(`-H 'Content-Type: application/json'`, `--data-raw '${shq(body)}'`);
+    }
+    return parts.join(' \\\n  ');
   };
 
   // ---- 4. 타겟 & 코멘트 헬퍼 ---------------------------------------------------
@@ -633,29 +763,44 @@ export function createBackendController(ctx) {
     toast(kept ? `작업본 반영 완료: ${res.action} · 기존 검사 오류 ${kept}건은 그대로 남아 있음` : `작업본 반영 완료: ${res.action}`);
   };
 
+  // 보낸 요청(실호출·동작 비교·계약 반영)이 실패했을 때의 알림. 보낼 때와 같은 버전·보기의 설계 작업자에게만 서버 글을 보인다
+  // (서버 글에는 이 컴퓨터 주소·요청 경로·작업본 검사 결과가 들 수 있다). 응답을 기다리는 동안 버전·보기를 바꿨으면 내부용 보기에서는
+  // 주소 없는 글만 보이고, 회의용 보기에서는 아무것도 띄우지 않는다(C-G: 회의 화면에 이 컴퓨터 주소·작업 알림을 두지 않음)
+  const failNotice = (sentKey, err, ms = 2600) => {
+    const text = err instanceof TypeError ? '서버에 연결하지 못했습니다' : err.message || '요청을 처리하지 못했습니다';
+    if (bundleKey() === sentKey && designer()) return toast(text, ms);
+    if (S.view === 'internal') toast('앞서 보낸 요청이 실패했습니다. 그사이 버전·보기를 바꿔 결과는 그리지 않았습니다. 돌아가 다시 보내십시오');
+  };
+
   // 작업본에 반영했으면 true. 거부되면 까닭을 알리고 false(입력 칸은 비우지 않는다).
-  // form('field' | 'column')을 주면 거부 까닭을 그 반영 칸 안에도 적어 둔다(알림이 사라진 뒤에도 고치는 동안 보이게)
+  // form('field' | 'column')을 주면 거부 까닭을 그 반영 칸 안에도 적어 둔다(알림이 사라진 뒤에도 고치는 동안 보이게).
+  // 응답을 기다리는 동안 버전·보기를 바꿨으면(회의용 등) 반영 알림을 띄우지 않고 작업본으로 옮기지도 않는다(지금 보는 원본만 다시 받는다)
   const applyContractPatch = async (reqBody, form = '') => {
     B.editBusy = true;
     B.formNote = null;
     renderInspector();
     let applied = false;
+    const sentKey = bundleKey();
     try {
       const basis = B.activeBasis ? { session: B.activeBasis.session, comment: B.activeBasis.comment } : null;
       const payload = basis ? { ...reqBody, basis } : reqBody;
       const res = await api('PATCH', '/api/backend/contract', payload);
       applied = true;
       B.activeBasis = null;
-      contractPatchNotice(res);
-      if (S.versionId !== 'work') {
-        await openWork();
-      } else {
+      if (bundleKey() !== sentKey) {
         await reloadModelAndRender();
+      } else {
+        contractPatchNotice(res);
+        if (S.versionId !== 'work') {
+          await openWork();
+        } else {
+          await reloadModelAndRender();
+        }
       }
       await ensureBundle(true);
     } catch (err) {
       // 검사에서 막힌 까닭(새로 생긴 오류 목록)을 읽을 수 있게 조금 길게 보인다
-      toast(err.message, 6000);
+      failNotice(sentKey, err, 6000);
       if (!applied && form) B.formNote = { form, text: `반영하지 않음: ${err.message}` };
     } finally {
       B.editBusy = false;
@@ -686,8 +831,10 @@ export function createBackendController(ctx) {
     }
     B.simBusy = true;
     renderInspector();
-    // 보낼 때의 API. 응답이 오기 전에 다른 API 를 골랐으면 그 결과는 버린다(다른 API 의 계약에 등록되지 않게)
+    // 보낼 때의 API 와 열쇠(버전|보기). 응답이 오기 전에 다른 API 를 골랐거나 버전·보기를 바꿨으면 그 결과는 버린다
+    // (다른 API 의 계약에 등록되지 않게, 내부용에서 보낸 실호출 결과가 회의용 보기에 그려지지 않게)
     const iid = itf.id;
+    const sentKey = bundleKey();
     try {
       const headers = {};
       if (B.authHeader.trim()) headers.authorization = B.authHeader.trim();
@@ -699,21 +846,395 @@ export function createBackendController(ctx) {
         scenario: B.scenario,
         baseUrl: B.baseUrl.trim(),
         pathParams: B.pathParams,
-        queryParams: B.queryParams,
+        queryParams: runQuery(live),
         headers,
         body: parsedBody,
+        // 실호출에서 일부러 보낸 오류 요청이면 그 기대 상태(없으면 성공 경로를 확인하는 호출)
+        expectError: live && B.expectError ? Number(B.expectError) : null,
       });
-      if (B.selectedIf === iid && res.interfaceId === iid) B.simResult = res;
+      if (B.selectedIf === iid && res.interfaceId === iid && bundleKey() === sentKey) {
+        B.simResult = res;
+        B.runKey = sentKey;
+      }
       const act = [...(S.ix?.actions.values() ?? [])].find((a) => a.interface === iid);
       if (act) playAction(act.id, S.screenId);
+    } catch (err) {
+      // 실패 글(로컬 백엔드 주소·요청 경로)은 보낼 때와 같은 버전·보기에서만 보인다(회의용 보기로 바꾼 뒤 뜨지 않게)
+      failNotice(sentKey, err);
     } finally {
       B.simBusy = false;
       renderInspector();
     }
   });
 
+  // ---- 6-2. 동작 비교: 같은 요청을 AS-IS(기존 시스템)·TO-BE(새 시스템)에 나란히 보내 응답끼리 견준다 ----------
+  // 실호출과 같은 관문(서버가 정한다)을 따르고, 내부용 보기의 설계 작업자에게만 보인다(회의용 보기에는 주소·응답 본문을 그리지 않음).
+  // 결과는 서버에 저장되어 다시 들어와도 보이고, 설계 계약과 견주는 이름 대조 이관률과는 따로 센다
+  const VERDICT_LABEL = { same: '같음', different: '다름', error: '오류', skipped: '건너뜀' };
+  const DIFF_LABEL = {
+    status: '상태 다름',
+    header: '머리글 다름',
+    name: '이름 다름',
+    missing: '새 시스템에 없음',
+    extra: '새 시스템에만 있음',
+    type: '타입 다름',
+    value: '값 다름',
+    length: '목록 길이 다름',
+    body: '본문 다름',
+  };
+  const compareAllowed = () => designer() && Boolean(B.bundle?.liveAllowed);
+  const cmpFresh = () => Boolean(B.cmp) && B.cmp.key === bundleKey();
+  // 같지만 성공(2xx)이 아닌 결과(로그인으로 보낸 3xx, 두 시스템의 같은 오류): 같은 동작이지만 업무 응답(성공 경로)을 견준 것이 아니다(F-2).
+  // 서버 요약 줄('성공 경로 미확인…')과 같은 기준(기존 시스템의 상태가 2xx 가 아님)으로 같음과 나눠 보이고 세며, 통과율에 넣지 않는다고 알린다.
+  // 저장 결과(asIs.status)와 요약 항목(asIsStatus)을 함께 읽는다
+  const statusOf = (r) => Number(r?.asIsStatus ?? r?.asIs?.status);
+  const unconfirmed = (r) => {
+    const st = statusOf(r);
+    return r?.verdict === 'same' && Number.isFinite(st) && (st < 200 || st >= 300);
+  };
+  // 동작 비교 통과율이 보이는 곳(데스크톱 앱의 [구현 · 추적])
+  const PASS_RATE = `${EMBED ? '' : '데스크톱 앱의 '}[구현 · 추적]의 동작 비교 통과율`;
+  // 값 비교에서 뺄 칸(쉼표·줄바꿈으로 나눔). 사람이 아직 고치지 않았으면 서버의 기본 칸(시각류)
+  const ignoreText = () => (B.ignoreText ?? (B.bundle?.compareIgnore ?? []).join(', '));
+  const ignoreList = () =>
+    ignoreText()
+      .split(/[,\n]/)
+      .map((t) => t.trim())
+      .filter(Boolean);
+  const shortWhen = (iso) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  };
+  // 요약: 같음 n · 다름 m · 오류 k / 전체 API t(아직 견주지 않은 API 가 있으면 함께).
+  // 같음 가운데 성공 경로를 확인하지 않은 것(2xx 가 아님)은 '성공 경로 미확인 u'로 따로 센다(데스크톱 카드와 같은 셈)
+  const compareSummaryText = (sum) => {
+    if (!sum) return '';
+    const done = (sum.same ?? 0) + (sum.different ?? 0) + (sum.errors ?? 0);
+    const rest = Math.max(0, (sum.total ?? 0) - done);
+    const loose = (sum.items ?? []).filter(unconfirmed).length;
+    return `같음 ${(sum.same ?? 0) - loose}${loose ? ` · 성공 경로 미확인 ${loose}` : ''} · 다름 ${sum.different ?? 0} · 오류 ${sum.errors ?? 0} / 전체 API ${sum.total ?? 0}${rest ? ` · 아직 견주지 않음 ${rest}` : ''}`;
+  };
+  // 그린 뒤에 다시 그린다. 인스펙터에 글을 쓰는 중이거나 단추를 누르는 중이면 미룬다(ensureBundle 과 같다)
+  const redrawSoon = () => {
+    if (typingInInspector() || pointerHeld) B.renderPending = true;
+    else renderInspector();
+  };
+  // 저장된 비교 결과를 받는다(지금 버전·보기). 같은 열쇠는 한 번만 받는다(받지 못하면 까닭과 [다시 불러오기])
+  const ensureComparisons = async (force = false) => {
+    if (!compareAllowed()) return;
+    const key = bundleKey();
+    if (!force && (cmpFresh() || B.cmpLoading === key || B.cmpTried === key)) return;
+    B.cmpLoading = key;
+    B.cmpTried = key;
+    const seq = ++B.cmpSeq;
+    try {
+      const res = await api('GET', `/api/backend/equivalence?version=${encodeURIComponent(S.versionId)}&view=${encodeURIComponent(S.view)}`);
+      // 버전·보기가 바뀌었거나, 받는 사이에 새로 견준 결과가 왔으면(compareApis) 이 응답은 버린다
+      if (key !== bundleKey() || seq !== B.cmpSeq) return;
+      B.cmp = { key, byIf: Object.fromEntries((res.results ?? []).map((r) => [r.interfaceId, r])), summary: res.summary ?? null, skipped: [] };
+      B.cmpError = '';
+    } catch (err) {
+      if (key === bundleKey() && seq === B.cmpSeq) B.cmpError = `저장된 비교 결과를 불러오지 못했습니다: ${err instanceof TypeError ? '서버에 연결하지 못했습니다' : err.message}`;
+    } finally {
+      if (B.cmpLoading === key) B.cmpLoading = '';
+    }
+    if (key === bundleKey() && B.tab === 'runner') redrawSoon();
+  };
+
+  // 이 API(실행 칸의 요청) 또는 이 버전의 모든 API(계약의 예시 요청)를 두 주소에 보내 견준다. 쓰기 요청을 함께 보내면 먼저 묻는다
+  const compareApis = guard(async (itf, all) => {
+    if (!B.toBeUrl.trim()) {
+      toast('TO-BE 주소(새 시스템)를 먼저 적으십시오');
+      $('backend-inspector')?.querySelector('[data-fk="rn-tobe"]')?.focus();
+      return;
+    }
+    const method = String(itf.method ?? '').toUpperCase();
+    let parsedBody = null;
+    if (!all && ['POST', 'PUT', 'PATCH'].includes(method) && B.reqBodyText.trim()) {
+      try {
+        parsedBody = JSON.parse(B.reqBodyText);
+      } catch {
+        return toast('요청 본문(JSON)이 올바른 JSON 형식이 아닙니다');
+      }
+    }
+    // 물을 때의 열쇠(버전|보기). 묻는 동안 바뀌면 보내지 않는다(아래)
+    const askedKey = bundleKey();
+    // 한 API 의 나란히 비교도 쓰기 요청(GET·HEAD 가 아님)이면 보내기 전에 묻는다. 같은 요청이 두 시스템에 모두 가서 데이터를 바꿀 수 있다
+    if (!all && !['GET', 'HEAD'].includes(method)) {
+      const answer = await confirmBox({
+        title: '쓰기 요청 나란히 보내기',
+        text: `${method} ${itf.path} 요청을 기존 시스템(AS-IS)과 새 시스템(TO-BE)에 함께 보냅니다. 이 요청이 두 시스템의 데이터를 만들거나 바꾸거나 지울 수 있습니다. 시험용 데이터가 있는 서버에만 보내십시오.`,
+        ok: '두 시스템에 보내기',
+      });
+      if (!answer.ok) return;
+    }
+    if (all && B.includeWrites) {
+      const answer = await confirmBox({
+        title: '쓰기 요청도 보내기',
+        text: '이 버전의 모든 API 를 계약의 예시 요청으로 두 시스템에 보냅니다. 쓰기 요청(POST·PUT·PATCH·DELETE)이 기존 시스템과 새 시스템의 데이터를 바꿉니다. 시험용 데이터가 있는 서버에만 보내십시오.',
+        ok: '쓰기 요청도 보내기',
+      });
+      if (!answer.ok) return;
+    }
+    // 묻는 동안 버전·보기가 바뀌었으면(앱이 버전·보기 명령을 보냄 등) 보내지 않는다. 확인한 API·계약과 다른 버전으로 쓰기 요청을 두 시스템에 보내지 않게.
+    // 알림은 내부용 보기에서만(회의 화면에 작업 알림을 두지 않음)
+    if (bundleKey() !== askedKey) {
+      if (S.view === 'internal') toast('묻는 동안 버전·보기가 바뀌어 보내지 않았습니다. 지금 보는 API 에서 다시 누르십시오', 5000);
+      return;
+    }
+    try {
+      localStorage.setItem('feedev-live-backend-url', B.baseUrl.trim());
+      localStorage.setItem('feedev-live-tobe-url', B.toBeUrl.trim());
+    } catch {}
+    // 보낼 때의 열쇠(버전|보기). 응답이 오기 전에 버전·보기를 바꿨으면 그 결과는 그리지 않는다(저장은 서버가 이미 했다)
+    const sentKey = bundleKey();
+    B.cmpBusy = all ? 'all' : 'one';
+    renderInspector();
+    try {
+      const headers = {};
+      if (B.authHeader.trim()) headers.authorization = B.authHeader.trim();
+      const res = await api('POST', '/api/backend/equivalence', {
+        version: S.versionId,
+        view: S.view,
+        interfaceId: all ? '' : itf.id,
+        all,
+        includeWrites: all && B.includeWrites,
+        asIsUrl: B.baseUrl.trim(),
+        toBeUrl: B.toBeUrl.trim(),
+        pathParams: B.pathParams,
+        queryParams: runQuery(true),
+        headers,
+        body: parsedBody,
+        ignoreFields: ignoreList(),
+      });
+      if (bundleKey() !== sentKey) return;
+      const byIf = { ...(cmpFresh() ? B.cmp.byIf : {}) };
+      for (const r of res.results ?? []) if (r.verdict !== 'skipped') byIf[r.interfaceId] = r;
+      // 받는 중인 저장 결과(견주기 전의 것)가 늦게 와서 이 결과를 덮지 않게 차례를 올린다
+      B.cmpSeq += 1;
+      B.cmp = {
+        key: sentKey,
+        byIf,
+        summary: res.summary ?? null,
+        skipped: all ? (res.results ?? []).filter((r) => r.verdict === 'skipped') : (B.cmp?.skipped ?? []),
+        capped: all ? Boolean(res.capped) : Boolean(B.cmp?.capped),
+        cappedAt: all ? (res.results ?? []).length : (B.cmp?.cappedAt ?? 0),
+        dropped: res.droppedHeaders ?? [],
+      };
+      B.cmpError = '';
+      const one = (res.results ?? [])[0];
+      toast(all ? `이 버전의 모든 API 를 견줬습니다 · ${compareSummaryText(res.summary)}` : `나란히 비교: ${VERDICT_LABEL[one?.verdict] ?? '끝남'}${one?.diffSummary ? ` · ${one.diffSummary}` : ''}`, 5000);
+    } catch (err) {
+      // 막힌 까닭·실패 글(이 컴퓨터 주소)은 보낼 때와 같은 버전·보기에서만 보인다
+      failNotice(sentKey, err);
+    } finally {
+      B.cmpBusy = '';
+      renderInspector();
+      // 결과 칸을 보이는 곳으로(실행 칸 아래에 있다)
+      $('backend-inspector')?.querySelector('[data-fk="cmp-card"]')?.scrollIntoView({ block: 'nearest' });
+    }
+  });
+
+  // [비교 기록 지우기](F-3): 이 버전의 저장된 동작 비교 기록을 모두 지운다. 되돌릴 수 없으므로 먼저 묻는다.
+  // 잘못 견준 기록(틀린 TO-BE 주소로 모두 오류 등)을 지우고 다시 견줄 때 쓴다. 지우면 이 칸의 결과·요약과 통과율이 남은 기록으로 다시 셈한다
+  const clearComparisons = guard(async () => {
+    const key = bundleKey();
+    const count = (cmpFresh() ? B.cmp.summary?.items?.length : 0) ?? 0;
+    const label = S.versionId === 'work' ? '작업본' : `${S.versionId} 버전`;
+    const answer = await confirmBox({
+      title: '비교 기록 지우기',
+      text: `${label}에서 견준 API ${count}개의 동작 비교 기록을 모두 지웁니다. 되돌릴 수 없습니다. 설계 계약과 두 시스템의 데이터는 그대로이며, ${PASS_RATE}은 지운 뒤 남은 기록으로 다시 셉니다.`,
+      ok: '지우기',
+    });
+    // 묻는 동안 버전·보기를 바꿨으면 지우지 않는다(보던 버전이 아닌 기록을 지우지 않게). 알림은 내부용 보기에서만
+    if (!answer.ok) return;
+    if (key !== bundleKey()) {
+      if (S.view === 'internal') toast(`묻는 동안 버전·보기가 바뀌어 ${label}의 비교 기록을 지우지 않았습니다. 지울 버전에서 다시 누르십시오`, 5000);
+      return;
+    }
+    B.cmpClearing = true;
+    renderInspector();
+    try {
+      const res = await api('DELETE', `/api/backend/equivalence?version=${encodeURIComponent(S.versionId)}&view=${encodeURIComponent(S.view)}`);
+      if (key === bundleKey()) {
+        // 받는 중인 저장 결과(지우기 전의 것)가 늦게 와서 덮지 않게 차례를 올리고, 남은 기록을 다시 받는다
+        B.cmpSeq += 1;
+        B.cmp = null;
+        B.cmpTried = '';
+        toast(`${label}의 동작 비교 기록 ${res.deleted ?? 0}건을 지웠습니다. 다시 견주려면 [나란히 비교]나 [이 버전의 모든 API 비교]를 누르십시오`, 5000);
+      }
+    } catch (err) {
+      failNotice(key, err);
+    } finally {
+      B.cmpClearing = false;
+      renderInspector();
+    }
+    if (key === bundleKey()) await ensureComparisons(true);
+  });
+
+  // JSON 을 줄마다 그 줄의 자리와 함께 편다. 자리는 서버의 차이 자리와 같은 꼴(article.title, articles[0].id)이라 다른 칸의 줄을 강조할 수 있다
+  const jsonLines = (value) => {
+    const lines = [];
+    const walk = (v, path, depth, label, last) => {
+      const pad = '  '.repeat(depth);
+      const head = label != null ? `${JSON.stringify(label)}: ` : '';
+      const comma = last ? '' : ',';
+      if (v && typeof v === 'object') {
+        const isArr = Array.isArray(v);
+        const entries = isArr ? v.map((x, i) => [i, x]) : Object.entries(v);
+        if (!entries.length) return lines.push({ text: `${pad}${head}${isArr ? '[]' : '{}'}${comma}`, path });
+        lines.push({ text: `${pad}${head}${isArr ? '[' : '{'}`, path });
+        entries.forEach(([k, x], i) => walk(x, isArr ? `${path}[${k}]` : path ? `${path}.${k}` : k, depth + 1, isArr ? null : k, i === entries.length - 1));
+        return lines.push({ text: `${pad}${isArr ? ']' : '}'}${comma}`, path });
+      }
+      return lines.push({ text: `${pad}${head}${JSON.stringify(v)}${comma}`, path });
+    };
+    walk(value, '', 0, null, true);
+    return lines;
+  };
+  // 한쪽 응답에서 강조할 자리: 값·타입·길이는 그 자리, 없는 칸은 기존 쪽, 더한 칸은 새 쪽, 이름이 다른 칸은 양쪽의 그 칸 전체
+  const hitTest = (diffs, side) => {
+    const exact = new Set();
+    const tree = [];
+    for (const d of diffs ?? []) {
+      if (['status', 'header', 'body'].includes(d.kind)) continue;
+      if (d.kind === 'missing') {
+        if (side === 'asIs') tree.push(d.path);
+      } else if (d.kind === 'extra') {
+        if (side === 'toBe') tree.push(d.path);
+      } else if (d.kind === 'name') {
+        const cut = d.path.lastIndexOf('.');
+        tree.push(side === 'toBe' ? `${cut >= 0 ? `${d.path.slice(0, cut)}.` : ''}${d.toBe}` : d.path);
+      } else exact.add(d.path);
+    }
+    return (path) => exact.has(path) || tree.some((p) => path === p || path.startsWith(`${p}.`) || path.startsWith(`${p}[`));
+  };
+  const diffValue = (v) => (v == null ? '(없음)' : typeof v === 'string' ? v : JSON.stringify(v));
+  // 보내지 않은 API 를 까닭(서버가 적은 diffSummary)으로 묶는다: [[까닭, [결과…]], …] (처음 나온 차례)
+  const skippedGroups = (list) => {
+    const groups = new Map();
+    for (const r of list) {
+      const why = r.diffSummary || '보내지 않음';
+      if (!groups.has(why)) groups.set(why, []);
+      groups.get(why).push(r);
+    }
+    return [...groups.entries()];
+  };
+  // [비교 결과 복사]: 판정과 다른 자리만 담는다(이 컴퓨터 주소와 응답 본문·값은 넣지 않는다)
+  const compareMarkdown = (itf, res) => {
+    const diffs = res.differences ?? [];
+    return [
+      `### 동작 비교 결과 · ${itf.id} ${itf.method} ${itf.path}`,
+      `- 보낸 요청: ${res.method} ${res.url} (같은 요청을 기존 시스템·새 시스템에 보냄)`,
+      `- 판정: ${VERDICT_LABEL[res.verdict] ?? res.verdict}${res.diffSummary ? ` · ${res.diffSummary}` : ''}`,
+      `- 응답 상태: 기존 ${res.asIs?.status ?? '응답 없음'} · 새 ${res.toBe?.status ?? '응답 없음'}`,
+      ...diffs.slice(0, 30).map((d) => `- ${DIFF_LABEL[d.kind] ?? d.kind}: ${d.path || '(본문)'}${d.kind === 'name' ? ` → ${d.toBe}` : ''}`),
+      diffs.length > 30 ? `- 외 ${diffs.length - 30}건` : null,
+      res.ignored?.length ? `- 값을 견주지 않은 칸: ${res.ignored.join(', ')}` : null,
+      `- 기준 계약: ${S.versionId === 'work' ? '작업본' : S.versionId}`,
+      '- (주소와 응답 본문은 넣지 않음)',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+
   // ---- 7. AI 에이전트용 백엔드 구현/수정 프롬프트 조립 --------------------------
-  const buildAgentBackendPrompt = (itf, linkedEntities, apiComments) => {
+  // 반영할 확정 세션(코멘트 근거·지시문에 쓰는 세션). 확정해 공유한 세션만 쓴다(작업 입력은 확정본뿐). 버전과 상관없이 고른다
+  const sharedSessions = () => (S.sessions ?? []).filter((s) => s.status === 'shared');
+  // 지금 고른 확정 세션(받아 둔 것). 지금 세션이 그 세션이면 지금 세션을 쓴다(10초 받아 오기로 새것).
+  // 그 세션이 그사이 확정이 아니게 되었으면(폐기·공유 취소. 지금 세션과 10초마다 받는 세션 목록으로 안다) 고르기를 풀고 알린다
+  // (받아 둔 옛 사본의 코멘트를 확정본으로 지시문·근거에 쓰지 않게. C-G·UX-17 '확정된 세션의 코멘트만')
+  const refSession = () => {
+    const id = B.refSessionId;
+    if (!id) return null;
+    // 지금 세션(그 세션이면)과 세션 목록 가운데 하나라도 확정이 아니라고 하면 푼다(10초 받아 오기는 목록을 먼저, 세션을 뒤에 받는다)
+    const gone = [S.session?.id === id ? S.session : null, (S.sessions ?? []).find((x) => x.id === id)].find((x) => x && x.status !== 'shared');
+    if (gone) {
+      dropRefSession(id, gone.status);
+      return null;
+    }
+    if (S.session?.id === id) return S.session;
+    return B.refSession?.id === id ? B.refSession : null;
+  };
+  // 반영할 확정 세션 고르기를 푼다. 그 세션의 코멘트를 근거로 잡아 둔 계약 편집도 푼다(서버도 확정이 아닌 세션의 근거는 받지 않는다).
+  // 알림은 내부용 보기에서만 띄운다(회의 화면에 작업 방식을 두지 않음)
+  const dropRefSession = (id, status) => {
+    B.refSessionId = '';
+    B.refSession = null;
+    if (B.activeBasis?.session === id) B.activeBasis = null;
+    if (S.view === 'internal')
+      toast(`반영할 확정 세션(${id})이 ${status === 'discarded' ? '폐기' : '공유 취소'}되어 고르기를 풀었습니다. 그 세션의 코멘트는 지시문과 계약 근거에 쓰지 않습니다`, 6000);
+  };
+  // 10초 받아 오기·코멘트 바뀜 뒤: 고른 확정 세션이 그사이 폐기·공유 취소되었으면 고르기를 풀고 다시 그린다(옛 사본으로 그린 지시문이 남지 않게)
+  const checkRefSession = () => {
+    if (!B.refSessionId) return false;
+    refSession();
+    return !B.refSessionId;
+  };
+  // 지금 세션이 바뀌었고 확정 세션이면 반영할 세션으로 잡는다. 버전을 바꿔 세션이 닫혀도(작업본으로 옮김) 잡은 세션은 남는다
+  const captureRefSession = () => {
+    const id = S.session?.id ?? '';
+    if (id === B.seenSession) return;
+    B.seenSession = id;
+    if (S.session?.status === 'shared') {
+      B.refSessionId = id;
+      B.refSession = S.session;
+    }
+  };
+  // 반영할 확정 세션을 고른다(빈 번호면 고르지 않음). 지금 세션이 아니면 받아 온다. 확정해 공유한 세션일 때만 잡는다
+  // (목록은 확정 세션만 보이지만, 고른 사이에 폐기·공유 취소되었을 수 있다)
+  const pickRefSession = async (id) => {
+    B.refSessionId = id || '';
+    B.refSession = null;
+    if (id && S.session?.id === id) {
+      if (S.session.status === 'shared') B.refSession = S.session;
+      else dropRefSession(id, S.session.status);
+      return renderInspector();
+    }
+    if (!id) return renderInspector();
+    B.refLoading = id;
+    renderInspector();
+    try {
+      const sess = await api('GET', `/api/sessions/${encodeURIComponent(id)}`);
+      if (B.refSessionId === id) {
+        if (sess.status === 'shared') B.refSession = sess;
+        else dropRefSession(id, sess.status);
+      }
+    } catch (err) {
+      if (B.refSessionId === id) {
+        B.refSessionId = '';
+        B.refSession = null;
+        toast(`확정 세션을 불러오지 못했습니다: ${err.message}`, 6000);
+      }
+    } finally {
+      if (B.refLoading === id) B.refLoading = '';
+      renderInspector();
+    }
+  };
+  // 이 API·연결 엔티티에 달린 코멘트인지
+  const aboutApi = (itf, linkedEntities) => {
+    const entIds = new Set(linkedEntities.map((e) => e.id));
+    return (c) => {
+      const tid = c.target?.id ?? '';
+      return tid === itf.id || tid.startsWith(`${itf.id}:`) || tid.startsWith(`${itf.id}.`) || entIds.has(tid) || [...entIds].some((eid) => tid.startsWith(`${eid}.`));
+    };
+  };
+  // 확정 세션의 코멘트 가운데 이 API 에 단 것(공유에서 뺀 코멘트는 늘 뺀다. 내부용 보기에서는 내부 메모도 확정본에 든다)
+  const refComments = (itf, linkedEntities) => {
+    const ref = refSession();
+    if (!ref) return { ref: null, list: [], excluded: 0 };
+    const about = aboutApi(itf, linkedEntities);
+    const mine = (ref.comments ?? []).filter((c) => about(c) && (S.view === 'internal' || !c.internal));
+    return { ref, list: mine.filter((c) => c.include !== false), excluded: mine.filter((c) => c.include === false).length };
+  };
+  // 근거로 잡을 수 있는 확정 코멘트인지: 내부 메모가 아니고 공유 대상(서버도 같은 규칙으로 막는다)
+  const basisOk = (c) => !c.internal && c.include !== false;
+  // 근거로 잡는다. 화면에 보일 글(발언자·세션·본문 앞부분)을 함께 둔다. 서버에 보내는 것은 세션·코멘트 번호뿐
+  const takeBasis = (ref, c) => {
+    B.activeBasis = { session: ref.id, comment: c.id, speaker: c.speaker ?? '', text: clipChars(c.text, 160), version: ref.versionId ?? '' };
+  };
+
+  const buildAgentBackendPrompt = (itf, linkedEntities, apiComments, meta = {}) => {
     const act = [...(S.ix?.actions.values() ?? [])].find((a) => a.interface === itf.id);
     const fn = S.ix?.functions.get(itf.function);
     const reqIds = fn?.requirements ?? [];
@@ -728,15 +1249,22 @@ export function createBackendController(ctx) {
     ].filter(Boolean);
     const normPath = itf.path.replace(/:([A-Za-z0-9_]+)/g, '{$1}');
     const oaOp = B.bundle?.openapiJson?.paths?.[normPath]?.[itf.method.toLowerCase()] ?? itf.contract ?? {};
-    const asIsInfo = itf.asIs
-      ? typeof itf.asIs === 'string'
-        ? itf.asIs
-        : `${itf.asIs.method ?? ''} ${itf.asIs.path ?? ''} (${itf.asIs.file ?? ''})`.trim()
-      : '신규';
+    // 기존 API 와 코드 위치(내부용 보기의 원본에만 있음). 위치를 모르면 빈 괄호를 붙이지 않는다
+    const asIsInfo = itf.asIs ? asIsSummary(itf.asIs) || '기존 API(위치 정보 없음)' : '신규';
 
-    const commentLines = apiComments.length
-      ? apiComments.map((c) => `- [${c.id} · ${c.kind} · ${c.target.id}] ${c.text}`).join('\n')
-      : '- (등록된 코멘트 없음 — 현재 설계 계약을 기준으로 구현·검증)';
+    // 코멘트는 확정한 세션의 확정본(공유 대상)만 넣는다. 확정 전 세션의 코멘트는 넣지 않고 넣지 않았다고 적는다
+    const ref = meta.ref ?? null;
+    const commentLines = [
+      ref
+        ? `(확정한 피드백 세션 ${ref.id} · ${ref.title ?? ''} · 기준 ${ref.versionId ?? ''}의 확정본 코멘트만 넣음${meta.excluded ? ` · 공유에서 뺀 ${meta.excluded}건은 넣지 않음` : ''})`
+        : '(반영할 확정 세션을 고르지 않음 — 지금 계약을 기준으로 구현·검증)',
+      ...(apiComments.length
+        ? apiComments.map((c) => `- [${c.id} · ${c.kind} · ${c.speaker ?? ''}${c.internal ? ' · 내부 메모' : ''} · ${c.target.id}] ${c.text}`)
+        : [ref ? '- (이 API·데이터에 단 확정 코멘트 없음)' : '- (등록된 코멘트 없음 — 현재 설계 계약을 기준으로 구현·검증)']),
+      meta.pending ? `- 참고: 확정 전 세션 ${meta.pending.id} 의 코멘트 ${meta.pending.count}건은 넣지 않았습니다(확정해 공유한 뒤 반영)` : null,
+    ]
+      .filter(Boolean)
+      .join('\n');
 
     const entLines = linkedEntities.length
       ? linkedEntities
@@ -747,6 +1275,7 @@ export function createBackendController(ctx) {
     return [
       `# FEEDEV 백엔드 API 구현 · 수정 지시문`,
       `대상 인터페이스: ${itf.id} — ${itf.method} ${itf.path} (${itf.name})`,
+      `계약 기준: ${S.versionId === 'work' ? '작업본(최신 계약)' : `고정 버전 ${S.versionId}`}${ref ? ` · 코멘트: 확정 세션 ${ref.id}` : ''}`,
       `연결 화면: ${S.screenId ? `${S.screenId} (${S.ix?.screens.get(S.screenId)?.title ?? ''})` : '공통'}`,
       `AS-IS 매핑: ${asIsInfo}`,
       `추적 설계 번호: ${refs.join(', ')}`,
@@ -932,7 +1461,8 @@ export function createBackendController(ctx) {
                   : '정의된 세부 필드가 없습니다.',
             ),
       ),
-      canEdit ? renderFieldQuickEditor(itf) : renderWorkSwitchHint(),
+      // 작업본에서 고치는 동안 반영할 확정 세션의 코멘트를 함께 본다(근거로 잡을 수 있다)
+      canEdit ? [renderRefCommentsBox(itf, linkedOf(itf)), renderFieldQuickEditor(itf)] : renderWorkSwitchHint(),
     ];
   };
 
@@ -1158,14 +1688,63 @@ export function createBackendController(ctx) {
     }
   };
 
-  // 근거로 고른 코멘트 표시와 해제 단추
+  // 근거로 고른 코멘트 표시와 해제 단추. 고치는 동안 근거의 글·발언자·세션(기준 버전)을 함께 보인다
   const basisChip = () =>
     B.activeBasis
       ? [
           h('span', { class: 'chip 합의' }, `근거: ${B.activeBasis.comment}`),
+          h(
+            'span',
+            { class: 'meta', 'data-fk': 'basis-detail', title: B.activeBasis.text || '' },
+            [
+              B.activeBasis.speaker,
+              `${B.activeBasis.session}${B.activeBasis.version ? `(기준 ${B.activeBasis.version})` : ''}`,
+              B.activeBasis.text ? `“${Array.from(B.activeBasis.text).length > 48 ? `${clipChars(B.activeBasis.text, 48)}…` : B.activeBasis.text}”` : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ),
           h('button', { type: 'button', class: 'tb mini', 'data-fk': 'basis-clear', onclick: () => ((B.activeBasis = null), renderInspector()) }, '근거 해제'),
         ]
       : null;
+
+  // 작업본에서 계약을 고치는 동안 보는 확정 코멘트(이 API·데이터에 단 것). 고르면 그 코멘트를 근거로 잡는다
+  const renderRefCommentsBox = (itf, linkedEntities) => {
+    const { ref, list } = refComments(itf, linkedEntities);
+    if (!ref || !list.length) return null;
+    return h(
+      'div',
+      { class: 'bx-form', 'data-fk': 'ref-comments' },
+      h('div', { class: 'row' }, h('strong', { style: 'font-size:12px' }, `확정 코멘트 · ${ref.id}(기준 ${ref.versionId}) ${list.length}건`), h('span', { class: 'meta' }, '읽기 전용 · [근거로]를 누르면 고칠 때 근거가 함께 남습니다')),
+      ...list.map((c) =>
+        h(
+          'div',
+          { class: 'row', 'data-fk': `ref-${c.id}` },
+          h('span', { class: 'mono' }, c.id),
+          h('span', { class: 'chip' }, c.kind),
+          h('span', { class: 'meta' }, c.speaker ?? ''),
+          c.internal ? h('span', { class: 'chip 내부' }, '내부') : null,
+          h('span', { style: 'flex:1;min-width:120px' }, c.text),
+          basisOk(c)
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'tb mini',
+                  'data-fk': `ref-basis-${c.id}`,
+                  disabled: B.activeBasis?.session === ref.id && B.activeBasis?.comment === c.id,
+                  onclick: () => {
+                    takeBasis(ref, c);
+                    renderInspector();
+                  },
+                },
+                '근거로',
+              )
+            : null,
+        ),
+      ),
+    );
+  };
 
   // 선택지에 지금 값이 없으면(원본에 다른 타입이 적힌 항목) 그 값도 선택지로 넣어 보이게 한다
   const withCurrent = (options, current) => (current && !options.includes(current) ? [current, ...options] : options);
@@ -1348,6 +1927,112 @@ export function createBackendController(ctx) {
     );
   };
 
+  // 실행 결과를 코멘트나 이슈에 붙일 Markdown. 응답 본문은 넣지 않는다(개인정보가 들 수 있음). 로컬 백엔드 주소도 넣지 않는다(경로만)
+  const resultMarkdown = (itf, sr) => {
+    const d = sr.contractCheck ?? {};
+    // 보낸 경로(이 컴퓨터 주소 없음). 서버가 비밀값 이름의 경로값·쿼리 값(?access_token=…)을 가린 경로(shownPath)를 주면 그것을 쓴다
+    // (이 글은 코멘트·이슈에 붙여 넣으므로 친 토큰이 고객에게 보이는 코멘트·저장 기록에 남지 않게. 동작 비교 결과의 보낸 주소와 같은 규칙)
+    const path = typeof sr.shownPath === 'string' && sr.shownPath ? sr.shownPath : (() => {
+      try {
+        const u = new URL(sr.url, 'http://local');
+        return `${u.pathname}${u.search}`;
+      } catch {
+        return String(sr.url ?? '');
+      }
+    })();
+    const line = (label, list) => (list?.length ? `- ${label}: ${list.join(', ')}` : null);
+    return [
+      `### ${sr.mode === 'live' ? '레거시 실호출' : '계약 예시 실행'} 결과 · ${itf.id} ${itf.method} ${itf.path}`,
+      `- 보낸 요청: ${sr.method} ${path}${sr.mode === 'live' ? ` (확인할 것: ${sr.expectError ? `일부러 보낸 오류 요청 ${sr.expectError}` : '성공 경로'})` : ''}`,
+      `- 응답: HTTP ${sr.status}${sr.durationMs != null ? ` · ${sr.durationMs}ms` : ''} (계약의 성공 상태 ${d.expectedStatus ?? '-'})`,
+      `- 판정: ${d.checked !== false && d.passed ? (d.warnings?.length ? '⚠' : '✓') : '⚠'} ${d.summary ?? ''}`,
+      line('필수 누락 필드', d.missingFields),
+      line('타입 불일치', d.typeMismatches),
+      line('이름 표기 차이', (d.nameVariants ?? []).map((v) => `${v.declared} ↔ ${v.actual}`)),
+      line('미선언 응답 필드', d.undeclaredFields),
+      line('응답에 없는 선택 필드(정보)', d.optionalMissing),
+      line('경고', d.warnings),
+      line('보내지 않은 머리글', sr.droppedHeaders),
+      sr.headers?.location ? `- Location: ${sr.headers.location}` : null,
+      `- 기준 계약: ${S.versionId === 'work' ? '작업본' : S.versionId}`,
+      '- (응답 본문은 넣지 않음)',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  };
+
+  // 버전·세션 고르기 칸이 있는 곳: 브라우저에서는 위쪽 막대, 데스크톱 앱(끼워 넣기)에서는 앱의 왼쪽 패널(shell.js 의 PICKERS_AT 과 같은 낱말)
+  const PICKERS_AT = EMBED ? '왼쪽' : '위의';
+  // 차이를 코멘트로 남기는 길(지금 코멘트를 달 수 없을 때). 코멘트 칸의 안내(shell.js commentHint)와 같은 판단으로 지금 이 자리에서 할 수 있는 일을 알린다:
+  // 다른 버전의 진행 중 세션을 고른 채면 그 버전으로 돌아가기, 작업본이면 고정된 버전을 고른 뒤 [새 세션](작업본에는 세션을 열 수 없음),
+  // 이 버전에 진행 중 세션이 있으면 [피드백 세션]에서 고르기. 고정 버전에 진행 중 세션이 없으면 담당자는 [새 세션](start), 아니면 담당자에게 요청(ask)
+  const sessionWay = (goal, start, ask) => {
+    const owner = S.viewer?.role === 'owner';
+    const work = Boolean((S.versions ?? []).find((v) => v.id === S.versionId)?.work);
+    // 돌아가는 단추 이름: 웹 코멘트 칸은 'v0.2 버전으로 돌아가 코멘트 달기', 데스크톱 앱(끼워 넣기)의 코멘트 칸은 'v0.2 로 돌아가 코멘트 달기'(review/right.rs)
+    if (S.session && S.session.versionId !== S.versionId && S.session.status === 'open')
+      return `${goal} 고른 세션(${S.session.id})의 기준 버전(${S.session.versionId})으로 돌아가 코멘트를 다십시오(코멘트 칸의 [${S.session.versionId}${EMBED ? ' 로' : ' 버전으로'} 돌아가 코멘트 달기]).`;
+    if (work)
+      return owner
+        ? `${goal} ${PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 피드백 세션을 시작하십시오(작업본에는 세션을 열 수 없습니다).`
+        : `${goal} ${PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 진행 중인 세션을 고르거나, 담당자에게 피드백 세션을 열어 달라고 요청하십시오.`;
+    if ((S.sessions ?? []).some((x) => x.versionId === S.versionId && x.status === 'open')) return `${goal} ${PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르십시오.`;
+    return owner ? start : ask;
+  };
+
+  // 실행 결과 다음에 할 일(내부용 보기의 설계 작업자). 권한과 지금 보는 버전에 맞춰 계약에 반영하는 길과 코멘트로 남기는 길을 알린다
+  const renderNextSteps = (itf, sr, canEdit, issues) => {
+    const parts = [];
+    if (issues) {
+      if (canEdit) parts.push(h('div', { class: 'meta', 'data-fk': 'rn-edit-here' }, '작업본 계약에 바로 반영할 수 있습니다: 위의 [+ … 계약 등록]·[… 로 바꾸기]를 누르거나 [페이로드 · 필드]에서 고치십시오.'));
+      else if (B.bundle?.canEditWork && B.bundle?.hasWork)
+        parts.push(
+          h(
+            'div',
+            { class: 'row' },
+            h('span', { class: 'meta' }, `지금은 고정 버전(${S.versionId})이라 계약을 고칠 수 없습니다.`),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'tb mini primary',
+                'data-fk': 'rn-to-work',
+                title: '작업본으로 옮겨 같은 요청을 다시 보냅니다(등록·이름 바꾸기 단추가 작업본에서 나옵니다)',
+                onclick: async () => {
+                  B.rerunIf = itf.id;
+                  if (!(await openWork())) B.rerunIf = null;
+                },
+              },
+              '작업본에서 계약에 반영',
+            ),
+          ),
+        );
+      else if (B.bundle?.canEditWork) parts.push(h('div', { class: 'meta', 'data-fk': 'rn-work-hidden' }, workHidden()));
+      else parts.push(h('div', { class: 'meta', 'data-fk': 'rn-no-edit' }, '이 프로젝트는 이 화면에서 계약을 고치지 않습니다. [설계 작업]에서 작업 공간을 받아 고친 뒤 올리고, [결과 복사]로 차이를 지시문에 붙이십시오.'));
+      if (!isOpen())
+        parts.push(
+          h(
+            'div',
+            { class: 'meta', 'data-fk': 'rn-no-session' },
+            sessionWay(
+              '차이를 코멘트로 남기려면',
+              '차이를 코멘트로 남기려면 [새 세션]으로 피드백 세션을 시작하십시오.',
+              '차이를 코멘트로 남기려면 담당자에게 피드백 세션을 열어 달라고 요청하십시오.',
+            ),
+          ),
+        );
+    }
+    parts.push(
+      h(
+        'div',
+        { class: 'row' },
+        h('button', { type: 'button', class: 'tb mini', 'data-fk': 'rn-copy-result', onclick: () => copyText(resultMarkdown(itf, sr), '실행 결과를 Markdown 으로 복사했습니다') }, '결과 복사(Markdown)'),
+        h('span', { class: 'meta' }, '코멘트·이슈에 붙일 수 있게 판정과 차이만 담습니다(응답 본문은 넣지 않음)'),
+      ),
+    );
+    return h('div', { class: 'bx-form', 'data-fk': 'rn-next' }, h('strong', { style: 'font-size:12px' }, issues ? '다음 할 일' : '결과 남기기'), ...parts);
+  };
+
   const renderRunnerTab = (itf, canEdit, samp) => {
     // 실호출은 내부용 보기의 설계 작업자에게만 보인다. 허용은 서버가 정한다(권한·접속 경로). 막혔으면 까닭을 보이고 계약 예시만 쓴다.
     // 고른 실행 방식(B.runMode)은 바꾸지 않고 지금 쓸 방식만 정한다(실호출을 허용하는 번들로 돌아오면 고른 실호출 그대로)
@@ -1357,8 +2042,9 @@ export function createBackendController(ctx) {
     const live = liveNow();
     const pathKeys = Object.keys(B.pathParams);
     const queryKeys = Object.keys(B.queryParams);
-    // 이 API 의 실행 결과만 보인다(다른 API 의 결과로 이 API 계약에 등록·코멘트하지 않게)
-    const sr = B.simResult?.interfaceId === itf.id ? B.simResult : null;
+    // 이 API 의 실행 결과만 보인다(다른 API 의 결과로 이 API 계약에 등록·코멘트하지 않게).
+    // 실호출 결과(이 컴퓨터 주소·실제 응답 본문·차이)는 내부용 보기의 설계 작업자에게만 그린다(회의용 보기와 고객에게는 그리지 않음)
+    const sr = B.simResult?.interfaceId === itf.id && (B.simResult.mode !== 'live' || tool) ? B.simResult : null;
     // 코멘트 글(회의용 보기에도 나옴)과 출처 메모에 쓰는 말
     const via = sr?.mode === 'live' ? '실제 백엔드' : '계약 예시';
     const drift = sr?.contractCheck;
@@ -1369,8 +2055,15 @@ export function createBackendController(ctx) {
     const seen = compared ? (drift?.undeclaredFields ?? []) : [];
     const undeclared = seen.filter((uf) => !declared.has(uf));
     const registered = seen.filter((uf) => declared.has(uf));
+    // 표기만 다른 이름(계약 total_amount ↔ 응답 totalAmount). 응답 이름은 1-클릭 등록 후보에서 뺀다(두 이름이 함께 계약에 남지 않게).
+    // 그 사이 이름을 바꿔 계약에 응답 이름이 있으면 바꾼 것으로 본다
+    const variants = (compared ? (drift?.nameVariants ?? []) : []).filter((v) => !declared.has(v.actual));
+    const renamed = (compared ? (drift?.nameVariants ?? []) : []).filter((v) => declared.has(v.actual));
+    const variantNames = new Set(variants.map((v) => v.actual));
     // 1-클릭 등록 후보: 서버가 붙인 이름 가운데 밑줄로 시작하는 것(본문을 감싼 표시 등)은 뺀다
-    const registrable = undeclared.filter((uf) => typeof uf === 'string' && uf.trim() && !uf.startsWith('_'));
+    const registrable = undeclared.filter((uf) => typeof uf === 'string' && uf.trim() && !uf.startsWith('_') && !variantNames.has(uf));
+    const warnings = drift?.warnings ?? [];
+    const optionalMissing = compared ? (drift?.optionalMissing ?? []) : [];
     // 미선언 필드의 타입은 서버가 실제 값으로 추정한 것을 쓴다(없으면 string)
     const undeclaredType = (name) => {
       const t = drift?.undeclaredTypes?.[name];
@@ -1389,6 +2082,15 @@ export function createBackendController(ctx) {
       if (sr.truncated) return isJson ? `잘린 JSON 응답의 앞부분(잘려서 JSON 으로 읽지 않음)${cut}` : `JSON 이 아닌 응답(${ct || 'content-type 없음'})의 앞부분${cut}`;
       return `JSON 이 아닌 응답(${ct || 'content-type 없음'})의 앞부분(글자 그대로)${cut}`;
     };
+    // 계약의 응답 필드(이름 바꾸기에 그 필드의 타입·필수·설명을 그대로 쓴다)
+    const fieldOf = (name) => (itf.contract?.response ?? []).find((f) => f.name === name) ?? null;
+    // 일부러 보낼 오류 요청의 후보: 계약에 선언한 오류 상태
+    const declaredErrors = (itf.contract?.errors ?? []).filter((er) => /^\d{3}$/.test(String(er.status ?? '')));
+    const okStatus = samp?.okStatus ?? 200;
+    // 차이(실호출 결과 다음에 할 일을 보일 까닭): 실패, 비교하지 못함, 미선언·이름 표기 차이·경고
+    const issues = Boolean(drift) && (!compared || !drift.passed || undeclared.length > 0 || variants.length > 0 || warnings.length > 0);
+    // 실호출 응답 머리글(펼쳐서 본다). Location 은 결과 줄 아래에 따로 늘 보인다
+    const headerRows = sr?.mode === 'live' ? Object.entries(sr.headers ?? {}) : [];
 
     return [
       h(
@@ -1410,16 +2112,50 @@ export function createBackendController(ctx) {
         ),
       ),
       liveBlockedReason ? h('div', { class: 'meta', 'data-fk': 'rn-blocked' }, liveBlockedReason) : null,
+      // 동작 비교(AS-IS ↔ TO-BE)도 같은 관문을 지난다. 막힌 까닭을 고치면 함께 쓸 수 있다는 것을 알린다(설계 작업자에게만)
+      liveBlockedReason
+        ? h('div', { class: 'meta', 'data-fk': 'rn-blocked-compare' }, '같은 까닭으로 AS-IS ↔ TO-BE 동작 비교(나란히 비교)도 쓸 수 없습니다. 실호출이 열리면 동작 비교도 함께 열립니다.')
+        : null,
       live
         ? h(
             'div',
             { class: 'bx-form' },
-            h('div', { class: 'meta' }, 'FEEDEV 서버가 자기 컴퓨터의 루프백(127.0.0.1 / localhost)에서 실행 중인 백엔드 서버에 실제 HTTP 요청을 보내고 계약 일치 여부를 자동 검증합니다.'),
+            h(
+              'div',
+              { class: 'meta' },
+              'FEEDEV 서버가 자기 컴퓨터의 루프백(127.0.0.1 / localhost)에서 실행 중인 백엔드 서버에 실제 HTTP 요청을 보냅니다. [▶ 요청 실행]은 AS-IS 주소로 보내 설계 계약과 견주고, 아래 [나란히 비교]는 같은 요청을 AS-IS·TO-BE 두 주소에 보내 응답끼리 견줍니다.',
+            ),
+            // 기존 시스템(AS-IS) 주소는 실호출과 나란히 비교가 함께 쓴다. 새 시스템(TO-BE) 주소는 나란히 비교에만 쓴다
             h(
               'div',
               { class: 'row' },
-              h('input', { style: 'flex:1', placeholder: 'http://127.0.0.1:18080', 'aria-label': '로컬 백엔드 주소', 'data-fk': 'rn-base', value: B.baseUrl, oninput: (e) => (B.baseUrl = e.target.value) }),
+              h('span', { class: 'meta bx-label' }, 'AS-IS 주소(기존 시스템)'),
+              h('input', { style: 'flex:1', placeholder: 'http://127.0.0.1:18080', 'aria-label': 'AS-IS 주소(기존 시스템)', 'data-fk': 'rn-base', value: B.baseUrl, oninput: (e) => (B.baseUrl = e.target.value) }),
+            ),
+            h(
+              'div',
+              { class: 'row' },
+              h('span', { class: 'meta bx-label' }, 'TO-BE 주소(새 시스템)'),
+              h('input', { style: 'flex:1', placeholder: 'http://127.0.0.1:3000', 'aria-label': 'TO-BE 주소(새 시스템)', 'data-fk': 'rn-tobe', value: B.toBeUrl, oninput: (e) => (B.toBeUrl = e.target.value) }),
+            ),
+            h(
+              'div',
+              { class: 'row' },
               h('input', { style: 'flex:1', placeholder: 'Authorization (예: Token xxx 또는 Bearer xxx)', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: (e) => (B.authHeader = e.target.value) }),
+            ),
+            // 서버는 Authorization·Accept·X-* 머리글만 넘긴다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없다는 것을 미리 알린다
+            h('div', { class: 'meta', 'data-fk': 'rn-cookie-note' }, '쿠키(Cookie) 머리글은 보내지 않습니다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없으니 Authorization 으로 인증하는 길을 쓰십시오.'),
+            // 무엇을 확인하는 호출인지: 성공 경로(기본)인지, 계약에 선언한 오류를 일부러 내는 요청인지. 성공 경로에 온 4xx 는 '선언된 오류와 일치'로 통과시키지 않는다
+            h(
+              'div',
+              { class: 'row' },
+              h('span', { class: 'meta' }, '확인할 것'),
+              h(
+                'select',
+                { value: B.expectError, 'aria-label': '확인할 것', 'data-fk': 'rn-expect', onchange: (e) => ((B.expectError = e.target.value), renderInspector()) },
+                h('option', { value: '' }, `성공 경로(기대 ${okStatus})`),
+                ...declaredErrors.map((er) => h('option', { value: String(er.status) }, `일부러 보낸 오류 요청 → ${er.status}${er.code ? ` ${er.code}` : ''}${er.when ? ` (${er.when})` : ''}`)),
+              ),
             ),
           )
         : // 시나리오 단추는 '페이로드 · 필드' 탭과 같은 한국어 이름(고객·회의용 보기에도 보인다)
@@ -1442,7 +2178,7 @@ export function createBackendController(ctx) {
               ),
             ),
           ),
-      pathKeys.length || queryKeys.length
+      pathKeys.length || queryKeys.length || live
         ? h(
             'div',
             { class: 'bx-form' },
@@ -1462,6 +2198,26 @@ export function createBackendController(ctx) {
                 h('input', { style: 'flex:1', 'aria-label': `query.${qk}`, 'data-fk': `rn-query-${qk}`, value: B.queryParams[qk], oninput: (e) => (B.queryParams[qk] = e.target.value) }),
               ),
             ),
+            // 계약에 없는 쿼리(레거시의 검색 조건 등)를 실호출에 더한다. 계약은 바꾸지 않는다
+            live
+              ? [
+                  ...B.extraQuery.map((row, i) =>
+                    h(
+                      'div',
+                      { class: 'row', 'data-fk': `rn-qx-${i}` },
+                      h('input', { style: 'width:110px', placeholder: '쿼리 이름', 'aria-label': `계약에 없는 쿼리 ${i + 1} 이름`, 'data-fk': `rn-qx-name-${i}`, value: row.name, oninput: (e) => (row.name = e.target.value) }),
+                      h('input', { style: 'flex:1', placeholder: '값', 'aria-label': `계약에 없는 쿼리 ${i + 1} 값`, 'data-fk': `rn-qx-value-${i}`, value: row.value, oninput: (e) => (row.value = e.target.value) }),
+                      h('button', { type: 'button', class: 'tb mini', 'aria-label': `계약에 없는 쿼리 ${i + 1} 지우기`, 'data-fk': `rn-qx-del-${i}`, onclick: () => (B.extraQuery.splice(i, 1), renderInspector()) }, '×'),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { class: 'row' },
+                    h('button', { type: 'button', class: 'tb mini', 'data-fk': 'rn-qx-add', onclick: () => (B.extraQuery.push({ name: '', value: '' }), renderInspector()) }, '+ 계약에 없는 쿼리'),
+                    h('span', { class: 'meta' }, '레거시가 받는 검색·조회 조건을 더해 보냅니다(계약은 바꾸지 않음)'),
+                  ),
+                ]
+              : null,
           )
         : null,
       ['POST', 'PUT', 'PATCH'].includes(itf.method.toUpperCase())
@@ -1490,20 +2246,78 @@ export function createBackendController(ctx) {
               ),
             ),
             sr.truncated ? h('div', { class: 'meta', 'data-fk': 'rn-truncated' }, '응답이 커서 앞 256KB만 읽음') : null,
+            // 3xx 가 보낸 곳(Location)과 보내지 않은 요청 머리글(cookie 등)
+            sr.headers?.location && sr.mode === 'live' ? h('div', { class: 'meta', 'data-fk': 'rn-location' }, `Location: ${sr.headers.location}`) : null,
+            sr.droppedHeaders?.length
+              ? h('div', { class: 'meta', 'data-fk': 'rn-dropped' }, `보내지 않은 머리글: ${sr.droppedHeaders.join(', ')} (FEEDEV 는 Authorization·Accept·X-* 머리글만 넘깁니다)`)
+              : null,
             drift
               ? h(
                   'div',
-                  { class: `bx-drift${!compared ? ' warn' : !drift.passed ? ' fail' : undeclared.length ? ' warn' : ''}` },
+                  { class: `bx-drift${!compared ? ' warn' : !drift.passed ? ' fail' : undeclared.length || variants.length || warnings.length ? ' warn' : ''}` },
                   // 판정 요약은 실행했을 때의 것이다. 그 뒤 계약에 등록한 이름이 있으면 바로 아래 '계약에 등록함'과 어긋나지 않게 등록 전 판정이라고 밝힌다
-                  h('strong', { 'data-fk': 'drift-summary' }, `${compared && drift.passed ? '✓' : '⚠'} ${drift.summary}${registered.length ? ' (등록 전 판정)' : ''}`),
+                  h(
+                    'strong',
+                    { 'data-fk': 'drift-summary' },
+                    `${compared && drift.passed && !warnings.length ? '✓' : '⚠'} ${drift.summary}${registered.length || renamed.length ? ' (등록 전 판정)' : ''}`,
+                  ),
                   compared && drift.missingFields?.length ? h('div', {}, `필수 누락 필드: ${drift.missingFields.join(', ')}`) : null,
                   compared && drift.typeMismatches?.length ? h('div', {}, `타입 불일치: ${drift.typeMismatches.join(', ')}`) : null,
+                  // 이름 표기 차이: 계약 이름을 레거시 이름으로 바꾸거나(작업본), 계약 이름을 두기로 한 까닭을 코멘트로 남긴다
+                  ...variants.map((v) =>
+                    h(
+                      'div',
+                      { class: 'row', 'data-fk': `variant-${v.declared}` },
+                      h('span', {}, `이름 표기 차이: ${v.declared} ↔ ${v.actual}${v.required ? ' (필수)' : ''}`),
+                      canEdit && fieldOf(v.declared)
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              class: 'tb mini primary',
+                              disabled: B.editBusy,
+                              title: `작업본 계약의 ${v.declared} 를 레거시 응답 이름 ${v.actual} 로 바꿉니다(타입·필수·설명은 그대로)`,
+                              'data-fk': `rename-${v.declared}`,
+                              onclick: () => {
+                                const f = fieldOf(v.declared);
+                                applyContractPatch({
+                                  op: 'upsert_field',
+                                  interfaceId: itf.id,
+                                  section: 'response',
+                                  prevKey: v.declared,
+                                  payload: { name: v.actual, type: f?.type || v.actualType || 'string', required: Boolean(f?.required), desc: f?.desc ?? '' },
+                                });
+                              },
+                            },
+                            `${v.actual} 로 바꾸기`,
+                          )
+                        : null,
+                      isOpen()
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              class: 'tb mini',
+                              'data-fk': `keep-name-${v.declared}`,
+                              onclick: () =>
+                                askComment(
+                                  targetForApiField(itf, 'response', v.declared, fieldOf(v.declared)?.type ?? '', fieldOf(v.declared)?.desc ?? ''),
+                                  `${via} 응답은 ${v.actual} 로 보내지만 계약은 ${v.declared} 입니다. 계약 이름(${v.declared})을 유지하고 차이는 새 시스템에서 맞출지 확인 필요`,
+                                  '결정 필요',
+                                ),
+                            },
+                            '기존 이름 유지 코멘트',
+                          )
+                        : null,
+                    ),
+                  ),
+                  renamed.length ? h('div', { class: 'meta', 'data-fk': 'renamed' }, `계약 이름을 바꿈: ${renamed.map((v) => `${v.declared} → ${v.actual}`).join(', ')} (다시 실행하면 새로 판정)`) : null,
                   registered.length ? h('div', { class: 'meta', 'data-fk': 'registered' }, `계약에 등록함: ${registered.join(', ')} (다시 실행하면 새로 판정)`) : null,
-                  undeclared.length
+                  undeclared.filter((uf) => !variantNames.has(uf)).length
                     ? h(
                         'div',
                         { class: 'row' },
-                        h('span', {}, `미선언 응답 필드: ${undeclared.join(', ')}`),
+                        h('span', {}, `미선언 응답 필드: ${undeclared.filter((uf) => !variantNames.has(uf)).join(', ')}`),
                         // 이름은 서버가 준 그대로 등록한다(목록 원소의 필드는 item.필드). 설명은 지어 넣지 않고 비워 두며, 출처는 내부 메모로만 남긴다
                         canEdit
                           ? [
@@ -1549,6 +2363,9 @@ export function createBackendController(ctx) {
                           : null,
                       )
                     : null,
+                  // 경고(성공 상태가 다름, 선택 필드의 이름 표기 차이)와 정보(응답에 없는 선택 필드)
+                  ...warnings.map((w) => h('div', { 'data-fk': 'drift-warning' }, `경고 · ${w}`)),
+                  optionalMissing.length ? h('div', { class: 'meta', 'data-fk': 'drift-optional' }, `응답에 없는 선택 필드(정보): ${optionalMissing.join(', ')}`) : null,
                   compared && !drift.passed && isOpen()
                     ? h(
                         'div',
@@ -1572,12 +2389,364 @@ export function createBackendController(ctx) {
                     : null,
                 )
               : null,
+            // 다음 할 일: 계약에 반영하는 길(작업본·작업본 보이기·권한)과 코멘트로 남기는 길, 결과 복사(내부용 보기의 설계 작업자)
+            tool && sr.mode === 'live' ? renderNextSteps(itf, sr, canEdit, issues) : null,
+            // 응답 머리글(실호출). Location 은 값까지, Set-Cookie 는 쿠키 이름만(서버가 값을 버린다)
+            headerRows.length
+              ? h(
+                  'details',
+                  { class: 'meta', 'data-fk': 'rn-headers' },
+                  h('summary', {}, `응답 머리글 ${headerRows.length}개`),
+                  h('pre', { class: 'bx-code' }, headerRows.map(([k, v]) => `${k}: ${v}`).join('\n')),
+                )
+              : null,
             // JSON 으로 읽지 못한 응답은 서버가 준 앞부분 글자를 그대로 보인다(잘린 응답은 JSON 이어도 읽지 않는다)
             sr.responseBody == null && typeof sr.responseText === 'string' ? h('div', { class: 'meta', 'data-fk': 'rn-text-note' }, textNote()) : null,
             h('pre', { class: 'bx-code' }, sr.responseBody == null && typeof sr.responseText === 'string' ? sr.responseText : JSON.stringify(sr.responseBody, null, 2)),
           )
         : null,
+      // 동작 비교(AS-IS ↔ TO-BE): 실호출을 고른 설계 작업자에게 보인다. 실호출을 고르지 않았으면 저장된 결과가 있다는 것만 한 줄로 알린다
+      canLive ? (live ? renderCompareCard(itf, canEdit) : renderSavedCompareLine(itf)) : null,
     ];
+  };
+
+  // 실호출을 고르지 않았을 때: 이 API 의 저장된 동작 비교 결과가 있으면 한 줄로 알리고 실호출로 바꾸는 단추를 둔다
+  const renderSavedCompareLine = (itf) => {
+    ensureComparisons();
+    const res = cmpFresh() ? B.cmp.byIf[itf.id] : null;
+    if (!res) return null;
+    return h(
+      'div',
+      { class: 'row', 'data-fk': 'cmp-saved-line' },
+      h('span', { class: `chip cmp-${res.verdict}` }, `동작 비교 ${VERDICT_LABEL[res.verdict] ?? res.verdict}${unconfirmed(res) ? ' · 성공 경로 미확인' : ''}`),
+      h('span', { class: 'meta' }, `저장된 AS-IS ↔ TO-BE 비교 · ${shortWhen(res.checkedAt)}${res.checkedBy ? ` · ${res.checkedBy}` : ''}`),
+      h('span', { class: 'spacer' }),
+      h('button', { type: 'button', class: 'tb mini', 'data-fk': 'cmp-open', onclick: () => ((B.runMode = 'live'), renderInspector()) }, '비교 결과 보기'),
+    );
+  };
+
+  // 동작 비교 칸: 뺄 칸·쓰기 요청을 정하고 [나란히 비교]·[이 버전의 모든 API 비교]를 누른다. 이 API 의 결과(새로 견준 것 또는 저장된 것)와 이 버전의 목록을 보인다
+  const renderCompareCard = (itf, canEdit) => {
+    ensureComparisons();
+    const cmp = cmpFresh() ? B.cmp : null;
+    const res = cmp?.byIf?.[itf.id] ?? null;
+    const sum = cmp?.summary ?? null;
+    const busy = B.cmpBusy;
+    const skipped = cmp?.skipped ?? [];
+    return h(
+      'div',
+      { class: 'bx-form cmp-card', 'data-fk': 'cmp-card' },
+      h(
+        'div',
+        { class: 'row' },
+        h('strong', { style: 'font-size:12px' }, '동작 비교 · AS-IS ↔ TO-BE'),
+        h('span', { class: 'spacer' }),
+        sum ? h('span', { class: 'meta', 'data-fk': 'cmp-summary' }, `요약: ${compareSummaryText(sum)}`) : null,
+      ),
+      h(
+        'div',
+        { class: 'meta' },
+        '같은 요청을 기존 시스템과 새 시스템에 나란히 보내 상태·머리글·본문(칸 이름·타입·값)을 견줍니다. 결과는 저장되어 다시 들어와도 보이고, 동작 비교 통과율은 이름 대조 이관률과 따로 셉니다.',
+      ),
+      h(
+        'div',
+        { class: 'row' },
+        h('span', { class: 'meta bx-label' }, '값 비교에서 뺄 칸'),
+        h('input', {
+          style: 'flex:1',
+          placeholder: '예: createdAt, updatedAt, id',
+          'aria-label': '값 비교에서 뺄 칸(쉼표로 나눔)',
+          'data-fk': 'rn-ignore',
+          value: ignoreText(),
+          oninput: (e) => {
+            B.ignoreText = e.target.value;
+            try {
+              localStorage.setItem('feedev-compare-ignore', B.ignoreText);
+            } catch {}
+          },
+        }),
+      ),
+      h('div', { class: 'meta' }, '이름만 적으면 어느 깊이에서나, 점 경로(article.id · articles[].id)로 적으면 그 자리만 값을 견주지 않습니다. 있는지와 타입은 견줍니다.'),
+      h(
+        'div',
+        { class: 'row' },
+        // 비교 기록을 지우는 동안에도 끈다(지우기와 겹쳐 방금 견준 결과가 함께 지워지지 않게)
+        h(
+          'button',
+          { type: 'button', class: 'tb mini primary', disabled: Boolean(busy) || B.simBusy || B.cmpClearing, 'data-fk': 'rn-compare', onclick: () => compareApis(itf, false) },
+          busy === 'one' ? '견주는 중…' : '나란히 비교',
+        ),
+        h(
+          'button',
+          { type: 'button', class: 'tb mini', disabled: Boolean(busy) || B.simBusy || B.cmpClearing, 'data-fk': 'rn-compare-all', onclick: () => compareApis(itf, true) },
+          busy === 'all' ? '모든 API 를 견주는 중…' : '이 버전의 모든 API 비교',
+        ),
+        h(
+          'label',
+          { class: 'check' },
+          h('input', { type: 'checkbox', checked: B.includeWrites, 'data-fk': 'rn-compare-writes', onchange: (e) => (B.includeWrites = e.target.checked) }),
+          '쓰기 요청(POST·PUT·PATCH·DELETE)도 보내기',
+        ),
+      ),
+      h('div', { class: 'meta' }, '[이 버전의 모든 API 비교]는 계약의 예시 요청을 씁니다. 쓰기 요청은 두 시스템의 데이터를 바꾸므로 켰을 때만 보냅니다.'),
+      !B.toBeUrl.trim() ? h('div', { class: 'meta', 'data-fk': 'cmp-need-tobe' }, '위의 TO-BE 주소(새 시스템)를 적으면 같은 요청을 두 곳에 보내 응답을 견줄 수 있습니다.') : null,
+      cmp?.dropped?.length ? h('div', { class: 'meta', 'data-fk': 'cmp-dropped' }, `보내지 않은 머리글: ${cmp.dropped.join(', ')} (FEEDEV 는 Authorization·Accept·X-* 머리글만 넘깁니다)`) : null,
+      B.cmpError
+        ? h(
+            'div',
+            { class: 'row', role: 'alert', 'data-fk': 'cmp-error' },
+            h('span', { class: 'meta' }, B.cmpError),
+            h('button', { type: 'button', class: 'tb mini', 'data-fk': 'cmp-reload', onclick: () => ensureComparisons(true) }, '다시 불러오기'),
+          )
+        : null,
+      res
+        ? renderComparison(itf, res, canEdit)
+        : B.cmpLoading === bundleKey()
+          ? h('div', { class: 'meta', 'data-fk': 'cmp-loading' }, '저장된 비교 결과를 불러오는 중…')
+          : cmp
+            ? h('div', { class: 'meta', 'data-fk': 'cmp-none' }, '이 API 는 아직 견주지 않았습니다.')
+            : null,
+      // 보내지 않은 API: 까닭(쓰기 요청, 시간 한도, 맞지 않는 메서드)마다 한 줄
+      skipped.length
+        ? h(
+            'div',
+            { class: 'meta', 'data-fk': 'cmp-skipped' },
+            skippedGroups(skipped).map(([why, list]) =>
+              h(
+                'div',
+                {},
+                `보내지 않은 API ${list.length}개 · ${why}: ${list
+                  .slice(0, 6)
+                  .map((r) => `${r.method} ${r.path}`)
+                  .join(', ')}${list.length > 6 ? ' …' : ''}`,
+              ),
+            ),
+          )
+        : null,
+      cmp?.capped
+        ? h('div', { class: 'meta', 'data-fk': 'cmp-capped' }, `API 가 많아 앞 ${cmp.cappedAt}개만 견줬습니다. 나머지는 API 를 골라 [나란히 비교]로 견주십시오.`)
+        : null,
+      sum?.items?.length ? renderCompareList(itf, sum) : null,
+      // 저장된 기록이 있으면 지우는 길(F-3). 잘못 견준 기록을 지우고 다시 견줄 때 쓴다(누르면 먼저 묻는다)
+      sum?.items?.length
+        ? h(
+            'div',
+            { class: 'row', 'data-fk': 'cmp-clear-row' },
+            h(
+              'button',
+              { type: 'button', class: 'tb mini danger', disabled: Boolean(busy) || B.cmpClearing, 'data-fk': 'cmp-clear', onclick: () => clearComparisons() },
+              B.cmpClearing ? '지우는 중…' : '비교 기록 지우기',
+            ),
+            h('span', { class: 'meta' }, `${S.versionId === 'work' ? '작업본' : `${S.versionId} 버전`}의 저장된 비교 기록을 모두 지웁니다. 잘못 견준 기록을 지우고 다시 견줄 때 쓰십시오.`),
+          )
+        : null,
+    );
+  };
+
+  // 이 버전에서 견준 API 목록(다름·오류·성공 경로 미확인 먼저). 누르면 그 API 로 옮겨 결과를 본다
+  const renderCompareList = (itf, sum) => {
+    const order = { different: 0, error: 1, same: 3 };
+    const rank = (it) => (unconfirmed(it) ? 2 : (order[it.verdict] ?? 4));
+    const items = [...sum.items].sort((a, b) => rank(a) - rank(b));
+    const loose = items.filter(unconfirmed).length;
+    // 목록 단추: 목록은 이 버전에서 견준 API 전부라 이 화면에 묶이지 않은 API 가 많다. 지금 목록(이 화면 API·검색)에 없는 API 면
+    // 전체 API 로 넓힌 뒤 고른다(그대로 두면 다시 그릴 때 목록의 첫 API 로 되돌아간다. onFocusTarget 과 같은 규칙)
+    const pickListed = (iid) => {
+      if (!visibleInterfaces().some((i) => i.id === iid)) {
+        B.scope = 'all';
+        B.query = '';
+      }
+      pickInterface(iid, false);
+    };
+    return h(
+      'details',
+      { class: 'cmp-list', 'data-fk': 'cmp-list', open: (sum.different ?? 0) + (sum.errors ?? 0) + loose > 0 },
+      h('summary', {}, `이 버전에서 견준 API ${items.length}개${sum.lastCheckedAt ? ` · 최근 ${shortWhen(sum.lastCheckedAt)}` : ''}`),
+      ...items.slice(0, 40).map((it) =>
+        h(
+          'div',
+          { class: 'row', 'data-fk': `cmp-item-${it.interfaceId}` },
+          h('span', { class: `chip cmp-${it.verdict}` }, VERDICT_LABEL[it.verdict] ?? it.verdict),
+          // 같지만 성공(2xx)이 아닌 결과는 같은 동작이지만 성공 경로를 확인한 것이 아니다(통과율에 넣지 않는다)
+          unconfirmed(it) ? h('span', { class: 'chip cmp-unconfirmed', 'data-fk': `cmp-unchecked-${it.interfaceId}` }, '성공 경로 미확인') : null,
+          h(
+            'button',
+            { type: 'button', class: 'tb mini', 'data-fk': `cmp-pick-${it.interfaceId}`, disabled: it.interfaceId === itf.id, onclick: () => pickListed(it.interfaceId) },
+            `${it.method} ${it.path}`,
+          ),
+          it.diffSummary ? h('span', { class: 'meta' }, it.diffSummary) : null,
+        ),
+      ),
+      items.length > 40 ? h('div', { class: 'meta' }, `외 ${items.length - 40}개`) : null,
+    );
+  };
+
+  // 한 API 의 비교 결과: 왼쪽은 기존 응답, 오른쪽은 새 응답(다른 칸의 줄을 강조), 다른 점 목록, 다음 할 일
+  const renderComparison = (itf, res, canEdit) => {
+    const diffs = res.differences ?? [];
+    const statusDiff = diffs.some((d) => d.kind === 'status');
+    const headerDiffs = diffs.filter((d) => d.kind === 'header');
+    const side = (label, sd, which, fk) => {
+      const hit = hitTest(diffs, which);
+      const body = sd?.body;
+      return h(
+        'div',
+        { class: 'cmp-side', 'data-fk': fk },
+        h(
+          'div',
+          { class: 'row' },
+          h('strong', {}, label),
+          sd?.error
+            ? h('span', { class: 'chip cmp-error' }, '응답 없음')
+            : h('span', { class: `chip cmp-status${statusDiff ? ' cmp-hit' : ''}`, 'data-fk': `${fk}-status` }, `HTTP ${sd?.status ?? '-'}`),
+          h('span', { class: 'spacer' }),
+          sd?.durationMs != null ? h('span', { class: 'meta' }, `${sd.durationMs}ms`) : null,
+        ),
+        ...headerDiffs.map((d) => h('div', { class: 'meta cmp-hit' }, `${d.path}: ${diffValue(which === 'asIs' ? d.asIs : d.toBe)}`)),
+        sd?.error ? h('div', { class: 'meta', 'data-fk': `${fk}-error` }, sd.error) : null,
+        body != null
+          ? h(
+              'pre',
+              { class: 'bx-code cmp-code', 'data-fk': `${fk}-body` },
+              jsonLines(body).map((ln) => h('span', { class: `cmp-line${hit(ln.path) ? ' cmp-hit' : ''}` }, `${ln.text}\n`)),
+            )
+          : typeof sd?.text === 'string'
+            ? h('pre', { class: 'bx-code cmp-code', 'data-fk': `${fk}-body` }, sd.text)
+            : !sd?.error
+              ? h('div', { class: 'meta' }, '본문 없음')
+              : null,
+        sd?.bodyCut ? h('div', { class: 'meta' }, '본문이 커서 앞부분 글자만 보입니다') : null,
+      );
+    };
+    const rows = diffs.filter((d) => d.kind !== 'status').slice(0, 40);
+    return h(
+      'div',
+      { class: 'cmp-result', 'data-fk': 'cmp-result' },
+      h(
+        'div',
+        { class: 'row' },
+        h('span', { class: `chip cmp-${res.verdict}`, 'data-fk': 'cmp-verdict' }, VERDICT_LABEL[res.verdict] ?? res.verdict),
+        unconfirmed(res) ? h('span', { class: 'chip cmp-unconfirmed', 'data-fk': 'cmp-unconfirmed' }, '성공 경로 미확인') : null,
+        h('span', { class: 'mono' }, `${res.method} ${res.url}`),
+        h('span', { class: 'spacer' }),
+        h('span', { class: 'meta', 'data-fk': 'cmp-when' }, `${shortWhen(res.checkedAt)}${res.checkedBy ? ` · ${res.checkedBy}` : ''} · 저장됨`),
+      ),
+      res.diffSummary ? h('div', { class: 'meta', 'data-fk': 'cmp-diff-line' }, res.diffSummary) : null,
+      ...(res.notes ?? []).map((n) => h('div', { class: 'meta', 'data-fk': 'cmp-note' }, n)),
+      h(
+        'div',
+        { class: 'cmp-grid' },
+        side(`AS-IS(기존) · ${res.asIsUrl ?? ''}`, res.asIs, 'asIs', 'cmp-left'),
+        side(`TO-BE(새) · ${res.toBeUrl ?? ''}`, res.toBe, 'toBe', 'cmp-right'),
+      ),
+      rows.length
+        ? h(
+            'table',
+            { class: 'cmp-diffs', 'data-fk': 'cmp-diffs' },
+            h('thead', {}, h('tr', {}, h('th', {}, '다른 점'), h('th', {}, '자리'), h('th', {}, 'AS-IS(기존)'), h('th', {}, 'TO-BE(새)'))),
+            h(
+              'tbody',
+              {},
+              rows.map((d) =>
+                h(
+                  'tr',
+                  { 'data-fk': `cmp-diff-${d.kind}` },
+                  h('td', {}, DIFF_LABEL[d.kind] ?? d.kind),
+                  h('td', { class: 'mono' }, d.path || '(본문)'),
+                  h('td', {}, d.kind === 'extra' ? '(없음)' : diffValue(d.asIs)),
+                  h('td', {}, d.kind === 'missing' ? '(없음)' : diffValue(d.toBe)),
+                ),
+              ),
+            ),
+          )
+        : null,
+      res.differencesCut || diffs.length > rows.length + (statusDiff ? 1 : 0) ? h('div', { class: 'meta' }, '다른 점이 많아 앞부분만 보입니다') : null,
+      renderCompareNext(itf, res, canEdit),
+    );
+  };
+
+  // 비교 결과 다음에 할 일: 다르면 설계 계약을 고칠지 새 코드를 고칠지 정하게 하고, 그 길(복사·계약 편집·코멘트)을 둔다
+  const renderCompareNext = (itf, res, canEdit) => {
+    const copy = h(
+      'button',
+      { type: 'button', class: 'tb mini', 'data-fk': 'cmp-copy', onclick: () => copyText(compareMarkdown(itf, res), '비교 결과를 Markdown 으로 복사했습니다 · 다음: 코드 에이전트나 코멘트에 붙여 넣으십시오') },
+      '비교 결과 복사(Markdown)',
+    );
+    // 두 시스템이 같은 응답이지만 성공(2xx)이 아닌 '같음'(로그인으로 보낸 3xx, 같은 오류)은 같은 동작이지만 성공 경로를 확인한 것이 아니다.
+    // 통과율에는 넣지 않고 '성공 경로 미확인'으로 따로 센다(F-2, 서버 요약 줄·데스크톱 카드와 같은 기준)
+    const status = statusOf(res);
+    const unconfirmedText = () =>
+      status >= 300 && status < 400
+        ? `두 시스템이 같은 곳으로 보냈습니다(HTTP ${status}). 같은 동작이지만 성공 경로는 확인하지 않았으니 ${PASS_RATE}에는 넣지 않고 '성공 경로 미확인'으로 따로 셉니다. 쿠키(Cookie)는 보내지 않으므로, 세션으로 로그인하는 레거시는 Authorization 으로 인증하는 길로 다시 견주십시오.`
+        : `두 시스템이 같은 오류(HTTP ${status})를 돌려줬습니다. 같은 동작이지만 성공 경로는 확인하지 않았으니 ${PASS_RATE}에는 넣지 않고 '성공 경로 미확인'으로 따로 셉니다. 경로값·요청 본문·Authorization 을 맞춰 다시 견주십시오.`;
+    if (res.verdict === 'same')
+      return h(
+        'div',
+        { class: 'row', 'data-fk': 'cmp-next' },
+        h('span', { class: 'meta' }, unconfirmed(res) ? unconfirmedText() : `기존 시스템과 새 시스템이 같은 응답을 돌려줍니다. 이 결과는 ${PASS_RATE}에 들어갑니다.`),
+        copy,
+      );
+    if (res.verdict === 'error')
+      return h(
+        'div',
+        { class: 'bx-form', 'data-fk': 'cmp-next' },
+        h('strong', { style: 'font-size:12px' }, '다음 할 일'),
+        h(
+          'div',
+          { class: 'meta' },
+          '위의 까닭을 보고 고친 뒤 다시 견주십시오. 연결 실패면 두 서버가 떠 있는지와 주소·포트를, 응답 시간 초과면 서버가 준비됐는지(한 번 더 견주기)와 조회 범위를, 응답이 256KB 를 넘으면 경로값·쿼리로 응답을 줄이십시오.',
+        ),
+      );
+    const contractWay = canEdit
+      ? '[페이로드 · 필드]에서 작업본 계약을 고치십시오'
+      : B.bundle?.canEditWork && B.bundle?.hasWork
+        ? `작업본에서 계약을 고치십시오(지금은 고정 버전 ${S.versionId})`
+        : `${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 계약을 고친 뒤 올리십시오`;
+    return h(
+      'div',
+      { class: 'bx-form', 'data-fk': 'cmp-next' },
+      h('strong', { style: 'font-size:12px' }, '다음 할 일 · 설계 계약을 고칠지, 새 코드를 고칠지 정하십시오'),
+      h('div', { class: 'meta' }, '기존 시스템의 동작을 지켜야 하면: 새 코드를 고칩니다. [비교 결과 복사]로 다른 점을 코드 에이전트에 붙여 넣으십시오.'),
+      h('div', { class: 'meta' }, `새 시스템의 동작이 맞으면: 설계 계약을 고칩니다. ${contractWay}.`),
+      h(
+        'div',
+        { class: 'row' },
+        copy,
+        canEdit
+          ? h('button', { type: 'button', class: 'tb mini primary', 'data-fk': 'cmp-edit', onclick: () => ((B.tab = 'payload'), renderInspector()) }, '페이로드 · 필드에서 계약 고치기')
+          : B.bundle?.canEditWork && B.bundle?.hasWork
+            ? h('button', { type: 'button', class: 'tb mini primary', 'data-fk': 'cmp-to-work', onclick: () => openWork() }, '작업본에서 계약 고치기')
+            : null,
+        isOpen()
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'tb mini',
+                'data-fk': 'cmp-comment',
+                onclick: () =>
+                  askComment(
+                    targetForInterface(itf),
+                    `기존 시스템과 새 시스템의 응답이 다름(${res.diffSummary || '다른 점 있음'}). 설계 계약을 고칠지, 새 코드를 고칠지 결정 필요`,
+                    '결정 필요',
+                  ),
+              },
+              '결정 필요 코멘트',
+            )
+          : null,
+      ),
+      !isOpen()
+        ? h(
+            'div',
+            { class: 'meta', 'data-fk': 'cmp-no-session' },
+            sessionWay(
+              '어느 쪽으로 할지 고객과 정해 코멘트로 남기려면',
+              '어느 쪽으로 할지 고객과 정하려면 [새 세션]으로 피드백 세션을 시작해 코멘트로 남기십시오.',
+              '어느 쪽으로 할지 정하려면 담당자에게 피드백 세션을 열어 달라고 요청하십시오.',
+            ),
+          )
+        : null,
+    );
   };
 
   const renderEntitiesTab = (itf, linkedEntities, canEdit) => {
@@ -1706,6 +2875,7 @@ export function createBackendController(ctx) {
             );
           })
         : h('div', { class: 'card empty' }, '이 인터페이스에 연결된 데이터 엔티티가 아직 없습니다.'),
+      canEdit ? renderRefCommentsBox(itf, linkedEntities) : null,
       canEdit && linkedEntities.length
         ? h(
             'div',
@@ -1874,96 +3044,186 @@ export function createBackendController(ctx) {
   };
 
   const renderAmendTab = (itf, linkedEntities, canEdit) => {
-    const entIds = new Set(linkedEntities.map((e) => e.id));
-    const relatedComments = comments().filter((c) => {
-      const tid = c.target.id;
-      return (
-        tid === itf.id ||
-        tid.startsWith(`${itf.id}:`) ||
-        tid.startsWith(`${itf.id}.`) ||
-        entIds.has(tid) ||
-        [...entIds].some((eid) => tid.startsWith(`${eid}.`))
-      );
+    const about = aboutApi(itf, linkedEntities);
+    // 지시문과 근거에는 반영할 확정 세션의 확정본 코멘트만 쓴다(공유에서 뺀 코멘트는 늘 뺀다)
+    const { ref, list: confirmed, excluded } = refComments(itf, linkedEntities);
+    // 지금 세션이 확정 전(진행 중)이면 그 코멘트는 보이되 지시문·근거에 쓰지 않는다고 밝힌다
+    const pendingSession = S.session?.status === 'open' && S.session.id !== ref?.id ? S.session : null;
+    const pendingList = pendingSession ? comments().filter(about) : [];
+    const promptText = buildAgentBackendPrompt(itf, linkedEntities, confirmed, {
+      ref,
+      excluded,
+      pending: pendingList.length ? { id: pendingSession.id, count: pendingList.length } : null,
     });
-    const promptText = buildAgentBackendPrompt(itf, linkedEntities, relatedComments);
-    const curlCmd = `curl -X ${itf.method} "${B.baseUrl}${itf.path}" -H "Accept: application/json"${B.authHeader ? ` -H "Authorization: ${B.authHeader}"` : ''}`;
+    const curlCmd = curlCommand(itf);
+    const candidates = sharedSessions();
+    // 근거를 잡은 채 작업본으로 옮길 수 있는지(작업본이 보이는 프로젝트이거나 이미 작업본)
+    const canMove = B.bundle?.hasWork || S.versionId === 'work';
+    const commentCard = (c, extra) =>
+      h(
+        'div',
+        { class: 'card', 'data-fk': `amend-${extra.kind}-${c.id}` },
+        h(
+          'div',
+          { class: 'row' },
+          h('span', { class: 'mono' }, c.id),
+          h('span', { class: 'chip' }, c.kind),
+          c.speaker ? h('span', { class: 'meta' }, c.speaker) : null,
+          c.internal ? h('span', { class: 'chip 내부' }, '내부') : null,
+          extra.kind === 'pending' ? h('span', { class: 'chip 결정-필요' }, '확정 전') : null,
+          h('span', { class: 'mono', style: 'color:#00ff88' }, c.target.id),
+        ),
+        h('p', { class: 'text' }, c.text),
+        extra.basis ?? null,
+      );
+    // 근거 단추: 근거는 회의용 보기와 고객 원본에 나오므로 내부 메모·공유 제외 코멘트에는 내지 않는다(서버도 받지 않는다).
+    // 세션은 고정 버전에 묶이고 편집은 작업본에서 하므로, 근거를 잡은 채 작업본으로 옮겨 간다.
+    // 작업본이 보이지 않는 프로젝트(작업본 보이기가 꺼짐)에서는 옮길 수 없으므로 단추 대신 켜는 곳을 알린다
+    const basisButton = (c) => {
+      if (!B.bundle?.canEditWork || !basisOk(c)) return null;
+      if (!canMove) return h('div', { class: 'meta', 'data-fk': `basis-hint-${c.id}` }, workHidden());
+      return h(
+        'div',
+        { class: 'row' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'tb mini primary',
+            'data-fk': `basis-${c.id}`,
+            onclick: async () => {
+              takeBasis(ref, c);
+              B.tab = c.target.type === 'entity' ? 'entities' : 'payload';
+              if (S.versionId === 'work') {
+                toast(`${c.id} 코멘트를 수정 근거로 잡았습니다. 계약을 고치면 근거가 함께 남습니다`);
+                return renderInspector();
+              }
+              if (await openWork()) toast(`${c.id} 코멘트를 수정 근거로 잡았습니다. 작업본에서 계약을 고치면 근거가 함께 남습니다`);
+              else B.activeBasis = null;
+              renderInspector();
+            },
+          },
+          '이 코멘트를 근거로 계약 편집',
+        ),
+      );
+    };
 
     return [
       h(
         'div',
         { class: 'card' },
         h('div', { class: 'row' }, h('strong', {}, '명세 · 코드 에이전트 연동 내보내기')),
-        h('p', { class: 'note' }, '이 API에 달린 코멘트, 입출력 계약, DB 엔티티, 추적 태그(@feedev)를 묶어 백엔드 코딩 에이전트 지시문으로 바로 복사합니다.'),
+        h('p', { class: 'note' }, '이 API 의 입출력 계약, DB 엔티티, 추적 태그(@feedev)와 반영할 확정 세션의 코멘트를 묶어 백엔드 코딩 에이전트 지시문으로 복사합니다. 확정 전 세션의 코멘트는 넣지 않습니다.'),
         h(
           'div',
           { class: 'row' },
-          h('button', { type: 'button', class: 'tb mini primary', onclick: () => copyText(promptText, '백엔드 수정 지시문을 복사했습니다') }, '백엔드 수정 지시문 복사'),
+          h('span', { class: 'meta' }, '반영할 확정 세션'),
+          h(
+            'select',
+            // 색은 인스펙터의 모든 펼침 목록과 같은 규칙(shell.css '#backend-inspector select')을 쓰고, 남는 폭을 채운다(bx-grow)
+            {
+              class: 'bx-grow',
+              value: B.refSessionId,
+              'aria-label': '반영할 확정 세션',
+              'data-fk': 'ref-session',
+              onchange: (e) => pickRefSession(e.target.value),
+            },
+            h('option', { value: '' }, candidates.length ? '고르지 않음(계약만)' : '확정한 세션 없음'),
+            ...candidates.map((s) => h('option', { value: s.id }, `${s.id} · ${s.title} · 기준 ${s.versionId} · 코멘트 ${s.count ?? 0}건`)),
+          ),
+          B.refLoading ? h('span', { class: 'meta' }, '불러오는 중…') : null,
+        ),
+        // 고정 버전을 보는 중이면 지시문의 계약은 그 버전의 것이다. 최신 계약(작업본)으로 만들려면 작업본에서 연다(고른 확정 세션은 그대로)
+        S.versionId !== 'work' && B.bundle?.hasWork
+          ? h(
+              'div',
+              { class: 'row', 'data-fk': 'amend-work-hint' },
+              h('span', { class: 'meta' }, `지시문의 계약은 지금 보는 ${S.versionId} 의 것입니다. 최신 계약(작업본)으로 만들려면 작업본에서 여십시오(고른 확정 세션은 그대로 둡니다).`),
+              h('button', { type: 'button', class: 'tb mini', 'data-fk': 'amend-open-work', onclick: () => openWork() }, '작업본에서 열기'),
+            )
+          : null,
+        h(
+          'div',
+          { class: 'row' },
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'tb mini primary',
+              'data-fk': 'copy-prompt',
+              onclick: () => {
+                // 그린 뒤에 반영할 확정 세션이 폐기·공유 취소되었으면 옛 지시문을 복사하지 않고 다시 그린다(refSession 이 고르기를 풀고 알린다)
+                if ((refSession()?.id ?? '') !== (ref?.id ?? '')) return renderInspector();
+                copyText(promptText, '백엔드 수정 지시문을 복사했습니다 · 다음: 코드 에이전트에 붙여 넣으십시오');
+              },
+            },
+            '백엔드 수정 지시문 복사',
+          ),
           B.bundle?.openapiYaml
             ? h('button', { type: 'button', class: 'tb mini', onclick: () => copyText(B.bundle.openapiYaml, 'OpenAPI 3.1 YAML 을 복사했습니다') }, 'OpenAPI YAML 복사')
             : null,
-          h('button', { type: 'button', class: 'tb mini', onclick: () => copyText(curlCmd, 'cURL 명령을 복사했습니다') }, 'cURL 복사'),
+          h('button', { type: 'button', class: 'tb mini', 'data-fk': 'copy-curl', title: '실행 탭의 주소·경로값·쿼리·인증·본문으로 채운 명령', onclick: () => copyText(curlCmd, 'cURL 명령을 복사했습니다') }, 'cURL 복사'),
         ),
+        // 복사한 뒤 할 일(UX-54): 이 API 만 고치면 코드 에이전트에 붙여 넣고, 확정 세션 전체를 설계에 반영하는 기본 길은 [설계 작업]이다.
+        // 앱 안(끼워 넣기)에서는 옆의 [설계 작업으로]가 반영할 확정 세션을 앱에 넘긴다(앱이 그 세션을 맡기고 [설계 작업]을 연다). 브라우저에서는 안내만 한다
+        h(
+          'div',
+          { class: 'row', 'data-fk': 'copy-next-row' },
+          h(
+            'span',
+            { class: 'meta', 'data-fk': 'copy-next' },
+            `다음: 복사한 지시문을 코드 에이전트에 붙여 넣어 이 API 를 고치게 하십시오. 확정 세션 전체를 설계에 반영하려면 ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 ${ref ? `이 세션(${ref.id})` : '그 세션'}을 에이전트에게 맡기십시오.`,
+          ),
+          EMBED
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'tb mini primary',
+                  'data-fk': 'to-work-session',
+                  disabled: !ref,
+                  title: ref ? `${ref.id} 세션을 [설계 작업]에서 에이전트에게 맡깁니다` : '위에서 반영할 확정 세션을 고르면 그 세션을 [설계 작업]으로 넘깁니다',
+                  onclick: () => {
+                    if (!ref) return;
+                    // 그사이 폐기·공유 취소된 세션은 넘기지 않는다(고르기를 풀고 다시 그린다)
+                    if (refSession()?.id !== ref.id) return renderInspector();
+                    tell({ type: 'open-work', session: ref.id });
+                    toast(`${ref.id} 세션을 [설계 작업]으로 넘깁니다`);
+                  },
+                },
+                '설계 작업으로',
+              )
+            : null,
+        ),
+        EMBED && !ref ? h('div', { class: 'meta', 'data-fk': 'to-work-hint' }, '위에서 반영할 확정 세션을 고르면 [설계 작업으로]로 그 세션을 넘길 수 있습니다.') : null,
       ),
-      h('div', { class: 'sec' }, `이 API · 데이터에 등록된 코멘트 (${relatedComments.length}건)`),
-      ...(relatedComments.length
-        ? relatedComments.map((c) =>
-            h(
-              'div',
-              { class: 'card' },
-              h(
-                'div',
-                { class: 'row' },
-                h('span', { class: 'mono' }, c.id),
-                h('span', { class: 'chip' }, c.kind),
-                c.internal ? h('span', { class: 'chip 내부' }, '내부') : null,
-                h('span', { class: 'mono', style: 'color:#00ff88' }, c.target.id),
-              ),
-              h('p', { class: 'text' }, c.text),
-              // 근거는 회의용 보기와 고객 원본에 나오므로 내부 메모 코멘트에는 단추를 내지 않는다(서버도 받지 않는다).
-              // 세션은 고정 버전에 묶이고 편집은 작업본에서 하므로, 근거를 잡은 채 작업본으로 옮겨 간다.
-              // 작업본이 보이지 않는 프로젝트(작업본 보이기가 꺼짐)에서는 옮길 수 없으므로 단추 대신 켜는 곳을 알린다
-              B.bundle?.canEditWork && S.session && !c.internal
-                ? B.bundle?.hasWork || S.versionId === 'work'
-                  ? h(
-                      'div',
-                      { class: 'row' },
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          class: 'tb mini primary',
-                          'data-fk': `basis-${c.id}`,
-                          onclick: async () => {
-                            B.activeBasis = { session: S.session.id, comment: c.id };
-                            B.tab = c.target.type === 'entity' ? 'entities' : 'payload';
-                            if (S.versionId === 'work') {
-                              toast(`${c.id} 코멘트를 수정 근거로 잡았습니다. 계약을 고치면 근거가 함께 남습니다`);
-                              return renderInspector();
-                            }
-                            if (await openWork()) toast(`${c.id} 코멘트를 수정 근거로 잡았습니다. 작업본에서 계약을 고치면 근거가 함께 남습니다`);
-                            else B.activeBasis = null;
-                            renderInspector();
-                          },
-                        },
-                        '이 코멘트를 근거로 계약 편집',
-                      ),
-                    )
-                  : h('div', { class: 'meta', 'data-fk': `basis-hint-${c.id}` }, workHidden())
-                : null,
-            ),
-          )
+      h('div', { class: 'sec' }, ref ? `반영할 확정 코멘트 (${ref.id} · 기준 ${ref.versionId} · ${confirmed.length}건)` : '반영할 확정 코멘트'),
+      ...(ref
+        ? confirmed.length
+          ? confirmed.map((c) => commentCard(c, { kind: 'ref', basis: basisButton(c) }))
+          : [h('div', { class: 'card empty' }, '이 확정 세션에는 이 API·데이터에 단 코멘트가 없습니다.')]
         : [
             h(
               'div',
-              { class: 'card empty' },
-              '아직 이 API나 필드에 등록된 코멘트가 없습니다.',
-              isOpen()
-                ? h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini primary', onclick: () => askComment(targetForInterface(itf)) }, '+ 이 API에 첫 코멘트 남기기'))
-                : null,
+              { class: 'card empty', 'data-fk': 'ref-none' },
+              candidates.length
+                ? '위에서 반영할 확정 세션을 고르면 그 세션의 코멘트가 보이고 지시문에 들어갑니다.'
+                : '확정해 공유한 세션이 아직 없습니다. 회의에서 단 코멘트는 [피드백 확정 및 공유]를 마친 뒤 지시문과 계약 근거에 씁니다.',
             ),
           ]),
+      excluded ? h('div', { class: 'meta', 'data-fk': 'ref-excluded' }, `공유에서 뺀 코멘트 ${excluded}건은 넣지 않았습니다`) : null,
+      ...(pendingSession
+        ? [
+            h('div', { class: 'sec' }, `지금 세션 ${pendingSession.id} 코멘트 (확정 전 · ${pendingList.length}건)`),
+            h('div', { class: 'meta', 'data-fk': 'pending-note' }, '확정 전 코멘트는 지시문과 계약 근거에 쓰지 않습니다. 세션을 확정해 공유한 뒤 반영할 확정 세션으로 고르십시오.'),
+            ...pendingList.map((c) => commentCard(c, { kind: 'pending' })),
+          ]
+        : []),
+      !pendingList.length && isOpen()
+        ? h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini primary', onclick: () => askComment(targetForInterface(itf)) }, '+ 이 API에 첫 코멘트 남기기'))
+        : null,
       h('div', { class: 'sec' }, '지시문 미리보기'),
-      h('pre', { class: 'bx-code' }, promptText),
+      h('pre', { class: 'bx-code', 'data-fk': 'prompt-preview' }, promptText),
     ];
   };
 
@@ -2117,13 +3377,15 @@ export function createBackendController(ctx) {
     $('stage-split')?.classList.toggle('is-expanded', B.expanded);
     syncInert();
 
-    // 설계 버전이 하나도 없는 프로젝트: 받을 번들이 없으므로 불러오는 중 대신 빈 상태를 보인다(ensureBundle 도 받지 않는다)
+    // 설계 버전이 하나도 없는 프로젝트: 받을 번들이 없으므로 불러오는 중 대신 빈 상태를 보인다(ensureBundle 도 받지 않는다).
+    // 그 사이 버전이 생겼는데 아직 열지 않았으면(앱 안에서는 앱이 고르고, 브라우저에서는 받아 오기가 열다 못 연 때) 버전 칸에서 고르라고 알린다
     if (!S.versionId) {
       syncHint(false);
       host.dataset.shown = '';
+      const none = !S.versions?.length ? '설계 버전이 없습니다. 버전을 먼저 만드십시오' : '버전 칸에서 볼 버전을 고르십시오';
       return host.replaceChildren(
         h('div', { class: 'bx-head' }, h('span', { class: 'bx-pulse' }), h('span', { class: 'bx-title' }, '백엔드 API')),
-        h('div', { class: 'bx-body' }, h('div', { class: 'card empty', 'data-fk': 'bundle-none' }, '설계 버전이 없습니다. 버전을 먼저 만드십시오')),
+        h('div', { class: 'bx-body' }, h('div', { class: 'card empty', 'data-fk': 'bundle-none' }, none)),
       );
     }
 
@@ -2152,6 +3414,9 @@ export function createBackendController(ctx) {
       );
     }
 
+    // 실행 결과·입력값은 받은 버전·보기에서만 둔다. 지금 세션이 확정 세션이면 반영할 세션으로 잡는다
+    syncRunKey();
+    captureRefSession();
     autoSelectInterface();
     const allIfs = S.model?.interfaces ?? [];
     const sb = screenBinding();
@@ -2301,7 +3566,11 @@ export function createBackendController(ctx) {
                     isOnLoad ? h('span', { class: 'chip 합의' }, tool ? 'onLoad' : '화면 진입') : null,
                     boundEls.length ? h('span', { class: 'chip' }, boundEls.map((e) => e.elementLabel).join(', ')) : null,
                     permRow?.access ? h('span', { class: 'meta' }, `🔒 ${permRow.access}`) : null,
-                    item.asIs ? h('span', { class: 'chip as-is' }, 'AS-IS') : null,
+                    // 기존 API 대응 표시는 내부용 보기에서만 둔다(화면 항목·호출 흐름 카드와 같은 규칙. 회의용 보기와 고객 화면에는 AS-IS 표시가 없다).
+                    // 마우스를 올리면 기존 API 와 코드 위치를 보인다
+                    S.view === 'internal' && item.asIs
+                      ? h('span', { class: 'chip as-is', 'data-fk': `api-as-is-${item.id}`, title: asIsSummary(item.asIs) || '기존 API 대응' }, 'AS-IS')
+                      : null,
                   ),
                 ),
               ),
@@ -2431,6 +3700,13 @@ export function createBackendController(ctx) {
     );
 
     place(apiStrip, tabs, body);
+    // [작업본에서 계약에 반영]으로 작업본에 왔으면 같은 요청을 작업본 계약으로 다시 보낸다(1-클릭 등록·이름 바꾸기 단추가 작업본에서 나오게)
+    // 작업본 번들로 처음 그릴 때 한 번만 본다(그 사이 다른 API 로 바뀌었으면 다시 보내지 않는다)
+    if (B.rerunIf && tool && S.versionId === 'work') {
+      const again = B.rerunIf === itf.id && !B.simBusy;
+      B.rerunIf = null;
+      if (again) setTimeout(() => executeSimulation(itf), 0);
+    }
   };
 
   // ---- 10. 외부 연결 API -------------------------------------------------------
@@ -2477,6 +3753,14 @@ export function createBackendController(ctx) {
     // 지금 열쇠로 다시 받다 못 받았으면(보던 작업본이 보이지 않게 되어 404 등) 어긋남만으로는 다시 받지 않는다(받아 오기마다
     // 실패를 되풀이하지 않게. 까닭과 [다시 시도]는 머리 아래에 보인다). 백엔드 모드가 아니면 다음에 들어올 때 받도록 받은 표시만 지운다
     onVersionsPolled(changed) {
+      // 받아 온 세션 목록에서 반영할 확정 세션이 폐기·공유 취소되었으면 고르기를 풀고 다시 그린다(옛 사본으로 그린 지시문·근거가 남지 않게)
+      if (checkRefSession() && S.mode === 'backend') redrawSoon();
+      // 아직 연 버전이 없으면(버전이 없던 프로젝트) 빈 상태 안내만 다시 그린다. 버전이 생기면 여는 것은 shell.js 받아 오기가 한다
+      // (처음 열 때와 같은 규칙과 세션 고르기로. 여기서 따로 고르면 두 번 고르게 된다). 앱 안(끼워 넣기)에서는 앱이 고른다
+      if (!S.versionId) {
+        if (S.mode === 'backend') renderInspector();
+        return;
+      }
       const workListed = S.versions.some((v) => v.work);
       const failedHere = B.bundleError?.key === bundleKey();
       const stale = !failedHere && bundleFresh() && S.view === 'internal' && Boolean(B.bundle.hasWork) !== workListed;
@@ -2486,6 +3770,8 @@ export function createBackendController(ctx) {
     },
     onCommentsChanged() {
       B.lastXraySig = '';
+      // 지금 세션이 바뀌었으면(다른 사람이 폐기·공유 취소) 반영할 확정 세션 고르기를 풀어 둔다(다시 그리면 지시문·근거에 쓰지 않는다)
+      checkRefSession();
       if (S.mode !== 'backend') return;
       // 인스펙터 칸에 글을 쓰는 중이거나 단추를 누르는 중(누름과 뗌 사이)이면(다른 사람 코멘트 받아 오기 등) 다시 그리기를 미룬다.
       // 누르는 중에 그리면 눌린 단추가 새 요소로 바뀌어 클릭이 사라진다
@@ -2514,6 +3800,24 @@ export function createBackendController(ctx) {
         }
         selectInterface(iid);
         B.tab = target.type === 'entity' ? 'entities' : 'payload';
+      }
+      // 앱(데스크톱)의 확정 세션 코멘트 카드에서 [근거로 계약 편집]: 그 코멘트를 근거로 잡고 작업본에서 고치게 한다.
+      // 앱이 보낸 번호는 모양만 본다(확정 세션·공유 대상인지는 반영할 때 서버가 세션 기록으로 다시 본다)
+      const raw = target.basis;
+      if (raw && typeof raw === 'object' && /^S-[A-Za-z0-9-]{1,40}$/.test(String(raw.session ?? '')) && /^C-\d{1,6}$/.test(String(raw.comment ?? ''))) {
+        B.activeBasis = {
+          session: String(raw.session),
+          comment: String(raw.comment),
+          speaker: clipChars(raw.speaker, 10),
+          text: clipChars(raw.text, 160),
+          version: clipChars(raw.version, 40),
+        };
+        if (S.versionId === 'work') toast(`${raw.comment} 코멘트를 수정 근거로 잡았습니다. 계약을 고치면 근거가 함께 남습니다`);
+        else
+          openWork().then((ok) => {
+            if (!ok) B.activeBasis = null;
+            renderInspector();
+          });
       }
       renderInspector();
       return true;

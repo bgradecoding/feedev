@@ -43,6 +43,8 @@ pub enum ThemePreference {
     Dark,
 }
 
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 impl ThemePreference {
     pub const ALL: &[Self] = &[Self::System, Self::Light, Self::Dark];
 
@@ -64,6 +66,8 @@ pub enum ScrollbarPreference {
     Always,
 }
 
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 impl ScrollbarPreference {
     pub const ALL: &[Self] = &[Self::Scrolling, Self::Hover, Self::Always];
 
@@ -98,6 +102,8 @@ pub struct AppearanceSettings {
     pub scrollbar: ScrollbarPreference,
 }
 
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 impl AppearanceSettings {
     pub fn effective_font_size(&self) -> f32 {
         match self.font_size {
@@ -200,6 +206,37 @@ pub struct FavoriteModel {
     pub effort: ReasoningEffort,
 }
 
+/// 이 컴퓨터에서 끝낸 에이전트 대화 하나(이어가기 후보). 서버의 실행 기록에는 다른 사람·다른 컴퓨터의 대화도 있어서 거기서 고르지 않는다
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentSessionMark {
+    pub agent: String,
+    pub session_id: String,
+    /// 그 대화가 끝난 시각(RFC 3339)
+    pub at: String,
+    /// 그 대화가 일한 폴더
+    pub folder: String,
+}
+
+/// 이 컴퓨터에서 마지막으로 올린 설계 작업 PR(가지는 올렸는데 PR 만 실패했을 때 PR 만 다시 만든다)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WorkSubmissionMark {
+    pub branch: String,
+    pub commit: String,
+    pub title: String,
+    pub description: String,
+    pub change_url: String,
+    pub change_number: String,
+    pub error: String,
+    /// 올린 시각(RFC 3339)
+    pub at: String,
+    /// 서버가 알린 결과: `created` · `updated` · `same` · `partial`(가지만 올라감). 예전 기록은 비어 있다
+    pub outcome: String,
+    /// 서버가 알린 다음 할 일(화면에 그대로 보인다)
+    pub next_step: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LocalSettings {
@@ -223,6 +260,10 @@ pub struct LocalSettings {
     pub code_workspaces: BTreeMap<String, String>,
     /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에 둔 기존 코드(`as-is`) 폴더
     pub as_is_workspaces: BTreeMap<String, String>,
+    /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에서 마지막으로 끝낸 Claude 대화(이어가기 후보)
+    pub agent_sessions: BTreeMap<String, AgentSessionMark>,
+    /// `<서버 주소>|<프로젝트 slug>` → 이 컴퓨터에서 마지막으로 올린 설계 작업 PR
+    pub work_submissions: BTreeMap<String, WorkSubmissionMark>,
 }
 
 impl LocalSettings {
@@ -273,6 +314,8 @@ impl LocalSettings {
         Some(candidates[next_ix].clone())
     }
     /// 현재 기본 에이전트와 활성 모델을 상태 표시줄·푸터용 한 줄 요약으로 돌려준다
+    // 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+    #[allow(dead_code)]
     pub fn active_ai_summary(&self) -> String {
         let agent_label = match self.default_agent.as_str() {
             "claude" => "Claude Code",
@@ -332,6 +375,34 @@ impl LocalSettings {
             }
         }
     }
+    pub fn agent_session_for(&self, server: &str, slug: &str) -> Option<&AgentSessionMark> {
+        self.agent_sessions.get(&Self::workspace_key(server, slug)).filter(|m| !m.session_id.trim().is_empty())
+    }
+    pub fn set_agent_session(&mut self, server: &str, slug: &str, mark: Option<AgentSessionMark>) {
+        let key = Self::workspace_key(server, slug);
+        match mark.filter(|m| !m.session_id.trim().is_empty()) {
+            Some(m) => {
+                self.agent_sessions.insert(key, m);
+            }
+            None => {
+                self.agent_sessions.remove(&key);
+            }
+        }
+    }
+    pub fn work_submission_for(&self, server: &str, slug: &str) -> Option<&WorkSubmissionMark> {
+        self.work_submissions.get(&Self::workspace_key(server, slug)).filter(|m| !m.branch.trim().is_empty())
+    }
+    pub fn set_work_submission(&mut self, server: &str, slug: &str, mark: Option<WorkSubmissionMark>) {
+        let key = Self::workspace_key(server, slug);
+        match mark.filter(|m| !m.branch.trim().is_empty()) {
+            Some(m) => {
+                self.work_submissions.insert(key, m);
+            }
+            None => {
+                self.work_submissions.remove(&key);
+            }
+        }
+    }
     pub fn as_is_workspace_for(&self, server: &str, slug: &str) -> Option<PathBuf> {
         self.as_is_workspaces.get(&Self::workspace_key(server, slug)).map(|p| p.trim()).filter(|p| !p.is_empty()).map(PathBuf::from)
     }
@@ -386,7 +457,22 @@ pub fn save(settings: &LocalSettings) -> Result<(), String> {
     save_to(&app_dir(), settings)
 }
 
+/// 지금 파일의 설정을 읽어 `change` 를 더해 저장하고, 저장한 설정을 돌려준다.
+/// 화면이 열 때 읽어 둔 설정을 통째로 저장하면 그 사이 다른 화면이 적은 것을 덮는다(예: 다른 메뉴에서 도는 설계 작업이 끝나며 남긴 이어가기 후보 · PR 기록).
+/// 연결 설정 화면처럼 오래 열려 있는 화면은 이것으로 저장한다
+pub fn update(change: impl FnOnce(&mut LocalSettings)) -> Result<LocalSettings, String> {
+    update_in(&app_dir(), change)
+}
+fn update_in(dir: &Path, change: impl FnOnce(&mut LocalSettings)) -> Result<LocalSettings, String> {
+    let mut settings = load_from(dir);
+    change(&mut settings);
+    save_to(dir, &settings)?;
+    Ok(settings)
+}
+
 /// 저장된 외관 설정(테마 모드, 기본 글꼴 크기, 고정폭 글꼴 크기, 스크롤바 동작)을 GPUI 전역 테마에 반영한다
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 pub fn apply_appearance(settings: &LocalSettings, window_appearance: Option<WindowAppearance>, cx: &mut App) {
     let target_mode = match settings.ui.theme {
         ThemePreference::Light => ThemeMode::Light,
@@ -573,6 +659,52 @@ mod tests {
         assert_eq!(settings.next_favorite_for_agent("claude", "ollama1", "qwen3-coder:30b"), Some(f1.clone()));
         assert!(!settings.toggle_favorite(f1));
         assert!(!settings.is_favorite("claude", "", "sonnet"));
+    }
+
+    #[test]
+    fn resume_candidates_and_submissions_are_kept_per_project_on_this_computer() {
+        let dir = fresh("marks");
+        let mut settings = LocalSettings::default();
+        assert!(settings.agent_session_for("http://127.0.0.1:4320", "order").is_none());
+        let mark = AgentSessionMark { agent: "claude".into(), session_id: "sess-1".into(), at: "2026-11-29T12:00:00Z".into(), folder: "/tmp/ws".into() };
+        settings.set_agent_session("http://127.0.0.1:4320/", "order", Some(mark.clone()));
+        // 빈 세션 번호는 남기지 않는다
+        settings.set_agent_session("http://127.0.0.1:4320", "other", Some(AgentSessionMark::default()));
+        let sub = WorkSubmissionMark { branch: "feedev/work-1".into(), commit: "abc".into(), title: "1차 반영".into(), error: "PR 실패".into(), outcome: "partial".into(), next_step: "같은 내용으로 다시 올리면 PR만 다시 만듭니다".into(), ..Default::default() };
+        settings.set_work_submission("http://127.0.0.1:4320", "order", Some(sub.clone()));
+        save_to(&dir, &settings).unwrap();
+        let back = load_from(&dir);
+        assert_eq!(back.agent_session_for("http://127.0.0.1:4320", "order"), Some(&mark));
+        assert!(back.agent_session_for("http://127.0.0.1:4320", "other").is_none());
+        assert_eq!(back.work_submission_for("http://127.0.0.1:4320", "order"), Some(&sub));
+        // 예전 설정 파일(새 칸 없음)도 그대로 읽힌다
+        std::fs::write(settings_file(&dir), r#"{"defaultAgent":"claude"}"#).unwrap();
+        assert_eq!(load_from(&dir).default_agent, "claude");
+    }
+
+    /// 연결 설정 화면은 열 때 읽은 설정을 들고 있다. 그 사이 다른 메뉴에서 도는 설계 작업이 이어가기 후보 · PR 기록을 남겨도,
+    /// 그 화면이 저장할 때(`update`) 지금 파일에 바꾼 것만 더하므로 남긴 것을 덮지 않는다
+    #[test]
+    fn a_settings_screen_saves_only_its_change_over_what_others_wrote_meanwhile() {
+        let dir = fresh("update");
+        let opened = load_from(&dir);
+        let mut running = load_from(&dir);
+        let mark = AgentSessionMark { agent: "claude".into(), session_id: "sess-9".into(), at: "2026-11-30T09:00:00Z".into(), folder: "/tmp/ws".into() };
+        running.set_agent_session("http://127.0.0.1:4320", "order", Some(mark.clone()));
+        running.set_work_submission("http://127.0.0.1:4320", "order", Some(WorkSubmissionMark { branch: "feedev/work-2".into(), ..Default::default() }));
+        save_to(&dir, &running).unwrap();
+        // 화면이 들고 있던 것은 그 기록을 모른다
+        assert!(opened.agent_session_for("http://127.0.0.1:4320", "order").is_none());
+        let saved = update_in(&dir, |s| {
+            s.default_effort = ReasoningEffort::High;
+            s.default_agent = "codex".into();
+        })
+        .unwrap();
+        let back = load_from(&dir);
+        assert_eq!(back, saved);
+        assert_eq!((back.default_effort, back.default_agent.as_str()), (ReasoningEffort::High, "codex"));
+        assert_eq!(back.agent_session_for("http://127.0.0.1:4320", "order"), Some(&mark));
+        assert!(back.work_submission_for("http://127.0.0.1:4320", "order").is_some());
     }
 
     #[test]

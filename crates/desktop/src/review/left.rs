@@ -245,8 +245,10 @@ impl ReviewView {
         let can_comment = self.can_comment();
         let (mut ix, mut px_ix) = (0usize, 0usize);
         let mut shown_any = false;
+        // 기존 코드의 화면 경로로도 찾는다. 경로는 내부용 보기에서만 보이므로 찾기도 내부용 보기에서만 한다
+        let as_is = |s: &Screen| if self.internal_view { s.as_is_source.clone() } else { String::new() };
         for app in &model.apps {
-            let built_screens: Vec<&Screen> = model.screens.iter().filter(|s| s.app == app.id && filter_matches(query, &[&s.id, &s.title, &s.desc, &s.as_is_source, &app.label])).collect();
+            let built_screens: Vec<&Screen> = model.screens.iter().filter(|s| s.app == app.id && filter_matches(query, &[&s.id, &s.title, &s.desc, &as_is(s), &app.label])).collect();
             let planned_screens: Vec<_> = model.planned.iter().filter(|s| s.app == app.id && filter_matches(query, &[&s.id, &s.title, &s.desc, &s.status, &app.label])).collect();
             if built_screens.is_empty() && planned_screens.is_empty() {
                 continue;
@@ -258,7 +260,7 @@ impl ReviewView {
                 let current = self.showing_screen() && self.screen.as_ref() == Some(&screen.id);
                 let n = self.count(|c| c.target.screen == screen.id);
                 let mut meta = h_flex().gap_1().items_center().child(div().text_xs().text_color(muted).child(screen.id.clone()));
-                if !screen.as_is_source.is_empty() {
+                if !screen.as_is_source.is_empty() && self.internal_view {
                     meta = meta.child(tone_badge("AS-IS", Tone::Indigo, cx));
                 }
                 list = list.child(

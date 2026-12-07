@@ -123,7 +123,24 @@ expect('시험 세션을 폐기', 'admin', 'POST', f'/p/isos/api/sessions/{new["
 expect('폴더 없이 프로젝트를 만듦', 'admin', 'POST', '/api/projects', 201, {'slug': 'nofolder', 'name': '폴더 없는 프로젝트'})
 st = expect('폴더가 없는 프로젝트의 상태', 'admin', 'GET', '/api/projects/nofolder/design', 200)
 check('작업할 수 없다고 알림', (st['source'], st['canWork'], st['canInit']) == ('none', False, False), st)
-expect('폴더가 없으면 검사할 수 없음', 'admin', 'POST', '/api/projects/nofolder/design/check', 409, {})
+no_check = expect('폴더가 없으면 검사할 수 없음', 'admin', 'POST', '/api/projects/nofolder/design/check', 409, {})
 expect('폴더가 없으면 설계 원본을 만들 수 없음', 'admin', 'POST', '/api/projects/nofolder/design/init', 409, {})
+# 설계 원본이 없을 때의 안내는 화면마다 같은 문구다(이 서버는 이 컴퓨터 서버가 아니므로 관리자에게 요청하라고 알린다)
+REMOTE_NO_DESIGN = '관리자에게 설계 폴더 지정이나 설계 저장소 연결을 요청하십시오'
+_, no_state = call('admin', 'GET', '/p/nofolder/api/state')
+_, no_draft = call('admin', 'POST', '/api/projects/nofolder/analysis/draft', {'writeToFolder': True})
+_, no_spec = call('admin', 'GET', '/api/projects/nofolder/versions/work/spec')
+ready = expect('설계 원본이 없는 프로젝트의 인프라 준비 요약도 200', 'admin', 'GET', '/api/projects/nofolder/infra/readiness', 200)
+check('빈 요약(설계 기준·감사·빠진 운영 의존성 없음, 로컬 AWS 확인 전, 개발 코드 저장소·PR 없음)',
+      ready == {'version': '', 'treeHash': '', 'contentHash': '', 'auditCounts': [0, 0, 0], 'missingOps': [], 'localSmoke': 'not_run', 'codeRepoReady': False, 'lastPr': None}, ready)
+check('설계 원본이 없으면 기준(?version=)을 주어도 같은 빈 요약', call('admin', 'GET', '/api/projects/nofolder/infra/readiness?version=work') == (200, ready))
+no_pr = expect('개발 코드 저장소가 없으면 인프라 PR 을 막음', 'admin', 'POST', '/api/projects/nofolder/infra/pr', 409, {})
+check('개발 코드 저장소부터 연결하라고 알림', '[저장소]에서 쓰임을 개발 코드로 연결' in str((no_pr or {}).get('error', '')), no_pr)
+_, no_submit = call('admin', 'POST', '/api/projects/nofolder/design/submit-pr', {'title': '첫 설계', 'files': [{'path': 'AGENTS.md', 'contentBase64': 'eA=='}]})
+check('설계 원본 저장소가 없으면 설계 작업 PR 은 Git 설계 저장소에서만 된다고 알림', 'Git 저장소에서 받는 프로젝트에서만' in str((no_submit or {}).get('error', '')), no_submit)
+check('설계 원본이 없을 때 검사·검토·설계 문서 API 가 같은 안내를 냄',
+      all(REMOTE_NO_DESIGN in str((x or {}).get('error', '')) for x in (no_check, no_state, no_spec))
+      and '분석' in str((no_draft or {}).get('error', '')),
+      {'check': no_check, 'state': no_state, 'spec': no_spec, 'draft': no_draft})
 
 c.finish('설계 작업 시험')

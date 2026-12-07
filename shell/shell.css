@@ -70,11 +70,13 @@ p {
   outline-offset: 1px;
 }
 
-/* 머리글 */
+/* 머리글. 한 줄에 다 들어가지 않으면(1024 폭의 담당자 보기 등) 줄을 바꾼다. 오른쪽 묶음(모드·보기·[검토 · 확정])은
+   묶음째 아랫줄 오른쪽으로 내려가 잘리거나 가로로 밀리지 않는다. 다 들어가면 지금처럼 한 줄이다 */
 .top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 8px 12px;
   background: var(--top);
   color: #e6ebf0;
@@ -82,6 +84,13 @@ p {
   width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
+}
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: none;
 }
 .top-brand {
   display: flex;
@@ -1123,6 +1132,36 @@ dialog.wide {
 .stage-area[hidden] {
   display: none;
 }
+/* 볼 설계 버전이 없을 때(또는 검토 기록을 읽지 못했을 때) 가운데에 남는 안내. 사라지는 알림 대신 무엇이 없고 누가 무엇을 하면 되는지 적는다 */
+.empty-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 56px 16px 40px;
+}
+.empty-card {
+  width: 100%;
+  max-width: 520px;
+  display: grid;
+  gap: 10px;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink-2);
+}
+.empty-card h2 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--ink);
+}
+.empty-card p {
+  font-size: 13.5px;
+  line-height: 1.6;
+}
 .doc {
   max-width: 1180px;
   margin: 0 auto;
@@ -1355,6 +1394,15 @@ h3.prose-heading {
   width: auto;
   min-width: 110px;
   max-width: 196px;
+}
+/* 1280 폭 이하: 제품 설명 글과 선택 칸을 조금 줄여 한 줄에 들어가는 때를 늘린다(그래도 넘치면 오른쪽 묶음이 아랫줄로 내려간다) */
+@media (max-width: 1280px) {
+  .top-brand {
+    max-width: 170px;
+  }
+  .top-field select {
+    max-width: 160px;
+  }
 }
 
 /* ---- 데스크톱 앱에 끼워 넣었을 때(?embed): 가운데 영역만 보인다. 양옆과 위쪽, 가운데 위의 띠는 앱이 그린다 ---- */
@@ -2010,6 +2058,27 @@ html.is-backend .stage-split.is-expanded .backend-inspector {
   padding: 6px 8px;
   font-family: var(--mono);
 }
+/* 인스펙터의 펼침 목록은 .bx-form 밖(반영할 확정 세션, 확인할 것 등)이어도 입력 칸과 같은 어두운 색을 쓴다(흰 바탕에 밝은 글자가 되어 읽히지 않는 일이 없게).
+   펼친 선택지도 같은 색으로 둔다(운영체제가 그리는 목록은 따르지 않을 수 있다) */
+#backend-inspector select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #020a05;
+  color: var(--ink);
+  font-size: 12px;
+}
+#backend-inspector select option {
+  background: #020a05;
+  color: var(--ink);
+}
+/* 한 줄에서 남는 폭을 채우는 펼침 목록(긴 세션 이름은 칸 안에서 줄인다) */
+#backend-inspector select.bx-grow {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
 .bx-drift {
   padding: 9px 11px;
   border-radius: 8px;
@@ -2026,6 +2095,94 @@ html.is-backend .stage-split.is-expanded .backend-inspector {
 .bx-drift.fail {
   border-color: rgba(251, 113, 133, 0.55);
   background: rgba(251, 113, 133, 0.1);
+}
+/* 실행 칸의 이름표(AS-IS 주소·TO-BE 주소·값 비교에서 뺄 칸). 좁은 폭에서는 줄을 바꿔 입력 칸이 밀리지 않게 */
+.bx-label {
+  flex: 0 0 auto;
+  min-width: 132px;
+}
+/* 동작 비교(AS-IS ↔ TO-BE): 왼쪽은 기존 응답, 오른쪽은 새 응답. 다른 칸의 줄은 노란 띠로 강조한다 */
+.cmp-result {
+  display: grid;
+  gap: 6px;
+}
+.cmp-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.cmp-side {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  align-content: start;
+}
+.cmp-side > .row strong {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.bx-code.cmp-code {
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre;
+  word-break: normal;
+}
+.cmp-line {
+  display: block;
+  min-width: max-content;
+}
+.cmp-hit {
+  background: rgba(251, 191, 36, 0.2);
+  color: #fde68a;
+  box-shadow: inset 3px 0 0 #fbbf24;
+}
+.chip.cmp-same {
+  border-color: #1b5e38;
+  color: #00ff88;
+}
+.chip.cmp-different,
+.chip.cmp-skipped {
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fbbf24;
+}
+.chip.cmp-error {
+  border-color: rgba(251, 113, 133, 0.6);
+  color: #fb7185;
+}
+/* 같지만 성공(2xx)이 아닌 결과(로그인으로 보낸 3xx, 같은 오류): 같음과 나눠 보인다(통과율에 넣지 않음) */
+.chip.cmp-unconfirmed {
+  border-color: rgba(251, 191, 36, 0.6);
+  border-style: dashed;
+  color: #fbbf24;
+}
+.chip.cmp-status.cmp-hit {
+  border-color: #fbbf24;
+}
+.cmp-diffs {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.cmp-diffs th,
+.cmp-diffs td {
+  padding: 4px 5px;
+  border-bottom: 1px solid var(--line-2);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.cmp-diffs th {
+  color: var(--muted);
+  font-weight: 800;
+}
+.cmp-list > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.cmp-list > .row {
+  margin-top: 3px;
 }
 .preset-bar {
   display: flex;

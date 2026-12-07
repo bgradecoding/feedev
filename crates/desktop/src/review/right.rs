@@ -19,6 +19,46 @@ fn mono(text: impl Into<SharedString>, cx: &App) -> Div {
     div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(text.into())
 }
 
+/// 인터페이스의 기존 코드 대응 한 줄: `GET /api/customers (src/…/CustomerController.java:11 · list) · 현행 유지`.
+/// 새 초안은 코드 위치를 `asIs.internal.file·line·handler` 에 두고, 예전 원본은 `asIs.file`(더 예전은 `source`)에 둔다.
+/// 글 한 줄로 적은 `asIs` 는 그대로 쓴다. 보일 것이 없으면 None
+pub(super) fn as_is_summary(as_is: &Value) -> Option<String> {
+    if let Some(text) = as_is.as_str() {
+        let text = text.trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let inner = as_is.get("internal");
+    // 안쪽(internal)을 먼저 보고, 없으면 바깥 칸을 본다
+    let pick = |key: &str| text(inner.and_then(|i| i.get(key))).or_else(|| text(as_is.get(key)));
+    let joined = [text(as_is.get("method")), text(as_is.get("path"))].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let file = pick("file").or_else(|| text(as_is.get("source")));
+    let line = inner.and_then(|i| i.get("line")).or_else(|| as_is.get("line")).and_then(Value::as_u64).filter(|n| *n > 0);
+    let handler = pick("handler");
+    let place = file.map(|f| match line {
+        Some(n) => format!("{f}:{n}"),
+        None => f,
+    });
+    let place = match (place, handler) {
+        (Some(p), Some(h)) => Some(format!("{p} · {h}")),
+        (Some(p), None) => Some(p),
+        (None, Some(h)) => Some(h),
+        (None, None) => None,
+    };
+    let disposition = text(as_is.get("disposition"));
+    if joined.is_empty() && place.is_none() {
+        return None;
+    }
+    let mut out = joined;
+    if let Some(p) = place {
+        out = if out.is_empty() { format!("({p})") } else { format!("{out} ({p})") };
+    }
+    if let Some(d) = disposition {
+        out = format!("{out} · {d}");
+    }
+    Some(out)
+}
+
 impl ReviewView {
     pub(super) fn right(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
@@ -82,14 +122,23 @@ impl ReviewView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let card = || v_flex().gap_2().p_3().border_b_1().border_color(border);
-        let Some(session) = &self.session else {
-            return card().child(div().text_sm().text_color(muted).child("피드백 세션을 고르거나 새로 시작하면 코멘트를 달 수 있습니다."));
-        };
-        if session.status != "open" {
-            return card().child(div().text_sm().text_color(muted).child(if session.status == "shared" { "확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다." } else { "폐기한 세션입니다. 코멘트는 읽기만 할 수 있습니다." }));
+        // 다른 버전을 보는 중(진행 중 세션): 고른 세션의 코멘트는 읽기만 한다(작업본을 보며 확정한 코멘트를 참고할 수 있게). 그 버전으로 돌아가는 단추를 둔다
+        if let Some(session) = self.session.as_ref().filter(|s| s.status == "open" && !self.session_on_version() && self.can_write_comments()) {
+            let id = session.id.clone();
+            return card()
+                .child(div().text_sm().child(format!("기준 {} 코멘트 · 지금 보는 {} 와 기준 버전이 달라 읽기만 합니다.", session.version_id, self.version.clone().unwrap_or_default())))
+                .child(ui::row().child(Button::new("back-to-session-version").xsmall().label(format!("{} 로 돌아가 코멘트 달기", session.version_id)).on_click(cx.listener(move |this, _, _, cx| this.select_session(Some(id.clone()), cx)))));
         }
-        if !self.can(perm::COMMENT_WRITE) {
-            return card().child(div().text_sm().text_color(muted).child("코멘트를 달 권한이 없습니다."));
+        // 코멘트를 달 수 없으면 할 일을 보인다(웹 검토 화면의 안내와 같은 문구)
+        if let Some(hint) = self.comment_hint() {
+            let mut b = card().child(div().text_sm().text_color(muted).child(hint));
+            if let Some(session) = self.session.as_ref().filter(|s| s.status == "shared")
+                && self.can(perm::DESIGN_WORK)
+            {
+                let id = session.id.clone();
+                b = b.child(ui::row().child(Button::new("next-work").xsmall().primary().label(format!("다음: [{}]에서 {} 맡기기", menu_label("work"), session.id)).on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx)))));
+            }
+            return b;
         }
         let Some(target) = &self.target else {
             let mut row = h_flex().gap_2().flex_wrap();
@@ -135,12 +184,15 @@ impl ReviewView {
             }))
             .children(about.map(|a| div().text_xs().text_color(muted).child(a)))
             .child(choice("kind", KINDS, self.kind, |this, ix| this.kind = ix, cx))
-            .child(choice("speaker", SPEAKERS, self.speaker, |this, ix| this.speaker = ix, cx))
+            // 발언자는 내부용 보기 권한이 있는 사람만 고른다(없는 사람의 코멘트는 서버가 늘 '고객'으로 적는다. 웹과 같다)
+            .children(self.internal_permission().then(|| choice("speaker", SPEAKERS, self.speaker, |this, ix| this.speaker = ix, cx)))
             // API·필드·데이터 모델 빠른 문구. 웹 검토 화면과 같은 목록(core)을 쓴다
             .children(is_api_target.then(|| {
                 h_flex().gap_1().flex_wrap().children(API_COMMENT_PRESETS.iter().enumerate().map(|(ix, preset)| {
                     Button::new(("api-preset", ix)).xsmall().ghost().label(preset.label).on_click(cx.listener(move |this, _, window, cx| {
                         this.kind = KINDS.iter().position(|k| *k == preset.kind).unwrap_or(0);
+                        // 빠른 문구는 우리 쪽이 쓰는 글이다(내부용 보기 권한이 있는 사람)
+                        this.speaker = this.speaker_default();
                         // 쓰던 글이 있으면 줄을 바꿔 덧붙인다
                         let cur = this.text.read(cx).value().trim().to_string();
                         let next = if cur.is_empty() { preset.text.to_string() } else { format!("{cur}\n{}", preset.text) };
@@ -150,7 +202,8 @@ impl ReviewView {
                 }))
             }))
             .child(Textarea::new(&self.text));
-        if self.can(perm::DESIGN_INTERNAL) {
+        // 내부 메모 표시도 발언자 고르기와 같은 기준(내부용 보기 권한)으로 둔다. 보낼 때도 이 권한이 있을 때만 싣는다
+        if self.internal_permission() {
             b = b.child(Switch::new("internal").label("내부 메모(회의용 보기에서 숨김)").checked(self.internal).on_change(cx.listener(|this, value: &bool, _, cx| {
                 this.internal = *value;
                 cx.notify();
@@ -215,14 +268,36 @@ impl ReviewView {
             }
             card = card.child(reply_box);
         }
+        // 확정 세션의 API·필드·데이터 모델 코멘트: 그 코멘트를 근거로 작업본 계약을 고친다(내부용 보기의 설계 작업자).
+        // 버전을 바꿔도 세션은 읽기 전용으로 남으므로, 작업본에서 코멘트를 보며 고칠 수 있다
+        if self.internal_view && self.can(perm::DESIGN_WORK) && self.session.as_ref().is_some_and(|s| basis_ready(&s.status, c)) {
+            let for_basis = c.clone();
+            card = card.child(
+                h_flex().gap_1().child(
+                    Button::new(("c-basis", ix))
+                        .xsmall()
+                        .label("근거로 계약 편집")
+                        .tooltip("작업본의 백엔드 API 에서 이 코멘트를 근거로 계약을 고칩니다(반영하면 근거가 계약에 남습니다)")
+                        .on_click(cx.listener(move |this, _, _, cx| this.edit_contract_with(&for_basis, cx))),
+                ),
+            );
+        }
         if self.can_edit(c) {
             let (for_edit, id) = (c.clone(), c.id.clone());
+            let armed = self.delete_armed.as_deref() == Some(c.id.as_str());
             card = card.child(
                 h_flex()
                     .gap_1()
                     .child(Button::new(("c-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx))))
-                    .child(Button::new(("c-del", ix)).xsmall().ghost().label("삭제").on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx)))),
+                    .child({
+                        let del = Button::new(("c-del", ix)).xsmall().label(self.delete_label(&c.id)).tooltip("지운 코멘트는 되돌릴 수 없습니다").on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx)));
+                        if armed { del.danger() } else { del.ghost() }
+                    }),
             );
+            // 한 번 누른 뒤: 웹의 확인 창과 같은 경고를 보인다(5초 안에 한 번 더 누르면 지운다)
+            if armed {
+                card = card.child(div().text_xs().text_color(cx.theme().danger).child(delete_warning(&c.id)));
+            }
         }
         card
     }
@@ -447,24 +522,9 @@ impl ReviewView {
                 card = card
                     .child(h_flex().gap_2().items_center().child(mono("인터페이스", cx)).child(div().flex_1().min_w_0().text_xs().child(format!("{} {}", i.id, i.name))).children(self.comment_button("flow-interface", "코멘트", target, cx)))
                     .child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().font_semibold().child(format!("{} {}", i.method, i.path)));
-                if let Some(as_is) = &i.as_is {
-                    let summary = as_is
-                        .as_str()
-                        .map(str::to_string)
-                        .or_else(|| {
-                            let m = as_is.get("method").and_then(|v| v.as_str()).unwrap_or("");
-                            let p = as_is.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                            let s = as_is.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                            let joined = format!("{m} {p}").trim().to_string();
-                            if !joined.is_empty() {
-                                Some(if s.is_empty() { joined } else { format!("{joined} ({s})") })
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(summary) = summary {
-                        card = card.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().flex_1().min_w_0().text_xs().text_color(muted).child(summary)));
-                    }
+                // 기존 코드의 대응(방식·경로와 코드 위치)은 내부용 보기에서만 보인다(회의용 보기에는 서버도 위치를 보내지 않는다)
+                if let Some(summary) = i.as_is.as_ref().filter(|_| self.internal_view).and_then(as_is_summary) {
+                    card = card.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().flex_1().min_w_0().text_xs().text_color(muted).child(summary)));
                 }
             }
             None => card = card.child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().child("화면이 부르지 않는 처리(시스템)")),
@@ -541,7 +601,7 @@ impl ReviewView {
             .border_color(border)
             .child(h_flex().gap_2().items_center().child(mono(screen.id.clone(), cx)).child(div().flex_1().min_w_0().text_sm().font_semibold().child(screen.title.clone())).children(self.target_screen().and_then(|t| self.comment_button("items-screen", "코멘트", t, cx))))
             .child(div().text_sm().child(screen.desc.clone()));
-        if !screen.as_is_source.is_empty() {
+        if !screen.as_is_source.is_empty() && self.internal_view {
             head = head.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().text_xs().text_color(muted).child(screen.as_is_source.clone())));
         }
         head = head.child(h_flex().gap_1().flex_wrap().children(screen.states.iter().enumerate().map(|(ix, st)| {

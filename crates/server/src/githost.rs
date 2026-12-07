@@ -250,10 +250,15 @@ impl HostClient {
         let url = if url.starts_with(&format!("{}/", host.base_url)) { url.to_string() } else { String::new() };
         let number = v.get(number_key).map(|n| n.to_string().trim_matches('"').to_string()).unwrap_or_default();
         if url.is_empty() && number.is_empty() {
-            return Err(AppError::new(StatusCode::BAD_GATEWAY, format!("{}을 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오", host.provider.change_word())));
+            return Err(AppError::new(StatusCode::BAD_GATEWAY, unconfirmed_change(host.provider)));
         }
         Ok(ChangeRequest { number, url })
     }
+}
+
+/// 병합 요청을 만들었는지 호스트의 답으로 알 수 없을 때의 글. 조사는 호스트가 부르는 말의 받침을 따른다('병합 요청을', '풀 리퀘스트를')
+fn unconfirmed_change(provider: Provider) -> String {
+    format!("{} 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오", crate::gitapi::object_word(provider.change_word()))
 }
 
 #[cfg(test)]
@@ -289,6 +294,14 @@ mod tests {
         let github = host(Provider::GitHub, "https://github.com");
         assert!(clean_repo_path(&github, "a/b/c").is_err());
         assert_eq!(github.clone_url("octocat/Hello-World"), "https://github.com/octocat/Hello-World.git");
+    }
+
+    /// 만들었는지 모를 때의 글도 조사가 맞다(GitHub·Bitbucket 은 '풀 리퀘스트를', GitLab 은 '병합 요청을')
+    #[test]
+    fn unconfirmed_change_text_uses_the_right_particle() {
+        assert_eq!(unconfirmed_change(Provider::GitHub), "풀 리퀘스트를 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
+        assert_eq!(unconfirmed_change(Provider::Bitbucket), "풀 리퀘스트를 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
+        assert_eq!(unconfirmed_change(Provider::GitLab), "병합 요청을 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
     }
 
     #[test]

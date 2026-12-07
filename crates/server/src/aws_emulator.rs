@@ -17,7 +17,7 @@ use std::{
 use axum::{
     Router,
     body::Bytes,
-    extract::{Path as AxPath, State},
+    extract::{Path as AxPath, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -36,7 +36,7 @@ use uuid::Uuid;
 const ACCOUNT_ID: &str = "000000000000";
 const DEFAULT_REGION: &str = "ap-northeast-2";
 
-const SUPPORTED_SERVICES: [&str; 12] = [
+const SUPPORTED_SERVICES: [&str; 13] = [
     "s3",
     "sqs",
     "sns",
@@ -45,6 +45,7 @@ const SUPPORTED_SERVICES: [&str; 12] = [
     "kms",
     "logs",
     "events",
+    "scheduler",
     "ses",
     "dynamodb",
     "ecr",
@@ -88,6 +89,9 @@ struct EmulatorState {
     sent_emails: Vec<Value>,
     dynamodb_tables: BTreeMap<String, BTreeMap<String, Value>>,
     ecr_repos: BTreeSet<String>,
+    /// EventBridge Scheduler 일정(이름 → GetSchedule 응답 모양). 예전 state.json 에는 없다
+    #[serde(default)]
+    schedules: BTreeMap<String, Value>,
 }
 
 struct EmulatorStore {
@@ -246,6 +250,12 @@ fn url_encode(raw: &str) -> String {
     out
 }
 
+/// S3 객체 열쇠를 경로로 쓴다(조각마다 인코딩하고 `/` 는 남긴다). 목록 응답의 XML 글자는 먼저 되돌린다
+fn url_encode_path(key: &str) -> String {
+    let raw = key.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+    raw.split('/').map(url_encode).collect::<Vec<_>>().join("/")
+}
+
 fn emulator_router(store: Arc<EmulatorStore>) -> Router {
     Router::new()
         .route("/_localstack/health", get(em_health))
@@ -305,6 +315,11 @@ async fn em_state(State(store): State<Arc<EmulatorStore>>) -> Response {
         })
         .collect();
     let email_items: Vec<Value> = st.sent_emails.iter().rev().take(10).cloned().collect();
+    let schedule_items: Vec<Value> = st
+        .schedules
+        .values()
+        .map(|v| json!({ "name": v.get("Name"), "expression": v.get("ScheduleExpression"), "timezone": v.get("ScheduleExpressionTimezone"), "state": v.get("State"), "target": v.pointer("/Target/Arn") }))
+        .collect();
     let val = json!({
         "edition": "feedev-builtin",
         "endpoint": store.endpoint,
@@ -319,6 +334,7 @@ async fn em_state(State(store): State<Arc<EmulatorStore>>) -> Response {
         "logGroups": st.log_groups.keys().collect::<Vec<_>>(),
         "logGroupItems": log_items,
         "eventRules": st.event_rules.keys().collect::<Vec<_>>(),
+        "schedules": schedule_items,
         "sesIdentities": st.ses_identities.iter().collect::<Vec<_>>(),
         "sentEmails": st.sent_emails.len(),
         "sentEmailItems": email_items,
@@ -376,7 +392,10 @@ async fn em_s3_delete_bucket(State(store): State<Arc<EmulatorStore>>, AxPath(buc
     }
 }
 
-async fn em_s3_list_objects(State(store): State<Arc<EmulatorStore>>, AxPath(bucket): AxPath<String>) -> Response {
+async fn em_s3_list_objects(State(store): State<Arc<EmulatorStore>>, AxPath(bucket): AxPath<String>, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
+    if is_scheduler_call(&bucket, &headers) {
+        return sched_list(&store, &parse_form(query.unwrap_or_default().as_bytes()));
+    }
     let exists = store.state.lock().unwrap().buckets.contains(&bucket);
     if !exists {
         return xml_resp(StatusCode::NOT_FOUND, "<Error><Code>NoSuchBucket</Code></Error>".into());
@@ -392,7 +411,10 @@ async fn em_s3_list_objects(State(store): State<Arc<EmulatorStore>>, AxPath(buck
     )
 }
 
-async fn em_s3_put_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>, body: Bytes) -> Response {
+async fn em_s3_put_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
+    if is_scheduler_call(&bucket, &headers) {
+        return sched_put(&store, &key, &body, true);
+    }
     {
         let st = store.state.lock().unwrap();
         if !st.buckets.contains(&bucket) {
@@ -412,7 +434,10 @@ async fn em_s3_put_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucke
     (StatusCode::OK, [(header::ETAG, etag)], "").into_response()
 }
 
-async fn em_s3_get_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>) -> Response {
+async fn em_s3_get_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>, headers: HeaderMap) -> Response {
+    if is_scheduler_call(&bucket, &headers) {
+        return sched_get(&store, &key);
+    }
     let Some(path) = store.object_path(&bucket, &key) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -432,16 +457,144 @@ async fn em_s3_head_object(State(store): State<Arc<EmulatorStore>>, AxPath((buck
     }
 }
 
-async fn em_s3_delete_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>) -> Response {
+async fn em_s3_delete_object(State(store): State<Arc<EmulatorStore>>, AxPath((bucket, key)): AxPath<(String, String)>, headers: HeaderMap) -> Response {
+    if is_scheduler_call(&bucket, &headers) {
+        return sched_delete(&store, &key);
+    }
     if let Some(path) = store.object_path(&bucket, &key) {
         let _ = fs::remove_file(path);
     }
     StatusCode::NO_CONTENT.into_response()
 }
 
+// ---- EventBridge Scheduler (REST-JSON: GET /schedules · POST·GET·PUT·DELETE /schedules/{Name}) ----
+// 경로가 S3 버킷 'schedules' 와 겹치므로 요청 서명의 서비스 이름(…/scheduler/aws4_request)으로 가른다
+
+/// 요청 서명(Authorization 의 `Credential=키/날짜/지역/서비스/aws4_request`)이 정한 서비스 이름
+fn signed_service(headers: &HeaderMap) -> String {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|a| a.split("Credential=").nth(1))
+        .and_then(|c| c.split([',', ' ']).next())
+        .and_then(|c| c.split('/').nth(3))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn is_scheduler_call(first_segment: &str, headers: &HeaderMap) -> bool {
+    first_segment == "schedules" && signed_service(headers) == "scheduler"
+}
+
+fn sched_arn(name: &str) -> String {
+    format!("arn:aws:scheduler:{DEFAULT_REGION}:{ACCOUNT_ID}:schedule/default/{name}")
+}
+
+fn sched_json(status: StatusCode, val: Value) -> Response {
+    (status, [(header::CONTENT_TYPE, "application/json")], val.to_string()).into_response()
+}
+
+fn sched_error(status: StatusCode, kind: &str, message: &str) -> Response {
+    (status, [("content-type", "application/json"), ("x-amzn-errortype", kind)], json!({ "__type": kind, "Message": message }).to_string()).into_response()
+}
+
+fn valid_schedule_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// CreateSchedule(update=false) · UpdateSchedule(update=true)
+fn sched_put(store: &EmulatorStore, name: &str, body: &[u8], update: bool) -> Response {
+    if !valid_schedule_name(name) {
+        return sched_error(StatusCode::BAD_REQUEST, "ValidationException", "일정 이름은 영문·숫자·-_. 로 64자까지입니다");
+    }
+    let p: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+    let expr = p.get("ScheduleExpression").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if !(expr.starts_with("cron(") || expr.starts_with("rate(") || expr.starts_with("at(")) || !expr.ends_with(')') {
+        return sched_error(StatusCode::BAD_REQUEST, "ValidationException", "ScheduleExpression 은 cron(…)·rate(…)·at(…) 꼴이어야 합니다");
+    }
+    let target = p.get("Target").cloned().unwrap_or(Value::Null);
+    let has = |k: &str| target.get(k).and_then(Value::as_str).is_some_and(|v| !v.is_empty());
+    if !has("Arn") || !has("RoleArn") {
+        return sched_error(StatusCode::BAD_REQUEST, "ValidationException", "Target.Arn 과 Target.RoleArn 이 필요합니다");
+    }
+    if p.pointer("/FlexibleTimeWindow/Mode").and_then(Value::as_str).is_none() {
+        return sched_error(StatusCode::BAD_REQUEST, "ValidationException", "FlexibleTimeWindow.Mode 가 필요합니다");
+    }
+    let mut st = store.state.lock().unwrap();
+    let existing = st.schedules.get(name).cloned();
+    match (update, &existing) {
+        (false, Some(_)) => return sched_error(StatusCode::CONFLICT, "ConflictException", &format!("Schedule {name} already exists.")),
+        (true, None) => return sched_error(StatusCode::NOT_FOUND, "ResourceNotFoundException", &format!("Schedule {name} does not exist.")),
+        _ => {}
+    }
+    let now = Utc::now().timestamp();
+    let created = existing.as_ref().and_then(|v| v.get("CreationDate")).cloned().unwrap_or_else(|| json!(now));
+    let str_or = |k: &str, d: &str| p.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(d).to_string();
+    let arn = sched_arn(name);
+    let entry = json!({
+        "Arn": arn,
+        "Name": name,
+        "GroupName": str_or("GroupName", "default"),
+        "Description": str_or("Description", ""),
+        "ScheduleExpression": expr,
+        "ScheduleExpressionTimezone": str_or("ScheduleExpressionTimezone", "UTC"),
+        "State": str_or("State", "ENABLED"),
+        "FlexibleTimeWindow": p.get("FlexibleTimeWindow").cloned().unwrap_or(Value::Null),
+        "Target": target,
+        "CreationDate": created,
+        "LastModificationDate": now,
+    });
+    st.schedules.insert(name.to_string(), entry);
+    store.save_locked(&st);
+    sched_json(StatusCode::OK, json!({ "ScheduleArn": arn }))
+}
+
+fn sched_get(store: &EmulatorStore, name: &str) -> Response {
+    match store.state.lock().unwrap().schedules.get(name) {
+        Some(v) => sched_json(StatusCode::OK, v.clone()),
+        None => sched_error(StatusCode::NOT_FOUND, "ResourceNotFoundException", &format!("Schedule {name} does not exist.")),
+    }
+}
+
+fn sched_delete(store: &EmulatorStore, name: &str) -> Response {
+    let mut st = store.state.lock().unwrap();
+    if st.schedules.remove(name).is_none() {
+        return sched_error(StatusCode::NOT_FOUND, "ResourceNotFoundException", &format!("Schedule {name} does not exist."));
+    }
+    store.save_locked(&st);
+    sched_json(StatusCode::OK, json!({}))
+}
+
+fn sched_list(store: &EmulatorStore, q: &BTreeMap<String, String>) -> Response {
+    let prefix = q.get("NamePrefix").cloned().unwrap_or_default();
+    let state = q.get("State").cloned().unwrap_or_default();
+    let st = store.state.lock().unwrap();
+    let items: Vec<Value> = st
+        .schedules
+        .values()
+        .filter(|v| v.get("Name").and_then(Value::as_str).is_some_and(|n| n.starts_with(&prefix)))
+        .filter(|v| state.is_empty() || v.get("State").and_then(Value::as_str) == Some(state.as_str()))
+        .map(|v| {
+            json!({
+                "Arn": v.get("Arn"),
+                "Name": v.get("Name"),
+                "GroupName": v.get("GroupName"),
+                "State": v.get("State"),
+                "CreationDate": v.get("CreationDate"),
+                "LastModificationDate": v.get("LastModificationDate"),
+                "Target": { "Arn": v.pointer("/Target/Arn") }
+            })
+        })
+        .collect();
+    sched_json(StatusCode::OK, json!({ "Schedules": items }))
+}
+
 // ---- AWS JSON-RPC & Query Protocol 디스패처 ----------------------------------
 
 async fn em_sqs_queue_post(State(store): State<Arc<EmulatorStore>>, AxPath((acct, queue)): AxPath<(String, String)>, headers: HeaderMap, body: Bytes) -> Response {
+    if is_scheduler_call(&acct, &headers) {
+        return sched_put(&store, &queue, &body, false);
+    }
     if acct == ACCOUNT_ID {
         let mut form = parse_form(&body);
         form.entry("QueueName".into()).or_insert(queue);
@@ -468,6 +621,10 @@ fn handle_json_target(store: &EmulatorStore, target: &str, p: &Value) -> Respons
             let name = str_field("Name");
             let val = str_field("SecretString");
             let desc = str_field("Description");
+            // AWS 와 같이 이미 있으면 덮지 않는다(사람이 넣은 값을 지우지 않게. 값을 바꾸려면 PutSecretValue)
+            if st.secrets.contains_key(&name) {
+                return json_resp(StatusCode::BAD_REQUEST, json!({ "__type": "ResourceExistsException", "message": format!("The secret {name} already exists.") }));
+            }
             let arn = format!("arn:aws:secretsmanager:{DEFAULT_REGION}:{ACCOUNT_ID}:secret:{name}");
             st.secrets.insert(name.clone(), SecretEntry { arn: arn.clone(), value: val, description: desc });
             store.save_locked(&st);
@@ -843,6 +1000,11 @@ fn handle_query(store: &EmulatorStore, form: &BTreeMap<String, String>) -> Respo
             store.save_locked(&st);
             xml_resp(StatusCode::OK, "<VerifyEmailIdentityResponse/>".into())
         }
+        "DeleteIdentity" => {
+            st.ses_identities.remove(&get("Identity"));
+            store.save_locked(&st);
+            xml_resp(StatusCode::OK, "<DeleteIdentityResponse/>".into())
+        }
         "ListIdentities" => {
             let items: String = st.ses_identities.iter().map(|e| format!("<member>{}</member>", xml_esc(e))).collect();
             xml_resp(StatusCode::OK, format!(r#"<ListIdentitiesResponse><ListIdentitiesResult><Identities>{items}</Identities></ListIdentitiesResult></ListIdentitiesResponse>"#))
@@ -869,37 +1031,40 @@ fn handle_query(store: &EmulatorStore, form: &BTreeMap<String, String>) -> Respo
 // ---- 내장 AWS 에뮬레이터 수명주기 관리자 --------------------------------------
 
 struct RunningEmulator {
-    endpoint: String,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
+/// 내장 에뮬레이터들. 주소마다 따로 띄운다(다른 주소로 띄워도 앞의 에뮬레이터를 끄지 않는다).
+/// 어느 프로젝트가 어느 주소에 리소스를 만들었는지 기억해, 다른 프로젝트가 쓰는 에뮬레이터는 끄지 않는다
 pub struct AwsEmulatorManager {
     data_dir: PathBuf,
-    running: Mutex<Option<RunningEmulator>>,
+    running: Mutex<BTreeMap<String, RunningEmulator>>,
+    users: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl AwsEmulatorManager {
     pub fn new(data_dir: PathBuf) -> Self {
-        Self { data_dir, running: Mutex::new(None) }
+        Self { data_dir, running: Mutex::new(BTreeMap::new()), users: Mutex::new(BTreeMap::new()) }
     }
 
-    /// 지정한 루프백 주소(예: `http://127.0.0.1:4566`)에 내장 AWS 에뮬레이터를 띄운다.
+    /// 주소마다 다른 저장 폴더. 기본 주소(4566)는 예전 자리(`aws-emulator`)를 그대로 쓴다
+    fn store_dir(&self, endpoint: &str) -> PathBuf {
+        let port = endpoint.rsplit(':').next().unwrap_or("4566");
+        if port == "4566" { self.data_dir.join("aws-emulator") } else { self.data_dir.join(format!("aws-emulator-{port}")) }
+    }
+
+    /// 지정한 루프백 주소(예: `http://127.0.0.1:4566`)에 내장 AWS 에뮬레이터를 띄운다. 이미 그 주소에 떠 있으면 그대로 쓴다
     pub async fn ensure_running(&self, endpoint: &str) -> Result<String, String> {
         let clean = clean_local_aws_endpoint(endpoint)?;
-        {
-            let guard = self.running.lock().unwrap();
-            if let Some(r) = guard.as_ref()
-                && r.endpoint == clean
-            {
-                return Ok(clean);
-            }
+        if self.running.lock().unwrap().contains_key(&clean) {
+            return Ok(clean);
         }
         let bind_str = clean.trim_start_matches("http://").replace("localhost:", "127.0.0.1:");
         let addr: SocketAddr = bind_str.parse().map_err(|e| format!("에뮬레이터 바인딩 주소 오류: {e}"))?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("로컬 AWS 에뮬레이터({bind_str}) 포트를 열지 못했습니다: {e}"))?;
-        let store = Arc::new(EmulatorStore::open(self.data_dir.join("aws-emulator"), clean.clone()));
+        let store = Arc::new(EmulatorStore::open(self.store_dir(&clean), clean.clone()));
         let app = emulator_router(store);
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -909,32 +1074,44 @@ impl AwsEmulatorManager {
                 })
                 .await;
         });
-        {
-            let mut guard = self.running.lock().unwrap();
-            if let Some(mut prev) = guard.take()
-                && let Some(stop) = prev.shutdown.take()
-            {
-                let _ = stop.send(());
-            }
-            *guard = Some(RunningEmulator { endpoint: clean.clone(), shutdown: Some(tx) });
-        }
+        self.running.lock().unwrap().insert(clean.clone(), RunningEmulator { shutdown: Some(tx) });
         Ok(clean)
     }
 
-    pub fn stop(&self) -> bool {
-        let mut guard = self.running.lock().unwrap();
-        if let Some(mut prev) = guard.take() {
-            if let Some(stop) = prev.shutdown.take() {
-                let _ = stop.send(());
+    /// 그 주소의 내장 에뮬레이터를 끈다
+    pub fn stop(&self, endpoint: &str) -> bool {
+        match self.running.lock().unwrap().remove(endpoint) {
+            Some(mut prev) => {
+                if let Some(stop) = prev.shutdown.take() {
+                    let _ = stop.send(());
+                }
+                self.users.lock().unwrap().remove(endpoint);
+                true
             }
-            true
-        } else {
-            false
+            None => false,
         }
     }
 
-    pub fn running_endpoint(&self) -> Option<String> {
-        self.running.lock().unwrap().as_ref().map(|r| r.endpoint.clone())
+    pub fn is_running(&self, endpoint: &str) -> bool {
+        self.running.lock().unwrap().contains_key(endpoint)
+    }
+
+    /// 이 프로젝트가 그 주소의 에뮬레이터에 리소스를 만들었다고 적는다
+    pub fn add_user(&self, endpoint: &str, project: &str) {
+        if !project.is_empty() {
+            self.users.lock().unwrap().entry(endpoint.to_string()).or_default().insert(project.to_string());
+        }
+    }
+
+    pub fn remove_user(&self, endpoint: &str, project: &str) {
+        if let Some(set) = self.users.lock().unwrap().get_mut(endpoint) {
+            set.remove(project);
+        }
+    }
+
+    /// 그 주소의 에뮬레이터를 쓰는 다른 프로젝트(리소스 이름 앞말)
+    pub fn other_users(&self, endpoint: &str, project: &str) -> Vec<String> {
+        self.users.lock().unwrap().get(endpoint).map(|s| s.iter().filter(|p| p.as_str() != project).cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -1102,6 +1279,46 @@ fn xml_tags(xml: &str, tag: &str) -> Vec<String> {
     out
 }
 
+/// 값 없이 이름만 만드는 비밀값(기존 환경 변수의 비밀값)
+fn name_only(r: &LocalAwsResource) -> bool {
+    r.config.get("nameOnly").is_some_and(|v| v == "true")
+}
+
+/// CreateSchedule·UpdateSchedule 본문(설계에서 만든 일정 설정)
+fn scheduler_body(r: &LocalAwsResource) -> Vec<u8> {
+    let cfg = |k: &str| r.config.get(k).cloned().unwrap_or_default();
+    serde_json::to_vec(&json!({
+        "ScheduleExpression": cfg("scheduleExpression"),
+        "ScheduleExpressionTimezone": cfg("timezone"),
+        "FlexibleTimeWindow": { "Mode": "OFF" },
+        "State": cfg("state"),
+        "Description": r.description,
+        "Target": { "Arn": cfg("targetArn"), "RoleArn": cfg("roleArn"), "Input": cfg("input") }
+    }))
+    .unwrap_or_default()
+}
+
+fn schedule_detail(r: &LocalAwsResource) -> String {
+    let cfg = |k: &str| r.config.get(k).cloned().unwrap_or_default();
+    let off = if cfg("state") == "ENABLED" { "" } else { " · 꺼 둠(일정 확인 필요)" };
+    format!("{} · {} {}{off}", r.description, cfg("scheduleExpression"), cfg("timezone"))
+}
+
+/// 보낸 메일함에 그 제목의 메일이 있는지(내장 에뮬레이터는 /_feedev/state, LocalStack 은 /_aws/ses)
+async fn mailbox_has(client: &AwsClient, subject: &str) -> bool {
+    for path in ["/_feedev/state", "/_aws/ses"] {
+        let Ok(res) = client.http.get(format!("{}{path}", client.endpoint)).send().await else { continue };
+        if !res.status().is_success() {
+            continue;
+        }
+        let Ok(v) = res.json::<Value>().await else { continue };
+        if let Some(items) = v.get("sentEmailItems").or_else(|| v.get("messages")).and_then(Value::as_array) {
+            return items.iter().any(|m| m.get("subject").or_else(|| m.get("Subject")).and_then(Value::as_str) == Some(subject));
+        }
+    }
+    false
+}
+
 async fn provision_one(client: &AwsClient, r: &LocalAwsResource) -> ProvisionedAwsItem {
     let region = &client.region;
     let ok_or_exists = |code: u16, body: &str| (200..300).contains(&code) || body.contains("AlreadyExists") || body.contains("ResourceExists") || body.contains("BucketAlreadyOwnedByYou") || body.contains("BucketAlreadyExists") || body.contains("ResourceInUseException");
@@ -1133,6 +1350,47 @@ async fn provision_one(client: &AwsClient, r: &LocalAwsResource) -> ProvisionedA
             Ok((code, body)) => ProvisionedAwsItem { service: "sns".into(), name: r.name.clone(), arn_or_url: String::new(), status: "error".into(), detail: format!("HTTP {code}: {}", body.chars().take(120).collect::<String>()) },
             Err(e) => ProvisionedAwsItem { service: "sns".into(), name: r.name.clone(), arn_or_url: String::new(), status: "error".into(), detail: e },
         },
+        // 기존 비밀값(환경 변수)은 값 없이 이름만 만든다. 이미 있으면 사람이 넣은 값을 덮지 않는다
+        "secretsmanager" if name_only(r) => match client.json_rpc("secretsmanager", "secretsmanager.CreateSecret", json!({ "Name": r.name, "Description": r.description }), false).await {
+            Ok((code, val)) if (200..300).contains(&code) => {
+                let arn = val.get("ARN").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!("arn:aws:secretsmanager:{region}:{ACCOUNT_ID}:secret:{}", r.name));
+                ProvisionedAwsItem { service: "secretsmanager".into(), name: r.name.clone(), arn_or_url: arn, status: "created".into(), detail: r.description.clone() }
+            }
+            Ok((_, val)) if val.to_string().contains("ResourceExists") => ProvisionedAwsItem {
+                service: "secretsmanager".into(),
+                name: r.name.clone(),
+                arn_or_url: format!("arn:aws:secretsmanager:{region}:{ACCOUNT_ID}:secret:{}", r.name),
+                status: "exists".into(),
+                detail: r.description.clone(),
+            },
+            Ok((code, val)) => ProvisionedAwsItem { service: "secretsmanager".into(), name: r.name.clone(), arn_or_url: String::new(), status: "error".into(), detail: format!("HTTP {code}: {}", val.to_string().chars().take(120).collect::<String>()) },
+            Err(e) => ProvisionedAwsItem { service: "secretsmanager".into(), name: r.name.clone(), arn_or_url: String::new(), status: "error".into(), detail: e },
+        },
+        "scheduler" => {
+            let path = format!("/schedules/{}", url_encode(&r.name));
+            let body = scheduler_body(r);
+            let arn = format!("arn:aws:scheduler:{region}:{ACCOUNT_ID}:schedule/default/{}", r.name);
+            let item = |status: &str, arn_or_url: String, detail: String| ProvisionedAwsItem { service: "scheduler".into(), name: r.name.clone(), arn_or_url, status: status.into(), detail };
+            match client.send_raw(reqwest::Method::POST, &path, "", "scheduler", Some("application/json"), None, body.clone()).await {
+                Ok((code, text)) if (200..300).contains(&code) => {
+                    let got = serde_json::from_str::<Value>(&text).ok().and_then(|v| v.get("ScheduleArn").and_then(Value::as_str).map(str::to_string)).unwrap_or(arn);
+                    item("created", got, schedule_detail(r))
+                }
+                // 이미 있으면 지금 설계의 일정으로 고친다
+                Ok((code, text)) if code == 409 || text.contains("ConflictException") => match client.send_raw(reqwest::Method::PUT, &path, "", "scheduler", Some("application/json"), None, body).await {
+                    Ok((c2, _)) if (200..300).contains(&c2) => item("exists", arn, schedule_detail(r)),
+                    Ok((c2, t2)) => item("error", String::new(), format!("HTTP {c2}: {}", t2.chars().take(120).collect::<String>())),
+                    Err(e) => item("error", String::new(), e),
+                },
+                // 직접 띄운 LocalStack 에 일정 서비스가 꺼져 있으면(없는 API) 다음에 할 일을 함께 알린다
+                Ok((code, text)) => {
+                    let off = matches!(code, 404 | 501) || text.contains("not yet implemented") || text.contains("not enabled");
+                    let next = if off { " — LocalStack 이면 SERVICES 에 scheduler 를 넣거나 내장 AWS 에뮬레이터로 다시 만드십시오" } else { "" };
+                    item("error", String::new(), format!("HTTP {code}: {}{next}", text.chars().take(120).collect::<String>()))
+                }
+                Err(e) => item("error", String::new(), e),
+            }
+        }
         "secretsmanager" => {
             let sv = r.config.get("secretString").map(String::as_str).unwrap_or(r#"{"env":"local"}"#);
             match client.json_rpc("secretsmanager", "secretsmanager.CreateSecret", json!({ "Name": r.name, "Description": r.description, "SecretString": sv }), false).await {
@@ -1271,8 +1529,8 @@ async fn run_smoke_checks(client: &AwsClient, bundle: &LocalAwsBundle) -> Vec<Aw
         });
     }
 
-    // 4. Secrets Manager GetSecretValue 검증
-    if let Some(sec) = bundle.resources.iter().find(|r| r.service == "secretsmanager").map(|r| r.name.as_str()) {
+    // 4. Secrets Manager GetSecretValue 검증(값 없이 이름만 만든 기존 비밀값은 값을 읽을 수 없으니 건너뛴다)
+    if let Some(sec) = bundle.resources.iter().find(|r| r.service == "secretsmanager" && !name_only(r)).map(|r| r.name.as_str()) {
         let res = client.json_rpc("secretsmanager", "secretsmanager.GetSecretValue", json!({ "SecretId": sec }), false).await;
         let passed = matches!(&res, Ok((code, val)) if (200..300).contains(code) && val.get("SecretString").and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
         checks.push(AwsSmokeCheck {
@@ -1280,6 +1538,92 @@ async fn run_smoke_checks(client: &AwsClient, bundle: &LocalAwsBundle) -> Vec<Aw
             operation: format!("GetSecretValue ({sec})"),
             passed,
             detail: if passed { "시크릿 조회 확인 완료".into() } else { "시크릿 조회 실패".into() },
+        });
+    }
+
+    // 5. SES: 보낸이 신원 → 시험 메일 보내기 → 보낸 메일함에 들어왔는지
+    if let Some(sender) = bundle.resources.iter().find(|r| r.service == "ses") {
+        let subject = format!("[FEEDEV 로컬] 메일 확인 {}", &Uuid::new_v4().simple().to_string()[..8]);
+        let to = format!("dev-inbox@{}.local.test", if bundle.project_slug.is_empty() { "feedev" } else { bundle.project_slug.as_str() });
+        let listed = client.query_rpc("ses", "/", &[("Action", "ListIdentities")]).await.is_ok_and(|(c, b)| (200..300).contains(&c) && xml_tags(&b, "member").iter().any(|m| m == &sender.name));
+        let sent = client
+            .query_rpc(
+                "ses",
+                "/",
+                &[
+                    ("Action", "SendEmail"),
+                    ("Source", &sender.name),
+                    ("Destination.ToAddresses.member.1", &to),
+                    ("Message.Subject.Data", &subject),
+                    ("Message.Body.Text.Data", "FEEDEV 로컬 AWS 메일 확인"),
+                ],
+            )
+            .await
+            .is_ok_and(|(c, _)| (200..300).contains(&c));
+        let in_box = sent && mailbox_has(client, &subject).await;
+        let passed = listed && in_box;
+        checks.push(AwsSmokeCheck {
+            service: "ses".into(),
+            operation: format!("신원·보낸 메일함 ({})", sender.name),
+            passed,
+            detail: if passed {
+                "보낸이 신원 확인 · 시험 메일이 보낸 메일함에 들어옴".into()
+            } else if !listed {
+                "보낸이 신원이 SES 에 없습니다".into()
+            } else if !sent {
+                "시험 메일을 보내지 못했습니다".into()
+            } else {
+                "보낸 메일함에서 시험 메일을 찾지 못했습니다".into()
+            },
+        });
+    }
+
+    // 6. 예약 작업 일정: 설계대로(식·켜짐) 만들어졌는지
+    for r in bundle.resources.iter().filter(|r| r.service == "scheduler").take(3) {
+        let want = r.config.get("scheduleExpression").cloned().unwrap_or_default();
+        let want_state = r.config.get("state").cloned().unwrap_or_default();
+        let (passed, detail) = match client.send_raw(reqwest::Method::GET, &format!("/schedules/{}", url_encode(&r.name)), "", "scheduler", None, None, Vec::new()).await {
+            Ok((c, text)) if (200..300).contains(&c) => {
+                let v: Value = serde_json::from_str(&text).unwrap_or_default();
+                let expr = v.get("ScheduleExpression").and_then(Value::as_str).unwrap_or("");
+                let state = v.get("State").and_then(Value::as_str).unwrap_or("");
+                if expr == want && state == want_state {
+                    (true, format!("일정 {expr} · {}", if state == "ENABLED" { "켜짐" } else { "꺼 둠(일정 확인 필요)" }))
+                } else {
+                    (false, format!("일정이 설계와 다릅니다({expr} · {state})"))
+                }
+            }
+            Ok((c, _)) => (false, format!("일정을 찾지 못했습니다(HTTP {c})")),
+            Err(e) => (false, e),
+        };
+        checks.push(AwsSmokeCheck { service: "scheduler".into(), operation: format!("GetSchedule ({})", r.name), passed, detail });
+    }
+
+    // 7. 기존 서버 폴더를 대신하는 S3 버킷: 쓰기·읽기·지우기
+    for r in bundle.resources.iter().filter(|r| r.service == "s3" && r.config.get("purpose").is_some_and(|p| p == "folder")).take(3) {
+        let path = format!("/{}/.feedev-smoke-folder.txt", r.name);
+        let put = client.send_raw(reqwest::Method::PUT, &path, "", "s3", Some("text/plain"), None, b"feedev-folder-bucket-ok".to_vec()).await;
+        let get = client.send_raw(reqwest::Method::GET, &path, "", "s3", None, None, Vec::new()).await;
+        let _ = client.send_raw(reqwest::Method::DELETE, &path, "", "s3", None, None, Vec::new()).await;
+        let passed = matches!((&put, &get), (Ok((pc, _)), Ok((gc, gb))) if (200..300).contains(pc) && (200..300).contains(gc) && gb == "feedev-folder-bucket-ok");
+        checks.push(AwsSmokeCheck {
+            service: "s3".into(),
+            operation: format!("서버 폴더 버킷 쓰기·읽기 ({})", r.name),
+            passed,
+            detail: if passed { "기존 서버 폴더를 대신할 버킷에 쓰고 읽기 통과".into() } else { "버킷 쓰기·읽기 실패".into() },
+        });
+    }
+
+    // 8. SSM 매개변수: 기존 환경 변수를 옮긴 매개변수(없으면 첫 매개변수)의 값 읽기
+    if let Some(p) = bundle.resources.iter().find(|r| r.service == "ssm" && r.config.contains_key("legacyEnv")).or_else(|| bundle.resources.iter().find(|r| r.service == "ssm")) {
+        let want = p.config.get("value").cloned().unwrap_or_else(|| "local".into());
+        let res = client.json_rpc("ssm", "AmazonSSM.GetParameter", json!({ "Name": p.name }), false).await;
+        let passed = matches!(&res, Ok((code, v)) if (200..300).contains(code) && v.pointer("/Parameter/Value").and_then(Value::as_str) == Some(want.as_str()));
+        checks.push(AwsSmokeCheck {
+            service: "ssm".into(),
+            operation: format!("GetParameter ({})", p.name),
+            passed,
+            detail: if passed { "매개변수 값 확인 완료".into() } else { "매개변수를 읽지 못했거나 값이 다릅니다".into() },
         });
     }
     checks
@@ -1321,7 +1665,9 @@ pub async fn provision_local_aws(manager: &AwsEmulatorManager, endpoint: &str, b
     let smoke_ok = smoke_checks.iter().filter(|s| s.passed).count();
     let healthy = ok_cnt == provisioned.len() && smoke_ok == smoke_checks.len();
     let mode_kr = if mode == "builtin" { "내장 AWS 에뮬레이터" } else { "LocalStack" };
-    let summary = format!("{mode_kr}({clean}) 프로비저닝 완료: 리소스 {ok_cnt}/{} · 스모크 검증 {smoke_ok}/{}", provisioned.len(), smoke_checks.len());
+    manager.add_user(&clean, &bundle.project_slug);
+    let shared = shared_note(manager, &clean, &bundle.project_slug);
+    let summary = format!("{mode_kr}({clean}) 프로비저닝 완료: 리소스 {ok_cnt}/{} · 스모크 검증 {smoke_ok}/{}{shared}", provisioned.len(), smoke_checks.len());
     Ok(LocalAwsStatus {
         running: true,
         mode,
@@ -1337,8 +1683,14 @@ pub async fn provision_local_aws(manager: &AwsEmulatorManager, endpoint: &str, b
     })
 }
 
+/// 같은 에뮬레이터를 다른 프로젝트도 쓰고 있으면 알린다(리소스 이름 앞말이 달라 서로 겹치지 않는다)
+fn shared_note(manager: &AwsEmulatorManager, endpoint: &str, project: &str) -> String {
+    let others = manager.other_users(endpoint, project);
+    if others.is_empty() { String::new() } else { format!(" · 다른 프로젝트({})도 이 에뮬레이터를 쓰는 중입니다", others.join(", ")) }
+}
+
 /// 현재 실행 중인 로컬 AWS 에뮬레이터 상태와 실제 생성된 리소스를 조회한다.
-pub async fn inspect_local_aws(_manager: &AwsEmulatorManager, endpoint: &str, bundle: &LocalAwsBundle) -> Result<LocalAwsStatus, String> {
+pub async fn inspect_local_aws(manager: &AwsEmulatorManager, endpoint: &str, bundle: &LocalAwsBundle) -> Result<LocalAwsStatus, String> {
     let clean = clean_local_aws_endpoint(endpoint)?;
     let client = AwsClient::new(&clean, &bundle.region)?;
     let Some((mode, services)) = client.health().await else {
@@ -1369,6 +1721,18 @@ pub async fn inspect_local_aws(_manager: &AwsEmulatorManager, endpoint: &str, bu
     let ecr_live: BTreeSet<String> = client.json_rpc("ecr", "AmazonEC2ContainerRegistry_V20150921.DescribeRepositories", json!({}), false).await.ok().and_then(|(_, v)| v.get("repositories").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.get("repositoryName").and_then(Value::as_str).map(str::to_string)).collect())).unwrap_or_default();
     let ddb_live: BTreeSet<String> = client.json_rpc("dynamodb", "DynamoDB_20120810.ListTables", json!({}), true).await.ok().and_then(|(_, v)| v.get("TableNames").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())).unwrap_or_default();
     let kms_count: usize = client.json_rpc("kms", "TrentService.ListKeys", json!({}), false).await.ok().and_then(|(_, v)| v.get("Keys").and_then(Value::as_array).map(|a| a.len())).unwrap_or(0);
+    let sch_live: BTreeSet<String> = if bundle.resources.iter().any(|r| r.service == "scheduler") {
+        client
+            .send_raw(reqwest::Method::GET, "/schedules", "", "scheduler", None, None, Vec::new())
+            .await
+            .ok()
+            .filter(|(code, _)| (200..300).contains(code))
+            .and_then(|(_, b)| serde_json::from_str::<Value>(&b).ok())
+            .and_then(|v| v.get("Schedules").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.get("Name").and_then(Value::as_str).map(str::to_string)).collect()))
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
 
     let mut provisioned = Vec::with_capacity(bundle.resources.len());
     for r in &bundle.resources {
@@ -1381,6 +1745,7 @@ pub async fn inspect_local_aws(_manager: &AwsEmulatorManager, endpoint: &str, bu
             "ssm" => ssm_live.contains(&r.name),
             "logs" => log_live.contains(&r.name),
             "events" => ev_live.contains(&r.name),
+            "scheduler" => sch_live.contains(&r.name),
             "ecr" => ecr_live.contains(&r.name),
             "dynamodb" => ddb_live.contains(&r.name),
             "kms" => kms_count > 0,
@@ -1393,6 +1758,8 @@ pub async fn inspect_local_aws(_manager: &AwsEmulatorManager, endpoint: &str, bu
                 format!("{clean}/{}", r.name)
             } else if r.service == "sqs" {
                 format!("{clean}/{ACCOUNT_ID}/{}", r.name)
+            } else if r.service == "scheduler" {
+                format!("arn:aws:scheduler:{}:{ACCOUNT_ID}:schedule/default/{}", bundle.region, r.name)
             } else {
                 format!("arn:aws:{}:{}:{ACCOUNT_ID}:{}", r.service, bundle.region, r.name)
             },
@@ -1412,59 +1779,67 @@ pub async fn inspect_local_aws(_manager: &AwsEmulatorManager, endpoint: &str, bu
         provisioned,
         smoke_checks: Vec::new(),
         env_vars: rewrite_env_endpoint(&bundle.env_vars, &bundle.endpoint, &clean),
-        summary: format!("{mode_kr}({clean}) 실행 중: 리소스 {ready_cnt}/{} 준비됨", bundle.resources.len()),
+        summary: format!("{mode_kr}({clean}) 실행 중: 리소스 {ready_cnt}/{} 준비됨{}", bundle.resources.len(), shared_note(manager, &clean, &bundle.project_slug)),
         updated_at: Utc::now().to_rfc3339(),
     })
 }
 
 /// 로컬 AWS 에뮬레이터에 생성된 리소스를 정리하고, 요청 시 내장 에뮬레이터를 중지한다.
+/// 이 묶음(이 프로젝트)의 리소스만 지운다. 내장 에뮬레이터도 저장소 전체를 비우지 않는다(같은 에뮬레이터를 쓰는 다른 프로젝트의 리소스를 지우지 않게).
+/// 다른 프로젝트가 쓰는 중인 에뮬레이터는 끄지 않고 그 사실을 알린다
 pub async fn destroy_local_aws(manager: &AwsEmulatorManager, endpoint: &str, bundle: &LocalAwsBundle, stop_emulator: bool) -> Result<LocalAwsStatus, String> {
     let clean = clean_local_aws_endpoint(endpoint)?;
     let client = AwsClient::new(&clean, &bundle.region)?;
-    if let Some((mode, _)) = client.health().await {
-        if mode == "builtin" {
-            let _ = client.http.post(format!("{clean}/_feedev/reset")).send().await;
-        } else {
-            for r in &bundle.resources {
-                match r.service.as_str() {
-                    "s3" => {
-                        let _ = client.send_raw(reqwest::Method::DELETE, &format!("/{}", r.name), "", "s3", None, None, Vec::new()).await;
+    if client.health().await.is_some() {
+        for r in &bundle.resources {
+            match r.service.as_str() {
+                "s3" => {
+                    // 버킷은 비워야 지워진다(LocalStack). 이 버킷의 객체만 지운다
+                    if let Ok((_, body)) = client.send_raw(reqwest::Method::GET, &format!("/{}", r.name), "list-type=2", "s3", None, None, Vec::new()).await {
+                        for key in xml_tags(&body, "Key") {
+                            let _ = client.send_raw(reqwest::Method::DELETE, &format!("/{}/{}", r.name, url_encode_path(&key)), "", "s3", None, None, Vec::new()).await;
+                        }
                     }
-                    "sqs" => {
-                        let _ = client.query_rpc("sqs", &format!("/{ACCOUNT_ID}/{}", r.name), &[("Action", "DeleteQueue")]).await;
-                    }
-                    "sns" => {
-                        let arn = format!("arn:aws:sns:{}:{ACCOUNT_ID}:{}", bundle.region, r.name);
-                        let _ = client.query_rpc("sns", "/", &[("Action", "DeleteTopic"), ("TopicArn", &arn)]).await;
-                    }
-                    "secretsmanager" => {
-                        let _ = client.json_rpc("secretsmanager", "secretsmanager.DeleteSecret", json!({ "SecretId": r.name, "ForceDeleteWithoutRecovery": true }), false).await;
-                    }
-                    "ssm" => {
-                        let _ = client.json_rpc("ssm", "AmazonSSM.DeleteParameter", json!({ "Name": r.name }), false).await;
-                    }
-                    "logs" => {
-                        let _ = client.json_rpc("logs", "Logs_20140328.DeleteLogGroup", json!({ "logGroupName": r.name }), false).await;
-                    }
-                    "events" => {
-                        let _ = client.json_rpc("events", "AWSEvents.DeleteRule", json!({ "Name": r.name }), false).await;
-                    }
-                    "ecr" => {
-                        let _ = client.json_rpc("ecr", "AmazonEC2ContainerRegistry_V20150921.DeleteRepository", json!({ "repositoryName": r.name, "force": true }), false).await;
-                    }
-                    "dynamodb" => {
-                        let _ = client.json_rpc("dynamodb", "DynamoDB_20120810.DeleteTable", json!({ "TableName": r.name }), true).await;
-                    }
-                    _ => {}
+                    let _ = client.send_raw(reqwest::Method::DELETE, &format!("/{}", r.name), "", "s3", None, None, Vec::new()).await;
                 }
+                "ses" => {
+                    let _ = client.query_rpc("ses", "/", &[("Action", "DeleteIdentity"), ("Identity", &r.name)]).await;
+                }
+                "sqs" => {
+                    let _ = client.query_rpc("sqs", &format!("/{ACCOUNT_ID}/{}", r.name), &[("Action", "DeleteQueue")]).await;
+                }
+                "sns" => {
+                    let arn = format!("arn:aws:sns:{}:{ACCOUNT_ID}:{}", bundle.region, r.name);
+                    let _ = client.query_rpc("sns", "/", &[("Action", "DeleteTopic"), ("TopicArn", &arn)]).await;
+                }
+                "secretsmanager" => {
+                    let _ = client.json_rpc("secretsmanager", "secretsmanager.DeleteSecret", json!({ "SecretId": r.name, "ForceDeleteWithoutRecovery": true }), false).await;
+                }
+                "ssm" => {
+                    let _ = client.json_rpc("ssm", "AmazonSSM.DeleteParameter", json!({ "Name": r.name }), false).await;
+                }
+                "logs" => {
+                    let _ = client.json_rpc("logs", "Logs_20140328.DeleteLogGroup", json!({ "logGroupName": r.name }), false).await;
+                }
+                "events" => {
+                    let _ = client.json_rpc("events", "AWSEvents.DeleteRule", json!({ "Name": r.name }), false).await;
+                }
+                "scheduler" => {
+                    let _ = client.send_raw(reqwest::Method::DELETE, &format!("/schedules/{}", url_encode(&r.name)), "", "scheduler", None, None, Vec::new()).await;
+                }
+                "ecr" => {
+                    let _ = client.json_rpc("ecr", "AmazonEC2ContainerRegistry_V20150921.DeleteRepository", json!({ "repositoryName": r.name, "force": true }), false).await;
+                }
+                "dynamodb" => {
+                    let _ = client.json_rpc("dynamodb", "DynamoDB_20120810.DeleteTable", json!({ "TableName": r.name }), true).await;
+                }
+                _ => {}
             }
         }
     }
-    let stopped = if stop_emulator && manager.running_endpoint().as_deref() == Some(clean.as_str()) {
-        manager.stop()
-    } else {
-        false
-    };
+    manager.remove_user(&clean, &bundle.project_slug);
+    let others = manager.other_users(&clean, &bundle.project_slug);
+    let stopped = if stop_emulator && manager.is_running(&clean) && others.is_empty() { manager.stop(&clean) } else { false };
     if stopped {
         return Ok(LocalAwsStatus {
             running: false,
@@ -1481,7 +1856,11 @@ pub async fn destroy_local_aws(manager: &AwsEmulatorManager, endpoint: &str, bun
         });
     }
     let mut st = inspect_local_aws(manager, &clean, bundle).await?;
-    st.summary = format!("로컬 AWS 에뮬레이터({clean}) 리소스 정리 완료");
+    st.summary = if stop_emulator && !others.is_empty() {
+        format!("이 프로젝트의 로컬 AWS 리소스를 정리했습니다. 다른 프로젝트({})가 이 에뮬레이터({clean})를 쓰는 중이라 에뮬레이터는 끄지 않았습니다", others.join(", "))
+    } else {
+        format!("로컬 AWS 에뮬레이터({clean})에서 이 프로젝트의 리소스를 정리했습니다")
+    };
     Ok(st)
 }
 
@@ -1614,7 +1993,8 @@ pub async fn snapshot_local_aws(endpoint: &str, bundle: &LocalAwsBundle) -> Resu
         let total_objs: usize = buckets.iter().map(|b| b.object_count).sum();
         let total_msgs: usize = queues.iter().map(|q| q.message_count).sum();
         let total_logs: usize = log_groups.iter().map(|g| g.event_count).sum();
-        let summary = format!(
+        let schedules = raw.get("schedules").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+        let mut summary = format!(
             "S3 버킷 {}개(객체 {}건) · SQS 큐 {}개(메시지 {}건) · SES 메일 {}건 · 로그 {}건 · 시크릿 {}개",
             buckets.len(),
             total_objs,
@@ -1624,6 +2004,9 @@ pub async fn snapshot_local_aws(endpoint: &str, bundle: &LocalAwsBundle) -> Resu
             total_logs,
             secrets.len()
         );
+        if schedules > 0 {
+            summary.push_str(&format!(" · 예약 작업 일정 {schedules}개"));
+        }
         return Ok(LocalAwsInspectorSnapshot {
             running: true,
             mode,
@@ -1721,7 +2104,9 @@ pub async fn fire_local_aws_test_event(endpoint: &str, bundle: &LocalAwsBundle, 
     }
 
     if run_all || k == "sqs" {
-        if let Some(queue) = bundle.resources.iter().find(|r| r.service == "sqs").map(|r| r.name.as_str()) {
+        // 실패 재처리 큐(DLQ)가 아니라 작업 큐로 보낸다(리소스 목록에는 DLQ 가 먼저 온다)
+        let work_queue = bundle.resources.iter().find(|r| r.service == "sqs" && !r.name.ends_with("-dlq")).or_else(|| bundle.resources.iter().find(|r| r.service == "sqs"));
+        if let Some(queue) = work_queue.map(|r| r.name.as_str()) {
             let body = json!({ "event": "feedev.test", "payload": msg, "at": Utc::now().to_rfc3339() }).to_string();
             let (st, txt) = client
                 .query_rpc("sqs", &format!("/{ACCOUNT_ID}/{queue}"), &[("Action", "SendMessage"), ("MessageBody", &body)])
@@ -1778,6 +2163,37 @@ pub async fn fire_local_aws_test_event(endpoint: &str, bundle: &LocalAwsBundle, 
             }
         } else if !run_all {
             return Err("이 프로젝트에 프로비저닝된 CloudWatch Logs 그룹이 없습니다".into());
+        }
+    }
+
+    // 예약 작업: 일정이 정한 때에 보낼 내용(job 이름)을 지금 작업 큐로 보낸다(일정이 도는 것을 흉내 내 작업 처리기를 확인한다)
+    if run_all || k == "scheduler" {
+        let schedules: Vec<&LocalAwsResource> = bundle.resources.iter().filter(|r| r.service == "scheduler").collect();
+        if schedules.is_empty() && !run_all {
+            return Err("이 프로젝트에 만든 예약 작업 일정이 없습니다(기존 시스템에 예약 작업이 없음)".into());
+        }
+        for r in schedules {
+            let (st, txt) = client.send_raw(reqwest::Method::GET, &format!("/schedules/{}", url_encode(&r.name)), "", "scheduler", None, None, Vec::new()).await?;
+            if !(200..300).contains(&st) {
+                if run_all {
+                    continue;
+                }
+                return Err(format!("예약 작업 일정({})을 찾지 못했습니다(HTTP {st}). 먼저 [로컬 AWS 인프라 생성·적용]을 실행하십시오", r.name));
+            }
+            let v: Value = serde_json::from_str(&txt).unwrap_or_default();
+            // 꺼 둔 일정(기존 일정을 옮기지 못함)은 돌지 않는다
+            if v.get("State").and_then(Value::as_str) != Some("ENABLED") {
+                continue;
+            }
+            let queue = v.pointer("/Target/Arn").and_then(Value::as_str).and_then(|a| a.rsplit(':').next()).unwrap_or("").to_string();
+            let input = v.pointer("/Target/Input").and_then(Value::as_str).unwrap_or("{}").to_string();
+            if queue.is_empty() {
+                continue;
+            }
+            let (st, txt) = client.query_rpc("sqs", &format!("/{ACCOUNT_ID}/{queue}"), &[("Action", "SendMessage"), ("MessageBody", &input)]).await?;
+            if !(200..300).contains(&st) {
+                return Err(format!("예약 작업 {}의 작업을 작업 큐({queue})로 보내지 못했습니다({st}): {txt}", r.name));
+            }
         }
     }
 
@@ -1843,6 +2259,190 @@ mod tests {
         let destroyed = destroy_local_aws(&mgr, &ep, la, true).await.unwrap();
         assert!(!destroyed.running && destroyed.mode == "stopped");
 
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    fn free_endpoint() -> String {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[tokio::test]
+    async fn two_projects_share_an_emulator_without_touching_each_others_resources() {
+        let tmp = std::env::temp_dir().join(format!("feedev-aws-share-{}", Uuid::new_v4()));
+        let mgr = AwsEmulatorManager::new(tmp.clone());
+        let ep = free_endpoint();
+        // 한국어 프로젝트 이름이라도 서버의 프로젝트 주소로 리소스 이름을 나눈다
+        let model = json!({ "meta": { "project": "주문 관리 리빌드" }, "services": [{ "id": "core-api", "label": "주문 API" }], "resources": [{ "id": "ses", "label": "메일 발송", "group": "연계" }] });
+        let a = infra::generate_bundle_from_model_for(&model, Some("order")).local_aws;
+        let b = infra::generate_bundle_from_model_for(&model, Some("order-git")).local_aws;
+        assert!(provision_local_aws(&mgr, &ep, &a, true).await.unwrap().healthy);
+        let applied_b = provision_local_aws(&mgr, &ep, &b, true).await.unwrap();
+        assert!(applied_b.healthy && applied_b.summary.contains("다른 프로젝트(order)"), "{}", applied_b.summary);
+
+        // 한쪽의 [정리]는 그쪽 리소스만 지우고, 다른 프로젝트가 쓰는 에뮬레이터는 끄지 않는다
+        let gone_b = destroy_local_aws(&mgr, &ep, &b, true).await.unwrap();
+        assert!(gone_b.running && gone_b.summary.contains("에뮬레이터는 끄지 않았습니다"), "{}", gone_b.summary);
+        assert!(gone_b.provisioned.iter().filter(|p| p.service != "kms").all(|p| p.status == "missing"), "{:?}", gone_b.provisioned);
+        let still_a = inspect_local_aws(&mgr, &ep, &a).await.unwrap();
+        assert!(still_a.running && still_a.healthy && still_a.provisioned.iter().all(|p| p.status == "ready"), "{:?}", still_a.provisioned);
+
+        // 다른 주소로 띄워도 앞의 에뮬레이터는 그대로 돈다
+        let ep2 = free_endpoint();
+        assert!(provision_local_aws(&mgr, &ep2, &b, true).await.unwrap().healthy);
+        assert!(inspect_local_aws(&mgr, &ep, &a).await.unwrap().running, "첫 에뮬레이터가 꺼지면 안 됨");
+
+        // 아무도 쓰지 않게 되면 끈다
+        assert!(!destroy_local_aws(&mgr, &ep, &a, true).await.unwrap().running);
+        assert!(!destroy_local_aws(&mgr, &ep2, &b, true).await.unwrap().running);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    /// 분석에서 찾은 레거시 운영 의존성(메일·예약 작업 2개·서버 폴더·환경 변수)이 든 원본
+    fn legacy_ops_model() -> Value {
+        json!({
+            "meta": { "project": "주문 관리 리빌드" },
+            "services": [{ "id": "core-api", "label": "주문 API" }],
+            "internal": { "opsDependencies": [
+                { "kind": "메일", "name": "메일 발송", "detail": "spring.mail.host=${SMTP_HOST}" },
+                { "kind": "예약 작업", "name": "exportDailyOrders", "detail": "매일 02:00 (0 0 2 * * *)" },
+                { "kind": "예약 작업", "name": "syncStock", "detail": "끝난 뒤 5초마다 (fixedDelay=5000)" },
+                { "kind": "파일 경로", "name": "order.export.dir", "detail": "order.export.dir=${EXPORT_DIR:/var/legacy/export}" },
+                { "kind": "환경 변수", "name": "SMTP_HOST", "detail": "기본값 smtp.example.com" },
+                { "kind": "환경 변수", "name": "DB_PASSWORD", "detail": "기본값 없음" }
+            ]}
+        })
+    }
+
+    #[tokio::test]
+    async fn builtin_emulator_creates_and_checks_resources_for_legacy_ops_dependencies() {
+        let tmp = std::env::temp_dir().join(format!("feedev-aws-ops-{}", Uuid::new_v4()));
+        let mgr = AwsEmulatorManager::new(tmp.clone());
+        let ep = free_endpoint();
+        let la = infra::generate_bundle_from_model_for(&legacy_ops_model(), Some("legacy-order")).local_aws;
+
+        // 1. 만들기: SES 신원 · 예약 작업 일정(꺼 둔 것 포함) · 작업 큐 · 서버 폴더 버킷 · SSM 매개변수 · 이름만 있는 비밀값
+        let applied = provision_local_aws(&mgr, &ep, &la, true).await.unwrap();
+        assert!(applied.healthy, "{:?}\n{:?}", applied.provisioned, applied.smoke_checks);
+        let item = |svc: &str, name: &str| applied.provisioned.iter().find(|p| p.service == svc && p.name == name).cloned().unwrap_or_else(|| panic!("{svc} {name}: {:?}", applied.provisioned));
+        let job = item("scheduler", "legacy-order-local-export-daily-orders");
+        assert!(job.status == "created" && job.arn_or_url.ends_with(":schedule/default/legacy-order-local-export-daily-orders") && job.detail.contains("cron(0 2 * * ? *)"), "{job:?}");
+        assert!(item("scheduler", "legacy-order-local-sync-stock").detail.contains("꺼 둠"));
+        assert_eq!(item("secretsmanager", "legacy-order/local/env/DB_PASSWORD").status, "created");
+        // 확인 대상: SES 신원·보낸 메일함, 예약 작업 일정, 서버 폴더 버킷, SSM 매개변수
+        let check = |svc: &str, op: &str| applied.smoke_checks.iter().find(|c| c.service == svc && c.operation.starts_with(op)).cloned().unwrap_or_else(|| panic!("{svc} {op}: {:?}", applied.smoke_checks));
+        assert!(check("ses", "신원·보낸 메일함 (no-reply@legacy-order.local.test)").passed);
+        assert!(check("scheduler", "GetSchedule (legacy-order-local-export-daily-orders)").detail.contains("켜짐"));
+        assert!(check("scheduler", "GetSchedule (legacy-order-local-sync-stock)").detail.contains("꺼 둠"));
+        assert!(check("s3", "서버 폴더 버킷 쓰기·읽기 (legacy-order-local-order-export)").passed);
+        assert!(check("ssm", "GetParameter (/legacy-order/local/env/SMTP_HOST)").passed);
+        assert!(applied.smoke_checks.iter().all(|c| c.passed), "{:?}", applied.smoke_checks);
+
+        // 이름만 있는 비밀값이 목록 앞에 와도 값 읽기 확인은 값이 있는 시크릿으로 한다(이름만 있는 것은 읽을 값이 없다)
+        let mut name_only_first = la.clone();
+        let pos = name_only_first.resources.iter().position(|r| r.name == "legacy-order/local/env/DB_PASSWORD").unwrap();
+        let moved = name_only_first.resources.remove(pos);
+        name_only_first.resources.insert(0, moved);
+        let reordered = provision_local_aws(&mgr, &ep, &name_only_first, true).await.unwrap();
+        assert!(reordered.healthy && reordered.smoke_checks.iter().any(|c| c.service == "secretsmanager" && c.operation == "GetSecretValue (legacy-order/local/app-secret)" && c.passed), "{:?}", reordered.smoke_checks);
+
+        // 2. 조회: 실제 목록 API 로 모두 있음(예약 작업 일정 포함)
+        let live = inspect_local_aws(&mgr, &ep, &la).await.unwrap();
+        assert!(live.healthy && live.provisioned.iter().all(|p| p.status == "ready"), "{:?}", live.provisioned);
+
+        // 3. 다시 만들어도 같다: 일정은 고쳐 쓰고, 이름만 있는 비밀값에 사람이 넣은 값은 덮지 않는다
+        let client = AwsClient::new(&ep, &la.region).unwrap();
+        let (code, _) = client.json_rpc("secretsmanager", "secretsmanager.PutSecretValue", json!({ "SecretId": "legacy-order/local/env/DB_PASSWORD", "SecretString": "set-by-developer" }), false).await.unwrap();
+        assert_eq!(code, 200);
+        let again = provision_local_aws(&mgr, &ep, &la, true).await.unwrap();
+        assert!(again.healthy && again.provisioned.iter().filter(|p| p.service == "scheduler").all(|p| p.status == "exists"), "{:?}", again.provisioned);
+        let (_, kept) = client.json_rpc("secretsmanager", "secretsmanager.GetSecretValue", json!({ "SecretId": "legacy-order/local/env/DB_PASSWORD" }), false).await.unwrap();
+        assert_eq!(kept["SecretString"], "set-by-developer");
+
+        // 4. 예약 작업 시험: 켜진 일정만 작업 큐에 job 이름을 보낸다
+        let snap = fire_local_aws_test_event(&ep, &la, "scheduler", "").await.unwrap();
+        let queue = snap.queues.iter().find(|q| q.name == "legacy-order-local-scheduled-jobs").unwrap();
+        assert_eq!(queue.message_count, 1, "{queue:?}");
+        assert_eq!(queue.sample_bodies, vec![r#"{"job":"exportDailyOrders"}"#.to_string()]);
+        assert!(snap.summary.contains("예약 작업 일정 2개") && !snap.sent_emails.is_empty(), "{}", snap.summary);
+        assert!(snap.secrets.iter().any(|s| s.name == "legacy-order/local/env/DB_PASSWORD"));
+        // SQS 시험 메시지는 실패 재처리 큐(DLQ)가 아니라 작업 큐로 간다
+        let snap = fire_local_aws_test_event(&ep, &la, "sqs", "").await.unwrap();
+        let count = |name: &str| snap.queues.iter().find(|q| q.name == name).map(|q| q.message_count).unwrap_or(0);
+        assert_eq!((count("legacy-order-local-jobs"), count("legacy-order-local-jobs-dlq")), (1, 0), "{:?}", snap.queues);
+        // 예약 작업이 없는 프로젝트에 'scheduler' 를 고르면 까닭을 알린다
+        let plain = infra::generate_bundle_from_model_for(&json!({ "meta": { "project": "x" } }), Some("plain")).local_aws;
+        assert!(fire_local_aws_test_event(&ep, &plain, "scheduler", "").await.unwrap_err().contains("예약 작업 일정이 없습니다"));
+
+        // 5. 정리: 일정도 지운다
+        let gone = destroy_local_aws(&mgr, &ep, &la, false).await.unwrap();
+        assert!(gone.provisioned.iter().filter(|p| p.service == "scheduler").all(|p| p.status == "missing"), "{:?}", gone.provisioned);
+        assert!(!destroy_local_aws(&mgr, &ep, &la, true).await.unwrap().running);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn builtin_scheduler_follows_the_rest_api_and_leaves_s3_paths_alone() {
+        let tmp = std::env::temp_dir().join(format!("feedev-aws-sched-{}", Uuid::new_v4()));
+        let mgr = AwsEmulatorManager::new(tmp.clone());
+        let ep = free_endpoint();
+        mgr.ensure_running(&ep).await.unwrap();
+        let c = AwsClient::new(&ep, DEFAULT_REGION).unwrap();
+        let body = |expr: &str| serde_json::to_vec(&json!({ "ScheduleExpression": expr, "FlexibleTimeWindow": { "Mode": "OFF" }, "Target": { "Arn": "arn:aws:sqs:ap-northeast-2:000000000000:q", "RoleArn": "arn:aws:iam::000000000000:role/r" } })).unwrap();
+        let send = |m: reqwest::Method, path: &str, svc: &'static str, b: Vec<u8>| {
+            let (c, path) = (&c, path.to_string());
+            async move { c.send_raw(m, &path, "", svc, Some("application/json"), None, b).await.unwrap() }
+        };
+        assert_eq!(send(reqwest::Method::POST, "/schedules/nightly", "scheduler", body("cron(0 2 * * ? *)")).await.0, 200);
+        let (dup, dup_body) = send(reqwest::Method::POST, "/schedules/nightly", "scheduler", body("cron(0 2 * * ? *)")).await;
+        assert!(dup == 409 && dup_body.contains("ConflictException"));
+        assert_eq!(send(reqwest::Method::POST, "/schedules/bad", "scheduler", body("every day")).await.0, 400);
+        assert_eq!(send(reqwest::Method::PUT, "/schedules/missing", "scheduler", body("rate(1 day)")).await.0, 404);
+        assert_eq!(send(reqwest::Method::PUT, "/schedules/nightly", "scheduler", body("rate(1 hour)")).await.0, 200);
+        let (_, got) = send(reqwest::Method::GET, "/schedules/nightly", "scheduler", Vec::new()).await;
+        let got: Value = serde_json::from_str(&got).unwrap();
+        assert_eq!((got["ScheduleExpression"].as_str(), got["State"].as_str(), got["GroupName"].as_str()), (Some("rate(1 hour)"), Some("ENABLED"), Some("default")));
+        let (_, listed) = send(reqwest::Method::GET, "/schedules", "scheduler", Vec::new()).await;
+        assert!(listed.contains("\"Name\":\"nightly\""), "{listed}");
+        // S3 로 서명한 요청은 그대로 S3(버킷 이름이 'schedules' 여도)
+        assert_eq!(send(reqwest::Method::PUT, "/schedules", "s3", Vec::new()).await.0, 200);
+        assert_eq!(send(reqwest::Method::PUT, "/schedules/hello.txt", "s3", b"s3-ok".to_vec()).await.0, 200);
+        assert_eq!(send(reqwest::Method::GET, "/schedules/hello.txt", "s3", Vec::new()).await.1, "s3-ok");
+        assert!(send(reqwest::Method::GET, "/schedules", "s3", Vec::new()).await.1.contains("<Key>hello.txt</Key>"));
+        assert_eq!(send(reqwest::Method::DELETE, "/schedules/nightly", "scheduler", Vec::new()).await.0, 200);
+        assert_eq!(send(reqwest::Method::GET, "/schedules/nightly", "scheduler", Vec::new()).await.0, 404);
+        mgr.stop(&ep);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[tokio::test]
+    async fn schedule_errors_say_what_to_do_when_the_emulator_has_no_scheduler() {
+        // 일정 서비스를 켜지 않은 LocalStack 흉내(모든 요청에 501): 오류에 다음 할 일을 붙인다
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().fallback(|| async { (StatusCode::NOT_IMPLEMENTED, "API for service 'scheduler' not yet implemented") });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = AwsClient::new(&ep, DEFAULT_REGION).unwrap();
+        let mut cfg = BTreeMap::new();
+        for (k, v) in [("scheduleExpression", "cron(0 2 * * ? *)"), ("state", "ENABLED"), ("timezone", "Asia/Seoul"), ("targetArn", "arn:aws:sqs:ap-northeast-2:000000000000:q"), ("roleArn", "arn:aws:iam::000000000000:role/r")] {
+            cfg.insert(k.to_string(), v.to_string());
+        }
+        let r = LocalAwsResource { service: "scheduler".into(), name: "p-local-nightly".into(), description: "기존 예약 작업 nightly 일정".into(), config: cfg.clone() };
+        let off = provision_one(&client, &r).await;
+        assert!(off.status == "error" && off.detail.contains("HTTP 501") && off.detail.contains("SERVICES 에 scheduler"), "{off:?}");
+        server.abort();
+
+        // 식이 틀려 거절된 것(400)에는 서비스 안내를 붙이지 않는다
+        let tmp = std::env::temp_dir().join(format!("feedev-aws-sched-err-{}", Uuid::new_v4()));
+        let mgr = AwsEmulatorManager::new(tmp.clone());
+        let ep2 = free_endpoint();
+        mgr.ensure_running(&ep2).await.unwrap();
+        cfg.insert("scheduleExpression".into(), "every day".into());
+        let bad = provision_one(&AwsClient::new(&ep2, DEFAULT_REGION).unwrap(), &LocalAwsResource { config: cfg, ..r }).await;
+        assert!(bad.status == "error" && bad.detail.contains("HTTP 400") && !bad.detail.contains("SERVICES"), "{bad:?}");
+        mgr.stop(&ep2);
         let _ = fs::remove_dir_all(tmp);
     }
 }

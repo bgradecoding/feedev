@@ -24,7 +24,10 @@ fn re(pattern: &str) -> Regex {
     Regex::new(pattern).expect("정규식")
 }
 
-/// 기본 내부 표기 항목 목록(기존 도구와 같은 결과. 프로젝트별 `feedev.json` 으로 덮어쓰거나 더하고 뺄 수 있다)
+/// 기본 내부 표기 항목 목록(기존 도구와 같은 결과. 프로젝트별 `feedev.json` 으로 덮어쓰거나 더하고 뺄 수 있다).
+/// 기존 코드 리빌드 초안은 이 목록을 바꾸지 않고, 초안이 만드는 프로젝트 목록(`design/feedev.json`)에 '역공학'·'정적 분석'과
+/// 소스 경로 식(`analyze::REBUILD_LEAK_WORDS`·`analyze::SOURCE_PATH_LEAK`)을 넣는다. 그 목록은 설계 검사, 버전 제목·메모,
+/// 처리 결과, 근거 이름 검사에 함께 쓰인다(여기 목록을 바꾸면 기존 도구와 결과가 달라진다)
 pub const DEFAULT_LEAK_TERMS: &[&str] = &[
     r"PR ?#",
     r"(?-u:\b)D-[0-9]+(?-u:\b)",
@@ -264,6 +267,93 @@ pub fn strip_internal(value: &Value) -> Value {
         Value::Object(map) => Value::Object(map.iter().filter(|(k, _)| k.as_str() != "internal").map(|(k, v)| (k.clone(), strip_internal(v))).collect()),
         other => other.clone(),
     }
+}
+
+/// 기존 코드 파일로 보는 확장자(서버 코드, 화면 틀, 설정·DDL)
+const LEGACY_CODE_EXTS: &[&str] = &[
+    "java", "kt", "kts", "scala", "groovy", "py", "rb", "php", "cs", "vb", "go", "rs", "js", "jsx", "mjs", "cjs", "ts", "tsx", "vue", "svelte", "jsp", "jspx", "html", "htm", "xhtml", "ftl",
+    "vm", "hbs", "ejs", "erb", "twig", "cshtml", "aspx", "ascx", "xml", "sql", "properties", "yml", "yaml", "gradle",
+];
+
+/// 기존 코드의 파일 경로로 보이는 낱말인지(`src/main/java/com/acme/OrderController.java`, `routes/orders.js:12`, `(templates\list.html)`).
+/// 폴더 구분(`/`·`\`)이 있고 코드·화면 틀·설정 파일 확장자로 끝나는 한 낱말이다.
+/// 설계 폴더의 시연 화면·자산(`screens/…`, `assets/…`)과 웹 주소는 경로로 보지 않는다
+pub fn is_code_path(word: &str) -> bool {
+    code_file_word(word, false)
+}
+
+/// `is_code_path` 와 같고, `bare` 이면 폴더 없는 파일 이름(`app.js`, `schema.sql`)도 코드 파일로 본다.
+/// 폴더 없는 이름은 `Node.js` 같은 제품 이름과 헷갈리므로 칸 전체가 그 낱말 하나일 때만 쓴다
+fn code_file_word(word: &str, bare: bool) -> bool {
+    let w = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | '`' | '\'' | '"'));
+    let w = match w.rsplit_once(':') {
+        Some((head, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => head,
+        _ => w,
+    };
+    let foldered = w.contains('/') || w.contains('\\');
+    if !(foldered || bare) || w.contains("://") || w.starts_with("screens/") || w.starts_with("assets/") {
+        return false;
+    }
+    let name = w.rsplit(['/', '\\']).next().unwrap_or("");
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && LEGACY_CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// 회의용 보기와 내보내기로 내보낼 원본에서 기존 코드의 소스 경로를 뺀다(`strip_internal` 뒤에 쓴다).
+/// 지금 초안은 경로를 내부 메모(`internal`)에만 두지만, 이미 만든 버전(versions/, 고치지 않음)에는 예전 초안이 보이는 칸에 적은
+/// 경로가 남아 있다. 그래서 보일 때 거른다:
+/// - 화면(·보류 화면)의 `asIsSource`, 인터페이스 `asIs` 의 `file`·`source`(글 한 줄로 적은 `asIs` 는 경로만 떼어 낼 수 없어 통째로 뺀다)
+/// - 요구사항 출처(`source`)가 코드 파일 경로면 '기존 시스템'으로 바꾼다(문서의 '출처' 칸에 나온다)
+/// - 데이터 모델 설명(`desc`)에 든 코드 파일 경로는 뺀다(`기존 코드 src/main/resources/schema.sql 에서 추출한 데이터 모델` → `기존 코드에서 추출한 데이터 모델`)
+///
+/// 기존 API 의 방식·경로와 처리 방침(`disposition`)은 남긴다. 설계 검사는 이것을 쓰지 않는다(보이는 칸의 경로는 검사가 알려야 고친다)
+pub fn strip_legacy_paths(mut model: Value) -> Value {
+    fn objects<'a>(model: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut serde_json::Map<String, Value>> {
+        model.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut)
+    }
+    for key in ["screens", "planned"] {
+        for screen in objects(&mut model, key) {
+            screen.remove("asIsSource");
+        }
+    }
+    for itf in objects(&mut model, "interfaces") {
+        match itf.get_mut("asIs") {
+            Some(Value::Object(as_is)) => {
+                as_is.remove("file");
+                as_is.remove("source");
+            }
+            Some(Value::String(_)) => {
+                itf.remove("asIs");
+            }
+            _ => {}
+        }
+    }
+    // 예전 초안은 기존 API 가 있던 코드 파일을 출처 칸에 그대로 적었다(폴더 없는 `app.js` 도 있다)
+    let code_source = |source: &str| {
+        let words: Vec<&str> = source.split_whitespace().collect();
+        match words.as_slice() {
+            [one] => code_file_word(one, true),
+            many => many.iter().any(|w| is_code_path(w)),
+        }
+    };
+    for req in objects(&mut model, "requirements") {
+        if req.get("source").and_then(Value::as_str).is_some_and(code_source) {
+            req.insert("source".into(), Value::String("기존 시스템".into()));
+        }
+    }
+    for ent in objects(&mut model, "entities") {
+        let Some(desc) = ent.get("desc").and_then(Value::as_str) else { continue };
+        // 예전 초안의 글 꼴: `기존 코드 <파일> 에서 추출한 데이터 모델`
+        let old_form = desc.strip_prefix("기존 코드 ").and_then(|rest| rest.strip_suffix(" 에서 추출한 데이터 모델")).is_some_and(|file| !file.contains(char::is_whitespace));
+        let kept = if old_form {
+            "기존 코드에서 추출한 데이터 모델".to_string()
+        } else if desc.split_whitespace().any(is_code_path) {
+            desc.split_whitespace().filter(|w| !is_code_path(w)).collect::<Vec<_>>().join(" ")
+        } else {
+            continue;
+        };
+        ent.insert("desc".into(), Value::String(kept));
+    }
+    model
 }
 
 /// 기존 도구가 `JSON.stringify(값, null, 1)` 로 만들던 글. 행 번호가 같아야 오류가 같은 자리를 가리킨다
@@ -1005,5 +1095,62 @@ mod tests {
 
         let bad = CheckPolicy::from_config(&CheckConfig { leak_mode: "custom".into(), leaks: vec!["[열린괄호".into()], ..Default::default() });
         assert!(!bad.config_errors.is_empty());
+    }
+
+    /// 기존 코드 파일 경로로 보는 낱말: 폴더 구분이 있고 코드·화면 틀·설정 확장자로 끝난다. API 경로·웹 주소·설계 폴더의 시연 화면은 아니다
+    #[test]
+    fn code_paths_are_told_from_api_paths_and_design_files() {
+        for path in [
+            "src/main/java/com/acme/order/web/OrderController.java",
+            "routes/orders.js:12",
+            "(src/main/resources/templates/list.html)",
+            "app\\Http\\Controllers\\OrderController.php",
+            "src/main/resources/schema.sql,",
+            "web/WEB-INF/views/order.JSP",
+        ] {
+            assert!(is_code_path(path), "{path}");
+        }
+        for word in ["/api/orders", "/api/orders/{id}", "schema.sql", "Node.js", "screens/ui-an-010.html", "assets/base.css", "https://example.com/a.html", "계약서 별첨 1의 2.(결제)", "a/b", "src/.java", "기존"] {
+            assert!(!is_code_path(word), "{word}");
+        }
+    }
+
+    /// 회의용 원본에서 기존 코드 경로를 뺀다: 예전 초안의 화면·보류 화면·인터페이스 경로 칸, 요구사항 출처, 데이터 모델 설명.
+    /// 기존 API 의 방식·경로·처리 방침, 자료에서 온 출처, 경로가 없는 설명은 그대로다
+    #[test]
+    fn legacy_paths_are_removed_from_meeting_models() {
+        let model = json!({
+            "screens": [{ "id": "UI-AN-010", "title": "목록", "asIsSource": "src/main/resources/templates/list.html" }],
+            "planned": [{ "id": "UI-AN-910", "title": "보류", "asIsSource": "templates/old.html" }],
+            "interfaces": [
+                { "id": "IF-AN-01", "asIs": { "method": "GET", "path": "/api/x", "file": "src/X.java", "source": "src/X.java", "disposition": "현행 유지" } },
+                { "id": "IF-AN-02", "asIs": "GET /api/y (src/Y.java)" },
+                { "id": "IF-AN-03", "method": "POST", "path": "/api/z" }
+            ],
+            "requirements": [
+                { "id": "RQ-AN-01", "source": "src/main/java/com/acme/OrderController.java" },
+                { "id": "RQ-AN-02", "source": "AS-IS routes/orders.js" },
+                { "id": "RQ-AN-03", "source": "계약서 별첨 1의 2.(주문)" },
+                { "id": "RQ-AN-05", "source": "app.js" },
+                { "id": "RQ-AN-06", "source": "Node.js 로 만든 기존 화면" },
+                { "id": "RQ-AN-04" }
+            ],
+            "entities": [
+                { "id": "ENT-AN-01", "desc": "기존 코드 src/main/resources/schema.sql 에서 추출한 데이터 모델" },
+                { "id": "ENT-AN-04", "desc": "기존 코드 schema.sql 에서 추출한 데이터 모델" },
+                { "id": "ENT-AN-02", "desc": "주문 데이터(기존 db/orders.sql 기준)" },
+                { "id": "ENT-AN-03", "desc": "기존 시스템에서 쓰던 고객 데이터" }
+            ]
+        });
+        let out = strip_legacy_paths(model);
+        assert!(out["screens"][0].get("asIsSource").is_none() && out["planned"][0].get("asIsSource").is_none(), "{out}");
+        assert_eq!(out["interfaces"][0]["asIs"], json!({ "method": "GET", "path": "/api/x", "disposition": "현행 유지" }));
+        assert!(out["interfaces"][1].get("asIs").is_none() && out["interfaces"][2].get("asIs").is_none());
+        let sources: Vec<Option<&str>> = out["requirements"].as_array().unwrap().iter().map(|r| r["source"].as_str()).collect();
+        assert_eq!(sources, [Some("기존 시스템"), Some("기존 시스템"), Some("계약서 별첨 1의 2.(주문)"), Some("기존 시스템"), Some("Node.js 로 만든 기존 화면"), None]);
+        let descs: Vec<&str> = out["entities"].as_array().unwrap().iter().map(|e| e["desc"].as_str().unwrap()).collect();
+        assert_eq!(descs, ["기존 코드에서 추출한 데이터 모델", "기존 코드에서 추출한 데이터 모델", "주문 데이터(기존 기준)", "기존 시스템에서 쓰던 고객 데이터"]);
+        // 목록이 아니거나 없는 칸은 건드리지 않는다
+        assert_eq!(strip_legacy_paths(json!({ "screens": "x", "meta": { "project": "p" } })), json!({ "screens": "x", "meta": { "project": "p" } }));
     }
 }

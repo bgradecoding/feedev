@@ -6,6 +6,13 @@ use serde_json::Value;
 
 pub const KINDS: &[&str] = &["의견", "합의", "결정 필요", "질문"];
 pub const SPEAKERS: &[&str] = &["고객", "우리"];
+
+/// 새 코멘트의 발언자 기본값. 내부용 보기 권한이 있는 사람(개발자·관리자)은 '우리', 없는 사람(고객)은 '고객'.
+/// 내부용 보기 권한이 없는 사람의 코멘트는 서버가 보낸 값과 상관없이 늘 '고객'으로 적는다.
+/// 웹 검토 화면(`shell/shell.js`의 `defaultSpeaker`)과 데스크톱 앱이 같은 기준을 쓴다
+pub fn default_speaker(internal: bool) -> &'static str {
+    if internal { SPEAKERS[1] } else { SPEAKERS[0] }
+}
 pub const TARGET_TYPES: &[&str] = &[
     "element",
     "screen",
@@ -254,7 +261,7 @@ pub struct AppDef {
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(from = "ScreenRaw")]
 pub struct Screen {
     pub id: String,
     pub app: String,
@@ -265,9 +272,37 @@ pub struct Screen {
     pub elements: Vec<Element>,
     /// 화면에 들어올 때 부르는 동작
     pub on_load: String,
-    /// 기존 코드 리빌드 프로젝트에서 이 화면에 대응하는 AS-IS 소스 경로(선택)
-    #[serde(default)]
+    /// 기존 코드 리빌드 프로젝트에서 이 화면에 대응하는 AS-IS 소스 경로(선택). 내부용 보기에서만 보인다.
+    /// 지금 초안은 `internal.asIsSource` 에 적고(회의용 보기에는 나가지 않는다), 예전 초안은 맨 위 `asIsSource` 에 적었다.
+    /// 맨 위 칸이 비어 있으면 `internal.asIsSource` 로 채운다
     pub as_is_source: String,
+}
+
+/// 화면을 원본에서 읽는 모양. 화면 원본 경로를 예전 자리(맨 위 `asIsSource`)와 지금 자리(`internal.asIsSource`)에서 모두 읽는다
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct ScreenRaw {
+    id: String,
+    app: String,
+    title: String,
+    file: String,
+    desc: String,
+    states: Vec<ScreenState>,
+    elements: Vec<Element>,
+    on_load: String,
+    as_is_source: String,
+    internal: Option<Value>,
+}
+
+impl From<ScreenRaw> for Screen {
+    fn from(raw: ScreenRaw) -> Self {
+        let as_is_source = if raw.as_is_source.trim().is_empty() {
+            raw.internal.as_ref().and_then(|i| i.get("asIsSource")).and_then(Value::as_str).map(str::trim).unwrap_or("").to_string()
+        } else {
+            raw.as_is_source
+        };
+        Screen { id: raw.id, app: raw.app, title: raw.title, file: raw.file, desc: raw.desc, states: raw.states, elements: raw.elements, on_load: raw.on_load, as_is_source }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -362,8 +397,11 @@ pub struct Interface {
     pub path: String,
     pub service: String,
     pub function: String,
-    /// 기존 코드 리빌드 시 원본 AS-IS 엔드포인트·파일 매핑(선택)
-    #[serde(default)]
+    /// 기존 코드 리빌드 시 원본 AS-IS 엔드포인트·파일 매핑(선택): `{ method, path, disposition }`.
+    /// 코드 위치는 지금 초안에서 `internal.file`·`internal.line`·`internal.handler` 에 있고(회의용 보기에는 나가지 않는다),
+    /// 예전 초안은 맨 위 `file`(또는 `source`)에 적었다. 내부용 보기에서만 그린다.
+    /// 원본의 칸 이름은 `asIs` 다(이 구조체는 칸 이름을 바꾸지 않으므로 따로 적는다. 없으면 늘 빈 값으로 읽혔다)
+    #[serde(default, rename = "asIs")]
     pub as_is: Option<Value>,
     /// API 입출력·권한·오류 계약(선택)
     #[serde(default)]
@@ -550,6 +588,66 @@ mod tests {
         let groups: Vec<String> = model.diagram().into_iter().map(|(g, _)| g).collect();
         assert_eq!(groups, ["사용자", "서비스", "데이터", "연계", "기타"]);
         assert_eq!(target_label("flow-step"), "호출 단계");
+    }
+
+    /// 화면 원본 경로는 지금 초안의 자리(`internal.asIsSource`)와 예전 초안의 자리(맨 위 `asIsSource`)에서 모두 읽는다.
+    /// 둘 다 있으면 맨 위 값을 쓴다. 회의용 보기의 원본에는 둘 다 없으므로 빈 값이다
+    #[test]
+    fn screen_source_is_read_from_the_internal_note_or_the_old_key() {
+        let raw: Value = serde_json::from_str(
+            r#"{"screens":[
+                {"id":"UI-AN-010","title":"주문 목록","internal":{"asIsSource":"src/main/resources/templates/order-list.html","note":"기존 화면","key":"asis:x"}},
+                {"id":"UI-AN-020","title":"주문 상세","asIsSource":"templates/order-detail.html"},
+                {"id":"UI-AN-030","title":"둘 다","asIsSource":"templates/top.html","internal":{"asIsSource":"templates/inner.html"}},
+                {"id":"UI-AN-040","title":"빈 값","asIsSource":"","internal":{"asIsSource":null}},
+                {"id":"UI-AN-050","title":"글로 적은 내부 메모","internal":"메모"},
+                {"id":"UI-AN-060","title":"회의용 보기","onLoad":"ACT-AN-01"}
+            ]}"#,
+        )
+        .unwrap();
+        let model: Model = serde_json::from_value(drop_nulls(raw)).unwrap();
+        let sources: Vec<&str> = model.screens.iter().map(|s| s.as_is_source.as_str()).collect();
+        assert_eq!(sources, ["src/main/resources/templates/order-list.html", "templates/order-detail.html", "templates/top.html", "", "", ""]);
+        // 다른 칸은 예전처럼 읽는다
+        assert_eq!((model.screens[0].title.as_str(), model.screens[5].on_load.as_str()), ("주문 목록", "ACT-AN-01"));
+        assert!(model.screens.iter().all(|s| s.states.is_empty() && s.elements.is_empty()));
+    }
+
+    /// 인터페이스의 기존 API 매핑은 원본의 `asIs` 칸에서 읽는다(데스크톱 호출 흐름 카드의 AS-IS 줄이 이 값을 쓴다).
+    /// 코드 위치는 지금 초안에서 `asIs.internal`(file·line·handler)에, 예전 초안에서 `asIs.file`·`source` 에 있고, 글 한 줄로 적은 것도 있다
+    #[test]
+    fn interface_as_is_is_read_from_the_as_is_key() {
+        let raw: Value = serde_json::from_str(
+            r#"{"interfaces":[
+                {"id":"IF-AN-01","method":"GET","path":"/api/orders","asIs":{"method":"GET","path":"/api/orders","disposition":"현행 유지","internal":{"file":"src/main/java/OrderController.java","line":12,"handler":"list"}}},
+                {"id":"IF-AN-02","method":"GET","path":"/api/x","asIs":{"method":"GET","path":"/api/x","file":"src/main/java/XController.java"}},
+                {"id":"IF-AN-03","method":"GET","path":"/api/y","asIs":"GET /api/y (src/YController.java)"},
+                {"id":"IF-AN-04","method":"POST","path":"/api/new","asIs":null}
+            ]}"#,
+        )
+        .unwrap();
+        let model: Model = serde_json::from_value(drop_nulls(raw)).unwrap();
+        let as_is: Vec<Option<&Value>> = model.interfaces.iter().map(|i| i.as_is.as_ref()).collect();
+        let first = as_is[0].expect("지금 초안의 asIs 를 읽지 못함");
+        assert_eq!((first["method"].as_str(), first["path"].as_str(), first["disposition"].as_str()), (Some("GET"), Some("/api/orders"), Some("현행 유지")));
+        assert_eq!((first["internal"]["file"].as_str(), first["internal"]["line"].as_u64(), first["internal"]["handler"].as_str()), (Some("src/main/java/OrderController.java"), Some(12), Some("list")));
+        assert_eq!(as_is[1].and_then(|a| a["file"].as_str()), Some("src/main/java/XController.java"));
+        assert_eq!(as_is[2].and_then(Value::as_str), Some("GET /api/y (src/YController.java)"));
+        assert!(as_is[3].is_none());
+    }
+
+    /// 발언자 기본값은 내부용 보기 권한으로 정한다(우리 쪽 사람이 쓴 지적이 '발주처 의견'으로 남지 않게).
+    /// 웹 검토 화면도 같은 발언자 목록과 같은 기준을 쓴다
+    #[test]
+    fn default_speaker_follows_the_internal_view_permission() {
+        assert_eq!((default_speaker(true), default_speaker(false)), ("우리", "고객"));
+        let js_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shell/shell.js");
+        let Ok(js) = std::fs::read_to_string(js_path) else {
+            eprintln!("웹 검토 화면 파일이 없어 맞춰 보기를 건너뜀: {js_path}");
+            return;
+        };
+        assert!(js.contains("const SPEAKERS = ['고객', '우리'];"), "shell.js 의 발언자 목록이 core::review::SPEAKERS 와 다름");
+        assert!(js.contains("const defaultSpeaker = () => (canInternal() ? '우리' : '고객');"), "shell.js 의 발언자 기본값이 default_speaker 와 다름");
     }
 
     /// 데스크톱 앱과 웹 검토 화면이 같은 빠른 문구를 쓴다. 한쪽만 고치면 이 시험이 떨어진다

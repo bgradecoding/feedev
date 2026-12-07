@@ -74,9 +74,23 @@ export function inlineTokens(text) {
 }
 
 const plain = (text) => text.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1');
+/**
+ * 글의 앞부분을 UTF-16 단위로 max 개까지 딴다(Rust 쪽 `String::from_utf16_lossy` 로 딴 것과 같은 글).
+ * 이모지처럼 두 단위로 된 글자의 가운데에서 잘리면 남은 반쪽은 '�'로 바꾼다. 반쪽 글자는 JSON 으로 보내면
+ * 서버가 요청을 읽지 못해(코멘트 대상 이름 등) 그 항목에 코멘트를 달 수 없게 된다
+ * @param {string} text
+ * @param {number} max
+ * @returns {string}
+ */
+export const clipUnits = (text, max) => {
+  const t = String(text ?? '');
+  if (t.length <= max) return t;
+  const cut = t.slice(0, Math.max(0, max));
+  return /[\uD800-\uDBFF]$/.test(cut) ? `${cut.slice(0, -1)}\uFFFD` : cut;
+};
 const excerpt = (text, max = 60) => {
   const t = plain(text).replace(/\s+/g, ' ').trim();
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+  return t.length > max ? `${clipUnits(t, max - 1)}…` : t;
 };
 const cells = (line) =>
   line

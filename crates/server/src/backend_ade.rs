@@ -2,6 +2,10 @@
 //!   1. `GET  /p/{slug}/api/versions/{version}/backend` — 화면↔API↔엔티티 매핑, OpenAPI 3.1, DDL, 권한 매트릭스, 예시 페이로드 번들
 //!   2. `PATCH /p/{slug}/api/backend/contract`          — 작업본(`design/model.json`) API 입출력 계약 · 데이터 엔티티 실시간 편집 및 정합성 검증
 //!   3. `POST /p/{slug}/api/backend/simulate`           — 계약 기반 Mock 시뮬레이션 및 로컬 백엔드(`127.0.0.1`) 실호출 · 실시간 Contract Drift 진단
+//!   4. `POST /p/{slug}/api/backend/equivalence`        — 동작 비교: 같은 요청을 AS-IS(기존 시스템)·TO-BE(새 시스템) 두 루프백 서버에 나란히 보내 응답끼리 견주고 저장
+//!      `GET  /p/{slug}/api/backend/equivalence`        — 저장한 동작 비교 결과(그 버전, API 마다 가장 최근). 웹 실행 칸이 다시 보인다
+//!      `DELETE /p/{slug}/api/backend/equivalence`      — 저장한 동작 비교 기록 지우기(그 버전 모두, 또는 한 API)
+//!      `GET  /api/projects/{slug}/equivalence`         — 동작 비교 요약(가장 최근 버전, API 마다 가장 최근 결과). 이름 대조 이관률과 따로 센다
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -16,17 +20,21 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
 };
+use chrono::{DateTime, Utc};
 use feedev_core::{
+    EquivalenceItem, EquivalenceSummary,
     design::{check, figures, json_edit, spec},
     perm,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::Row;
+use uuid::Uuid;
 
 use crate::{
     error::{AppError, AppResult},
     review::Rv,
-    state::{AuthUser, Config, Shared, project_ctx},
+    state::{AppState, AuthUser, Config, ProjectCtx, Shared, project_ctx},
     web::rv_of,
 };
 
@@ -86,6 +94,31 @@ pub struct ContractDriftReport {
     pub undeclared_types: BTreeMap<String, String>,
     pub type_mismatches: Vec<String>,
     pub summary: String,
+    /// 계약 이름과 표기만 다른 응답 필드(`total_amount` ↔ `totalAmount`). 짝지은 응답 이름은 미선언 필드에서 뺀다
+    /// (1-클릭 등록으로 두 이름이 함께 계약에 남지 않게). 필수 필드면 누락 대신 여기에 들고 실패로 본다
+    pub name_variants: Vec<NameVariant>,
+    /// 응답에 없는 선택 필드(계약이 필수로 적지 않은 것). 판정에 넣지 않고 정보로만 알린다
+    pub optional_missing: Vec<String>,
+    /// 통과·실패와 따로 알리는 경고(성공 상태가 계약과 다름, 선택 필드의 이름 표기 차이)
+    pub warnings: Vec<String>,
+}
+
+/// 표기만 다른 이름 한 쌍
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NameVariant {
+    /// 계약에 적힌 이름(`item.total_amount`)
+    pub declared: String,
+    /// 응답에 온 이름(`item.totalAmount`)
+    pub actual: String,
+    pub required: bool,
+    /// 응답 값으로 짐작한 타입
+    pub actual_type: String,
+}
+
+/// 이름을 표기와 상관없이 견줄 꼴: 글자·숫자만 남겨 소문자로(`total_amount`·`totalAmount`·`Total-Amount` → `totalamount`)
+fn loose_name(name: &str) -> String {
+    name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -196,6 +229,59 @@ fn sample_value_for_field(name: &str, ty: &str, idx: usize) -> Value {
     }
 }
 
+/// 경로 매개변수의 예시 값. 계약 타입이 글자(또는 비어 있음)인 번호 매개변수(`id`·`customerId`·`order_no`·`seq`)는 연결 엔티티에서
+/// 같은 이름의 컬럼(없으면 기본 키)의 타입을 본다: 숫자형이면 숫자, uuid 면 uuid 예시. 그 밖에는 계약 타입대로 만든다.
+/// 리빌드 초안은 경로 매개변수를 늘 string 으로 적는다. 그대로 'EX-001' 을 보내면 숫자 번호(Long id)를 받는 레거시가 400 을 돌려준다
+fn path_param_sample(name: &str, ty: &str, idx: usize, cols: &[&Value]) -> Value {
+    let declared = contract_type(ty);
+    if !(declared.is_empty() || declared == "string") {
+        return sample_value_for_field(name, ty, idx);
+    }
+    let want = loose_name(name);
+    let col = cols
+        .iter()
+        .find(|c| !want.is_empty() && loose_name(s(c, "name")) == want)
+        .or_else(|| if id_like_name(name) { cols.iter().find(|c| is_primary_key(c)) } else { None });
+    let col_type = col.map(|c| contract_type(s(c, "type"))).unwrap_or_default();
+    if NUMERIC_KEY_TYPES.contains(&col_type.as_str()) {
+        json!(idx + 1)
+    } else if col_type == "uuid" {
+        sample_value_for_field(name, "uuid", idx)
+    } else {
+        sample_value_for_field(name, ty, idx)
+    }
+}
+
+/// 번호로 쓰는 숫자형 컬럼 타입(경로 번호·예시 레코드 번호를 숫자로 만들 때 본다)
+const NUMERIC_KEY_TYPES: [&str; 14] = ["int", "integer", "int4", "int8", "i32", "i64", "bigint", "smallint", "serial", "bigserial", "long", "number", "numeric", "decimal"];
+
+/// 번호 매개변수 이름인지(`id`·`customerId`·`order_no`·`orderNo`·`seq`)
+fn id_like_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low == "id" || name.ends_with("Id") || low.ends_with("_id") || name.ends_with("No") || low.ends_with("_no") || low.ends_with("seq")
+}
+
+fn is_primary_key(col: &Value) -> bool {
+    col.get("pk").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// 연결 엔티티가 없는 API 의 예시 레코드 번호(`id`). 레거시 번호 규칙은 프로젝트 전체에 하나다(리빌드 초안은 경로 번호가 숫자인 레거시면
+/// 모든 엔티티의 id·*_id 를 bigint 로 적는다). 그래서 이 API 의 경로 번호 예시가 숫자면 숫자, 아니면 원본 엔티티의 기본 키 타입
+/// (숫자형이면 숫자, uuid 면 uuid 예시)을 따른다. 기본 키를 알 수 없으면 글자 번호('EX-001')
+fn fallback_row_id(entities: &[Value], path_params: &Map<String, Value>, idx: usize) -> Value {
+    if path_params.iter().any(|(name, v)| id_like_name(name) && v.is_number()) {
+        return json!(idx + 1);
+    }
+    let pk_type = entities.iter().flat_map(|e| list(e, "columns").iter()).find(|c| is_primary_key(c)).map(|c| contract_type(s(c, "type"))).unwrap_or_default();
+    if NUMERIC_KEY_TYPES.contains(&pk_type.as_str()) {
+        json!(idx + 1)
+    } else if pk_type == "uuid" {
+        sample_value_for_field("id", "uuid", idx)
+    } else {
+        json!(format!("EX-{:03}", idx + 1))
+    }
+}
+
 /// 로그인 없이 쓰는 API 의 계약인지(`auth: "public"`). OpenAPI(보안 요구·401 응답)와 Mock(인증 머리글), 진단(401·403 판정)이 같은 규칙을 쓴다
 fn public_api(contract: &Value) -> bool {
     s(contract, "auth") == "public"
@@ -210,18 +296,19 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
 
     let mut path_params = Map::new();
     let mut query_params = Map::new();
+    // 경로 번호의 예시 타입을 정할 연결 엔티티의 컬럼(같은 이름의 컬럼, 없으면 기본 키)
+    let key_cols: Vec<&Value> = linked_entity_ids.first().and_then(|eid| entities.iter().find(|e| s(e, "id") == eid)).map(|e| list(e, "columns").iter().collect()).unwrap_or_default();
     if let Some(c) = contract {
         for (i, p) in list(c, "params").iter().enumerate() {
             let pname = s(p, "name");
             if pname.is_empty() {
                 continue;
             }
-            let val = p
-                .get("example")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .unwrap_or_else(|| sample_value_for_field(pname, s(p, "type"), i));
-            if s(p, "in") == "path" {
+            let path_param = s(p, "in") == "path";
+            let val = p.get("example").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| {
+                if path_param { path_param_sample(pname, s(p, "type"), i, &key_cols) } else { sample_value_for_field(pname, s(p, "type"), i) }
+            });
+            if path_param {
                 path_params.insert(pname.to_string(), val);
             } else {
                 query_params.insert(pname.to_string(), val);
@@ -234,7 +321,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
             .map(|x| x.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect::<String>())
             .or_else(|| seg.strip_prefix('{').and_then(|x| x.strip_suffix('}')).map(str::to_string));
         if let Some(pn) = pname.filter(|x| !x.is_empty()) {
-            path_params.entry(pn.clone()).or_insert_with(|| sample_value_for_field(&pn, "string", 0));
+            path_params.entry(pn.clone()).or_insert_with(|| path_param_sample(&pn, "string", 0, &key_cols));
         }
     }
 
@@ -287,8 +374,9 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
 
     let make_entity_row = |row_idx: usize| -> Value {
         if linked_cols.is_empty() {
+            // 연결 엔티티가 없으면 번호는 이 API 의 경로 번호·원본 엔티티의 기본 키 타입을 따른다(숫자 번호 레거시면 숫자)
             return json!({
-                "id": format!("EX-{:03}", row_idx + 1),
+                "id": fallback_row_id(entities, &path_params, row_idx),
                 "title": format!("{} 예시 항목 {}", s(iface, "name"), row_idx + 1),
                 "createdAt": "2026-11-28T09:00:00Z"
             });
@@ -538,6 +626,8 @@ pub async fn version_backend(
         "canChangeSettings": ctx.can(perm::PROJECT_SETTINGS),
         "liveAllowed": live.is_ok(),
         "liveBlockedReason": live.err().map_or(String::new(), |b| b.reason(state.cfg.bind.port())),
+        // 동작 비교(AS-IS ↔ TO-BE)에서 값을 견주지 않는 기본 칸(시각류). 웹의 '값 비교에서 뺄 칸' 첫 값이다
+        "compareIgnore": DEFAULT_COMPARE_IGNORE,
         "coverage": spec_bundle.coverage,
         "openapiJson": spec_bundle.openapi_json,
         "openapiYaml": spec_bundle.openapi_yaml,
@@ -683,6 +773,8 @@ fn ensure_array(v: &mut Value) -> &mut Vec<Value> {
 
 /// 클라이언트가 고른 근거(`{ session, comment }`)를 프로젝트의 세션 기록에서 찾아 서버가 근거를 정한다.
 /// - 없는 세션·코멘트, 내부 메모 코멘트, 폐기한 세션은 400(고친 뒤에는 versions/ 에 남아 되돌릴 수 없으므로 미리 막는다)
+/// - 근거는 확정본에 든 코멘트만: 확정해 공유하기 전(진행 중) 세션의 코멘트와 공유에서 뺀 코멘트는 400
+///   (처리 결과 쓰기가 확정본에 없는 코멘트를 막는 것과 같은 규칙. 작업 입력은 확정본뿐)
 /// - 이름(label)은 클라이언트 값을 쓰지 않고 '<세션 이름>(<일자>) 발주처|우리 의견' 꼴로 만든다(코멘트 본문이 원본에 들어가지 않게).
 ///   세션 이름에 내부 표기가 있으면(`policy`) 세션 번호로 만든다
 fn resolve_basis(rv: &Rv, raw: Option<&Value>, policy: &check::CheckPolicy) -> AppResult<Option<Value>> {
@@ -697,6 +789,7 @@ fn resolve_basis(rv: &Rv, raw: Option<&Value>, policy: &check::CheckPolicy) -> A
     if session.is_empty() || comment.is_empty() {
         return Err(AppError::bad("근거(basis)에는 세션 번호(session)와 코멘트 번호(comment)가 함께 있어야 합니다"));
     }
+    // 없는 세션·코멘트·폐기·내부 메모·확정 전 세션·공유에서 뺀 코멘트는 세션 기록을 읽는 쪽(Rv::comment_basis)이 같은 문구로 막는다
     rv.comment_basis(session, comment, policy).map(Some)
 }
 
@@ -1265,6 +1358,8 @@ pub struct SimulateBackendRequest {
     pub query_params: BTreeMap<String, String>,
     pub headers: BTreeMap<String, String>,
     pub body: Option<Value>,
+    /// `live` 에서 일부러 보낸 오류 요청의 기대 상태(계약에 선언한 오류 가운데 고른 것). 없으면 성공 경로를 확인하는 호출이다
+    pub expect_error: Option<u16>,
 }
 
 /// 로컬 백엔드 실호출을 받을지. 요청은 서버가 보내므로 '로컬'은 서버 컴퓨터다.
@@ -1470,6 +1565,18 @@ fn percent_encode_segment(raw: &str) -> String {
 }
 
 fn resolve_request_path(template: &str, path_params: &BTreeMap<String, String>, query_params: &BTreeMap<String, String>) -> String {
+    build_request_path(template, path_params, query_params, false)
+}
+
+/// 화면·저장·감사 기록에 두는 보낸 요청 주소. 보낸 주소(`resolve_request_path`)와 같되, 이름이 비밀값 꼴(`secret_name`: token·password·apikey 등)인
+/// 경로값·쿼리 값 자리에는 값 대신 `SECRET_HIDDEN` 을 둔다. 보낼 때는 실제 값을 쓴다
+/// (토큰을 쿼리로 받는 레거시의 `?access_token=…` 이 동작 비교 결과·저장·감사 기록에 남지 않게. JSON 본문의 비밀값 칸·머리글 값과 같은 규칙)
+fn shown_request_path(template: &str, path_params: &BTreeMap<String, String>, query_params: &BTreeMap<String, String>) -> String {
+    build_request_path(template, path_params, query_params, true)
+}
+
+/// `hide` 이면 비밀값 이름의 경로값·쿼리 값을 가린다(보여 주는 주소). 비운 경로값은 보낸 것과 같이 `sample-1` 을 둔다(비밀값이 아니다)
+fn build_request_path(template: &str, path_params: &BTreeMap<String, String>, query_params: &BTreeMap<String, String>, hide: bool) -> String {
     let base_template = template.split('?').next().unwrap_or(template);
     let mut segs = Vec::new();
     for seg in base_template.split('/') {
@@ -1481,8 +1588,11 @@ fn resolve_request_path(template: &str, path_params: &BTreeMap<String, String>, 
             .map(|x| x.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect::<String>())
             .or_else(|| seg.strip_prefix('{').and_then(|x| x.strip_suffix('}')).map(str::to_string));
         if let Some(pn) = pname.filter(|x| !x.is_empty()) {
-            let val = path_params.get(&pn).map(String::as_str).filter(|v| !v.is_empty()).unwrap_or("sample-1");
-            segs.push(percent_encode_segment(val));
+            let given = path_params.get(&pn).map(String::as_str).filter(|v| !v.is_empty());
+            match given {
+                Some(_) if hide && secret_name(&pn) => segs.push(SECRET_HIDDEN.to_string()),
+                _ => segs.push(percent_encode_segment(given.unwrap_or("sample-1"))),
+            }
         } else {
             segs.push(seg.to_string());
         }
@@ -1491,7 +1601,10 @@ fn resolve_request_path(template: &str, path_params: &BTreeMap<String, String>, 
     let non_empty_q: Vec<String> = query_params
         .iter()
         .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
-        .map(|(k, v)| format!("{}={}", percent_encode_segment(k.trim()), percent_encode_segment(v.trim())))
+        .map(|(k, v)| {
+            let value = if hide && secret_name(k.trim()) { SECRET_HIDDEN.to_string() } else { percent_encode_segment(v.trim()) };
+            format!("{}={value}", percent_encode_segment(k.trim()))
+        })
         .collect();
     if !non_empty_q.is_empty() {
         built.push('?');
@@ -2119,6 +2232,9 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
             undeclared_types: BTreeMap::new(),
             type_mismatches: Vec::new(),
             summary: format!("HTTP {actual_status} 응답 수신 (상세 response 계약이 아직 정의되지 않음)"),
+            name_variants: Vec::new(),
+            optional_missing: Vec::new(),
+            warnings: Vec::new(),
         };
     };
 
@@ -2148,6 +2264,9 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
             undeclared_types: BTreeMap::new(),
             type_mismatches: Vec::new(),
             summary,
+            name_variants: Vec::new(),
+            optional_missing: Vec::new(),
+            warnings: Vec::new(),
         };
     }
 
@@ -2164,6 +2283,9 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
             undeclared_types: BTreeMap::new(),
             type_mismatches: Vec::new(),
             summary: format!("계약 불일치 감지: 성공 상태 코드가 아닌 HTTP {actual_status} 응답 (기대: {expected_status})"),
+            name_variants: Vec::new(),
+            optional_missing: Vec::new(),
+            warnings: Vec::new(),
         };
     }
 
@@ -2180,6 +2302,9 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
             undeclared_types: BTreeMap::new(),
             type_mismatches: Vec::new(),
             summary: format!("HTTP {actual_status} 응답 확인"),
+            name_variants: Vec::new(),
+            optional_missing: Vec::new(),
+            warnings: Vec::new(),
         };
     }
 
@@ -2222,6 +2347,8 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
     let mut matched_fields = Vec::new();
     let mut missing_fields = Vec::new();
     let mut type_mismatches = Vec::new();
+    // 응답에서 찾지 못한 계약 필드(필수·선택). 표기만 다른 이름을 짝짓고, 남은 선택 필드는 정보로 알린다
+    let mut unfound: Vec<&DeclaredField> = Vec::new();
     let mut count_key: Option<String> = None;
     for f in &fields {
         let found = if f.item {
@@ -2247,8 +2374,12 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
         match found {
             Some(v) if value_matches_contract_type(v, f.ty) => matched_fields.push(f.name.to_string()),
             Some(_) => type_mismatches.push(format!("{} (기대: {})", f.name, f.ty)),
-            None if f.required => missing_fields.push(f.name.to_string()),
-            None => {}
+            None => {
+                if f.required {
+                    missing_fields.push(f.name.to_string());
+                }
+                unfound.push(f);
+            }
         }
     }
 
@@ -2291,25 +2422,72 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
         }
     }
 
+    // 표기만 다른 이름(total_amount ↔ totalAmount): 계약 이름은 응답에 없고 같은 낱말의 다른 표기가 미선언으로 왔으면 짝짓는다.
+    // 짝지은 응답 이름은 미선언에서 뺀다(1-클릭 등록으로 두 이름이 함께 남지 않게). 필수 필드면 누락 대신 이름 표기 차이로 세어 실패로 본다.
+    // 목록 원소 필드(item.x)는 목록 원소의 이름과만 견준다. 목록이 없어 원소 필드를 레코드에서 찾은 계약은 최상위 이름과 견준다
+    let mut name_variants = Vec::new();
+    for f in &unfound {
+        let want = loose_name(f.key);
+        if want.is_empty() {
+            continue;
+        }
+        let item_level = f.item && elements.is_some();
+        let Some(pos) = undeclared_fields.iter().position(|u| {
+            let (u_item, u_key) = match u.strip_prefix("item.") {
+                Some(k) => (true, k),
+                None => (false, u.as_str()),
+            };
+            u_item == item_level && u_key != f.key && loose_name(u_key) == want
+        }) else {
+            continue;
+        };
+        let actual = undeclared_fields.remove(pos);
+        let actual_type = undeclared_types.remove(&actual).unwrap_or_default();
+        if f.required {
+            missing_fields.retain(|m| m != f.name);
+        }
+        name_variants.push(NameVariant { declared: f.name.to_string(), actual, required: f.required, actual_type });
+    }
+    let optional_missing: Vec<String> = unfound.iter().filter(|f| !f.required && !name_variants.iter().any(|v| v.declared == f.name)).map(|f| f.name.to_string()).collect();
+    let variant_text = |list: &[&NameVariant]| list.iter().map(|v| format!("{} ↔ {}", v.declared, v.actual)).collect::<Vec<_>>().join(", ");
+    let required_variants: Vec<&NameVariant> = name_variants.iter().filter(|v| v.required).collect();
+    let optional_variants: Vec<&NameVariant> = name_variants.iter().filter(|v| !v.required).collect();
+    let mut warnings = Vec::new();
+    if !optional_variants.is_empty() {
+        warnings.push(format!("이름 표기 차이(선택 필드): {}", variant_text(&optional_variants)));
+    }
+
     let status_ok = (200..300).contains(&actual_status);
-    let passed = missing_fields.is_empty() && type_mismatches.is_empty() && status_ok;
-    let mut summary = if passed && undeclared_fields.is_empty() {
+    let passed = missing_fields.is_empty() && type_mismatches.is_empty() && required_variants.is_empty() && status_ok;
+    let mut summary = if passed && undeclared_fields.is_empty() && name_variants.is_empty() {
         format!("계약 일치 통과 (HTTP {actual_status} · 검증 필드 {}개 일치)", matched_fields.len())
+    } else if passed && undeclared_fields.is_empty() {
+        format!("필수 계약 통과 · 이름 표기 차이 {}건 ({})", name_variants.len(), variant_text(&optional_variants))
     } else if passed {
         format!(
             "필수 계약 통과 · 미선언 응답 필드 {}건 감지 ({})",
             undeclared_fields.len(),
             undeclared_fields.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
         )
-    } else if missing_fields.is_empty() && type_mismatches.is_empty() {
+    } else if missing_fields.is_empty() && type_mismatches.is_empty() && !required_variants.is_empty() && status_ok {
+        format!("계약 불일치 감지: 이름 표기 차이 {}건 ({})", required_variants.len(), variant_text(&required_variants))
+    } else if missing_fields.is_empty() && type_mismatches.is_empty() && required_variants.is_empty() {
         format!("계약 불일치 감지: 성공 상태 코드가 아닌 HTTP {actual_status} 응답 (기대: {expected_status})")
     } else {
-        format!(
+        let mut s = format!(
             "계약 불일치 감지: 누락 {}건 · 타입 불일치 {}건",
             missing_fields.len(),
             type_mismatches.len()
-        )
+        );
+        if !required_variants.is_empty() {
+            s.push_str(&format!(" · 이름 표기 차이 {}건 ({})", required_variants.len(), variant_text(&required_variants)));
+        }
+        s
     };
+    // 미선언 필드와 함께 온 선택 필드의 이름 표기 차이도 요약에 남긴다(위에서 이름 표기 차이를 말하지 않은 갈래)
+    if passed && !undeclared_fields.is_empty() && !optional_variants.is_empty() {
+        summary.push_str(&format!(" · 이름 표기 차이 {}건 ({})", optional_variants.len(), variant_text(&optional_variants)));
+    }
     // 목록이 계약과 다른 이름으로 왔으면(articles, notices …) 어느 것을 계약의 목록으로 봤는지 알린다
     if let Some((owner, key)) = list_owner.zip(shape.list_key).filter(|(owner, key)| owner != key) {
         summary.push_str(&format!(" · 목록 이름이 다름: {key} 를 {owner} 로 봄"));
@@ -2333,7 +2511,114 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
         undeclared_types,
         type_mismatches,
         summary,
+        name_variants,
+        optional_missing,
+        warnings,
     }
+}
+
+/// 3xx 응답이 어디로 보냈는지 사람 말로(로그인 페이지로 보냄 · 인증 필요). `location` 은 응답의 Location 머리글
+fn redirect_note(location: Option<&str>) -> String {
+    let Some(loc) = location.map(str::trim).filter(|l| !l.is_empty()) else { return "다른 주소로 보냄(Location 머리글 없음)".to_string() };
+    let low = loc.to_ascii_lowercase();
+    let login = ["login", "signin", "sign-in", "sign_in", "logon", "/auth", "sso", "/cas/", "oauth"].iter().any(|w| low.contains(w));
+    if login { format!("로그인 페이지로 보냄 · 인증 필요(Location: {loc})") } else { format!("다른 주소로 보냄(Location: {loc})") }
+}
+
+/// 실호출 판정을 무엇을 확인하려던 호출인지에 맞춘다(`read_live_body` 의 판정 위에 얹는다).
+/// - 성공 경로(`expect` 없음): 4xx·5xx·3xx 는 계약에 선언한 오류여도 통과가 아니다. '성공 경로 미확인'으로 알리고 기대 상태를 함께 적는다
+///   (예시 경로값이 레거시 타입과 맞지 않아 온 400 을 '선언된 오류와 일치'로 통과시키지 않게). 3xx 는 Location 으로 풀어 쓴다
+/// - 성공 상태가 계약과 다른 2xx(201 기대 · 200 응답)는 경고로 요약에 덧붙인다(필드 판정은 그대로)
+/// - 오류 요청(`expect` = 일부러 보낸 오류의 상태): 그 상태가 계약에 선언한 오류로 오면 통과, 아니면 실패
+fn judge_live(iface: &Value, status: u16, expect: Option<u16>, location: Option<&str>, mut drift: ContractDriftReport) -> ContractDriftReport {
+    let expected = expected_status(iface);
+    let contract = iface.get("contract");
+    let declared = |code: u16| contract.is_some_and(|c| list(c, "errors").iter().any(|e| status_of(e) == code.to_string()));
+    let clear = |d: &mut ContractDriftReport| {
+        d.matched_fields.clear();
+        d.missing_fields.clear();
+        d.undeclared_fields.clear();
+        d.undeclared_types.clear();
+        d.type_mismatches.clear();
+        d.name_variants.clear();
+        d.optional_missing.clear();
+    };
+    match expect {
+        None if (300..400).contains(&status) => {
+            clear(&mut drift);
+            drift.checked = false;
+            drift.passed = false;
+            drift.summary = format!("성공 경로 미확인(HTTP {status} · {}) · 기대 상태 {expected}", redirect_note(location));
+        }
+        None if status >= 400 => {
+            drift.passed = false;
+            let head = format!("성공 경로 미확인(오류 {status}) · 기대 상태 {expected}");
+            if declared(status) {
+                // 계약이 약속한 오류라도 성공 요청으로 보냈으면 확인한 것이 아니다(경로값·본문·인증이 맞지 않았을 수 있다)
+                drift.checked = false;
+                drift.summary = format!("{head} · 계약에 선언한 오류지만 성공 요청으로 보낸 호출입니다. 경로값·요청 본문·인증 머리글을 확인하십시오");
+            } else {
+                drift.summary = format!("{head} · {}", drift.summary);
+            }
+        }
+        None => {
+            let said = drift.summary.contains("성공 상태(");
+            if (200..300).contains(&status) && status != expected && !said {
+                let w = format!("성공 상태가 다름(기대 {expected} · 응답 {status})");
+                drift.summary.push_str(&format!(" · {w}"));
+                drift.warnings.push(w);
+            }
+        }
+        Some(code) if status == code => {
+            clear(&mut drift);
+            drift.checked = true;
+            if declared(code) {
+                drift.passed = true;
+                drift.summary = format!("선언된 오류 상태 코드({code})와 일치함 · 일부러 보낸 오류 요청");
+            } else {
+                drift.passed = false;
+                drift.summary = format!("기대한 오류({code})가 왔지만 계약 errors 에 선언하지 않은 상태입니다");
+            }
+        }
+        Some(code) => {
+            clear(&mut drift);
+            drift.passed = false;
+            if status >= 400 {
+                drift.checked = true;
+                let what = if declared(status) { "계약에 선언한 다른 오류" } else { "계약에 없는 오류" };
+                drift.summary = format!("기대한 오류({code}) 대신 HTTP {status}({what})");
+            } else {
+                drift.checked = false;
+                let how = if (300..400).contains(&status) { format!(" · {}", redirect_note(location)) } else { String::new() };
+                drift.summary = format!("기대한 오류({code}) 대신 HTTP {status} 응답{how} · 레거시가 이 요청을 오류로 처리하지 않았습니다");
+            }
+        }
+    }
+    drift
+}
+
+/// 실호출로 넘기는 요청 머리글: 인증(authorization), accept·accept-language, x-* 만 넘긴다. 나머지(cookie·host·content-length 등)는 버리고
+/// 버린 이름을 돌려준다(화면에 '보내지 않은 머리글'로 알린다. 세션 쿠키로 로그인하는 레거시를 재현할 수 없는 까닭이 보이게)
+fn forwarded_headers(headers: &BTreeMap<String, String>) -> (Vec<(HeaderName, HeaderValue)>, Vec<String>) {
+    let mut sent = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (hk, hv) in headers {
+        let low = hk.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            continue;
+        }
+        let allowed = (matches!(low.as_str(), "authorization" | "accept" | "accept-language") || low.starts_with("x-")) && !matches!(low.as_str(), "cookie" | "host" | "content-length");
+        match (allowed, HeaderName::from_bytes(low.as_bytes()), HeaderValue::from_str(hv.trim())) {
+            (true, Ok(name), Ok(value)) => sent.push((name, value)),
+            _ => {
+                let name: String = low.chars().take(60).collect();
+                if !dropped.contains(&name) {
+                    dropped.push(name);
+                }
+            }
+        }
+    }
+    (sent, dropped)
 }
 
 /// `POST /p/{slug}/api/backend/simulate`
@@ -2388,6 +2673,8 @@ pub async fn simulate_api(
 
     let method_str = s(&iface, "method").to_ascii_uppercase();
     let resolved_path = resolve_request_path(s(&iface, "path"), &body.path_params, &body.query_params);
+    // 보여 주는 보낸 경로: 비밀값 이름의 경로값·쿼리 값을 가린 것. 감사 기록과, 화면의 [결과 복사](코멘트·이슈에 붙이는 글)가 쓴다(보낼 때는 실제 값)
+    let shown_path = shown_request_path(s(&iface, "path"), &body.path_params, &body.query_params);
 
     if !is_live {
         let linked = infer_entities_for_interface(&iface, &entities);
@@ -2405,6 +2692,7 @@ pub async fn simulate_api(
             "interfaceId": s(&iface, "id"),
             "method": method_str,
             "url": resolved_path,
+            "shownPath": shown_path,
             "status": status_code,
             // 네트워크 호출이 없으므로 걸린 시간을 지어내지 않는다
             "durationMs": Value::Null,
@@ -2436,7 +2724,7 @@ pub async fn simulate_api(
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
+        .timeout(LIVE_TIMEOUT)
         .no_proxy()
         .build()
         .map_err(|e| AppError::bad(format!("HTTP 클라이언트 초기화 실패: {e}")))?;
@@ -2444,17 +2732,10 @@ pub async fn simulate_api(
     let req_method = reqwest::Method::from_bytes(method_str.as_bytes()).map_err(|_| AppError::bad(format!("지원하지 않는 메서드: {method_str}")))?;
     let mut req_builder = client.request(req_method, &full_url).header(header::ACCEPT, "application/json");
 
-    // 안전한 요청 헤더만 전달 (FEEDEV 세션 쿠키 절대 전달 금지!)
-    for (hk, hv) in &body.headers {
-        let low = hk.trim().to_ascii_lowercase();
-        if low.is_empty() || low == "cookie" || low == "host" || low == "content-length" {
-            continue;
-        }
-        if (matches!(low.as_str(), "authorization" | "accept" | "accept-language") || low.starts_with("x-"))
-            && let (Ok(hname), Ok(hval)) = (HeaderName::from_bytes(low.as_bytes()), HeaderValue::from_str(hv.trim()))
-        {
-            req_builder = req_builder.header(hname, hval);
-        }
+    // 안전한 요청 헤더만 전달 (FEEDEV 세션 쿠키 절대 전달 금지!). 버린 머리글 이름은 결과에 알린다
+    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers);
+    for (hname, hval) in sent_headers {
+        req_builder = req_builder.header(hname, hval);
     }
 
     let sent_body = if matches!(method_str.as_str(), "POST" | "PUT" | "PATCH") {
@@ -2472,7 +2753,9 @@ pub async fn simulate_api(
     // 백엔드에 간 호출의 기록이 빠지지 않는다. 보내기 전에 '시도'를 먼저 남긴다(서버가 도중에 죽어도 보낸 사실은 남게)
     let job_state = state.clone();
     let (user_id, project) = (user.id, ctx.id);
-    let base_detail = json!({ "interface": s(&iface, "id"), "method": method_str, "url": full_url });
+    // 감사 기록의 주소는 비밀값 이름의 경로값·쿼리 값을 가린 것이다(기록은 DB 에 남는다. 보낼 때와 응답에는 실제 주소)
+    let audit_url = format!("{clean_base}{shown_path}");
+    let base_detail = json!({ "interface": s(&iface, "id"), "method": method_str, "url": audit_url });
     let job = tokio::spawn(async move {
         let mut attempt = base_detail.clone();
         attempt["phase"] = json!("attempt");
@@ -2502,14 +2785,22 @@ pub async fn simulate_api(
 
     let content_type = live.headers.get("content-type").map(String::as_str).unwrap_or("");
     let read = read_live_body(&iface, live.status, content_type, &live.body, live.truncated);
+    let drift = judge_live(&iface, live.status, body.expect_error, live.headers.get("location").map(String::as_str), read.drift);
     Ok(Json(json!({
         "mode": "live",
         "interfaceId": s(&iface, "id"),
         "method": method_str,
         "url": full_url,
+        // 보낸 경로에서 비밀값 이름의 경로값·쿼리 값을 가린 것(이 컴퓨터 주소 없음). [결과 복사]가 쓴다
+        "shownPath": shown_path,
         "status": live.status,
         "durationMs": duration_ms,
+        // 응답 머리글(Location 은 값까지, Set-Cookie 는 쿠키 이름만)
         "headers": live.headers,
+        // 보내지 않은(버린) 요청 머리글 이름(cookie 등)
+        "droppedHeaders": dropped_headers,
+        // 일부러 보낸 오류 요청의 기대 상태(없으면 성공 경로를 확인한 호출)
+        "expectError": body.expect_error,
         "requestBody": sent_body,
         "responseBody": read.body,
         // JSON 이 아니거나 잘린 본문의 앞부분(글자). JSON 으로 읽었으면 null
@@ -2519,7 +2810,7 @@ pub async fn simulate_api(
         "responseTextLimit": RESPONSE_TEXT_LIMIT,
         "responseTextCut": read.text.is_some() && live_text_cut(&live.body),
         "truncated": live.truncated,
-        "contractCheck": read.drift,
+        "contractCheck": drift,
         "traceSteps": trace_steps,
     })))
 }
@@ -2614,6 +2905,9 @@ fn empty_body_drift(iface: &Value, status: u16, head: bool) -> ContractDriftRepo
         undeclared_types: BTreeMap::new(),
         type_mismatches: Vec::new(),
         summary,
+        name_variants: Vec::new(),
+        optional_missing: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -2630,6 +2924,9 @@ fn unchecked_drift(iface: &Value, status: u16, why: &str) -> ContractDriftReport
         undeclared_types: BTreeMap::new(),
         type_mismatches: Vec::new(),
         summary: format!("HTTP {status} · {why}"),
+        name_variants: Vec::new(),
+        optional_missing: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
@@ -2645,20 +2942,68 @@ struct LiveResponse {
 struct LiveFailure {
     status: Option<u16>,
     message: String,
+    /// 서버는 받았지만 `LIVE_TIMEOUT` 안에 응답하지 않았는지(연결 실패와 다음 할 일이 다르다)
+    timed_out: bool,
+}
+
+/// 실호출 요청 하나를 기다리는 시간(실호출·동작 비교)
+const LIVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 실호출 실패 글. reqwest 의 글('error sending request for url (…)')만으로는 연결 거부인지 시간 초과인지 알 수 없어 까닭을 앞에 적는다.
+/// reqwest 글 끝의 보낸 주소(' for url (…)')는 뗀다(`without_request_url`): 쿼리·경로에 든 비밀값(`?access_token=…`)이 실패 글을 거쳐
+/// 화면·동작 비교 저장·감사 기록에 남지 않게. 어느 서버로 보냈는지는 글 앞의 주소와 화면의 AS-IS·TO-BE 주소가 알린다
+fn live_failure(status: Option<u16>, what: &str, e: &reqwest::Error) -> LiveFailure {
+    let timed_out = e.is_timeout();
+    let text = without_request_url(e);
+    let message = if timed_out {
+        format!("응답 시간 초과({}초 안에 응답하지 않음): {text}", LIVE_TIMEOUT.as_secs())
+    } else if e.is_connect() {
+        format!("{what}(그 주소·포트에서 듣는 서버가 없음): {text}")
+    } else {
+        format!("{what}: {text}")
+    };
+    LiveFailure { status, message, timed_out }
+}
+
+/// reqwest 오류 글에서 보낸 주소(' for url (…)')를 뗀 글
+fn without_request_url(e: &reqwest::Error) -> String {
+    let text = e.to_string();
+    match e.url() {
+        Some(url) => text.replace(&format!(" for url ({url})"), ""),
+        None => text,
+    }
+}
+
+/// 화면에 돌려줄 실호출 응답 머리글. 값은 앞 200자까지. Set-Cookie 는 값(세션 열쇠)을 버리고 쿠키 이름만 모아 한 줄로 둔다
+/// (`JSESSIONID, remember-me (값은 보이지 않음)`). Location 은 값까지 둔다(3xx 가 어디로 보냈는지 보이게)
+fn live_headers(map: &reqwest::header::HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut cookies: Vec<String> = Vec::new();
+    for (k, v) in map {
+        let Ok(text) = v.to_str() else { continue };
+        if k == reqwest::header::SET_COOKIE {
+            let name: String = text.split(['=', ';']).next().unwrap_or("").trim().chars().take(60).collect();
+            if !name.is_empty() && !cookies.contains(&name) {
+                cookies.push(name);
+            }
+            continue;
+        }
+        out.insert(k.as_str().to_string(), text.chars().take(200).collect::<String>());
+    }
+    if !cookies.is_empty() {
+        out.insert("set-cookie".into(), format!("{} (값은 보이지 않음)", cookies.join(", ")));
+    }
+    out
 }
 
 /// 로컬 백엔드에 요청을 보낸다. 본문은 조각으로 읽다 256KiB 에서 멈춘다(그 뒤는 받지 않고 연결을 끊는다)
 async fn send_live(req: reqwest::RequestBuilder) -> Result<LiveResponse, LiveFailure> {
-    let mut resp = req.send().await.map_err(|e| LiveFailure { status: None, message: format!("연결 실패: {e}") })?;
+    let mut resp = req.send().await.map_err(|e| live_failure(None, "연결 실패", &e))?;
     let status = resp.status().as_u16();
-    let headers = resp
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| v.to_str().ok().map(|t| (k.as_str().to_string(), t.chars().take(200).collect::<String>())))
-        .collect();
+    let headers = live_headers(resp.headers());
     let mut body = Vec::new();
     let mut truncated = false;
-    while let Some(chunk) = resp.chunk().await.map_err(|e| LiveFailure { status: Some(status), message: format!("응답 읽기 실패: {e}") })? {
+    while let Some(chunk) = resp.chunk().await.map_err(|e| live_failure(Some(status), "응답 읽기 실패", &e))? {
         let room = LIVE_BODY_LIMIT - body.len();
         if chunk.len() > room {
             body.extend_from_slice(&chunk[..room]);
@@ -2668,6 +3013,1083 @@ async fn send_live(req: reqwest::RequestBuilder) -> Result<LiveResponse, LiveFai
         body.extend_from_slice(&chunk);
     }
     Ok(LiveResponse { status, headers, body, truncated })
+}
+
+// ---- 4. 동작 비교: 같은 요청을 AS-IS(기존 시스템)·TO-BE(새 시스템) 두 서버에 나란히 보내 응답끼리 견준다 ----
+// 실호출(`simulate` mode=live)과 같은 관문·검사를 따른다: 설계 작업 권한, 공유 서버·프록시 뒤면 막음, 루프백 주소만, 서버 자신의 포트는 막음,
+// Authorization·Accept·X-* 머리글만 넘기고 버린 머리글은 알림. 결과는 저장해(equivalence_checks) 다시 들어와도 보이고,
+// 개요·구현 화면의 요약(`GET /api/projects/{slug}/equivalence`)은 이름 대조 이관률(추적)과 따로 센다
+
+/// 값 비교에서 기본으로 빼는 칸(시각류). 이름은 표기와 상관없이 견준다(`created_at`·`createdAt`·`CREATED_AT`).
+/// 뺀 칸도 있는지와 타입은 견준다(빈 값 null 과 값의 차이는 값 차이로 보아 뺀다)
+pub const DEFAULT_COMPARE_IGNORE: [&str; 9] = ["createdAt", "updatedAt", "modifiedAt", "timestamp", "lastModified", "regDate", "modDate", "regDt", "modDt"];
+/// 동작 비교의 감사 기록 이름(보낸 시도·결과·막은 시도)
+const COMPARE_AUDIT: &str = "design.backend_compare";
+/// 한 번에 견줄 API 수의 한도(모든 API 비교)
+const COMPARE_MAX_APIS: usize = 200;
+/// 모든 API 비교에 쓰는 시간 한도. 넘으면 남은 API 는 견주지 않고 건너뛴다(요청 하나는 5초 한도, 두 서버에는 함께 보낸다)
+const COMPARE_BUDGET: Duration = Duration::from_secs(120);
+/// 한 API 결과에 담는 차이 수의 한도
+const COMPARE_MAX_DIFFS: usize = 200;
+/// 목록은 앞에서부터 이만큼만 원소끼리 견준다(길이 차이는 따로 알린다)
+const COMPARE_MAX_ITEMS: usize = 50;
+/// 저장·화면에 두는 응답 본문(JSON)의 크기 한도. 넘으면 앞부분 글자만 둔다
+const COMPARE_BODY_KEEP: usize = 64 * 1024;
+/// 버전·API 마다 남기는 결과 수(오래된 것부터 지운다)
+const COMPARE_KEEP_PER_API: i64 = 5;
+/// 값을 견주지 않은 칸 목록의 한도
+const COMPARE_MAX_IGNORED: usize = 50;
+/// 비밀값으로 보는 칸 이름의 조각(표기 무시: `access_token`·`accessToken` → `accesstoken`). 이 칸의 값은 저장하지도 화면에 돌려주지도 않는다.
+/// 견주기는 실제 값으로 한다(로그인 응답의 토큰처럼 늘 다른 칸은 '값 비교에서 뺄 칸'에 적는다)
+const SECRET_NAME_PARTS: [&str; 10] = ["password", "passwd", "pwd", "secret", "token", "apikey", "credential", "privatekey", "jwt", "sessionid"];
+/// 가린 비밀값 자리에 두는 글
+const SECRET_HIDDEN: &str = "(비밀값 · 저장하지 않음)";
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CompareBackendRequest {
+    pub version: String,
+    /// 내부용 보기에서만 한다(`internal`, 비우면 내부용). 회의용 보기에서는 이 컴퓨터 주소와 실제 응답 본문을 감춘다
+    pub view: String,
+    /// 견줄 API. `all` 이면 비우고 그 버전의 모든 API 를 계약의 예시 요청으로 견준다
+    pub interface_id: String,
+    pub all: bool,
+    /// 모든 API 비교에서 쓰기 요청(POST·PUT·PATCH·DELETE)도 보낼지. 끄면 그 API 는 건너뛴다(두 서버의 데이터가 바뀌지 않게)
+    pub include_writes: bool,
+    /// 기존 시스템이 듣는 루프백 주소(예: `http://127.0.0.1:18080`)
+    pub as_is_url: String,
+    /// 새 시스템이 듣는 루프백 주소(예: `http://127.0.0.1:3000`)
+    pub to_be_url: String,
+    /// 한 API 를 견줄 때 보낼 요청(실행 칸의 값). 모든 API 비교는 계약의 예시 요청을 쓰고 머리글만 이 값을 쓴다
+    pub path_params: BTreeMap<String, String>,
+    pub query_params: BTreeMap<String, String>,
+    pub headers: BTreeMap<String, String>,
+    pub body: Option<Value>,
+    /// 값 비교에서 뺄 칸(이름이면 어느 깊이에서나, 점 경로면 그 자리만). 보내지 않으면 시각류(DEFAULT_COMPARE_IGNORE)
+    pub ignore_fields: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct EquivalenceQuery {
+    pub version: String,
+    pub view: String,
+}
+
+/// 값 비교에서 뺄 칸. 이름만 적으면(`createdAt`) 어느 깊이에서나, 점 경로로 적으면(`article.id`·`articles[].id`) 그 자리만 뺀다.
+/// 표기(`created_at`·`createdAt`)와 목록 번호(`[0]`)는 보지 않는다
+struct IgnoreRules {
+    names: HashSet<String>,
+    paths: HashSet<String>,
+}
+
+impl IgnoreRules {
+    fn new(listed: &[String]) -> Self {
+        let mut names = HashSet::new();
+        let mut paths = HashSet::new();
+        for raw in listed {
+            let key = path_key(raw);
+            if key.is_empty() {
+                continue;
+            }
+            if key.contains('.') {
+                paths.insert(key);
+            } else {
+                names.insert(key);
+            }
+        }
+        Self { names, paths }
+    }
+
+    /// `path` 는 값의 자리(`articles[0].createdAt`), `key` 는 그 값을 담은 칸 이름(목록 원소면 그 목록의 칸 이름)
+    fn ignores(&self, path: &str, key: Option<&str>) -> bool {
+        key.is_some_and(|k| self.names.contains(&loose_name(k))) || self.paths.contains(&path_key(path))
+    }
+}
+
+/// 사람이 적은 '값 비교에서 뺄 칸'을 다듬는다: 앞뒤 빈칸을 떼고 빈 것·겹친 것을 빼고, 50개·칸마다 120자까지
+fn clean_ignore_list(raw: Option<&[String]>) -> Vec<String> {
+    let Some(raw) = raw else { return DEFAULT_COMPARE_IGNORE.iter().map(|s| s.to_string()).collect() };
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let item: String = item.trim().chars().take(120).collect();
+        if !item.is_empty() && !out.contains(&item) && out.len() < 50 {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// 자리를 견줄 꼴로: 목록 번호를 떼고 칸마다 표기를 지운다(`Articles[0].created_at` → `articles.createdat`)
+fn path_key(path: &str) -> String {
+    path.split('.').map(|seg| loose_name(seg.split('[').next().unwrap_or(""))).filter(|seg| !seg.is_empty()).collect::<Vec<_>>().join(".")
+}
+
+/// 자리의 목록 번호를 `[]` 로 바꾼다(`articles[0].title` → `articles[].title`). 같은 칸의 차이를 한 번만 세려고
+fn path_shape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut in_index = false;
+    for ch in path.chars() {
+        match ch {
+            '[' => {
+                in_index = true;
+                out.push_str("[]");
+            }
+            ']' if in_index => in_index = false,
+            _ if in_index => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn join_key(path: &str, key: &str) -> String {
+    if path.is_empty() { key.to_string() } else { format!("{path}.{key}") }
+}
+
+/// 값의 종류(차이 목록에 쓰는 이름)
+fn json_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 차이 목록에 둘 짧은 값: 글은 앞 120자, 묶음(객체·목록)은 크기만
+fn brief(v: &Value) -> Value {
+    match v {
+        Value::String(t) => {
+            let cut: String = t.chars().take(120).collect();
+            if cut.len() < t.len() { json!(format!("{cut}…")) } else { json!(t) }
+        }
+        Value::Array(items) => json!(format!("목록 {}개", items.len())),
+        Value::Object(m) => json!(format!("객체(칸 {}개)", m.len())),
+        other => other.clone(),
+    }
+}
+
+/// 값이 같은지. 숫자는 표기와 상관없이 값으로 견준다(1 과 1.0)
+fn same_scalar(a: &Value, b: &Value) -> bool {
+    a == b || (a.is_number() && b.is_number() && a.as_f64().is_some_and(|x| b.as_f64() == Some(x)))
+}
+
+/// 두 응답을 견준 차이를 모은다
+struct DiffWalk<'r> {
+    rules: &'r IgnoreRules,
+    diffs: Vec<Value>,
+    /// 값이 달랐지만 견주지 않은 칸(자리 꼴, 목록 번호는 `[]`)
+    ignored: Vec<String>,
+    /// 차이가 한도를 넘어 뒤는 세지 않았는지
+    cut: bool,
+}
+
+impl DiffWalk<'_> {
+    fn push(&mut self, kind: &str, path: &str, as_is: Value, to_be: Value) {
+        if self.diffs.len() < COMPARE_MAX_DIFFS {
+            self.diffs.push(json!({ "kind": kind, "path": path, "asIs": as_is, "toBe": to_be }));
+        } else {
+            self.cut = true;
+        }
+    }
+
+    fn skip(&mut self, path: &str) {
+        let shape = path_shape(path);
+        if self.ignored.len() < COMPARE_MAX_IGNORED && !self.ignored.contains(&shape) {
+            self.ignored.push(shape);
+        }
+    }
+
+    /// 본문(JSON)을 칸마다 견준다. 객체는 이름으로 짝짓고(표기만 다른 이름은 '이름 다름'으로 짝지어 값도 견준다),
+    /// 목록은 길이와 앞 원소들을 차례로 견준다. 값은 종류가 다르면 '타입 다름', 같으면 값을 견준다(뺄 칸이면 값은 견주지 않음)
+    fn walk(&mut self, a: &Value, b: &Value, path: &str, key: Option<&str>) {
+        if self.cut {
+            return;
+        }
+        match (a, b) {
+            (Value::Object(ma), Value::Object(mb)) => {
+                let only_b: Vec<&str> = mb.keys().map(String::as_str).filter(|k| !ma.contains_key(*k)).collect();
+                let mut taken: HashSet<&str> = HashSet::new();
+                for (ka, va) in ma {
+                    let child = join_key(path, ka);
+                    if let Some(vb) = mb.get(ka) {
+                        self.walk(va, vb, &child, Some(ka));
+                        continue;
+                    }
+                    let loose = loose_name(ka);
+                    match only_b.iter().copied().find(|kb| !taken.contains(kb) && loose_name(kb) == loose) {
+                        Some(kb) => {
+                            taken.insert(kb);
+                            self.push("name", &child, json!(ka), json!(kb));
+                            self.walk(va, &mb[kb], &child, Some(ka));
+                        }
+                        None => self.push("missing", &child, brief(va), Value::Null),
+                    }
+                }
+                for kb in only_b {
+                    if !taken.contains(kb) {
+                        self.push("extra", &join_key(path, kb), Value::Null, brief(&mb[kb]));
+                    }
+                }
+            }
+            (Value::Array(la), Value::Array(lb)) => {
+                if la.len() != lb.len() {
+                    self.push("length", path, json!(la.len()), json!(lb.len()));
+                }
+                for (i, (va, vb)) in la.iter().zip(lb).take(COMPARE_MAX_ITEMS).enumerate() {
+                    self.walk(va, vb, &format!("{path}[{i}]"), key);
+                }
+            }
+            _ => {
+                let scalar = |v: &Value| !v.is_object() && !v.is_array();
+                let comparable = a.is_null() || b.is_null() || json_kind(a) == json_kind(b);
+                if scalar(a) && scalar(b) && comparable && self.rules.ignores(path, key) {
+                    if !same_scalar(a, b) {
+                        self.skip(path);
+                    }
+                } else if json_kind(a) != json_kind(b) {
+                    self.push("type", path, json!(json_kind(a)), json!(json_kind(b)));
+                } else if !same_scalar(a, b) {
+                    self.push("value", path, brief(a), brief(b));
+                }
+            }
+        }
+    }
+}
+
+/// 견줄 꼴로 읽은 응답 본문
+enum BodyForm {
+    Empty,
+    Json(Value),
+    Text(String),
+    /// 글이 아닌 본문(UTF-8 이 아니거나 NUL 이 듦: 파일 내려받기 등)의 바이트 수. 바이트끼리 견준다
+    /// (글자로 바꾸면 깨진 바이트가 모두 같은 대체 글자가 되어, 다른 파일이 같다고 나온다)
+    Binary(usize),
+}
+
+impl BodyForm {
+    fn read(raw: &[u8]) -> Self {
+        if raw.iter().all(u8::is_ascii_whitespace) {
+            return Self::Empty;
+        }
+        if let Ok(v) = serde_json::from_slice::<Value>(raw) {
+            return Self::Json(v);
+        }
+        if looks_binary(raw) { Self::Binary(raw.len()) } else { Self::Text(String::from_utf8_lossy(raw).into_owned()) }
+    }
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Empty => "본문 없음",
+            Self::Json(_) => "JSON",
+            Self::Text(_) => "글",
+            Self::Binary(_) => "이진 파일",
+        }
+    }
+}
+
+/// 글로 보일 수 없는 본문인지: UTF-8 이 아니거나 NUL 이 있다. 한도(256KiB)에서 끊겨 끝 글자가 반쯤 남은 것은 글로 본다
+fn looks_binary(raw: &[u8]) -> bool {
+    let text = match std::str::from_utf8(raw) {
+        Ok(t) => t,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&raw[..e.valid_up_to()]).unwrap_or(""),
+        Err(_) => return true,
+    };
+    text.contains('\0')
+}
+
+/// 화면에 글 대신 보일 이진 본문 알림
+fn binary_note(bytes: usize) -> String {
+    format!("(이진 본문 {bytes}바이트 · 글로 보이지 않음)")
+}
+
+/// 비밀값으로 보는 칸 이름인지(`SECRET_NAME_PARTS`)
+fn secret_name(name: &str) -> bool {
+    let loose = loose_name(name);
+    SECRET_NAME_PARTS.iter().any(|part| loose.contains(part))
+}
+
+/// 비밀값 칸의 값(글·숫자)을 가린다. 칸 이름·있는지·참거짓·빈 값은 남긴다. `inside` 는 비밀값 칸 안인지(그 안은 모두 가린다)
+fn hide_secrets(v: &mut Value, inside: bool) {
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                hide_secrets(child, inside || secret_name(k));
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| hide_secrets(item, inside)),
+        Value::String(_) | Value::Number(_) if inside => *v = json!(SECRET_HIDDEN),
+        _ => {}
+    }
+}
+
+/// 차이 목록에서 비밀값 칸 자리(`user.token`, `items[0].password`)의 두 값을 가린다
+fn hide_secret_diffs(diffs: &mut [Value]) {
+    for d in diffs.iter_mut() {
+        if !matches!(s(d, "kind"), "value" | "missing" | "extra") {
+            continue;
+        }
+        let secret = s(d, "path").split('.').any(|seg| secret_name(seg.split('[').next().unwrap_or("")));
+        if secret {
+            for side in ["asIs", "toBe"] {
+                if d[side].is_string() || d[side].is_number() {
+                    d[side] = json!(SECRET_HIDDEN);
+                }
+            }
+        }
+    }
+}
+
+/// PostgreSQL 의 jsonb·text 는 NUL(U+0000) 글자를 받지 못한다(받으면 저장이 통째로 실패한다).
+/// 저장할 값의 글과 칸 이름에 든 NUL 을 대체 글자(U+FFFD)로 바꾼다
+fn without_nul(v: Value) -> Value {
+    let clean = |t: String| if t.contains('\0') { t.replace('\0', "\u{FFFD}") } else { t };
+    match v {
+        Value::String(t) => Value::String(clean(t)),
+        Value::Array(items) => Value::Array(items.into_iter().map(without_nul).collect()),
+        Value::Object(map) => Value::Object(map.into_iter().map(|(k, child)| (clean(k), without_nul(child))).collect()),
+        other => other,
+    }
+}
+
+/// 응답의 미디어 형식(`application/json; charset=utf-8` → `application/json`)
+fn media_type(headers: &BTreeMap<String, String>) -> String {
+    headers.get("content-type").map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// Location 의 이 컴퓨터 주소 부분을 뗀다(두 서버는 포트가 달라 `http://127.0.0.1:18080/login` 과 `http://127.0.0.1:3000/login` 은 같은 곳)
+fn location_path(headers: &BTreeMap<String, String>) -> Option<String> {
+    let loc = headers.get("location")?.trim();
+    for scheme in ["http://", "https://"] {
+        if let Some(rest) = loc.strip_prefix(scheme) {
+            let (host, tail) = match rest.find(['/', '?', '#']) {
+                Some(at) => (&rest[..at], &rest[at..]),
+                None => (rest, "/"),
+            };
+            if is_loopback_host(host) {
+                return Some(if tail.starts_with('/') { tail.to_string() } else { format!("/{tail}") });
+            }
+        }
+    }
+    Some(loc.to_string())
+}
+
+/// 두 응답을 견준 결과
+struct Compared {
+    /// `same` · `different` · `error`
+    verdict: &'static str,
+    diffs: Vec<Value>,
+    ignored: Vec<String>,
+    cut: bool,
+    notes: Vec<String>,
+    /// 다른 점 한 줄 요약(값은 넣지 않음). 같으면 빈 글이고, 같지만 성공(2xx)이 아니면 '성공 경로 미확인(…)'(F-2)
+    line: String,
+}
+
+/// 두 응답을 견준다: 상태, 머리글 일부(content-type 의 형식, Location 의 경로), 본문(칸 이름·타입·값).
+/// 한쪽이라도 응답을 받지 못했거나 본문이 한도에서 잘렸으면 견주지 못한 것(`error`)이다
+fn compare_responses(a: &Result<LiveResponse, LiveFailure>, b: &Result<LiveResponse, LiveFailure>, rules: &IgnoreRules) -> Compared {
+    let failed = |verdict_notes: Vec<String>, line: String| Compared { verdict: "error", diffs: Vec::new(), ignored: Vec::new(), cut: false, notes: verdict_notes, line };
+    let (la, lb) = match (a, b) {
+        (Ok(la), Ok(lb)) => (la, lb),
+        _ => {
+            let mut notes = Vec::new();
+            let mut parts = Vec::new();
+            let (mut down, mut slow) = (false, false);
+            for (who, side) in [("AS-IS(기존 시스템)", a), ("TO-BE(새 시스템)", b)] {
+                if let Err(fail) = side {
+                    notes.push(format!("{who}: {}", fail.message));
+                    let short = who.split('(').next().unwrap_or(who);
+                    parts.push(if fail.timed_out {
+                        format!("{short} 응답 시간 초과")
+                    } else if fail.status.is_some() {
+                        format!("{short} 응답 읽기 실패")
+                    } else {
+                        format!("{short} 연결 실패")
+                    });
+                    slow |= fail.timed_out;
+                    down |= !fail.timed_out;
+                }
+            }
+            if down {
+                notes.push("두 주소에 서버가 떠 있는지, 주소·포트가 맞는지 확인한 뒤 다시 견주십시오".into());
+            }
+            if slow {
+                notes.push(format!(
+                    "요청 하나는 {}초까지 기다립니다. 서버가 막 떠서 느렸으면 한 번 더 견주고, 늘 느리면 경로값·쿼리로 조회 범위를 줄여 견주십시오",
+                    LIVE_TIMEOUT.as_secs()
+                ));
+            }
+            return failed(notes, parts.join(" · "));
+        }
+    };
+    if la.truncated || lb.truncated {
+        let kib = LIVE_BODY_LIMIT / 1024;
+        return failed(vec![format!("응답이 {kib}KiB 를 넘어 본문을 끝까지 받지 않았으므로 견주지 못했습니다")], format!("응답이 커서({kib}KiB 넘음) 견주지 못함"));
+    }
+    let mut walk = DiffWalk { rules, diffs: Vec::new(), ignored: Vec::new(), cut: false };
+    if la.status != lb.status {
+        walk.push("status", "", json!(la.status), json!(lb.status));
+    }
+    let (ta, tb) = (media_type(&la.headers), media_type(&lb.headers));
+    if ta != tb {
+        walk.push("header", "content-type", json!(ta), json!(tb));
+    }
+    let (pa, pb) = (location_path(&la.headers), location_path(&lb.headers));
+    if pa != pb {
+        walk.push("header", "location", json!(pa), json!(pb));
+    }
+    match (BodyForm::read(&la.body), BodyForm::read(&lb.body)) {
+        (BodyForm::Json(x), BodyForm::Json(y)) => walk.walk(&x, &y, "", None),
+        (BodyForm::Empty, BodyForm::Empty) => {}
+        (BodyForm::Text(x), BodyForm::Text(y)) => {
+            if x.trim() != y.trim() {
+                walk.push("body", "", json!(format!("글 {}자", x.chars().count())), json!(format!("글 {}자", y.chars().count())));
+            }
+        }
+        (BodyForm::Binary(x), BodyForm::Binary(y)) => {
+            if la.body != lb.body {
+                walk.push("body", "", json!(format!("이진 {x}바이트")), json!(format!("이진 {y}바이트")));
+            }
+        }
+        (x, y) => walk.push("body", "", json!(x.name()), json!(y.name())),
+    }
+    let verdict = if walk.diffs.is_empty() && !walk.cut { "same" } else { "different" };
+    let mut notes = Vec::new();
+    // 두 시스템이 같은 응답이지만 성공(2xx)이 아니면(로그인으로 보낸 3xx, 같은 오류) 같은 동작으로 세되 성공 경로를 확인한 것이 아니다(F-2).
+    // 요약 줄을 '성공 경로 미확인'으로 시작해 데스크톱 카드·웹이 같음과 나눠 세고 통과율에 넣지 않게 한다(단일 실호출 judge_live 와 같은 기준)
+    let unconfirmed = if verdict == "same" { unconfirmed_success(la) } else { None };
+    if let Some((_, note)) = &unconfirmed {
+        notes.push(note.clone());
+    }
+    if !walk.ignored.is_empty() {
+        notes.push(format!("값이 달랐지만 견주지 않은 칸: {}", walk.ignored.join(", ")));
+    }
+    let line = match unconfirmed {
+        Some((head, _)) => head,
+        None => diff_line(&walk.diffs, walk.cut),
+    };
+    Compared { verdict, diffs: walk.diffs, ignored: walk.ignored, cut: walk.cut, notes, line }
+}
+
+/// 요약 줄의 앞머리: 두 시스템이 같은 응답을 냈지만 성공(2xx)이 아닌 결과(F-2)
+const UNCONFIRMED: &str = "성공 경로 미확인";
+
+/// 같은 응답이지만 성공(2xx)이 아닐 때의 (요약 줄, 메모). 2xx 면 없다.
+/// 3xx 는 어디로 보냈는지를 단일 실호출과 같은 말(`redirect_note`)로 적되 Location 의 경로만 쓴다(이 컴퓨터 주소·쿼리는 뺀다. 요약은 데스크톱 카드에도 간다)
+fn unconfirmed_success(live: &LiveResponse) -> Option<(String, String)> {
+    let status = live.status;
+    if (200..300).contains(&status) {
+        return None;
+    }
+    if (300..400).contains(&status) {
+        let place = location_path(&live.headers).map(|loc| loc.split(['?', '#']).next().unwrap_or("").to_string()).filter(|p| !p.is_empty());
+        let how = redirect_note(place.as_deref());
+        return Some((
+            format!("{UNCONFIRMED}(HTTP {status} · {how})"),
+            format!(
+                "두 서버 모두 HTTP {status}({how})를 돌려줬습니다. 같은 동작이지만 성공 경로를 확인한 것은 아닙니다. 쿠키(Cookie)는 넘기지 않으므로 세션으로 로그인하는 레거시는 Authorization 으로 인증하는 길로 다시 견주십시오"
+            ),
+        ));
+    }
+    if status >= 400 {
+        return Some((
+            format!("{UNCONFIRMED}(HTTP {status} · 두 시스템 모두 같은 오류)"),
+            format!("두 서버 모두 HTTP {status} 를 돌려줬습니다. 같은 동작이지만 성공 경로를 확인한 것은 아닙니다(경로값·요청 본문·인증 머리글을 확인하십시오)"),
+        ));
+    }
+    Some((format!("{UNCONFIRMED}(HTTP {status})"), format!("두 서버 모두 HTTP {status} 를 돌려줬습니다. 같은 동작이지만 성공 경로를 확인한 것은 아닙니다")))
+}
+
+/// 저장된 결과의 요약 줄(F-2): 같음인데 기존 시스템의 상태가 2xx 가 아니면 '성공 경로 미확인'으로 시작한다.
+/// 이 규칙 전에 저장된 결과(요약 줄이 빈 글)는 읽을 때 채운다(데스크톱 카드·웹이 같은 기준으로 나눠 세게)
+fn stored_diff_summary(verdict: &str, as_is_status: Option<u16>, summary: String) -> String {
+    match as_is_status {
+        Some(code) if verdict == "same" && !(200..300).contains(&code) && !summary.starts_with(UNCONFIRMED) => format!("{UNCONFIRMED}(HTTP {code})"),
+        _ => summary,
+    }
+}
+
+/// 다른 점 한 줄 요약. 값은 넣지 않고 무엇이 어디서 다른지만 적는다(`상태 200 ↔ 404 · 값 다름: article.title · 새 시스템에 없음: article.favoritesCount`)
+fn diff_line(diffs: &[Value], cut: bool) -> String {
+    const GROUPS: [(&str, &str); 9] = [
+        ("status", "상태"),
+        ("header", "머리글 다름"),
+        ("name", "이름 다름"),
+        ("missing", "새 시스템에 없음"),
+        ("extra", "새 시스템에만 있음"),
+        ("type", "타입 다름"),
+        ("value", "값 다름"),
+        ("length", "목록 길이 다름"),
+        ("body", "본문 다름"),
+    ];
+    let shown = |p: &str| if p.is_empty() { "(본문)".to_string() } else { path_shape(p) };
+    let text = |v: &Value| match v {
+        Value::String(t) => t.clone(),
+        other => other.to_string(),
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for (kind, label) in GROUPS {
+        let mut items: Vec<String> = Vec::new();
+        for d in diffs.iter().filter(|d| s(d, "kind") == kind) {
+            let path = s(d, "path");
+            let item = match kind {
+                "status" => format!("{} ↔ {}", text(&d["asIs"]), text(&d["toBe"])),
+                "header" => path.to_string(),
+                "name" => format!("{} ↔ {}", shown(path), text(&d["toBe"])),
+                "type" | "length" => format!("{}({} ↔ {})", shown(path), text(&d["asIs"]), text(&d["toBe"])),
+                "body" => format!("{} ↔ {}", text(&d["asIs"]), text(&d["toBe"])),
+                _ => shown(path),
+            };
+            if !items.contains(&item) {
+                items.push(item);
+            }
+        }
+        if items.is_empty() {
+            continue;
+        }
+        if kind == "status" {
+            parts.push(format!("{label} {}", items[0]));
+            continue;
+        }
+        let more = if items.len() > 3 { format!(" 외 {}건", items.len() - 3) } else { String::new() };
+        parts.push(format!("{label}: {}{more}", items.iter().take(3).cloned().collect::<Vec<_>>().join(", ")));
+    }
+    if cut {
+        parts.push(format!("차이가 많아 앞 {COMPARE_MAX_DIFFS}건만 셈"));
+    }
+    let line = parts.join(" · ");
+    if line.chars().count() > 400 { format!("{}…", line.chars().take(400).collect::<String>()) } else { line }
+}
+
+/// 화면·저장에 둘 한쪽 응답: 상태, 걸린 시간, 머리글 일부(content-type·Location), 본문(JSON 은 64KiB 까지, 넘거나 글이면 앞 16K자,
+/// 이진 파일은 크기만). JSON 본문의 비밀값 칸(`SECRET_NAME_PARTS`)은 값을 가린다
+fn side_json(outcome: &Result<LiveResponse, LiveFailure>, duration_ms: u64) -> Value {
+    let live = match outcome {
+        Ok(live) => live,
+        Err(fail) => {
+            return json!({ "status": fail.status, "durationMs": duration_ms, "headers": {}, "body": null, "text": null, "truncated": false, "bodyCut": false, "error": fail.message });
+        }
+    };
+    let mut headers = Map::new();
+    for k in ["content-type", "location"] {
+        if let Some(v) = live.headers.get(k) {
+            headers.insert(k.into(), json!(v));
+        }
+    }
+    let clip = |t: &str| t.chars().take(RESPONSE_TEXT_LIMIT).collect::<String>();
+    let (body, text, cut) = if live.truncated {
+        let text = if looks_binary(&live.body) { binary_note(live.body.len()) } else { clip(&String::from_utf8_lossy(&live.body)) };
+        (Value::Null, Some(text), true)
+    } else {
+        match BodyForm::read(&live.body) {
+            BodyForm::Empty => (Value::Null, None, false),
+            BodyForm::Json(mut v) => {
+                hide_secrets(&mut v, false);
+                let size = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(usize::MAX);
+                if size <= COMPARE_BODY_KEEP { (v, None, false) } else { (Value::Null, Some(clip(&serde_json::to_string_pretty(&v).unwrap_or_default())), true) }
+            }
+            BodyForm::Text(t) => (Value::Null, Some(clip(&t)), t.chars().nth(RESPONSE_TEXT_LIMIT).is_some()),
+            BodyForm::Binary(n) => (Value::Null, Some(binary_note(n)), false),
+        }
+    };
+    json!({ "status": live.status, "durationMs": duration_ms, "headers": headers, "body": body, "text": text, "truncated": live.truncated, "bodyCut": cut, "error": "" })
+}
+
+/// 견줄 API 하나와 보낼 요청
+struct CompareTarget {
+    id: String,
+    method: String,
+    /// 설계의 경로 틀(`/api/articles/{slug}`)
+    path: String,
+    /// 값을 넣은 경로와 쿼리(`/api/articles/hello?page=1`). 보낼 때만 쓴다
+    resolved: String,
+    /// 결과·저장에 두는 보낸 주소: `resolved` 에서 비밀값 이름의 경로값·쿼리 값을 가린 것(`shown_request_path`)
+    shown: String,
+    body: Option<Value>,
+    /// 보내지 않은 까닭(쓰기 요청, 맞지 않는 메서드)
+    skip: Option<String>,
+}
+
+/// 계약 예시 요청의 경로값·쿼리 값을 글로(`1` → "1", null → "")
+fn text_map(v: &Value) -> BTreeMap<String, String> {
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| {
+                    let text = match v {
+                        Value::String(t) => t.clone(),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    };
+                    (k.clone(), text)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_body(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH")
+}
+
+/// 동작 비교는 내부용 보기에서만 한다(이 컴퓨터 주소와 실제 응답 본문을 다룬다. 회의용 보기에서는 감춘다)
+fn compare_view_ok(rv: &Rv, view: &str) -> AppResult<()> {
+    if !rv.internal {
+        return Err(AppError::forbidden("동작 비교는 내부용 보기 권한이 있어야 합니다"));
+    }
+    let view = view.trim();
+    if !view.is_empty() && view != "internal" {
+        return Err(AppError::bad("회의용 보기에서는 동작 비교를 하지 않습니다(이 컴퓨터 주소와 실제 응답 본문을 감춥니다). [내부용]으로 바꾼 뒤 하십시오"));
+    }
+    Ok(())
+}
+
+/// 볼 버전: 적은 버전, 없으면 가장 최근 버전(작업본이 보이면 작업본). 실호출과 같다
+fn pick_version(rv: &Rv, raw: &str) -> AppResult<String> {
+    let wanted = raw.trim();
+    if !wanted.is_empty() {
+        return Ok(wanted.to_string());
+    }
+    Ok(rv.list_versions()?.last().and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "work".into()))
+}
+
+/// 동작 비교를 막은 시도의 감사 기록(누가 어느 주소로 보내려 했는지)
+fn rejected_compare_detail(body: &CompareBackendRequest, reason: &str) -> Value {
+    json!({
+        "rejected": true,
+        "reason": reason,
+        "interface": if body.all { "*".to_string() } else { body.interface_id.chars().take(80).collect::<String>() },
+        "asIsUrl": body.as_is_url.trim().chars().take(200).collect::<String>(),
+        "toBeUrl": body.to_be_url.trim().chars().take(200).collect::<String>(),
+    })
+}
+
+/// 보낸 요청을 받는 데 걸린 시간과 함께
+async fn timed_live(req: reqwest::RequestBuilder) -> (Result<LiveResponse, LiveFailure>, u64) {
+    let started = Instant::now();
+    let out = send_live(req).await;
+    (out, started.elapsed().as_millis() as u64)
+}
+
+/// 견주지 않고 건너뛴 API 의 결과(저장하지 않는다)
+fn skipped_json(t: &CompareTarget, why: &str) -> Value {
+    json!({ "interfaceId": t.id, "method": t.method, "path": t.path, "url": t.shown, "verdict": "skipped", "diffSummary": why, "differences": [], "notes": [why] })
+}
+
+/// `POST /p/{slug}/api/backend/equivalence` — 같은 요청을 AS-IS·TO-BE 에 나란히 보내 응답끼리 견주고 저장한다
+pub async fn compare_api(
+    State(state): State<Shared>,
+    user: AuthUser,
+    headers_in: HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<CompareBackendRequest>,
+) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let port = state.cfg.bind.port();
+    // 실호출과 같은 관문(권한, 공유 서버·프록시 뒤). 막은 시도도 기록에 남긴다
+    if let Err(blocked) = live_gate(&state.cfg, ctx.can(perm::DESIGN_WORK), &headers_in) {
+        audit_detached(&state, user.id, ctx.id, COMPARE_AUDIT, rejected_compare_detail(&body, &blocked.reason(port))).await;
+        return Err(blocked.error(port));
+    }
+    let (ver, interfaces, entities) = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        let rv = rv_of(&ctx, &user)?;
+        compare_view_ok(&rv, &body.view)?;
+        let ver = pick_version(&rv, &body.version)?;
+        let model = rv.model(&ver, true)?;
+        (ver, list(&model, "interfaces").to_vec(), list(&model, "entities").to_vec())
+    };
+
+    // 견줄 API 와 보낼 요청: 한 API 는 실행 칸의 값, 모든 API 는 계약의 예시 요청(쓰기 요청은 켰을 때만)
+    let mut targets: Vec<CompareTarget> = Vec::new();
+    let mut capped = false;
+    if body.all {
+        let listed: Vec<&Value> = interfaces.iter().filter(|i| !s(i, "id").is_empty()).collect();
+        capped = listed.len() > COMPARE_MAX_APIS;
+        for iface in listed.into_iter().take(COMPARE_MAX_APIS) {
+            let method = s(iface, "method").trim().to_ascii_uppercase();
+            let linked = infer_entities_for_interface(iface, &entities);
+            let samples = build_interface_samples(iface, &entities, &linked);
+            let req = &samples["request"];
+            let (sample_path, sample_query) = (text_map(&req["pathParams"]), text_map(&req["queryParams"]));
+            let resolved = resolve_request_path(s(iface, "path"), &sample_path, &sample_query);
+            let shown = shown_request_path(s(iface, "path"), &sample_path, &sample_query);
+            let write = has_body(&method) || method == "DELETE";
+            let skip = if reqwest::Method::from_bytes(method.as_bytes()).is_err() || method.is_empty() {
+                Some(format!("메서드({method})가 맞지 않아 건너뜀"))
+            } else if write && !body.include_writes {
+                Some("쓰기 요청이라 보내지 않음([쓰기 요청도 보내기]를 켜면 보냄)".to_string())
+            } else {
+                None
+            };
+            let sample_body = if has_body(&method) { req.get("body").filter(|v| !v.is_null()).cloned() } else { None };
+            targets.push(CompareTarget { id: s(iface, "id").to_string(), method, path: s(iface, "path").to_string(), resolved, shown, body: sample_body, skip });
+        }
+    } else {
+        let wanted = body.interface_id.trim();
+        if wanted.is_empty() {
+            return Err(AppError::bad("견줄 API(interfaceId)를 고르거나, 모든 API 비교(all)를 켜십시오"));
+        }
+        let iface = interfaces.iter().find(|i| s(i, "id") == wanted).ok_or_else(|| AppError::not_found(format!("없는 인터페이스입니다: {wanted}")))?;
+        let method = s(iface, "method").trim().to_ascii_uppercase();
+        if reqwest::Method::from_bytes(method.as_bytes()).is_err() || method.is_empty() {
+            return Err(AppError::bad(format!("지원하지 않는 메서드: {method}")));
+        }
+        let resolved = resolve_request_path(s(iface, "path"), &body.path_params, &body.query_params);
+        let shown = shown_request_path(s(iface, "path"), &body.path_params, &body.query_params);
+        let sent = if has_body(&method) { body.body.clone().filter(|v| !v.is_null()) } else { None };
+        targets.push(CompareTarget { id: wanted.to_string(), method, path: s(iface, "path").to_string(), resolved, shown, body: sent, skip: None });
+    }
+
+    // 두 주소: 루프백만, 서버 자신에게 되돌아오는 포트는 막는다. 같은 주소면 견줄 것이 없다
+    let mut own_ports = vec![port];
+    own_ports.extend(headers_in.get(header::HOST).and_then(|v| v.to_str().ok()).and_then(host_port));
+    let checked = validate_local_backend_base(&body.as_is_url, &own_ports)
+        .map_err(|e| AppError::bad(format!("AS-IS 주소(기존 시스템): {}", e.message)))
+        .and_then(|a| validate_local_backend_base(&body.to_be_url, &own_ports).map(|b| (a, b)).map_err(|e| AppError::bad(format!("TO-BE 주소(새 시스템): {}", e.message))))
+        .and_then(|(a, b)| if a == b { Err(AppError::bad("AS-IS 주소와 TO-BE 주소가 같습니다. 새 시스템(TO-BE)이 듣는 주소를 따로 적으십시오")) } else { Ok((a, b)) });
+    let (as_is, to_be) = match checked {
+        Ok(pair) => pair,
+        Err(err) => {
+            audit_detached(&state, user.id, ctx.id, COMPARE_AUDIT, rejected_compare_detail(&body, &err.message)).await;
+            return Err(err);
+        }
+    };
+
+    let ignore = clean_ignore_list(body.ignore_fields.as_deref());
+    let rules = IgnoreRules::new(&ignore);
+    // 안전한 요청 머리글만 넘긴다(FEEDEV 세션 쿠키는 넘기지 않음). 값은 저장하지 않고 이름만 남긴다
+    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers);
+    let header_names: Vec<String> = sent_headers.iter().map(|(n, _)| n.as_str().to_string()).collect();
+
+    // 보내기·견주기·저장·기록은 따로 도는 작업에서 끝낸다(요청이 도중에 끊겨도 두 서버에 간 호출의 결과와 기록이 남게)
+    let job_state = state.clone();
+    let (user_id, user_name, project) = (user.id, user.name.clone(), ctx.id);
+    let job_ver = ver.clone();
+    let (job_as_is, job_to_be) = (as_is.clone(), to_be.clone());
+    let job_ignore = ignore.clone();
+    let job = tokio::spawn(async move {
+        let sending: Vec<&str> = targets.iter().filter(|t| t.skip.is_none()).map(|t| t.id.as_str()).collect();
+        let attempt = json!({
+            "phase": "attempt", "version": job_ver, "asIsUrl": job_as_is, "toBeUrl": job_to_be,
+            "count": sending.len(), "interfaces": sending.iter().take(50).collect::<Vec<_>>(),
+        });
+        job_state.audit(Some(user_id), Some(project), COMPARE_AUDIT, attempt).await;
+        let started = Instant::now();
+        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(LIVE_TIMEOUT).no_proxy().build();
+        let mut results: Vec<Value> = Vec::new();
+        for t in &targets {
+            if let Some(why) = &t.skip {
+                results.push(skipped_json(t, why));
+                continue;
+            }
+            if started.elapsed() > COMPARE_BUDGET {
+                results.push(skipped_json(t, &format!("시간 한도({}초)를 넘어 견주지 못함", COMPARE_BUDGET.as_secs())));
+                continue;
+            }
+            let (Ok(client), Ok(method)) = (client.as_ref(), reqwest::Method::from_bytes(t.method.as_bytes())) else {
+                results.push(skipped_json(t, "요청을 만들지 못해 건너뜀"));
+                continue;
+            };
+            let build = |base: &str| {
+                let mut req = client.request(method.clone(), format!("{base}{}", t.resolved)).header(header::ACCEPT, "application/json");
+                for (name, value) in &sent_headers {
+                    req = req.header(name.clone(), value.clone());
+                }
+                if let Some(b) = &t.body {
+                    req = req.json(b);
+                }
+                req
+            };
+            let ((out_a, ms_a), (out_b, ms_b)) = tokio::join!(timed_live(build(&job_as_is)), timed_live(build(&job_to_be)));
+            let mut compared = compare_responses(&out_a, &out_b, &rules);
+            // 견주기는 실제 값으로 했다. 돌려주고 저장하는 값에서는 비밀값 칸(비밀번호·토큰류)을 가린다
+            hide_secret_diffs(&mut compared.diffs);
+            let sent_body = t.body.as_ref().map(|b| {
+                let mut b = b.clone();
+                hide_secrets(&mut b, false);
+                let text = b.to_string();
+                if text.len() <= COMPARE_BODY_KEEP { b } else { json!(text.chars().take(RESPONSE_TEXT_LIMIT).collect::<String>()) }
+            });
+            // 돌려주고 저장하는 보낸 주소는 비밀값 이름의 경로값·쿼리 값을 가린 것(t.shown)이다. 실패 글에도 보낸 주소는 없다(live_failure)
+            results.push(json!({
+                "interfaceId": t.id,
+                "method": t.method,
+                "path": t.path,
+                "url": t.shown,
+                "verdict": compared.verdict,
+                "asIsUrl": job_as_is,
+                "toBeUrl": job_to_be,
+                "request": { "method": t.method, "url": t.shown, "headers": header_names, "body": sent_body },
+                "asIs": side_json(&out_a, ms_a),
+                "toBe": side_json(&out_b, ms_b),
+                "differences": compared.diffs,
+                "differencesCut": compared.cut,
+                "ignored": compared.ignored,
+                "ignoreFields": job_ignore,
+                "notes": compared.notes,
+                "diffSummary": compared.line,
+                "checkedAt": Utc::now().to_rfc3339(),
+                "checkedBy": user_name,
+            }));
+        }
+        let saved = save_comparisons(&job_state, project, user_id, &job_ver, &results).await;
+        if let Err(err) = &saved {
+            err.report("동작 비교 저장");
+        }
+        let count = |v: &str| results.iter().filter(|r| s(r, "verdict") == v).count();
+        let done = json!({
+            "phase": "result", "version": job_ver, "asIsUrl": job_as_is, "toBeUrl": job_to_be, "durationMs": started.elapsed().as_millis() as u64,
+            "same": count("same"), "different": count("different"), "errors": count("error"), "skipped": count("skipped"), "saved": saved.is_ok(),
+        });
+        job_state.audit(Some(user_id), Some(project), COMPARE_AUDIT, done).await;
+        (results, saved.is_ok())
+    });
+    let (results, saved) = job.await.map_err(|e| AppError::from(anyhow::anyhow!("동작 비교 작업이 끝나지 못했습니다: {e}")))?;
+    if !saved {
+        return Err(AppError::from(anyhow::anyhow!("동작 비교 결과를 저장하지 못했습니다")));
+    }
+    let (summary, _) = load_equivalence(&state, &ctx, &user, Some(ver.as_str()), false).await?;
+    Ok(Json(json!({
+        "version": ver,
+        "asIsUrl": as_is,
+        "toBeUrl": to_be,
+        "ignoreFields": ignore,
+        // 보내지 않은(버린) 요청 머리글 이름(cookie 등)
+        "droppedHeaders": dropped_headers,
+        // 모든 API 비교에서 한도(200개)를 넘는 API 는 견주지 않았다
+        "capped": capped,
+        "results": results,
+        "summary": summary,
+    })))
+}
+
+/// 견준 결과를 저장한다(건너뛴 API 는 저장하지 않는다). 버전·API 마다 최근 `COMPARE_KEEP_PER_API` 건만 남긴다
+async fn save_comparisons(state: &AppState, project: Uuid, user: Uuid, version: &str, results: &[Value]) -> AppResult<()> {
+    let mut saved = false;
+    for r in results {
+        if !matches!(s(r, "verdict"), "same" | "different" | "error") {
+            continue;
+        }
+        // 응답 본문에 NUL 이 든 글(이진 파일·`\u0000`)이 있어도 저장이 실패하지 않게
+        let r = &without_nul(r.clone());
+        let verdict = s(r, "verdict");
+        let at = s(r, "checkedAt").parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now());
+        let status = |side: &str| r[side]["status"].as_u64().and_then(|n| i32::try_from(n).ok());
+        sqlx::query(
+            "insert into equivalence_checks (id, project_id, version, interface_id, method, path, verdict, as_is_status, to_be_status, diff_summary, detail, checked_by, checked_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(project)
+        .bind(version)
+        .bind(s(r, "interfaceId"))
+        .bind(s(r, "method"))
+        .bind(s(r, "path"))
+        .bind(verdict)
+        .bind(status("asIs"))
+        .bind(status("toBe"))
+        .bind(s(r, "diffSummary"))
+        .bind(r.clone())
+        .bind(user)
+        .bind(at)
+        .execute(&state.db)
+        .await?;
+        saved = true;
+    }
+    if saved {
+        sqlx::query(
+            "delete from equivalence_checks e using ( \
+               select id, row_number() over (partition by interface_id order by checked_at desc, id desc) as rn \
+               from equivalence_checks where project_id = $1 and version = $2 \
+             ) old where e.id = old.id and old.rn > $3",
+        )
+        .bind(project)
+        .bind(version)
+        .bind(COMPARE_KEEP_PER_API)
+        .execute(&state.db)
+        .await?;
+    }
+    Ok(())
+}
+
+/// 그 버전 설계의 API 번호(설계 차례). 읽을 수 없으면 없다.
+/// 작업본은 내부용 보기 권한이 있으면 작업본 보이기와 상관없이 읽는다(구현 파이프라인과 같다)
+fn design_api_ids(ctx: &ProjectCtx, user: &AuthUser, version: &str) -> Option<Vec<String>> {
+    let rv = rv_of(ctx, user).ok()?;
+    let model = if version == "work" && rv.internal {
+        let path = ctx.design.as_ref()?.root.join("design").join("model.json");
+        serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok()?
+    } else {
+        rv.model(version, true).ok()?
+    };
+    Some(list(&model, "interfaces").iter().map(|i| s(i, "id").to_string()).filter(|id| !id.is_empty()).collect())
+}
+
+/// 저장한 동작 비교를 읽는다: 그 버전(주지 않으면 가장 최근 결과의 버전, 결과가 없으면 가장 최근 설계 버전)에서 API 마다 가장 최근 결과.
+/// 설계를 읽을 수 있으면 그 버전 설계에 있는 API 만 설계 차례로 세고, 전체(total)는 그 설계의 API 수다.
+/// `with_detail` 이 거짓이면(요약만 쓰는 곳) 결과 전체(두 응답 본문 등)는 DB 에서 읽지 않는다
+async fn load_equivalence(state: &Shared, ctx: &ProjectCtx, user: &AuthUser, version: Option<&str>, with_detail: bool) -> AppResult<(EquivalenceSummary, Vec<Value>)> {
+    let version = match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => v.to_string(),
+        None => {
+            let latest: Option<String> =
+                sqlx::query_scalar("select version from equivalence_checks where project_id = $1 order by checked_at desc limit 1").bind(ctx.id).fetch_optional(&state.db).await?;
+            match latest {
+                Some(v) => v,
+                None => {
+                    let _guard = state.project_lock(ctx.id).read_owned().await;
+                    rv_of(ctx, user).ok().and_then(|rv| pick_version(&rv, "").ok()).unwrap_or_default()
+                }
+            }
+        }
+    };
+    let rows = sqlx::query(
+        "select distinct on (e.interface_id) e.interface_id, e.method, e.path, e.verdict, e.as_is_status, e.to_be_status, e.diff_summary, \
+         case when $3 then e.detail else '{}'::jsonb end as detail, e.checked_at, coalesce(u.name, '') as user_name \
+         from equivalence_checks e left join users u on u.id = e.checked_by \
+         where e.project_id = $1 and e.version = $2 order by e.interface_id, e.checked_at desc, e.id desc",
+    )
+    .bind(ctx.id)
+    .bind(&version)
+    .bind(with_detail)
+    .fetch_all(&state.db)
+    .await?;
+    let ids = if version.is_empty() {
+        None
+    } else {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        design_api_ids(ctx, user, &version)
+    };
+    let mut found: Vec<(EquivalenceItem, Value)> = rows
+        .iter()
+        .map(|r| {
+            let checked_at = r.get::<DateTime<Utc>, _>("checked_at").to_rfc3339();
+            let verdict: String = r.get("verdict");
+            let as_is_status = r.get::<Option<i32>, _>("as_is_status").and_then(|n| u16::try_from(n).ok());
+            // 같지만 성공(2xx)이 아닌 결과는 요약 줄이 '성공 경로 미확인'으로 시작한다(F-2. 이 규칙 전에 저장된 결과도)
+            let diff_summary = stored_diff_summary(&verdict, as_is_status, r.get("diff_summary"));
+            let mut detail: Value = r.get("detail");
+            if let Some(map) = detail.as_object_mut() {
+                map.insert("checkedAt".into(), json!(checked_at));
+                map.insert("checkedBy".into(), json!(r.get::<String, _>("user_name")));
+                if map.contains_key("diffSummary") {
+                    map.insert("diffSummary".into(), json!(diff_summary));
+                }
+            }
+            let item = EquivalenceItem {
+                interface_id: r.get("interface_id"),
+                method: r.get("method"),
+                path: r.get("path"),
+                verdict,
+                as_is_status,
+                to_be_status: r.get::<Option<i32>, _>("to_be_status").and_then(|n| u16::try_from(n).ok()),
+                diff_summary,
+                checked_at: checked_at.clone(),
+            };
+            (item, detail)
+        })
+        .collect();
+    let total = match &ids {
+        Some(ids) => {
+            found.retain(|(item, _)| ids.contains(&item.interface_id));
+            found.sort_by_key(|(item, _)| ids.iter().position(|id| *id == item.interface_id).unwrap_or(usize::MAX));
+            ids.len()
+        }
+        None => found.len(),
+    };
+    let count = |v: &str| found.iter().filter(|(item, _)| item.verdict == v).count() as u32;
+    let summary = EquivalenceSummary {
+        version,
+        total: total as u32,
+        same: count("same"),
+        different: count("different"),
+        errors: count("error"),
+        last_checked_at: found.iter().map(|(item, _)| item.checked_at.clone()).max().unwrap_or_default(),
+        items: found.iter().map(|(item, _)| item.clone()).collect(),
+    };
+    Ok((summary, found.into_iter().map(|(_, detail)| detail).collect()))
+}
+
+/// `GET /p/{slug}/api/backend/equivalence?version=&view=internal` — 저장한 동작 비교 결과(웹 실행 칸이 다시 보인다).
+/// 결과에는 이 컴퓨터 주소와 실제 응답 본문이 있으므로 실호출과 같은 관문을 지나고, 내부용 보기에서만 준다
+pub async fn saved_comparisons(
+    State(state): State<Shared>,
+    user: AuthUser,
+    headers_in: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<EquivalenceQuery>,
+) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    live_gate(&state.cfg, ctx.can(perm::DESIGN_WORK), &headers_in).map_err(|blocked| blocked.error(state.cfg.bind.port()))?;
+    let version = {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        let rv = rv_of(&ctx, &user)?;
+        compare_view_ok(&rv, &q.view)?;
+        pick_version(&rv, &q.version)?
+    };
+    let (summary, results) = load_equivalence(&state, &ctx, &user, Some(&version), true).await?;
+    Ok(Json(json!({ "version": summary.version, "summary": summary, "results": results })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct EquivalenceDeleteQuery {
+    pub version: String,
+    pub view: String,
+    /// 지울 API 번호(비우면 그 버전의 모든 API)
+    pub interface: String,
+}
+
+/// `DELETE /p/{slug}/api/backend/equivalence?version=<v>[&interface=<id>]&view=internal` — 저장한 동작 비교 기록을 지운다(F-3).
+/// 그 버전의 기록을 모두, 또는 `interface` 를 주면 그 API 의 기록만 지우고 `{"deleted": n}` 을 돌려준다.
+/// 저장된 결과를 받는 길(GET)과 같은 관문·권한(설계 작업 권한, 실호출 관문, 내부용 보기)을 지난다. 지운 일은 감사 기록에 남긴다.
+/// 잘못 견준 기록(틀린 TO-BE 주소로 모두 오류 등)을 지우고 다시 견주게 한다. 지우면 요약·통과율도 남은 기록으로 다시 센다
+pub async fn delete_comparisons(
+    State(state): State<Shared>,
+    user: AuthUser,
+    headers_in: HeaderMap,
+    Path(slug): Path<String>,
+    Query(q): Query<EquivalenceDeleteQuery>,
+) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    live_gate(&state.cfg, ctx.can(perm::DESIGN_WORK), &headers_in).map_err(|blocked| blocked.error(state.cfg.bind.port()))?;
+    {
+        let _guard = state.project_lock(ctx.id).read_owned().await;
+        let rv = rv_of(&ctx, &user)?;
+        compare_view_ok(&rv, &q.view)?;
+    }
+    let version: String = q.version.trim().chars().take(80).collect();
+    if version.is_empty() {
+        return Err(AppError::bad("지울 동작 비교 기록의 버전(version)을 적으십시오"));
+    }
+    let interface: String = q.interface.trim().chars().take(80).collect();
+    let done = if interface.is_empty() {
+        sqlx::query("delete from equivalence_checks where project_id = $1 and version = $2").bind(ctx.id).bind(&version).execute(&state.db).await?
+    } else {
+        sqlx::query("delete from equivalence_checks where project_id = $1 and version = $2 and interface_id = $3")
+            .bind(ctx.id)
+            .bind(&version)
+            .bind(&interface)
+            .execute(&state.db)
+            .await?
+    };
+    let deleted = done.rows_affected();
+    let detail = json!({ "phase": "delete", "version": version, "interface": if interface.is_empty() { "*".to_string() } else { interface }, "deleted": deleted });
+    audit_detached(&state, user.id, ctx.id, COMPARE_AUDIT, detail).await;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+/// `GET /api/projects/{slug}/equivalence` — 동작 비교 요약(가장 최근 버전, API 마다 가장 최근 결과).
+/// 이름 대조 이관률(추적)과 따로 센다. 주소·본문은 넣지 않는다. 설계 원본이 없으면 빈 요약이다
+pub async fn equivalence_summary(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<EquivalenceSummary>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_INTERNAL, "동작 비교 결과 보기")?;
+    let (summary, _) = load_equivalence(&state, &ctx, &user, None, false).await?;
+    Ok(Json(summary))
 }
 
 #[cfg(test)]
@@ -3855,10 +5277,13 @@ mod tests {
             "comments": [
                 { "id": "C-001", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "의견", "speaker": "고객", "internal": false, "text": "건수도 보여 주기를 원함" },
                 { "id": "C-002", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "의견", "speaker": "우리", "internal": true, "text": "내부 메모: 원가 문제로 미룸" },
-                { "id": "C-003", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "합의", "speaker": "우리", "text": "응답에 건수를 넣기로 함" }
+                { "id": "C-003", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "합의", "speaker": "우리", "text": "응답에 건수를 넣기로 함" },
+                { "id": "C-004", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "의견", "speaker": "고객", "include": false, "text": "검토 후 철회" }
             ]
         });
-        fs::write(root.join("data/sessions/S-20261128-01.json"), session("S-20261128-01", "open").to_string()).unwrap();
+        // 근거는 확정본에서만: 01 은 확정해 공유한 세션, 02 는 폐기, 03 은 아직 확정 전(진행 중)
+        fs::write(root.join("data/sessions/S-20261128-01.json"), session("S-20261128-01", "shared").to_string()).unwrap();
+        fs::write(root.join("data/sessions/S-20261128-03.json"), session("S-20261128-03", "open").to_string()).unwrap();
         fs::write(root.join("data/sessions/S-20261128-02.json"), session("S-20261128-02", "discarded").to_string()).unwrap();
         (root, rv)
     }
@@ -3877,6 +5302,13 @@ mod tests {
         let err = pick(json!({ "session": "S-20261128-01", "comment": "C-002" })).unwrap_err();
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("내부 메모"), "{}", err.message);
+        // 확정 전(진행 중) 세션의 코멘트와 공유에서 뺀 코멘트는 근거가 되지 않는다(작업 입력은 확정본뿐)
+        let err = pick(json!({ "session": "S-20261128-03", "comment": "C-001" })).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("확정 전"), "{}", err.message);
+        let err = pick(json!({ "session": "S-20261128-01", "comment": "C-004" })).unwrap_err();
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(err.message.contains("공유에서 뺀 코멘트(C-004)"), "{}", err.message);
         // 없는 세션·코멘트, 폐기한 세션, 반쪽 근거는 400
         for bad in [
             json!({ "session": "S-29991231-99", "comment": "C-999" }),
@@ -3901,7 +5333,7 @@ mod tests {
         let policy = check::CheckPolicy::default();
         for (id, title) in [("S-20261203-01", "AI 문진 화면 협의 1차"), ("S-20261203-02", "에이전트 연동 협의"), ("S-20261203-03", "GPT 연동 협의"), ("S-20261203-04", "선투입 범위 협의")] {
             let session = json!({
-                "id": id, "title": title, "date": "2026-12-03", "attendees": "", "owner": "시험 담당", "versionId": "v0.1", "status": "open",
+                "id": id, "title": title, "date": "2026-12-03", "attendees": "", "owner": "시험 담당", "versionId": "v0.1", "status": "shared",
                 "createdAt": "2026-12-03T00:00:00.000Z", "sharedAt": null, "seq": 1, "log": [],
                 "comments": [{ "id": "C-001", "target": { "type": "interface", "id": "IF-EX-01" }, "kind": "의견", "speaker": "고객", "internal": false, "text": "건수도 보여 주기를 원함" }]
             });
@@ -4224,5 +5656,465 @@ mod tests {
         assert!(live_text_cut("😀".repeat(RESPONSE_TEXT_LIMIT + 1).as_bytes()));
         assert!(live_text_cut(&vec![b'a'; LIVE_BODY_LIMIT]));
         assert!(!live_text_cut(b""));
+    }
+
+    /// 주문 등록 계약: 201 기대, 필수 id, 선택 total_amount(목록 원소는 item.*), 선언한 오류 400
+    fn order_iface() -> Value {
+        json!({
+            "id": "IF-OR-01", "method": "POST", "path": "/api/orders",
+            "contract": {
+                "response": [
+                    { "name": "id", "type": "integer", "required": true },
+                    { "name": "order_no", "type": "string", "required": true },
+                    { "name": "total_amount", "type": "integer", "required": false },
+                    { "name": "memo", "type": "string", "required": false }
+                ],
+                "errors": [{ "status": 400, "code": "INVALID_INPUT", "when": "필수 입력 누락" }]
+            }
+        })
+    }
+
+    /// 표기만 다른 이름(total_amount ↔ totalAmount)은 미선언 필드가 아니라 이름 표기 차이로 짝짓는다.
+    /// 짝지은 응답 이름은 1-클릭 등록 후보(미선언)에서 빠지고, 필수 필드면 누락 대신 이름 표기 차이로 실패, 선택 필드면 경고다.
+    /// 짝이 없는 선택 필드는 판정에 넣지 않고 정보(optional_missing)로 알린다
+    #[test]
+    fn name_spelling_differences_are_paired_not_registered_twice() {
+        let iface = order_iface();
+        let rep = analyze_contract_drift(&iface, 201, &json!({ "id": 7, "order_no": "O-1", "totalAmount": 15000, "status": "접수" }));
+        assert!(rep.passed, "{rep:?}");
+        assert_eq!(rep.name_variants, vec![NameVariant { declared: "total_amount".into(), actual: "totalAmount".into(), required: false, actual_type: "integer".into() }]);
+        assert_eq!(rep.undeclared_fields, vec!["status"], "짝지은 totalAmount 는 미선언에서 빠짐");
+        assert!(!rep.undeclared_types.contains_key("totalAmount"));
+        assert_eq!(rep.optional_missing, vec!["memo"]);
+        assert_eq!(rep.warnings, vec!["이름 표기 차이(선택 필드): total_amount ↔ totalAmount"]);
+        assert_eq!(rep.summary, "필수 계약 통과 · 미선언 응답 필드 1건 감지 (status) · 이름 표기 차이 1건 (total_amount ↔ totalAmount)");
+
+        // 필수 필드의 표기 차이(order_no ↔ orderNo)는 누락이 아니라 이름 표기 차이로 세어 실패
+        let rep = analyze_contract_drift(&iface, 201, &json!({ "id": 7, "orderNo": "O-1" }));
+        assert!(!rep.passed);
+        assert!(rep.missing_fields.is_empty(), "{rep:?}");
+        assert_eq!(rep.name_variants.len(), 1);
+        assert!(rep.name_variants[0].required && rep.name_variants[0].actual == "orderNo");
+        assert!(rep.undeclared_fields.is_empty());
+        assert_eq!(rep.summary, "계약 불일치 감지: 이름 표기 차이 1건 (order_no ↔ orderNo)");
+        assert_eq!(rep.optional_missing, vec!["total_amount", "memo"]);
+
+        // 목록 원소 필드는 원소의 이름과만 짝짓는다(최상위의 totalAmount 와 짝짓지 않음)
+        let list = json!({ "method": "GET", "path": "/api/orders", "contract": { "response": [
+            { "name": "items", "type": "array", "required": true },
+            { "name": "item.id", "type": "integer", "required": true },
+            { "name": "item.total_amount", "type": "integer", "required": false }
+        ]}});
+        let rep = analyze_contract_drift(&list, 200, &json!({ "items": [{ "id": 1, "totalAmount": 100 }], "totalAmount": 100 }));
+        assert!(rep.passed, "{rep:?}");
+        assert_eq!(rep.name_variants.iter().map(|v| (v.declared.as_str(), v.actual.as_str())).collect::<Vec<_>>(), vec![("item.total_amount", "item.totalAmount")]);
+        assert_eq!(rep.undeclared_fields, vec!["totalAmount"]);
+
+        // 이름이 같으면(대소문자까지 같으면) 짝이 아니고, 다른 낱말은 짝짓지 않는다
+        let rep = analyze_contract_drift(&iface, 201, &json!({ "id": 7, "order_no": "O-1", "amountTotal": 1 }));
+        assert!(rep.name_variants.is_empty());
+        assert_eq!(rep.undeclared_fields, vec!["amountTotal"]);
+    }
+
+    /// 실호출 판정: 성공 경로로 보낸 요청에 온 4xx 는 선언한 오류여도 통과가 아니다('성공 경로 미확인', 기대 상태와 함께).
+    /// 일부러 보낸 오류 요청은 그 상태가 선언한 오류로 올 때만 통과. 3xx 는 Location 으로 풀어 쓰고, 성공 상태가 다르면 경고
+    #[test]
+    fn live_judgement_follows_what_the_call_meant_to_check() {
+        let iface = order_iface();
+        let judge = |status: u16, expect: Option<u16>, location: Option<&str>, body: Value| {
+            let raw = serde_json::to_vec(&body).unwrap();
+            let read = read_live_body(&iface, status, "application/json", &raw, false);
+            judge_live(&iface, status, expect, location, read.drift)
+        };
+        // 예시 경로값 때문에 온 400: 계약에 선언한 오류지만 성공 경로를 확인하지 못했다(경고, 통과 아님)
+        let rep = judge(400, None, None, json!({ "error": "bad id" }));
+        assert!(!rep.checked && !rep.passed, "{rep:?}");
+        assert!(rep.summary.starts_with("성공 경로 미확인(오류 400) · 기대 상태 201"), "{}", rep.summary);
+        assert!(rep.summary.contains("경로값"), "{}", rep.summary);
+        // 선언하지 않은 오류는 실패 그대로(앞에 성공 경로 미확인을 붙임)
+        let rep = judge(404, None, None, json!({}));
+        assert!(rep.checked && !rep.passed);
+        assert_eq!(rep.summary, "성공 경로 미확인(오류 404) · 기대 상태 201 · 계약에 정의되지 않은 오류 상태 코드(404)가 반환됨");
+        // 일부러 보낸 오류 요청: 선언한 오류가 오면 통과, 성공이 오면 실패, 다른 오류면 실패
+        let rep = judge(400, Some(400), None, json!({}));
+        assert!(rep.checked && rep.passed && rep.summary == "선언된 오류 상태 코드(400)와 일치함 · 일부러 보낸 오류 요청", "{rep:?}");
+        let rep = judge(201, Some(400), None, json!({ "id": 1, "order_no": "O-1" }));
+        assert!(!rep.checked && !rep.passed && rep.summary.starts_with("기대한 오류(400) 대신 HTTP 201 응답"), "{rep:?}");
+        assert!(rep.matched_fields.is_empty() && rep.undeclared_fields.is_empty());
+        let rep = judge(500, Some(400), None, json!({}));
+        assert!(rep.checked && !rep.passed && rep.summary == "기대한 오류(400) 대신 HTTP 500(계약에 없는 오류)", "{rep:?}");
+        // 302: 로그인 페이지로 보내면 인증이 필요하다고 풀어 쓰고 Location 을 보인다
+        let rep = judge(302, None, Some("/login"), Value::Null);
+        assert!(!rep.checked && !rep.passed);
+        assert_eq!(rep.summary, "성공 경로 미확인(HTTP 302 · 로그인 페이지로 보냄 · 인증 필요(Location: /login)) · 기대 상태 201");
+        let rep = judge(301, None, Some("http://127.0.0.1:5141/api/orders/"), Value::Null);
+        assert!(rep.summary.contains("다른 주소로 보냄(Location: http://127.0.0.1:5141/api/orders/)"), "{}", rep.summary);
+        // 성공 상태가 다른 2xx(201 기대 · 200 응답)는 필드 판정은 그대로 두고 경고로 요약에 덧붙인다
+        let rep = judge(200, None, None, json!({ "id": 1, "order_no": "O-1", "total_amount": 1, "memo": "" }));
+        assert!(rep.passed, "{rep:?}");
+        assert_eq!(rep.warnings, vec!["성공 상태가 다름(기대 201 · 응답 200)"]);
+        assert!(rep.summary.ends_with(" · 성공 상태가 다름(기대 201 · 응답 200)"), "{}", rep.summary);
+        let rep = judge(201, None, None, json!({ "id": 1, "order_no": "O-1", "total_amount": 1, "memo": "" }));
+        assert!(rep.passed && rep.warnings.is_empty() && rep.summary == "계약 일치 통과 (HTTP 201 · 검증 필드 4개 일치)", "{rep:?}");
+    }
+
+    /// 경로 번호의 예시: 초안이 string 으로 적은 id 도 연결 엔티티의 기본 키가 숫자면 숫자, uuid 면 uuid 로 보낸다
+    #[test]
+    fn path_examples_follow_the_entity_key_type() {
+        let ent = |ty: &str| json!({ "id": "ENT-CU", "table": "customers", "columns": [{ "name": "id", "type": ty, "pk": true }, { "name": "name", "type": "string" }] });
+        let iface = json!({ "id": "IF-CU-02", "method": "GET", "path": "/api/customers/{id}", "contract": { "params": [{ "name": "id", "in": "path", "type": "string", "required": true }] } });
+        let samp = |ty: &str| build_interface_samples(&iface, &[ent(ty)], &["ENT-CU".to_string()]);
+        assert_eq!(samp("bigint")["request"]["pathParams"]["id"], json!(1));
+        assert_eq!(samp("Long")["request"]["pathParams"]["id"], json!(1));
+        assert_eq!(samp("uuid")["request"]["pathParams"]["id"], json!("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(samp("string")["request"]["pathParams"]["id"], json!("EX-001"));
+        // 계약에 매개변수로 적지 않은 경로 번호(:customerId)도 같은 규칙. 엔티티가 없으면 예전 예시 그대로
+        let bare = json!({ "id": "IF-CU-03", "method": "GET", "path": "/api/customers/:customerId/orders" });
+        assert_eq!(build_interface_samples(&bare, &[ent("bigint")], &["ENT-CU".to_string()])["request"]["pathParams"]["customerId"], json!(1));
+        assert_eq!(build_interface_samples(&bare, &[], &[])["request"]["pathParams"]["customerId"], json!("customerId_예시_1"));
+        // 계약이 숫자로 적었으면 계약 타입대로(엔티티와 상관없음)
+        let typed = json!({ "id": "IF-CU-04", "method": "GET", "path": "/api/customers/{id}", "contract": { "params": [{ "name": "id", "in": "path", "type": "integer" }] } });
+        assert_eq!(build_interface_samples(&typed, &[ent("string")], &["ENT-CU".to_string()])["request"]["pathParams"]["id"], json!(1));
+    }
+
+    /// 연결 엔티티가 없는 API 의 예시 레코드 번호(UX-37): 'EX-001' 로 고정하지 않고, 경로 번호가 숫자면 숫자,
+    /// 아니면 원본 엔티티의 기본 키 타입(숫자 번호 레거시의 bigint → 숫자, uuid → uuid)을 따른다. 기본 키를 모를 때만 'EX-001'
+    #[test]
+    fn rows_without_a_linked_entity_follow_the_project_key_type() {
+        let ent = |ty: &str| json!({ "id": "ENT-OR", "table": "orders", "columns": [{ "name": "id", "type": ty, "pk": true }, { "name": "memo", "type": "string" }] });
+        // 연결 엔티티가 없는 목록 API(계약 응답 필드 없음): 예시 레코드 둘
+        let list_if = json!({ "id": "IF-RP-01", "method": "GET", "path": "/api/reports" });
+        let ids = |ents: &[Value]| -> Vec<Value> {
+            let samp = build_interface_samples(&list_if, ents, &[]);
+            samp["responses"]["ok"]["body"]["items"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect()
+        };
+        assert_eq!(ids(&[ent("bigint")]), vec![json!(1), json!(2)]);
+        assert_eq!(ids(&[ent("Long")]), vec![json!(1), json!(2)]);
+        assert_eq!(ids(&[ent("uuid")]), vec![json!("00000000-0000-4000-8000-000000000001"), json!("00000000-0000-4000-8000-000000000002")]);
+        assert_eq!(ids(&[ent("string")]), vec![json!("EX-001"), json!("EX-002")]);
+        assert_eq!(ids(&[]), vec![json!("EX-001"), json!("EX-002")]);
+        // 상세 API(경로 번호가 숫자 예시): 엔티티가 없어도 레코드 번호는 경로 번호와 같은 숫자형
+        let detail = json!({ "id": "IF-RP-02", "method": "GET", "path": "/api/reports/{id}", "contract": { "params": [{ "name": "id", "in": "path", "type": "integer" }] } });
+        let samp = build_interface_samples(&detail, &[], &[]);
+        assert_eq!(samp["request"]["pathParams"]["id"], json!(1));
+        assert_eq!(samp["responses"]["ok"]["body"]["id"], json!(1));
+        // 숫자 예시가 번호가 아닌 경로 값(연도)이면 번호 타입을 정하지 않는다
+        let yearly = json!({ "id": "IF-RP-03", "method": "GET", "path": "/api/reports/{year}", "contract": { "params": [{ "name": "year", "in": "path", "type": "integer" }] } });
+        assert_eq!(build_interface_samples(&yearly, &[], &[])["responses"]["ok"]["body"]["id"], json!("EX-001"));
+    }
+
+    /// 실호출 머리글: 쿠키·Host 는 넘기지 않고 이름을 돌려준다. 응답의 Set-Cookie 는 이름만, Location 은 값까지 보인다
+    #[test]
+    fn live_headers_report_what_was_not_sent_and_hide_cookie_values() {
+        let sent: BTreeMap<String, String> = [("Cookie", "JSESSIONID=abc"), ("Authorization", "Bearer t"), ("Host", "x"), ("X-Trace", "1"), ("Origin", "http://a")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let (pass, dropped) = forwarded_headers(&sent);
+        let names: Vec<&str> = pass.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, vec!["authorization", "x-trace"]);
+        assert_eq!(dropped, vec!["cookie", "host", "origin"]);
+        let mut resp = reqwest::header::HeaderMap::new();
+        resp.append(reqwest::header::SET_COOKIE, HeaderValue::from_static("JSESSIONID=secret-value; Path=/; HttpOnly"));
+        resp.append(reqwest::header::SET_COOKIE, HeaderValue::from_static("remember-me=also-secret"));
+        resp.append(reqwest::header::LOCATION, HeaderValue::from_static("/login"));
+        let shown = live_headers(&resp);
+        assert_eq!(shown["set-cookie"], "JSESSIONID, remember-me (값은 보이지 않음)");
+        assert_eq!(shown["location"], "/login");
+        assert!(!shown.values().any(|v| v.contains("secret")), "{shown:?}");
+    }
+
+    // ---- 동작 비교(AS-IS ↔ TO-BE) ----
+
+    fn live_json(status: u16, body: Value) -> Result<LiveResponse, LiveFailure> {
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_string(), "application/json; charset=utf-8".to_string());
+        Ok(LiveResponse { status, headers, body: serde_json::to_vec(&body).unwrap(), truncated: false })
+    }
+
+    fn kinds(c: &Compared) -> Vec<(String, String)> {
+        c.diffs.iter().map(|d| (s(d, "kind").to_string(), s(d, "path").to_string())).collect()
+    }
+
+    fn default_rules() -> IgnoreRules {
+        IgnoreRules::new(&clean_ignore_list(None))
+    }
+
+    /// 시각류(기본으로 뺀 칸)만 다르면 같은 동작이다. 값이 달랐던 칸은 '견주지 않은 칸'으로 알린다(빈 값 null 과 값의 차이도 뺀다)
+    #[test]
+    fn comparison_ignores_timestamps_by_default_but_reports_them() {
+        let a = live_json(200, json!({ "article": { "id": 7, "title": "안내", "createdAt": "2026-11-28T09:00:00Z", "updated_at": null }, "items": [{ "createdAt": "a" }, { "createdAt": "b" }] }));
+        let b = live_json(200, json!({ "article": { "id": 7.0, "title": "안내", "createdAt": "2026-12-01T10:00:00Z", "updated_at": "2026-12-02T00:00:00Z" }, "items": [{ "createdAt": "c" }, { "createdAt": "d" }] }));
+        let c = compare_responses(&a, &b, &default_rules());
+        assert_eq!(c.verdict, "same", "{:?}", c.diffs);
+        assert!(c.diffs.is_empty() && c.line.is_empty());
+        assert_eq!(c.ignored, vec!["article.createdAt", "article.updated_at", "items[].createdAt"]);
+        assert!(c.notes.iter().any(|n| n.contains("견주지 않은 칸")), "{:?}", c.notes);
+        // 뺀 칸이라도 종류(문자 ↔ 숫자)가 바뀌면 다르다
+        let c = compare_responses(&live_json(200, json!({ "createdAt": "2026-11-28" })), &live_json(200, json!({ "createdAt": 1764320400 })), &default_rules());
+        assert_eq!(c.verdict, "different");
+        assert_eq!(kinds(&c), vec![("type".to_string(), "createdAt".to_string())]);
+        // 뺄 칸을 비우면(사람이 지움) 시각도 견준다
+        let none = IgnoreRules::new(&clean_ignore_list(Some(&[])));
+        let c = compare_responses(&live_json(200, json!({ "createdAt": "a" })), &live_json(200, json!({ "createdAt": "b" })), &none);
+        assert_eq!(kinds(&c), vec![("value".to_string(), "createdAt".to_string())]);
+    }
+
+    /// 상태·머리글·이름·없는 칸·더한 칸·타입·값·목록 길이를 자리와 함께 알리고, 한 줄 요약에는 값 없이 무엇이 어디서 다른지만 적는다
+    #[test]
+    fn comparison_lists_each_difference_with_its_place() {
+        let a = live_json(200, json!({
+            "article": { "slug": "hello", "title": "기존 제목", "favoritesCount": 3, "id": 17 },
+            "articlesCount": 2,
+            "tags": ["a", "b", "c"],
+        }));
+        let mut b = live_json(201, json!({
+            "article": { "slug": "hello", "title": "새 제목", "id": "17", "tagList": [] },
+            "articles_count": 2,
+            "tags": ["a", "x"],
+        }));
+        if let Ok(live) = b.as_mut() {
+            live.headers.insert("content-type".into(), "text/json".into());
+        }
+        let c = compare_responses(&a, &b, &default_rules());
+        assert_eq!(c.verdict, "different");
+        let got = kinds(&c);
+        for want in [
+            ("status", ""),
+            ("header", "content-type"),
+            ("value", "article.title"),
+            ("missing", "article.favoritesCount"),
+            ("type", "article.id"),
+            ("extra", "article.tagList"),
+            ("name", "articlesCount"),
+            ("length", "tags"),
+            ("value", "tags[1]"),
+        ] {
+            assert!(got.contains(&(want.0.to_string(), want.1.to_string())), "{want:?} 없음: {got:?}");
+        }
+        // 표기만 다른 이름은 짝지어 값도 견주고(같으니 값 차이 없음), 새 시스템에만 있는 칸으로 따로 세지 않는다
+        assert!(!got.iter().any(|(k, p)| k == "extra" && p == "articles_count"), "{got:?}");
+        let name = c.diffs.iter().find(|d| s(d, "kind") == "name").unwrap();
+        assert_eq!((name["asIs"].clone(), name["toBe"].clone()), (json!("articlesCount"), json!("articles_count")));
+        // 차이 목록의 값은 짧게(묶음은 크기만)
+        let extra = c.diffs.iter().find(|d| s(d, "kind") == "extra").unwrap();
+        assert_eq!(extra["toBe"], json!("목록 0개"));
+        // 한 줄 요약: 값(제목 글)은 넣지 않는다
+        assert!(c.line.starts_with("상태 200 ↔ 201 · 머리글 다름: content-type · 이름 다름: articlesCount ↔ articles_count"), "{}", c.line);
+        assert!(c.line.contains("새 시스템에 없음: article.favoritesCount") && c.line.contains("새 시스템에만 있음: article.tagList"), "{}", c.line);
+        assert!(c.line.contains("타입 다름: article.id(number ↔ string)") && c.line.contains("목록 길이 다름: tags(3 ↔ 2)"), "{}", c.line);
+        assert!(c.line.contains("값 다름: article.title, tags[]"), "{}", c.line);
+        assert!(!c.line.contains("기존 제목") && !c.line.contains("새 제목"), "{}", c.line);
+    }
+
+    /// 뺄 칸: 이름은 어느 깊이에서나(표기 무시), 점 경로는 그 자리만(목록 번호 무시)
+    #[test]
+    fn ignore_rules_match_names_anywhere_and_dotted_paths_in_place() {
+        assert_eq!(path_key("Articles[0].created_at"), "articles.createdat");
+        assert_eq!(path_key("articles[].createdAt"), "articles.createdat");
+        assert_eq!(path_shape("articles[12].author.tags[3]"), "articles[].author.tags[]");
+        assert_eq!(clean_ignore_list(Some(&[" id ".into(), "".into(), "id".into(), "articles[].title".into()])), vec!["id", "articles[].title"]);
+        let rules = IgnoreRules::new(&clean_ignore_list(Some(&["id".into(), "articles[].title".into()])));
+        let a = live_json(200, json!({ "id": 1, "articles": [{ "id": 1, "title": "가" }], "article": { "title": "가" } }));
+        let b = live_json(200, json!({ "id": 2, "articles": [{ "id": 9, "title": "나" }], "article": { "title": "나" } }));
+        let c = compare_responses(&a, &b, &rules);
+        // articles[].title 은 뺐지만 article.title 은 그 자리가 아니라 견준다
+        assert_eq!(kinds(&c), vec![("value".to_string(), "article.title".to_string())]);
+        assert_eq!(c.ignored, vec!["id", "articles[].id", "articles[].title"]);
+    }
+
+    /// 한쪽이 응답하지 않거나 본문이 한도에서 잘렸으면 견주지 못한 것(오류)이다. 두 서버가 같은 오류 상태면 같다고 보되 성공 경로를 확인한 것이 아니라고 알린다
+    #[test]
+    fn comparison_errors_when_a_side_is_unreachable_or_cut() {
+        let down: Result<LiveResponse, LiveFailure> = Err(LiveFailure { status: None, message: "연결 실패: connection refused".into(), timed_out: false });
+        let c = compare_responses(&live_json(200, json!({})), &down, &default_rules());
+        assert_eq!((c.verdict, c.line.as_str()), ("error", "TO-BE 연결 실패"));
+        assert!(c.notes[0].starts_with("TO-BE(새 시스템): 연결 실패"), "{:?}", c.notes);
+        let mut big = live_json(200, json!({}));
+        if let Ok(live) = big.as_mut() {
+            live.truncated = true;
+        }
+        let c = compare_responses(&big, &live_json(200, json!({})), &default_rules());
+        assert_eq!(c.verdict, "error");
+        assert!(c.line.contains("견주지 못함"), "{}", c.line);
+        let c = compare_responses(&live_json(500, json!({ "error": "x" })), &live_json(500, json!({ "error": "x" })), &default_rules());
+        assert_eq!(c.verdict, "same");
+        assert!(c.notes.iter().any(|n| n.contains("성공 경로를 확인한 것은 아닙니다")), "{:?}", c.notes);
+        // 본문 형식이 다르면(JSON ↔ 글) 다르다. 글끼리는 글자를 견준다
+        let text = |t: &str| Ok(LiveResponse { status: 200, headers: BTreeMap::new(), body: t.as_bytes().to_vec(), truncated: false });
+        let c = compare_responses(&live_json(200, json!({ "ok": true })), &text("<html>"), &default_rules());
+        assert_eq!(kinds(&c), vec![("header".to_string(), "content-type".to_string()), ("body".to_string(), String::new())]);
+        assert_eq!(compare_responses(&text("ok\n"), &text("ok"), &default_rules()).verdict, "same");
+    }
+
+    /// Location 은 두 서버의 포트가 달라도 같은 곳이면 같다(이 컴퓨터 주소 부분을 떼고 견준다)
+    #[test]
+    fn redirect_locations_are_compared_without_the_loopback_origin() {
+        let redirect = |loc: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("location".to_string(), loc.to_string());
+            Ok(LiveResponse { status: 302, headers, body: Vec::new(), truncated: false })
+        };
+        assert_eq!(compare_responses(&redirect("http://127.0.0.1:18080/login?next=/a"), &redirect("http://localhost:3000/login?next=/a"), &default_rules()).verdict, "same");
+        assert_eq!(compare_responses(&redirect("/login"), &redirect("http://127.0.0.1:3000/login"), &default_rules()).verdict, "same");
+        let c = compare_responses(&redirect("/login"), &redirect("/signin"), &default_rules());
+        assert_eq!(kinds(&c), vec![("header".to_string(), "location".to_string())]);
+        assert_eq!(location_path(&BTreeMap::from([("location".to_string(), "https://sso.example.com/x".to_string())])).as_deref(), Some("https://sso.example.com/x"));
+    }
+
+    /// 저장·화면에 두는 한쪽 응답: 머리글은 content-type·Location 만, 큰 JSON 본문은 앞부분 글자만
+    #[test]
+    fn stored_side_keeps_a_small_body_and_two_headers() {
+        let mut ok = live_json(200, json!({ "a": 1 }));
+        if let Ok(live) = ok.as_mut() {
+            live.headers.insert("set-cookie".into(), "SID (값은 보이지 않음)".into());
+            live.headers.insert("x-engine".into(), "legacy".into());
+        }
+        let side = side_json(&ok, 12);
+        assert_eq!(side["body"], json!({ "a": 1 }));
+        assert_eq!(side["headers"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["content-type"]);
+        assert_eq!((side["status"].clone(), side["durationMs"].clone(), side["bodyCut"].clone()), (json!(200), json!(12), json!(false)));
+        let rows: Vec<Value> = (0..3000).map(|i| json!({ "id": i, "title": "x".repeat(40) })).collect();
+        let side = side_json(&live_json(200, json!({ "items": rows })), 1);
+        assert!(side["body"].is_null() && side["bodyCut"] == json!(true));
+        assert_eq!(side["text"].as_str().unwrap().chars().count(), RESPONSE_TEXT_LIMIT);
+        let down = side_json(&Err(LiveFailure { status: None, message: "연결 실패".into(), timed_out: false }), 5);
+        assert_eq!((down["status"].clone(), down["error"].clone()), (Value::Null, json!("연결 실패")));
+    }
+
+    /// 이진 본문(파일 내려받기): 바이트끼리 견주고(깨진 바이트만 달라도 다름), 화면·저장에는 글 대신 크기만 둔다
+    #[test]
+    fn binary_bodies_are_compared_by_bytes_and_shown_by_size() {
+        let raw = |bytes: &[u8]| Ok(LiveResponse { status: 200, headers: BTreeMap::from([("content-type".to_string(), "application/octet-stream".to_string())]), body: bytes.to_vec(), truncated: false });
+        // 글자로 바꾸면 둘 다 'PK..\u{FFFD}' 로 같아 보이는 두 파일
+        let (a, b) = (raw(b"PK\x03\x04\x00\xff\xfe-x"), raw(b"PK\x03\x04\x00\xfe\xff-x"));
+        let c = compare_responses(&a, &b, &default_rules());
+        assert_eq!(c.verdict, "different", "{:?}", c.diffs);
+        assert_eq!(kinds(&c), vec![("body".to_string(), String::new())]);
+        assert!(c.line.contains("이진 9바이트 ↔ 이진 9바이트"), "{}", c.line);
+        assert_eq!(compare_responses(&a, &raw(b"PK\x03\x04\x00\xff\xfe-x"), &default_rules()).verdict, "same");
+        // NUL 이 든 UTF-8 도 글로 보이지 않는다. 글 ↔ 이진 파일은 본문 형식이 다르다
+        assert!(looks_binary(b"a\x00b") && !looks_binary("한글 글".as_bytes()));
+        // 256KiB 에서 끊겨 끝 글자가 반만 남은 글은 글이다
+        let cut = &"가나다".as_bytes()[..7];
+        assert!(!looks_binary(cut));
+        let c = compare_responses(&raw(b"plain"), &raw(b"a\x00b"), &default_rules());
+        assert!(c.line.contains("본문 다름: 글 ↔ 이진 파일"), "{}", c.line);
+        let side = side_json(&a, 3);
+        assert_eq!((side["body"].clone(), side["text"].clone()), (Value::Null, json!("(이진 본문 9바이트 · 글로 보이지 않음)")));
+    }
+
+    /// 저장 직전에 NUL 을 대체 글자로 바꾼다(PostgreSQL 의 jsonb·text 는 NUL 을 받지 못해 저장이 통째로 실패한다). 칸 이름도 바꾼다
+    #[test]
+    fn stored_results_never_carry_nul_characters() {
+        let got = without_nul(json!({ "a\u{0}b": ["x\u{0}", { "k": "y\u{0}z" }], "n": 1, "t": "그대로" }));
+        assert_eq!(got, json!({ "a\u{FFFD}b": ["x\u{FFFD}", { "k": "y\u{FFFD}z" }], "n": 1, "t": "그대로" }));
+        assert!(!serde_json::to_string(&got).unwrap().contains("\\u0000"));
+    }
+
+    /// 비밀번호·토큰류 칸은 견주기는 실제 값으로 하되, 돌려주고 저장하는 본문과 차이 목록에서는 값을 가린다(칸 이름·있는지·참거짓은 남김)
+    #[test]
+    fn secret_fields_are_compared_but_never_kept() {
+        let mut body = json!({ "user": { "email": "kim@example.com", "password": "pw-1234", "accessToken": "jwt.a", "credentials": { "pin": 1234 }, "tokenExpired": false } });
+        hide_secrets(&mut body, false);
+        assert_eq!(body, json!({ "user": { "email": "kim@example.com", "password": SECRET_HIDDEN, "accessToken": SECRET_HIDDEN, "credentials": { "pin": SECRET_HIDDEN }, "tokenExpired": false } }));
+        // 작가(author) 같은 이름은 비밀값이 아니다
+        assert!(!secret_name("author") && secret_name("refresh_token") && secret_name("API_KEY") && secret_name("userPwd"));
+        let a = live_json(200, json!({ "user": { "username": "kim", "token": "jwt.legacy.aaa" } }));
+        let b = live_json(200, json!({ "user": { "username": "kim", "token": "jwt.new.bbb" } }));
+        let mut c = compare_responses(&a, &b, &default_rules());
+        assert_eq!((c.verdict, kinds(&c)), ("different", vec![("value".to_string(), "user.token".to_string())]));
+        hide_secret_diffs(&mut c.diffs);
+        assert_eq!((c.diffs[0]["asIs"].clone(), c.diffs[0]["toBe"].clone()), (json!(SECRET_HIDDEN), json!(SECRET_HIDDEN)));
+        let side = side_json(&a, 1).to_string();
+        assert!(!side.contains("jwt.legacy") && side.contains("kim"), "{side}");
+        // '값 비교에서 뺄 칸'에 적으면 같다
+        let rules = IgnoreRules::new(&clean_ignore_list(Some(&["token".into()])));
+        assert_eq!(compare_responses(&a, &b, &rules).verdict, "same");
+    }
+
+    /// 시간 초과는 연결 실패와 다르게 알린다(서버는 떠 있다. 다시 견주거나 조회 범위를 줄인다)
+    #[test]
+    fn a_timed_out_side_is_not_reported_as_a_refused_connection() {
+        let slow: Result<LiveResponse, LiveFailure> = Err(LiveFailure { status: None, message: "응답 시간 초과(5초 안에 응답하지 않음)".into(), timed_out: true });
+        let c = compare_responses(&live_json(200, json!({})), &slow, &default_rules());
+        assert_eq!((c.verdict, c.line.as_str()), ("error", "TO-BE 응답 시간 초과"));
+        assert!(c.notes.iter().any(|n| n.contains("5초까지 기다립니다")), "{:?}", c.notes);
+        assert!(!c.notes.iter().any(|n| n.contains("서버가 떠 있는지")), "{:?}", c.notes);
+        let down: Result<LiveResponse, LiveFailure> = Err(LiveFailure { status: None, message: "연결 실패".into(), timed_out: false });
+        let c = compare_responses(&down, &slow, &default_rules());
+        assert_eq!(c.line, "AS-IS 연결 실패 · TO-BE 응답 시간 초과");
+        assert!(c.notes.iter().any(|n| n.contains("서버가 떠 있는지")) && c.notes.iter().any(|n| n.contains("5초까지")), "{:?}", c.notes);
+    }
+
+    /// 두 시스템이 같은 응답이지만 성공(2xx)이 아니면(로그인으로 보낸 3xx, 같은 오류) 같음으로 두되 요약 줄을 '성공 경로 미확인'으로 시작한다(F-2).
+    /// 세션 로그인 레거시를 Spring Boot 3 로 다시 만들면 보호된 GET 이 양쪽 모두 302 /login 이라 업무 응답을 하나도 견주지 않고 통과율 100% 가 되던 재현.
+    /// 3xx 는 어디로 보냈는지를 단일 실호출과 같은 말로 적되 Location 의 경로만 쓴다(이 컴퓨터 주소·쿼리는 뺀다). 2xx 같음의 요약 줄은 빈 글 그대로
+    #[test]
+    fn same_answers_that_are_not_success_are_marked_unconfirmed() {
+        let redirect = |loc: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("location".to_string(), loc.to_string());
+            Ok(LiveResponse { status: 302, headers, body: Vec::new(), truncated: false })
+        };
+        let c = compare_responses(&redirect("http://127.0.0.1:18080/login?next=/api/orders&token=abc"), &redirect("http://localhost:3000/login?next=/api/orders&token=abc"), &default_rules());
+        assert_eq!(c.verdict, "same");
+        assert_eq!(c.line, "성공 경로 미확인(HTTP 302 · 로그인 페이지로 보냄 · 인증 필요(Location: /login))");
+        assert!(!c.line.contains("127.0.0.1") && !c.line.contains("token=") && !c.line.contains("18080"), "{}", c.line);
+        assert!(c.notes.iter().any(|n| n.contains("성공 경로를 확인한 것은 아닙니다") && n.contains("Authorization")), "{:?}", c.notes);
+        // 로그인이 아닌 곳으로 보낸 3xx
+        let c = compare_responses(&redirect("/home"), &redirect("/home"), &default_rules());
+        assert_eq!(c.line, "성공 경로 미확인(HTTP 302 · 다른 주소로 보냄(Location: /home))");
+        // 두 시스템의 같은 오류
+        let c = compare_responses(&live_json(401, json!({ "error": "x" })), &live_json(401, json!({ "error": "x" })), &default_rules());
+        assert_eq!((c.verdict, c.line.as_str()), ("same", "성공 경로 미확인(HTTP 401 · 두 시스템 모두 같은 오류)"));
+        assert!(c.notes.iter().any(|n| n.contains("성공 경로를 확인한 것은 아닙니다")), "{:?}", c.notes);
+        // 2xx 같음은 빈 줄, 다르면 평소 요약(상태부터)
+        let c = compare_responses(&live_json(200, json!({ "a": 1 })), &live_json(200, json!({ "a": 1 })), &default_rules());
+        assert_eq!((c.verdict, c.line.as_str()), ("same", ""));
+        assert!(!c.notes.iter().any(|n| n.contains("성공 경로")), "{:?}", c.notes);
+        let c = compare_responses(&redirect("/login"), &live_json(200, json!({})), &default_rules());
+        assert!(c.verdict == "different" && c.line.starts_with("상태 302 ↔ 200"), "{}", c.line);
+        // 이 규칙 전에 저장된 결과(요약 줄이 빈 글)도 읽을 때 앞머리를 채운다. 이미 있으면 그대로
+        assert_eq!(stored_diff_summary("same", Some(302), String::new()), "성공 경로 미확인(HTTP 302)");
+        assert_eq!(stored_diff_summary("same", Some(404), "성공 경로 미확인(HTTP 404 · 두 시스템 모두 같은 오류)".into()), "성공 경로 미확인(HTTP 404 · 두 시스템 모두 같은 오류)");
+        assert_eq!(stored_diff_summary("same", Some(200), String::new()), "");
+        assert_eq!(stored_diff_summary("different", Some(404), "상태 404 ↔ 200".into()), "상태 404 ↔ 200");
+        assert_eq!(stored_diff_summary("error", None, "TO-BE 연결 실패".into()), "TO-BE 연결 실패");
+    }
+
+    /// 보여 주는 보낸 주소(결과·저장·감사 기록): 이름이 비밀값 꼴인 쿼리·경로값 자리에는 값 대신 가린 글을 둔다. 보내는 주소는 실제 값 그대로
+    #[test]
+    fn secret_query_and_path_values_are_hidden_in_the_shown_address() {
+        let path = BTreeMap::from([("token".to_string(), "reset-SEKRIT".to_string()), ("id".to_string(), "7".to_string())]);
+        let query = BTreeMap::from([
+            ("access_token".to_string(), "SEKRIT-TOKEN-123".to_string()),
+            ("page".to_string(), "2".to_string()),
+            ("apiKey".to_string(), String::new()),
+        ]);
+        let template = "/api/users/{id}/reset/{token}";
+        assert_eq!(resolve_request_path(template, &path, &query), "/api/users/7/reset/reset-SEKRIT?access_token=SEKRIT-TOKEN-123&page=2");
+        assert_eq!(shown_request_path(template, &path, &query), format!("/api/users/7/reset/{SECRET_HIDDEN}?access_token={SECRET_HIDDEN}&page=2"));
+        // 비운 경로값은 보낸 대로(sample-1. 비밀값이 아니다), 비밀값이 아닌 이름은 그대로
+        assert_eq!(shown_request_path("/api/reset/{token}", &BTreeMap::new(), &BTreeMap::new()), "/api/reset/sample-1");
+        let plain = BTreeMap::from([("author".to_string(), "kim".to_string())]);
+        assert_eq!(shown_request_path("/api/articles", &BTreeMap::new(), &plain), "/api/articles?author=kim");
+    }
+
+    /// 실호출·동작 비교의 실패 글에는 보낸 주소(reqwest 의 ' for url (…)')가 없다. 쿼리에 든 토큰이 실패 글을 거쳐 결과·저장·감사 기록에 남지 않게
+    #[tokio::test]
+    async fn failure_messages_do_not_carry_the_request_address() {
+        let port = {
+            let idle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            idle.local_addr().unwrap().port()
+        };
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let err = client.get(format!("http://127.0.0.1:{port}/notices?access_token=SEKRIT-TOKEN-123")).send().await.unwrap_err();
+        assert!(err.to_string().contains("SEKRIT-TOKEN-123"), "reqwest 글에는 보낸 주소가 든다: {err}");
+        let fail = live_failure(None, "연결 실패", &err);
+        assert!(!fail.message.contains("SEKRIT") && !fail.message.contains("for url"), "{}", fail.message);
+        assert!(fail.message.starts_with("연결 실패(그 주소·포트에서 듣는 서버가 없음)"), "{}", fail.message);
+        let side = side_json(&Err(fail), 1).to_string();
+        assert!(!side.contains("SEKRIT"), "{side}");
     }
 }

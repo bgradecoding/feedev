@@ -437,13 +437,16 @@ class NoticeLiveBackend:
 class FixedBackend:
     """mode: slow(3초 뒤 JSON) · big(300KiB 넘는 JSON) · bightml(300KiB 넘는 text/html) · html(200 text/html) · wrong(계약과 다른 JSON 200)
     · nocontent(204, 본문 없음) · forbidden(403 text/plain) · notices(목록을 notices 로 맡긴 공지 목록) · envelope({success, response:{…}, error} 로 싼 공지 목록)
-    · emoji·exact·over(text/plain 글자 본문: 이모지 9000자, 정확히 16384자, 16385자). 받은 경로를 모은다"""
+    · emoji·exact·over(text/plain 글자 본문: 이모지 9000자, 정확히 16384자, 16385자)
+    · camel(표기만 다른 이름 total_count·next_cursor) · unauth(계약에 선언한 401) · redirect(302 → /login, 세션 쿠키) · created(201 로 온 공지 목록).
+    받은 경로와 머리글을 모은다"""
 
     NOTICE = {'id': '00000000-0000-4000-8000-000000000001', 'title': '정기 점검 안내', 'body': '예시 본문', 'published_at': '2026-11-28', 'pinned': False}
 
     def __init__(self, mode):
         outer = self
         self.paths = []
+        self.headers_seen = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -451,8 +454,10 @@ class FixedBackend:
 
             def do_GET(self):
                 outer.paths.append(self.path)
+                outer.headers_seen.append({k.lower(): v for k, v in self.headers.items()})
                 ctype = 'application/json'
                 status = 200
+                extra = []
                 if mode == 'slow':
                     time.sleep(3)
                     raw = b'{"items":[],"totalCount":0}'
@@ -472,6 +477,16 @@ class FixedBackend:
                     raw = json.dumps({'notices': [FixedBackend.NOTICE], 'nextCursor': None, 'totalCount': 1}, ensure_ascii=False).encode('utf-8')
                 elif mode == 'envelope':
                     raw = json.dumps({'success': True, 'response': {'items': [FixedBackend.NOTICE], 'nextCursor': None, 'totalCount': 1}, 'error': None}, ensure_ascii=False).encode('utf-8')
+                elif mode == 'camel':
+                    raw = json.dumps({'items': [FixedBackend.NOTICE], 'next_cursor': None, 'total_count': 1}, ensure_ascii=False).encode('utf-8')
+                elif mode == 'unauth':
+                    status, raw = 401, b'{"error":{"code":"AUTH_REQUIRED","message":"token"}}'
+                elif mode == 'redirect':
+                    status, raw = 302, b''
+                    extra = [('Location', '/login'), ('Set-Cookie', 'JSESSIONID=secret-session-value; Path=/; HttpOnly')]
+                elif mode == 'created':
+                    status = 201
+                    raw = json.dumps({'items': [FixedBackend.NOTICE], 'nextCursor': None, 'totalCount': 1}, ensure_ascii=False).encode('utf-8')
                 elif mode in ('emoji', 'exact', 'over'):
                     # 글자 본문의 잘림 표시 재료: 이모지 9000자(UTF-16 으로는 18000 단위라 한도보다 길지만 글자는 한도보다 적어 잘리지 않음),
                     # 정확히 한도(16384자, 잘리지 않음), 한도보다 한 자 더(잘림)
@@ -482,6 +497,8 @@ class FixedBackend:
                     raw = '<!doctype html><html><head><title>앱</title></head><body><div id="root"></div></body></html>'.encode('utf-8')
                 try:
                     self.send_response(status)
+                    for k, v in extra:
+                        self.send_header(k, v)
                     if status != 204:
                         self.send_header('Content-Type', ctype)
                         self.send_header('Content-Length', str(len(raw)))
@@ -490,6 +507,116 @@ class FixedBackend:
                         self.wfile.write(raw)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        return f'http://127.0.0.1:{self.port}'
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+# ==============================================================================
+# 1-4. 동작 비교(AS-IS ↔ TO-BE) 재료: Conduit 경로에 정해 둔 응답으로 답하는 두 서버
+# ==============================================================================
+class TwinBackend:
+    """variant: asis(기존 시스템) · same(같은 응답. 시각과 견주지 않는 머리글만 다름) · diff(다른 응답: 제목 값, 빠진 칸·더한 칸,
+    목록 건수 이름 표기, 관리자 목록 403). 받은 요청(메서드·경로·Authorization·Cookie·본문)을 모은다.
+    글 번호(slug)로 고르는 특별한 응답: binary-file(파일 내려받기. 깨진 바이트 하나만 두 시스템이 다름), nul-text(글에 \\u0000 이 든 JSON),
+    slow-one(asis 가 아니면 6초 뒤에 응답: 5초 시간 초과), missing-one(두 시스템 모두 404).
+    쿼리 feedev_case=login 이 붙은 GET 은 경로와 상관없이 세션 로그인 레거시처럼 로그인 화면으로 보낸다(302. 두 시스템 모두, 이 컴퓨터 주소의 이름·포트만 다름)"""
+
+    ARTICLE = {'id': 'AR-01', 'slug': 'matrix-api-xray-guide', 'title': '매트릭스 API 설계 가이드', 'description': '화면과 API 연결',
+               'body': '본문 예시', 'favoritesCount': 7, 'createdAt': '2026-11-28T09:00:00Z'}
+
+    def __init__(self, variant):
+        outer = self
+        self.variant = variant
+        self.seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _record(self, body):
+                outer.seen.append({'method': self.command, 'path': self.path, 'auth': self.headers.get('Authorization'),
+                                   'cookie': self.headers.get('Cookie'), 'body': body})
+
+            def _send(self, code, payload):
+                self._send_raw(code, 'application/json; charset=utf-8', json.dumps(payload, ensure_ascii=False).encode('utf-8'))
+
+            def _send_raw(self, code, ctype, raw):
+                try:
+                    self.send_response(code)
+                    self.send_header('Content-Type', ctype)
+                    # 견주지 않는 머리글(엔진 이름)은 두 시스템이 다르다
+                    self.send_header('X-Engine', 'legacy-spring' if variant == 'asis' else 'node-nest')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except (BrokenPipeError, ConnectionResetError):
+                    # 시간 초과로 FEEDEV 가 먼저 끊은 응답(slow-one)
+                    pass
+
+            def _article(self):
+                art = dict(TwinBackend.ARTICLE)
+                if variant != 'asis':
+                    art['createdAt'] = '2026-12-01T10:00:00Z'
+                if variant == 'diff':
+                    art['title'] = '매트릭스 API 설계 안내서'
+                    del art['favoritesCount']
+                    art['tagList'] = ['api']
+                return art
+
+            def _redirect(self, location):
+                self.send_response(302)
+                self.send_header('Location', location)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_GET(self):
+                self._record(None)
+                path = urllib.parse.urlparse(self.path).path.rstrip('/')
+                if urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get('feedev_case') == ['login']:
+                    host = '127.0.0.1' if variant == 'asis' else 'localhost'
+                    return self._redirect(f'http://{host}:{self.server.server_address[1]}/login?next={urllib.parse.quote(path)}')
+                if path == '/api/articles':
+                    count_key = 'articles_count' if variant == 'diff' else 'articlesCount'
+                    return self._send(200, {'articles': [self._article()], count_key: 1})
+                if re.match(r'^/api/articles/[^/]+/comments$', path):
+                    return self._send(200, {'comments': [{'id': 'CM-01', 'body': '좋은 글입니다', 'author': 'kim_demo'}], 'totalCount': 1})
+                if path == '/api/articles/binary-file':
+                    return self._send_raw(200, 'application/octet-stream', b'PK\x03\x04\x00\x00' + (b'\xff\xfe' if variant == 'asis' else b'\xfe\xff') + b'-export')
+                if path == '/api/articles/nul-text':
+                    return self._send_raw(200, 'application/json; charset=utf-8', b'{"article":{"slug":"nul-text","title":"a\\u0000b"}}')
+                if path == '/api/articles/slow-one' and variant != 'asis':
+                    time.sleep(6)
+                if path == '/api/articles/missing-one':
+                    return self._send(404, {'error': {'code': 'NOT_FOUND'}})
+                if re.match(r'^/api/articles/[^/]+$', path):
+                    return self._send(200, {'article': self._article()})
+                if path == '/api/admin/articles':
+                    return self._send(403, {'error': {'code': 'FORBIDDEN'}}) if variant == 'diff' else self._send(200, {'items': []})
+                if path == '/api/tags':
+                    return self._send(200, {'tags': ['api', 'design']})
+                return self._send(404, {'error': {'code': 'NOT_FOUND'}})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                raw = self.rfile.read(length) if length > 0 else b''
+                body = json.loads(raw.decode('utf-8')) if raw else None
+                self._record(body)
+                path = urllib.parse.urlparse(self.path).path.rstrip('/')
+                if path == '/api/users/login':
+                    return self._send(200, {'user': {'username': 'kim_demo', 'token': 'jwt.demo.token'}})
+                if path == '/api/articles':
+                    return self._send(201, {'article': self._article()})
+                return self._send(201, {'ok': True})
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.port = self.server.server_address[1]
@@ -657,11 +784,21 @@ const pickApi = async (iid) => {
   pick.click();
   await until(() => shownIf() === iid);
 };
+// 앱이 그 버전의 원본을 받아 화면을 다시 띄웠는지: 화면 주소가 그 버전(/v/<id>/)이고, 앞 화면 문서(before)가 아닌 새 문서가 다 읽혔다.
+// 고르기 칸 값(시험이 넣거나 받아 오기가 다시 그림)과 남아 있는 앞 화면의 data-screen 은 원본을 받기 전에도 맞으므로 기다릴 조건이 되지 못한다
+const versionShown = (id, before) => {
+  const f = $('screen');
+  const doc = f.contentDocument;
+  return f.src.includes(`/v/${id}/`) && Boolean(doc) && doc !== before && doc.readyState === 'complete'
+    && doc.location.pathname.includes(`/v/${id}/`) && Boolean(doc.body?.dataset.screen);
+};
+const untilVersion = (id, before, ms = 8000) => until(() => versionShown(id, before), ms);
 const selectVersion = async (id) => {
+  const before = $('screen').contentDocument;
   const sel = $('sel-version');
   sel.value = id;
   sel.dispatchEvent(new Event('change'));
-  await until(() => $('sel-version').value === id && $('screen').contentDocument?.body?.dataset.screen);
+  await untilVersion(id, before);
   await wait(500);
 };
 // 회의용 보기·고객에게 보이는 글: 인스펙터의 탭마다 글(응답 확인 탭은 한 번 실행한 결과까지), 화면 배지·안내문,
@@ -1056,6 +1193,259 @@ export default router;
                   list_drift)
 
     # ==========================================================================
+    # Phase C2. 동작 비교(UX-27): 같은 요청을 AS-IS(기존)·TO-BE(새) 두 루프백 서버에 나란히 보내 응답끼리 견주기 ·
+    #           뺄 칸 · 오류 · 모든 API(쓰기 요청은 켰을 때만) · 저장 · 요약(이름 대조 이관률과 따로) · 관문
+    # ==========================================================================
+    twin_asis, twin_same, twin_diff = TwinBackend('asis'), TwinBackend('same'), TwinBackend('diff')
+    extra_srvs.extend([twin_asis, twin_same, twin_diff])
+    asis_base, same_base, diff_base = twin_asis.start(), twin_same.start(), twin_diff.start()
+    CMP = '/p/conduit-ade/api/backend/equivalence'
+    v1_ids = [i['id'] for i in model_v1['interfaces']]
+    v1_writes = [i['id'] for i in model_v1['interfaces'] if i['method'].upper() in ('POST', 'PUT', 'PATCH', 'DELETE')]
+    cmp_one = {'version': 'v0.1', 'view': 'internal', 'interfaceId': get_art_if['id'], 'asIsUrl': asis_base, 'pathParams': {'slug': 'matrix-api-xray-guide'},
+               'headers': {'authorization': 'Token twin-demo', 'cookie': 'JSESSIONID=never-sent'}}
+    compare_audit = lambda where='': (lambda got: None if got is None else int(got or 0))(
+        sql(f"select count(*) from audit_log where action = 'design.backend_compare'{(' and ' + where) if where else ''}"))
+    cmp_attempts_0 = compare_audit("detail->>'phase' = 'attempt'")
+
+    eq_same = expect('동작 비교: 같은 응답을 주는 새 시스템과 나란히 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': same_base})
+    r_same = (eq_same.get('results') or [{}])[0] if isinstance(eq_same, dict) else {}
+    check('같은 요청을 두 서버에 똑같이 보냄(메서드·경로·Authorization) · 쿠키는 넘기지 않고 버렸다고 알림',
+          bool(twin_asis.seen) and twin_asis.seen[-1] == twin_same.seen[-1] and twin_asis.seen[-1]['auth'] == 'Token twin-demo'
+          and twin_asis.seen[-1]['cookie'] is None and twin_asis.seen[-1]['path'] == '/api/articles/matrix-api-xray-guide'
+          and 'cookie' in (eq_same.get('droppedHeaders') or []),
+          {'asis': twin_asis.seen[-1:], 'same': twin_same.seen[-1:], 'dropped': eq_same.get('droppedHeaders')})
+    check('시각(createdAt)만 다른 응답은 같음 · 값을 견주지 않은 칸으로 알리고 다른 점 요약은 빈 글 · 두 응답 본문과 보낸 머리글 이름(값 없이)을 돌려줌',
+          r_same.get('verdict') == 'same' and 'article.createdAt' in (r_same.get('ignored') or []) and r_same.get('diffSummary') == ''
+          and (((r_same.get('asIs') or {}).get('body') or {}).get('article') or {}).get('createdAt') == '2026-11-28T09:00:00Z'
+          and (((r_same.get('toBe') or {}).get('body') or {}).get('article') or {}).get('createdAt') == '2026-12-01T10:00:00Z'
+          and (r_same.get('request') or {}).get('headers') == ['authorization'] and 'twin-demo' not in json.dumps(r_same.get('request'))
+          and 'createdAt' in (eq_same.get('ignoreFields') or []),
+          r_same)
+
+    eq_diff = expect('동작 비교: 다른 응답을 주는 새 시스템과 나란히 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': diff_base})
+    r_diff = (eq_diff.get('results') or [{}])[0] if isinstance(eq_diff, dict) else {}
+    diff_kinds = {(d.get('kind'), d.get('path')) for d in r_diff.get('differences') or []}
+    check('다른 응답은 다름 · 값(article.title)·새 시스템에 없는 칸(favoritesCount)·새 시스템에만 있는 칸(tagList)을 자리와 함께 알리고, 요약 줄에는 값을 넣지 않음',
+          r_diff.get('verdict') == 'different'
+          and {('value', 'article.title'), ('missing', 'article.favoritesCount'), ('extra', 'article.tagList')} <= diff_kinds
+          and 'article.title' in r_diff.get('diffSummary', '') and '설계 가이드' not in r_diff.get('diffSummary', '') and '안내서' not in r_diff.get('diffSummary', ''),
+          r_diff)
+    eq_ign = expect('뺄 칸을 바꿔 견줌(title 값은 견주지 않고 시각은 견줌)', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': diff_base, 'ignoreFields': ['title']})
+    r_ign = (eq_ign.get('results') or [{}])[0] if isinstance(eq_ign, dict) else {}
+    ign_kinds = {(d.get('kind'), d.get('path')) for d in r_ign.get('differences') or []}
+    check('뺄 칸을 바꾸면 그 칸(title)의 값은 견주지 않고 기본 칸(createdAt)은 다시 견주며, 있는지의 차이는 그대로 셈',
+          ('value', 'article.title') not in ign_kinds and 'article.title' in (r_ign.get('ignored') or []) and ('value', 'article.createdAt') in ign_kinds
+          and ('missing', 'article.favoritesCount') in ign_kinds and r_ign.get('ignoreFields') == ['title'],
+          r_ign)
+
+    # 글이 아닌 응답과 느린 응답(2차 점검): 파일 내려받기·NUL 이 든 글도 저장이 실패하지 않고(PostgreSQL 은 NUL 을 받지 못한다),
+    # 파일은 바이트끼리 견주며, 5초 안에 응답하지 않은 쪽은 연결 실패가 아니라 시간 초과로 알린다
+    first_result = lambda got: ((got.get('results') or [{}])[0] if isinstance(got, dict) else {})
+    r_bin = first_result(expect('파일 내려받기(이진) 응답도 나란히 비교해 저장(200)', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': same_base, 'pathParams': {'slug': 'binary-file'}}))
+    check('이진 응답은 바이트끼리 견주고(깨진 바이트 하나만 달라도 다름) 화면에는 글 대신 크기만 보임',
+          r_bin.get('verdict') == 'different' and '본문 다름: 이진 ' in r_bin.get('diffSummary', '')
+          and str((r_bin.get('asIs') or {}).get('text') or '').startswith('(이진 본문 ') and (r_bin.get('asIs') or {}).get('body') is None,
+          r_bin)
+    r_nul = first_result(expect('글에 NUL(\\u0000)이 든 JSON 응답도 나란히 비교해 저장(200)', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': same_base, 'pathParams': {'slug': 'nul-text'}}))
+    check('NUL 이 든 같은 응답은 같음', r_nul.get('verdict') == 'same', r_nul)
+    r_slow = first_result(expect('새 시스템이 5초 안에 응답하지 않아도 비교 요청은 200', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': same_base, 'pathParams': {'slug': 'slow-one'}}))
+    check("5초 안에 응답하지 않은 쪽은 '응답 시간 초과'로 알리고(연결 실패 아님) 다시 견주거나 조회 범위를 줄이라고 안내",
+          r_slow.get('verdict') == 'error' and r_slow.get('diffSummary') == 'TO-BE 응답 시간 초과'
+          and any('5초까지 기다립니다' in n for n in r_slow.get('notes') or []) and not any('떠 있는지' in n for n in r_slow.get('notes') or [])
+          and (r_slow.get('asIs') or {}).get('status') == 200,
+          r_slow)
+
+    # 모든 API: 계약의 예시 요청을 쓰고, 쓰기 요청(POST 등)은 켰을 때만 보낸다
+    seen_a, seen_s = len(twin_asis.seen), len(twin_same.seen)
+    eq_all = expect('이 버전의 모든 API 를 계약의 예시 요청으로 비교(쓰기 요청은 보내지 않음)', 'dev', 'POST', CMP, 200,
+                    {'version': 'v0.1', 'view': 'internal', 'all': True, 'asIsUrl': asis_base, 'toBeUrl': same_base, 'headers': {'authorization': 'Token twin-demo'}})
+    res_all = (eq_all.get('results') or []) if isinstance(eq_all, dict) else []
+    got_a, got_s = twin_asis.seen[seen_a:], twin_same.seen[seen_s:]
+    check('모든 API 비교는 설계의 API 마다 결과를 내고, 쓰기 요청은 보내지 않고 건너뛰었다고 알림(두 서버 모두 쓰기 요청을 받지 않음)',
+          [x.get('interfaceId') for x in res_all] == v1_ids and bool(v1_writes)
+          and all(x.get('verdict') == 'skipped' and '쓰기 요청' in x.get('diffSummary', '') for x in res_all if x.get('interfaceId') in v1_writes)
+          and all(x.get('verdict') == 'same' for x in res_all if x.get('interfaceId') not in v1_writes)
+          and len(got_a) == len(got_s) == len(v1_ids) - len(v1_writes) and all(x['method'] == 'GET' for x in got_a + got_s) and got_a == got_s,
+          {'results': [(x.get('interfaceId'), x.get('verdict')) for x in res_all], 'writes': v1_writes, 'sent': len(got_a)})
+    sum_all = eq_all.get('summary') or {} if isinstance(eq_all, dict) else {}
+    check('모든 API 비교 뒤 요약: 전체는 그 버전 설계의 API 수, API 마다 가장 최근 결과로 셈(건너뛴 쓰기 요청은 아직 견주지 않은 API)',
+          sum_all.get('version') == 'v0.1' and sum_all.get('total') == len(v1_ids) and sum_all.get('same') == len(v1_ids) - len(v1_writes)
+          and sum_all.get('different') == 0 and sum_all.get('errors') == 0,
+          sum_all)
+    seen_a, seen_s = len(twin_asis.seen), len(twin_same.seen)
+    eq_w = expect('쓰기 요청도 보내기를 켜면 POST 도 두 서버에 보냄', 'dev', 'POST', CMP, 200,
+                  {'version': 'v0.1', 'view': 'internal', 'all': True, 'includeWrites': True, 'asIsUrl': asis_base, 'toBeUrl': same_base})
+    posts_a = [x for x in twin_asis.seen[seen_a:] if x['method'] != 'GET']
+    posts_s = [x for x in twin_same.seen[seen_s:] if x['method'] != 'GET']
+    check('쓰기 요청도 보내기를 켜면 쓰기 API 도 계약의 예시 요청(본문 포함)으로 두 서버에 같게 보내 견줌',
+          len(posts_a) == len(v1_writes) and posts_a == posts_s and any(x['body'] for x in posts_a)
+          and all(x.get('verdict') == 'same' for x in (eq_w.get('results') or [])),
+          {'posts': posts_a, 'results': [(x.get('interfaceId'), x.get('verdict'), x.get('diffSummary')) for x in (eq_w.get('results') or [])]})
+
+    # 비밀값(2차 점검): 견주기는 실제 값으로 하되, 돌려주는 결과와 저장한 결과에는 로그인 응답의 토큰·보낸 본문의 비밀번호류 값을 남기지 않는다
+    def secret_values(v, inside=False):
+        if isinstance(v, dict):
+            return [x for k, c in v.items() for x in secret_values(c, inside or any(p in re.sub(r'[^0-9a-z]', '', k.lower()) for p in ('password', 'token', 'secret')))]
+        if isinstance(v, list):
+            return [x for c in v for x in secret_values(c, inside)]
+        return [str(v)] if inside and isinstance(v, str) and len(v) >= 6 else []
+    w_text = json.dumps(eq_w, ensure_ascii=False)
+    login_sent = any(urllib.parse.urlparse(x['path']).path.rstrip('/') == '/api/users/login' for x in posts_a)
+    sent_secrets = [v for x in posts_a for v in secret_values(x['body'])]
+    stored_text = sql("select coalesce(string_agg(e.detail::text, ' '), '') from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade'") or ''
+    check('비밀번호·토큰류 칸은 견주되, 돌려준 결과와 저장한 결과에는 값을 남기지 않고 가렸다고 적음(로그인 응답의 토큰, 보낸 본문의 비밀번호)',
+          login_sent and 'jwt.demo.token' not in w_text and 'jwt.demo.token' not in stored_text and '(비밀값 · 저장하지 않음)' in w_text
+          and all(v not in w_text and v not in stored_text for v in sent_secrets),
+          {'login': login_sent, 'secrets': sent_secrets, 'masked': '(비밀값 · 저장하지 않음)' in w_text, 'token': 'jwt.demo.token' in w_text})
+
+    saved = expect('저장된 동작 비교 결과(v0.1, API 마다 가장 최근)', 'dev', 'GET', f'{CMP}?version=v0.1&view=internal', 200)
+    saved_by = {r.get('interfaceId'): r for r in (saved.get('results') or [])} if isinstance(saved, dict) else {}
+    saved_art = saved_by.get(get_art_if['id']) or {}
+    check('저장된 결과는 다시 들어와도 보임: API 마다 가장 최근 결과(두 주소·두 응답·차이 목록·누가·언제), 설계 차례로',
+          list(saved_by) == v1_ids and saved_art.get('verdict') == 'same' and saved_art.get('asIsUrl') == asis_base and saved_art.get('toBeUrl') == same_base
+          and (((saved_art.get('asIs') or {}).get('body') or {}).get('article') or {}).get('slug') == 'matrix-api-xray-guide'
+          and saved_art.get('checkedBy') == '시험 개발자' and bool(saved_art.get('checkedAt')),
+          {k: saved_art.get(k) for k in ('verdict', 'asIsUrl', 'toBeUrl', 'checkedBy', 'checkedAt')})
+
+    # 요약에는 다름·오류가 따로 세진다: 목록 API 는 다른 새 시스템(건수 이름 표기), 관리자 목록은 상태가 다름, 글 API 는 새 시스템이 떠 있지 않음
+    list_if = next((i for i in model_v1['interfaces'] if i['method'] == 'GET' and i['path'].rstrip('/') == '/api/articles'), None)
+    admin_if = next((i for i in model_v1['interfaces'] if i['method'] == 'GET' and i['path'].rstrip('/') == '/api/admin/articles'), None)
+    check('동작 비교 재료: v0.1 에 목록·관리자 목록 API 가 있음', list_if is not None and admin_if is not None, v1_ids)
+    if list_if and admin_if:
+        eq_list = expect('목록 API 를 다른 새 시스템과 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'interfaceId': list_if['id'], 'pathParams': {}, 'toBeUrl': diff_base})
+        r_list = (eq_list.get('results') or [{}])[0] if isinstance(eq_list, dict) else {}
+        name_pair = next((d for d in r_list.get('differences') or [] if d.get('kind') == 'name'), {})
+        check('표기만 다른 칸 이름(articlesCount ↔ articles_count)은 이름 다름으로 짝지어 알리고(없는 칸·더한 칸으로 따로 세지 않음), 목록 원소의 차이는 articles[0].title 자리로',
+              r_list.get('verdict') == 'different' and name_pair.get('path') == 'articlesCount' and name_pair.get('toBe') == 'articles_count'
+              and not any(d.get('kind') == 'extra' and d.get('path') == 'articles_count' for d in r_list.get('differences') or [])
+              and any(d.get('kind') == 'value' and d.get('path') == 'articles[0].title' for d in r_list.get('differences') or [])
+              and 'articles[].title' in r_list.get('diffSummary', ''),
+              r_list)
+        eq_admin = expect('관리자 목록 API 를 다른 새 시스템과 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'interfaceId': admin_if['id'], 'pathParams': {}, 'toBeUrl': diff_base})
+        r_admin = (eq_admin.get('results') or [{}])[0] if isinstance(eq_admin, dict) else {}
+        check('상태가 다르면(200 ↔ 403) 다름으로 알리고 요약 줄 맨 앞에 상태를 적음',
+              r_admin.get('verdict') == 'different' and r_admin.get('diffSummary', '').startswith('상태 200 ↔ 403')
+              and (r_admin.get('asIs') or {}).get('status') == 200 and (r_admin.get('toBe') or {}).get('status') == 403,
+              r_admin)
+    # 성공 경로 미확인(F-2): 세션 로그인 레거시처럼 두 시스템이 똑같이 로그인 화면으로 보낸 302 와 두 시스템의 같은 오류(404)는 같음이지만,
+    # 업무 응답을 견준 것이 아니므로 요약 줄이 '성공 경로 미확인'으로 시작한다(데스크톱 카드·웹이 같음과 나눠 세고 통과율에 넣지 않는다)
+    r_login = first_result(expect('두 시스템이 모두 로그인 화면으로 보내는(302) 요청을 나란히 비교', 'dev', 'POST', CMP, 200,
+                                  {**cmp_one, 'toBeUrl': same_base, 'queryParams': {'feedev_case': 'login'}}))
+    check("두 시스템이 똑같이 로그인으로 보낸 302 는 같음이되 요약 줄이 '성공 경로 미확인(HTTP 302 · 로그인 페이지로 보냄 …)'이고, 이 컴퓨터 주소·쿼리는 싣지 않으며, 메모로 Authorization 으로 다시 견주라고 알림",
+          r_login.get('verdict') == 'same' and r_login.get('diffSummary', '').startswith('성공 경로 미확인(HTTP 302 · 로그인 페이지로 보냄 · 인증 필요(Location: /login))')
+          and '127.0.0.1' not in r_login.get('diffSummary', '') and 'next=' not in r_login.get('diffSummary', '')
+          and any('성공 경로를 확인한 것은 아닙니다' in n and 'Authorization' in n for n in r_login.get('notes') or []),
+          r_login)
+    r_404 = first_result(expect('두 시스템이 모두 404 를 주는 요청을 나란히 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'toBeUrl': same_base, 'pathParams': {'slug': 'missing-one'}}))
+    check("두 시스템의 같은 오류(404)도 같음이되 요약 줄이 '성공 경로 미확인(HTTP 404 · …)'",
+          r_404.get('verdict') == 'same' and r_404.get('diffSummary', '').startswith('성공 경로 미확인(HTTP 404'), r_404)
+    # 쿼리로 받는 비밀값(server-sec-4): 레거시가 토큰을 쿼리로 받으면(?access_token=…) 보낼 때는 실제 값을 보내되, 돌려주고 저장하는 보낸 주소와
+    # 연결 실패 글(reqwest 의 ' for url (…)')에는 값을 남기지 않는다
+    SECRET_Q = 'SEKRIT-TOKEN-123'
+    idle_port = free_port()
+    seen_secret_a = len(twin_asis.seen)
+    eq_err = expect('새 시스템이 떠 있지 않아도 비교 요청은 200 · 결과는 오류로 저장', 'dev', 'POST', CMP, 200,
+                    {**cmp_one, 'toBeUrl': f'http://127.0.0.1:{idle_port}', 'queryParams': {'access_token': SECRET_Q}})
+    r_err = (eq_err.get('results') or [{}])[0] if isinstance(eq_err, dict) else {}
+    check('한쪽이 응답하지 않으면 오류 · 까닭(TO-BE 연결 실패)과 두 주소를 확인하라는 안내',
+          r_err.get('verdict') == 'error' and r_err.get('diffSummary') == 'TO-BE 연결 실패' and bool((r_err.get('toBe') or {}).get('error'))
+          and (r_err.get('asIs') or {}).get('status') == 200 and any('주소·포트' in n for n in r_err.get('notes') or []),
+          r_err)
+    sent_secret = [x['path'] for x in twin_asis.seen[seen_secret_a:]]
+    check('쿼리로 보낸 비밀값(access_token)은 실제 값으로 보내되, 돌려준 보낸 주소(url·request.url)·실패 글(toBe.error·메모)에는 남기지 않고 가렸다고 적음',
+          any(p.endswith(f'access_token={SECRET_Q}') for p in sent_secret) and SECRET_Q not in json.dumps(eq_err, ensure_ascii=False)
+          and r_err.get('url', '').endswith('access_token=(비밀값 · 저장하지 않음)') and (r_err.get('request') or {}).get('url') == r_err.get('url')
+          and 'for url' not in str((r_err.get('toBe') or {}).get('error')),
+          {'sent': sent_secret, 'url': r_err.get('url'), 'error': (r_err.get('toBe') or {}).get('error')})
+    # 한 API 실호출의 감사 기록도 보낸 주소의 비밀값을 가린다(응답은 보낸 사람에게만 실제 주소로 간다)
+    live_secret = expect('쿼리에 토큰을 넣은 실호출(감사 기록 시험)', 'dev', 'POST', '/p/conduit-ade/api/backend/simulate', 200, {**live_art, 'queryParams': {'access_token': SECRET_Q}})
+    # 응답의 보여 주는 경로(shownPath)는 [결과 복사](코멘트·이슈에 붙여 넣는 글)가 쓴다: 비밀값을 가리고 이 컴퓨터 주소가 없다. 보낸 주소(url)에는 실제 값
+    mock_secret = expect('쿼리에 토큰을 넣은 계약 예시 실행', 'dev', 'POST', '/p/conduit-ade/api/backend/simulate', 200, {**live_art, 'mode': 'mock', 'queryParams': {'access_token': SECRET_Q}})
+    shown_paths = [str((x or {}).get('shownPath', '')) if isinstance(x, dict) else '' for x in (live_secret, mock_secret)]
+    check("실호출·계약 예시 실행의 응답은 [결과 복사]용 보낸 경로(shownPath)를 함께 주고, 그 경로는 쿼리의 비밀값을 가리며 이 컴퓨터 주소가 없음(보낸 주소 url 에는 실제 값)",
+          all(p.endswith('access_token=(비밀값 · 저장하지 않음)') and SECRET_Q not in p and '127.0.0.1' not in p and p.startswith('/') for p in shown_paths)
+          and isinstance(live_secret, dict) and str(live_secret.get('url', '')).endswith(f'access_token={SECRET_Q}'),
+          {'shown': shown_paths, 'url': (live_secret or {}).get('url') if isinstance(live_secret, dict) else live_secret})
+    eq_sum = expect('동작 비교 요약(개요·구현 화면이 부름)', 'dev', 'GET', '/api/projects/conduit-ade/equivalence', 200)
+    sum_items = {it.get('interfaceId'): it for it in (eq_sum.get('items') or [])} if isinstance(eq_sum, dict) else {}
+    item_keys = {'interfaceId', 'method', 'path', 'verdict', 'asIsStatus', 'toBeStatus', 'diffSummary', 'checkedAt'}
+    check('요약은 가장 최근 버전·API 마다 가장 최근 결과로 같음·다름·오류를 따로 세고(전체는 설계의 API 수), 주소·응답 본문은 싣지 않음',
+          eq_sum.get('version') == 'v0.1' and eq_sum.get('total') == len(v1_ids) and eq_sum.get('different') == 2 and eq_sum.get('errors') == 1
+          and eq_sum.get('same') == len(v1_ids) - 3 and sum_items.get(get_art_if['id'], {}).get('verdict') == 'error'
+          and sum_items.get((list_if or {}).get('id'), {}).get('verdict') == 'different' and bool(sum_items.get((list_if or {}).get('id'), {}).get('diffSummary'))
+          and all(set(it) == item_keys for it in sum_items.values()) and '127.0.0.1' not in json.dumps(eq_sum) and '설계 가이드' not in json.dumps(eq_sum, ensure_ascii=False)
+          and bool(eq_sum.get('lastCheckedAt')),
+          eq_sum)
+
+    # 관문: 실호출과 같다(설계 작업 권한, 루프백 주소만, 서버 자신의 포트·같은 주소는 막음, 프록시 뒤면 막음). 회의용 보기에서는 하지 않는다
+    cmp_rejected_0 = compare_audit("detail->>'rejected' = 'true'")
+    expect('고객은 동작 비교를 할 수 없음(403)', 'cust', 'POST', CMP, 403, {**cmp_one, 'toBeUrl': same_base})
+    expect('고객은 동작 비교 요약을 볼 수 없음(403)', 'cust', 'GET', '/api/projects/conduit-ade/equivalence', 403)
+    expect('고객은 저장된 비교 결과를 볼 수 없음(403)', 'cust', 'GET', f'{CMP}?version=v0.1&view=external', 403)
+    expect('회의용 보기에서는 저장된 비교 결과(주소·본문)를 주지 않음(400)', 'dev', 'GET', f'{CMP}?version=v0.1&view=external', 400)
+    expect('회의용 보기에서는 동작 비교를 하지 않음(400)', 'dev', 'POST', CMP, 400, {**cmp_one, 'view': 'external', 'toBeUrl': same_base})
+    expect('외부 주소로는 동작 비교를 보내지 않음(400)', 'dev', 'POST', CMP, 400, {**cmp_one, 'toBeUrl': 'https://api.realworld.io'})
+    expect('FEEDEV 자신의 포트로는 동작 비교를 보내지 않음(400)', 'dev', 'POST', CMP, 400, {**cmp_one, 'toBeUrl': SERVER_URL})
+    same_addr = expect('AS-IS·TO-BE 주소가 같으면 400', 'dev', 'POST', CMP, 400, {**cmp_one, 'toBeUrl': asis_base.replace('127.0.0.1', 'localhost')})
+    check('같은 주소를 막은 까닭은 새 시스템 주소를 따로 적으라고 알림', 'TO-BE' in str((same_addr or {}).get('error', '')), same_addr)
+    expect('프록시 머리글이 붙은 동작 비교는 403', 'dev', 'POST', CMP, 403, {**cmp_one, 'toBeUrl': same_base}, headers={'X-Forwarded-For': '203.0.113.7'})
+    expect('프록시 머리글이 붙으면 저장된 결과도 주지 않음(403)', 'dev', 'GET', f'{CMP}?version=v0.1&view=internal', 403, headers={'X-Forwarded-For': '203.0.113.7'})
+    if DB_NAME:
+        # 한 API 비교 9건(같음·다름·뺄 칸·오류·이진·NUL·느림·로그인 302·같은 404)과 모든 API 비교 2건, 그리고 목록·관리자 목록 2건
+        sent_compares = 11 + (2 if list_if and admin_if else 0)
+        check('보낸 동작 비교는 시도·결과(같음·다름·오류 건수)가 감사 기록에 남고, 막은 시도 5건(고객·외부 주소·자기 포트·같은 주소·프록시)도 까닭과 함께 남음',
+              compare_audit("detail->>'phase' = 'attempt'") == cmp_attempts_0 + sent_compares
+              and compare_audit("detail->>'phase' = 'result' and detail ? 'same' and detail ? 'errors'") >= sent_compares
+              and compare_audit("detail->>'rejected' = 'true'") == cmp_rejected_0 + 5
+              and compare_audit("detail->>'rejected' = 'true' and coalesce(detail->>'reason', '') <> ''") == compare_audit("detail->>'rejected' = 'true'"),
+              {'attempts': (cmp_attempts_0, compare_audit("detail->>'phase' = 'attempt'")), 'rejected': (cmp_rejected_0, compare_audit("detail->>'rejected' = 'true'"))})
+        check('동작 비교 결과는 표(equivalence_checks)에 저장되고 버전·API 마다 최근 5건만 남음',
+              int(sql(f"select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.interface_id = '{get_art_if['id']}' and e.version = 'v0.1'") or 0) == 5,
+              sql(f"select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.interface_id = '{get_art_if['id']}'"))
+        check('쿼리로 보낸 비밀값은 저장한 동작 비교 결과(equivalence_checks.detail·요약 줄)와 감사 기록(동작 비교·실호출)에 남지 않음',
+              sql(f"select count(*) from equivalence_checks where detail::text like '%{SECRET_Q}%' or diff_summary like '%{SECRET_Q}%'") == '0'
+              and sql(f"select count(*) from audit_log where detail::text like '%{SECRET_Q}%'") == '0'
+              and int(sql("select count(*) from audit_log where action = 'design.backend_live_call' and detail->>'url' like '%access_token=(비밀값%'") or 0) >= 1,
+              {'stored': sql(f"select count(*) from equivalence_checks where detail::text like '%{SECRET_Q}%'"), 'audit': sql(f"select count(*) from audit_log where detail::text like '%{SECRET_Q}%'")})
+    saved_secret = expect('저장된 비교 결과 다시 받기(비밀값 확인)', 'dev', 'GET', f'{CMP}?version=v0.1&view=internal', 200)
+    check('저장된 비교 결과를 다시 받아도 쿼리로 보낸 비밀값이 없음', SECRET_Q not in json.dumps(saved_secret, ensure_ascii=False), 'SECRET in saved results')
+
+    # 비교 기록 지우기(F-3, K5): 저장된 결과를 받는 길과 같은 관문·권한(설계 작업 권한·실호출 관문·내부용 보기). 한 API 의 기록만, 또는 그 버전 모두를 지우고
+    # 지운 수를 {'deleted': n} 으로 돌려준다. 여기서는 한 API 를 지우고 다시 견준다(뒤 화면 시험의 요약이 모든 API 를 센다). 버전 모두 지우기는 화면 시험이 [비교 기록 지우기]로 한다
+    busy_ids = {get_art_if['id'], (list_if or {}).get('id'), (admin_if or {}).get('id')}
+    del_if = next((i for i in model_v1['interfaces'] if i['method'].upper() == 'GET' and i['id'] not in busy_ids and i['id'] in saved_by), None)
+    check('비교 기록 지우기 재료: v0.1 에 저장된 결과가 있는 다른 GET API 가 있음', del_if is not None, v1_ids)
+    if del_if:
+        DEL_ONE = f"{CMP}?version=v0.1&view=internal&interface={urllib.parse.quote(del_if['id'])}"
+        expect('고객은 비교 기록을 지울 수 없음(403)', 'cust', 'DELETE', DEL_ONE, 403)
+        expect('회의용 보기에서는 비교 기록을 지우지 않음(400)', 'dev', 'DELETE', DEL_ONE.replace('view=internal', 'view=external'), 400)
+        expect('프록시 머리글이 붙으면 비교 기록을 지우지 않음(403)', 'dev', 'DELETE', DEL_ONE, 403, headers={'X-Forwarded-For': '203.0.113.7'})
+        expect('지울 버전을 적지 않으면 지우지 않음(400)', 'dev', 'DELETE', f'{CMP}?view=internal', 400)
+        rows_before = int(sql(f"select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.version = 'v0.1' and e.interface_id = '{del_if['id']}'") or 0) if DB_NAME else None
+        others_before = sql(f"select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.interface_id <> '{del_if['id']}'") if DB_NAME else None
+        gone = expect(f"한 API({del_if['method']} {del_if['path']})의 비교 기록 지우기", 'dev', 'DELETE', DEL_ONE, 200)
+        after_del = expect('지운 뒤 저장된 결과', 'dev', 'GET', f'{CMP}?version=v0.1&view=internal', 200)
+        after_ids = [r.get('interfaceId') for r in (after_del or {}).get('results') or []] if isinstance(after_del, dict) else []
+        after_items = [it.get('interfaceId') for it in ((after_del or {}).get('summary') or {}).get('items') or []] if isinstance(after_del, dict) else []
+        check("한 API 의 기록만 지우고 지운 수를 {'deleted': n} 으로 돌려줌: 그 API 는 저장된 결과·요약에서 빠지고(전체 API 수는 그대로) 다른 API 의 기록은 그대로",
+              isinstance(gone, dict) and set(gone) == {'deleted'} and gone['deleted'] >= 1 and (rows_before is None or gone['deleted'] == rows_before)
+              and del_if['id'] not in after_ids and del_if['id'] not in after_items and get_art_if['id'] in after_ids
+              and ((after_del or {}).get('summary') or {}).get('total') == len(v1_ids)
+              and (others_before is None or sql(f"select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.interface_id <> '{del_if['id']}'") == others_before),
+              {'deleted': gone, 'rows': rows_before, 'ids': after_ids})
+        again = expect('이미 지운 기록을 다시 지우면 0건(200)', 'dev', 'DELETE', DEL_ONE, 200)
+        check('다시 지우면 지운 수 0', isinstance(again, dict) and again.get('deleted') == 0, again)
+        if DB_NAME:
+            check('비교 기록을 지운 일이 감사 기록에 남음(버전·API·지운 수)',
+                  compare_audit(f"detail->>'phase' = 'delete' and detail->>'version' = 'v0.1' and detail->>'interface' = '{del_if['id']}'") == 2
+                  and compare_audit(f"detail->>'phase' = 'delete' and detail->>'interface' = '{del_if['id']}' and (detail->>'deleted')::int = {rows_before}") == 1,
+                  compare_audit("detail->>'phase' = 'delete'"))
+        # 지운 API 를 다시 견주면 다시 저장된다(뒤 시험의 요약이 모든 API 를 센다)
+        redo = first_result(expect('지운 API 를 다시 나란히 비교', 'dev', 'POST', CMP, 200, {**cmp_one, 'interfaceId': del_if['id'], 'pathParams': {}, 'toBeUrl': same_base}))
+        check('지운 API 를 다시 견주면 그 결과가 다시 저장됨', redo.get('verdict') in ('same', 'different', 'error'), redo)
+
+    # ==========================================================================
     # Phase D. API · 필드 · 엔티티 코멘트 → 계약 편집 → PostgreSQL 실행 → v0.2 검증
     # ==========================================================================
     sess = expect('v0.1 백엔드 API 검토 세션 생성', 'admin', 'POST', '/p/conduit-ade/api/sessions', 201, {
@@ -1161,6 +1551,28 @@ export default router;
         'payload': {'name': 'reading_time_minutes', 'type': 'integer', 'nullable': False, 'desc': '예상 읽기 소요 시간(분)'},
         'basis': {'session': 'S-29991231-99', 'comment': 'C-999'},
     })
+    # 근거는 확정본에서만(UX-17): 확정 전(진행 중) 세션의 코멘트와 공유에서 뺀 코멘트는 400. 처리 결과 쓰기와 같은 규칙
+    neg_sess = expect('근거 규칙 시험용 세션 생성(v0.1)', 'admin', 'POST', '/p/conduit-ade/api/sessions', 201, {
+        'versionId': 'v0.1', 'title': '근거 규칙 확인', 'date': '2026-11-28', 'owner': '시험 관리자',
+    })
+    neg_target = {'type': 'interface', 'id': get_art_if['id'], 'label': f"{get_art_if['method']} {get_art_if['path']}", 'screen': '', 'state': ''}
+    neg_keep = expect('확정 전 세션에 코멘트 등록', 'cust', 'POST', f"/p/conduit-ade/api/sessions/{neg_sess['id']}/comments", 201,
+                      {'target': neg_target, 'kind': '의견', 'speaker': '고객', 'text': '응답에 작성자 이름도 넣어 주세요'})
+    neg_drop = expect('공유에서 뺄 코멘트 등록', 'cust', 'POST', f"/p/conduit-ade/api/sessions/{neg_sess['id']}/comments", 201,
+                      {'target': neg_target, 'kind': '의견', 'speaker': '고객', 'text': '검토 후 철회'})
+    neg_body = lambda cid: {
+        'op': 'upsert_field', 'interfaceId': get_art_if['id'], 'section': 'response',
+        'payload': {'name': 'basisRuleProbe', 'type': 'string', 'required': False, 'desc': '근거 규칙 확인용(반영되면 안 됨)'},
+        'basis': {'session': neg_sess['id'], 'comment': cid},
+    }
+    r_open = expect('확정 전 세션의 코멘트를 근거로 한 계약 편집은 400', 'dev', 'PATCH', '/p/conduit-ade/api/backend/contract', 400, neg_body(neg_keep['id']))
+    expect('공유에서 뺄 코멘트를 공유 제외로 바꿈', 'admin', 'PATCH', f"/p/conduit-ade/api/sessions/{neg_sess['id']}/comments/{neg_drop['id']}", 200, {'include': False})
+    expect('근거 규칙 시험용 세션 확정', 'admin', 'POST', f"/p/conduit-ade/api/sessions/{neg_sess['id']}/share", 200, {})
+    r_excl = expect('공유에서 뺀 코멘트를 근거로 한 계약 편집은 400', 'dev', 'PATCH', '/p/conduit-ade/api/backend/contract', 400, neg_body(neg_drop['id']))
+    check("근거 거부 까닭: 확정 전 세션은 '확정 전'과 확정한 뒤 다시 고르라는 안내, 공유에서 뺀 코멘트는 그 번호를 말하고, 작업본에는 아무것도 들어가지 않음",
+          '확정 전' in str(r_open) and '확정한 뒤' in str(r_open) and f"공유에서 뺀 코멘트({neg_drop['id']})" in str(r_excl)
+          and 'basisRuleProbe' not in read_text(os.path.join(proj_dir, 'design', 'model.json')),
+          {'open': r_open, 'excluded': r_excl})
 
     patched_col = expect('articles 엔티티에 reading_time_minutes 컬럼 반영', 'dev', 'PATCH', '/p/conduit-ade/api/backend/contract', 200, {
         'op': 'upsert_column',
@@ -1491,6 +1903,52 @@ export default router;
     check('흔한 봉투 키가 아닌 이름(response)으로 싼 응답도 봉투로 보아 누락 없이 통과하고, 미선언은 봉투 옆의 success·error 뿐',
           cc_env.get('passed') is True and cc_env.get('missingFields') == [] and sorted(cc_env.get('undeclaredFields') or []) == ['error', 'success'],
           cc_env)
+    # (아) 실호출 판정은 무엇을 확인하려던 호출인지에 맞춘다(UX-37). 표기만 다른 이름은 미선언 필드가 아니라 이름 표기 차이로 짝짓는다
+    sim_camel = expect('표기만 다른 이름(total_count·next_cursor)으로 온 공지 목록 실호출', 'dev', 'POST', f'{TPL_API}/simulate', 200, {**live_tpl, 'baseUrl': fixed_base('camel')})
+    cc_camel = sim_camel.get('contractCheck') or {}
+    pairs = sorted((v.get('declared'), v.get('actual'), v.get('required')) for v in cc_camel.get('nameVariants') or [])
+    check('필수 totalCount ↔ total_count 는 누락이 아니라 이름 표기 차이로 실패, 선택 nextCursor ↔ next_cursor 는 경고 · 두 응답 이름은 미선언(1-클릭 등록 후보)에 없음',
+          cc_camel.get('passed') is False and cc_camel.get('missingFields') == [] and cc_camel.get('undeclaredFields') == []
+          and pairs == [('nextCursor', 'next_cursor', False), ('totalCount', 'total_count', True)]
+          and '이름 표기 차이 1건 (totalCount ↔ total_count)' in cc_camel.get('summary', '')
+          and any('nextCursor ↔ next_cursor' in w for w in cc_camel.get('warnings') or []),
+          cc_camel)
+    unauth_base = fixed_base('unauth')
+    sim_401 = expect('계약에 선언한 401 이 성공 경로 요청에 온 실호출', 'dev', 'POST', f'{TPL_API}/simulate', 200, {**live_tpl, 'baseUrl': unauth_base})
+    cc_401 = sim_401.get('contractCheck') or {}
+    check("성공 경로로 보낸 요청에 계약에 선언한 401 이 오면 '선언된 오류와 일치'로 통과시키지 않고 '성공 경로 미확인(오류 401)'과 기대 상태(200)를 알림(경고)",
+          cc_401.get('passed') is False and cc_401.get('checked') is False
+          and cc_401.get('summary', '').startswith('성공 경로 미확인(오류 401) · 기대 상태 200') and '일치' not in cc_401.get('summary', ''),
+          cc_401)
+    sim_401x = expect('일부러 보낸 오류 요청(기대 401) 실호출', 'dev', 'POST', f'{TPL_API}/simulate', 200, {**live_tpl, 'baseUrl': unauth_base, 'expectError': 401})
+    cc_401x = sim_401x.get('contractCheck') or {}
+    check('오류 요청을 일부러 보낸 경우(expectError=401)에만 선언된 오류와 일치로 통과하고, 응답에 그 기대 상태를 되돌려 줌',
+          cc_401x.get('passed') is True and cc_401x.get('summary') == '선언된 오류 상태 코드(401)와 일치함 · 일부러 보낸 오류 요청' and sim_401x.get('expectError') == 401,
+          {'contractCheck': cc_401x, 'expectError': sim_401x.get('expectError')})
+    sim_201 = expect('계약은 200 인데 201 로 온 공지 목록 실호출', 'dev', 'POST', f'{TPL_API}/simulate', 200, {**live_tpl, 'baseUrl': fixed_base('created')})
+    cc_201 = sim_201.get('contractCheck') or {}
+    check('성공 상태가 계약과 다른 2xx(기대 200 · 응답 201)는 필드 판정은 통과로 두고 경고로 요약에 덧붙임',
+          cc_201.get('passed') is True and cc_201.get('warnings') == ['성공 상태가 다름(기대 200 · 응답 201)'] and cc_201.get('summary', '').endswith('성공 상태가 다름(기대 200 · 응답 201)'),
+          cc_201)
+    # (자) 세션 쿠키로 로그인하는 레거시(UX-48): Cookie 는 넘기지 않고 넘기지 않았다고 알리며, 302 의 Location 을 보이고 로그인 페이지로 보냈다고 풀어 쓴다.
+    #      Set-Cookie 는 쿠키 이름만 보인다. 계약에 없는 쿼리도 실호출에 실어 보낸다
+    redirect_srv = FixedBackend('redirect')
+    extra_srvs.append(redirect_srv)
+    sim_302 = expect('세션 쿠키·계약에 없는 쿼리를 넣어 302(로그인으로 보냄)를 돌려주는 레거시 실호출', 'dev', 'POST', f'{TPL_API}/simulate', 200, {
+        **live_tpl, 'baseUrl': redirect_srv.start(), 'queryParams': {'limit': '5', 'status': 'OPEN'},
+        'headers': {'cookie': 'JSESSIONID=from-browser', 'authorization': 'Bearer legacy-token'},
+    })
+    cc_302 = sim_302.get('contractCheck') or {}
+    seen_302 = (redirect_srv.headers_seen or [{}])[-1]
+    check("302 실호출: 보내지 않은 머리글 [cookie] 를 알리고 레거시에는 cookie 가 가지 않음 · Location(/login)을 보이고 '로그인 페이지로 보냄 · 인증 필요'로 풀어 씀 · Set-Cookie 는 이름만",
+          sim_302.get('status') == 302 and sim_302.get('droppedHeaders') == ['cookie'] and 'cookie' not in seen_302 and seen_302.get('authorization') == 'Bearer legacy-token'
+          and (sim_302.get('headers') or {}).get('location') == '/login' and (sim_302.get('headers') or {}).get('set-cookie') == 'JSESSIONID (값은 보이지 않음)'
+          and 'secret-session-value' not in json.dumps(sim_302, ensure_ascii=False)
+          and cc_302.get('checked') is False and cc_302.get('passed') is False and '로그인 페이지로 보냄 · 인증 필요(Location: /login)' in cc_302.get('summary', ''),
+          {'droppedHeaders': sim_302.get('droppedHeaders'), 'seen': seen_302, 'headers': sim_302.get('headers'), 'contractCheck': cc_302})
+    check('계약에 없는 쿼리(status=OPEN)도 계약의 쿼리(limit)와 함께 레거시에 감',
+          bool(redirect_srv.paths) and 'status=OPEN' in redirect_srv.paths[-1] and 'limit=5' in redirect_srv.paths[-1],
+          redirect_srv.paths)
     # 작업본이 보이지 않는 프로젝트의 안내를 고르는 표시: 작업본 보이기(프로젝트 설정)를 바꿀 수 있는 사람인지
     b_tpl_admin = expect('템플릿 작업본 백엔드 번들 조회(관리자 · 내부용 보기)', 'admin', 'GET', '/p/notice-tpl/api/versions/work/backend?view=internal', 200)
     check('번들은 프로젝트 설정 권한이 있는지 알림(관리자 canChangeSettings=true · 개발자 false)',
@@ -1695,8 +2153,8 @@ export default router;
             check('백엔드 인스펙터 필드에서 프리셋으로 코멘트를 등록하고 오른쪽 목록에 즉시 반영됨',
                   comment_ui['presetFilled'] is True and comment_ui['commentCards'] >= 1 and 'IF-' in comment_ui['firstTargetText'],
                   comment_ui)
-            check('백엔드 모드 코멘트 칸에도 실제 환자 정보를 적지 않는다는 안내가 있음',
-                  '실제 환자 정보는 적지 않습니다' in comment_ui['placeholder'], comment_ui['placeholder'])
+            check('백엔드 모드 코멘트 칸에도 실제 개인정보를 적지 않는다는 안내가 있음(환자 정보처럼 한 업무에 묶인 말이 아님)',
+                  '실제 개인정보는 적지 않습니다' in comment_ui['placeholder'] and '환자' not in comment_ui['placeholder'], comment_ui['placeholder'])
 
             # 4) [실행 · Drift 검증] 탭에서 실제 Conduit 로컬 서버를 브라우저 UI 로 실호출!
             live_ui = cdp.eval_js(f'''
@@ -1821,7 +2279,14 @@ export default router;
                   sel_ui)
 
             # F2) 1-클릭 계약 등록: 서버가 추정한 타입으로, 설명은 지어 넣지 않고(빈 칸) 출처는 내부 메모로만
+            #     단추를 찾기 전에 이번 실행의 결과가 왔는지 먼저 기다린다(앞 실행 결과에 남아 있던 등록 단추를 집지 않게, UX-22):
+            #     실행 요청의 응답이 오고, 실행 단추가 다시 눌리게 된 뒤 그려진 판정 요약 줄을 본다
             reg_ui = page_js(cdp, f'''
+                if (!window.__simHook) {{
+                  window.__simHook = true; window.__simDone = 0;
+                  const origFetch = window.fetch.bind(window);
+                  window.fetch = async (url, opts) => {{ const res = await origFetch(url, opts); if (String(url).includes('/api/backend/simulate')) window.__simDone++; return res; }};
+                }}
                 tabBtn('실행').click();
                 await until(() => insp().querySelector('[data-fk="rn-live"]'));
                 insp().querySelector('[data-fk="rn-live"]').click();
@@ -1829,7 +2294,15 @@ export default router;
                 base.value = {json.dumps(wrong_base)}; base.dispatchEvent(new Event('input'));
                 const slug = insp().querySelector('[data-fk="rn-path-slug"]');
                 if (slug) {{ slug.value = 'ade-e2e-verified'; slug.dispatchEvent(new Event('input')); }}
+                // 펼침 목록(확인할 것)은 .bx-form 밖이어도 인스펙터의 어두운 색(UX-35)
+                const expectSel = insp().querySelector('[data-fk="rn-expect"]');
+                const expectStyle = expectSel ? {{ bg: getComputedStyle(expectSel).backgroundColor, color: getComputedStyle(expectSel).color }} : null;
+                const simBefore = window.__simDone;
+                const summaryBefore = insp().querySelector('[data-fk="drift-summary"]');
                 insp().querySelector('[data-fk="rn-run"]').click();
+                const fresh = await until(() => window.__simDone > simBefore && !insp().querySelector('[data-fk="rn-run"]')?.disabled
+                                              && insp().querySelector('[data-fk="drift-summary"]') && insp().querySelector('[data-fk="drift-summary"]') !== summaryBefore, 12000);
+                if (!fresh) return {{ error: 'no fresh result', simDone: window.__simDone, drift: insp().querySelector('.bx-drift')?.textContent || '' }};
                 const reg = await until(() => insp().querySelector('[data-fk^="register-"]'), 10000);
                 if (!reg) return {{ error: 'no register button', drift: insp().querySelector('.bx-drift')?.textContent || '' }};
                 const title = reg.getAttribute('title') || '';
@@ -1845,8 +2318,12 @@ export default router;
                   registeredLine: insp().querySelector('[data-fk="registered"]')?.textContent || '',
                   undeclaredLine: [...insp().querySelectorAll('.bx-drift span')].map((x) => x.textContent).find((t) => t.startsWith('미선언 응답 필드')) || '',
                   summary: insp().querySelector('[data-fk="drift-summary"]')?.textContent || '',
+                  expectStyle,
                 }};
             ''')
+            check("실호출 '확인할 것' 펼침 목록은 .bx-form 밖이어도 인스펙터 입력 칸과 같은 어두운 바탕·밝은 글자(흰 바탕에 밝은 글자로 읽히지 않는 일 없음)",
+                  ((reg_ui or {}).get('expectStyle') or {}).get('bg') == 'rgb(2, 10, 5)' and ((reg_ui or {}).get('expectStyle') or {}).get('color') == 'rgb(220, 255, 232)',
+                  (reg_ui or {}).get('expectStyle'))
             check('1-클릭 등록 뒤 결과 칸에 그 이름의 등록 단추가 남지 않고 계약에 등록함으로 보임(다시 눌러 필수가 되돌아가지 않게)',
                   (reg_ui or {}).get('registerLeft') is False and (reg_ui or {}).get('name', '?') in (reg_ui or {}).get('registeredLine', '')
                   and (reg_ui or {}).get('name', '?') not in (reg_ui or {}).get('undeclaredLine', ''),
@@ -2170,27 +2647,53 @@ export default router;
                   all(narrow[w]['segFits'] is True and narrow[w]['segHit'] is True for w in (1440, 1280)),
                   narrow)
 
-            # F6) 코멘트 근거: v0.2 + 세션의 코멘트를 근거로 고르면 근거를 잡은 채 작업본으로 옮기고, 이름(label) 없이 보낸다
+            # F6) 코멘트 근거: 근거와 백엔드 지시문은 확정한 세션의 확정본 코멘트로만 만든다(UX-17).
+            #     확정한 세션(v0.2)의 코멘트를 근거로 고르면 근거를 잡은 채 작업본으로 옮기고, 이름(label) 없이 보낸다.
+            #     작업본으로 옮겨도 고른 확정 세션은 남아(UX-35) 작업본에서 그 코멘트를 보며 고친다. 근거 칸에 글·발언자·세션을 보인다
             sess_now = c.call('admin', 'GET', f'/p/conduit-ade/api/sessions/{ui_sid}')[1]
-            basis_comment = next((cm for cm in sess_now.get('comments', []) if not cm.get('internal')), None)
-            check('브라우저에서 단 코멘트가 세션에 있음(근거 시험 재료)', basis_comment is not None, sess_now.get('comments'))
-            basis_iid = (basis_comment or {}).get('target', {}).get('id', '').split(':')[0].split('.')[0]
+            ui_comment = next((cm for cm in sess_now.get('comments', []) if not cm.get('internal')), None)
+            check('브라우저에서 단 코멘트가 세션에 있음(근거 시험 재료)', ui_comment is not None, sess_now.get('comments'))
+            basis_iid = (ui_comment or {}).get('target', {}).get('id', '').split(':')[0].split('.')[0]
+            basis_sess = expect('근거 시험용 확정 세션 생성(v0.2)', 'admin', 'POST', '/p/conduit-ade/api/sessions', 201, {
+                'versionId': 'v0.2', 'title': '백엔드 계약 확정 협의', 'date': '2026-11-28', 'owner': '시험 관리자',
+            })
+            bsid = basis_sess['id']
+            basis_comment = expect('근거 시험용 코멘트 등록(고객 의견)', 'cust', 'POST', f'/p/conduit-ade/api/sessions/{bsid}/comments', 201, {
+                'target': (ui_comment or {}).get('target'), 'kind': '의견', 'speaker': '고객', 'text': '목록 화면에서도 읽기 시간을 보여 주세요',
+            })
+            dropped_comment = expect('공유에서 뺄 코멘트 등록', 'cust', 'POST', f'/p/conduit-ade/api/sessions/{bsid}/comments', 201, {
+                'target': (ui_comment or {}).get('target'), 'kind': '의견', 'speaker': '고객', 'text': '철회한 요청: 읽기 시간 숨기기',
+            })
+            expect('공유에서 뺄 코멘트를 공유 제외로 바꿈(근거 시험)', 'admin', 'PATCH', f"/p/conduit-ade/api/sessions/{bsid}/comments/{dropped_comment['id']}", 200, {'include': False})
+            expect('근거 시험용 세션 확정', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{bsid}/share', 200, {})
             basis_ui = page_js(cdp, f'''
-                await selectVersion('v0.2');
+                window.__copied = [];
+                navigator.clipboard.writeText = async (t) => {{ window.__copied.push(String(t)); }};
+                // 방금 만든 확정 세션은 10초 받아 오기로 세션 목록에 들어오고, 버전을 다시 고르면 고르기 칸에 보인다
                 const ss = $('sel-session');
-                ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
-                await until(() => $('sel-session').value === {json.dumps(ui_sid)});
+                for (let i = 0; i < 8 && ![...ss.options].some((o) => o.value === {json.dumps(bsid)}); i++) {{
+                  await selectVersion('v0.2');
+                  if (![...ss.options].some((o) => o.value === {json.dumps(bsid)})) await wait(1500);
+                }}
+                if (![...ss.options].some((o) => o.value === {json.dumps(bsid)})) return {{ error: 'no confirmed session option', options: [...ss.options].map((o) => o.value) }};
+                ss.value = {json.dumps(bsid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(bsid)});
                 await wait(400);
                 if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
                 await until(() => insp().querySelector('.bx-api-pick'));
                 await pickApi({json.dumps(basis_iid)});
                 tabBtn('코멘트').click();
-                const b = await until(() => insp().querySelector('[data-fk="basis-{basis_comment['id'] if basis_comment else ''}"]'));
-                if (!b) return {{ error: 'no basis button', text: insp().innerText.slice(0, 400) }};
+                const b = await until(() => insp().querySelector('[data-fk="basis-{basis_comment['id']}"]'));
+                if (!b) return {{ error: 'no basis button', text: insp().innerText.slice(0, 600) }};
+                const r = {{ refSelect: insp().querySelector('[data-fk="ref-session"]')?.value || '', droppedButton: Boolean(insp().querySelector('[data-fk="basis-{dropped_comment['id']}"]')),
+                             excludedNote: insp().querySelector('[data-fk="ref-excluded"]')?.textContent || '', prompt: insp().querySelector('[data-fk="prompt-preview"]')?.textContent || '' }};
                 b.click();
                 await until(() => $('sel-version').value === 'work');
                 await until(() => insp().querySelector('[data-fk="fd-name"]'));
-                const chip = [...insp().querySelectorAll('.chip')].map((x) => x.textContent).find((t) => t.startsWith('근거:')) || '';
+                r.version = $('sel-version').value;
+                r.chip = [...insp().querySelectorAll('.chip')].map((x) => x.textContent).find((t) => t.startsWith('근거:')) || '';
+                r.detail = insp().querySelector('[data-fk="basis-detail"]')?.textContent || '';
+                r.refBox = insp().querySelector('[data-fk="ref-comments"]')?.textContent || '';
                 const name = insp().querySelector('[data-fk="fd-name"]');
                 name.value = 'basisProbe'; name.dispatchEvent(new Event('input'));
                 const desc = insp().querySelector('[data-fk="fd-desc"]');
@@ -2199,19 +2702,396 @@ export default router;
                 insp().querySelector('[data-fk="fd-apply"]').click();
                 await until(() => window.__patches.length > 0);
                 await settle();
-                return {{ version: $('sel-version').value, chip, body: window.__patches[0]?.body ?? null, chipAfter: [...insp().querySelectorAll('.chip')].some((x) => x.textContent.startsWith('근거:')) }};
+                r.body = window.__patches[0]?.body ?? null;
+                r.chipAfter = [...insp().querySelectorAll('.chip')].some((x) => x.textContent.startsWith('근거:'));
+                // 작업본에서 지시문을 만들면 작업본 계약 + 고른 확정 세션의 코멘트(공유 제외 빼고). cURL 은 실행 탭의 경로값·본문을 채운다
+                tabBtn('코멘트').click();
+                await until(() => insp().querySelector('[data-fk="copy-prompt"]'));
+                r.workRefSelect = insp().querySelector('[data-fk="ref-session"]')?.value || '';
+                // 반영할 확정 세션 펼침 목록: 인라인 색 없이 인스펙터 규칙(어두운 바탕·밝은 글자)으로 그린다(UX-35)
+                const refSel = insp().querySelector('[data-fk="ref-session"]');
+                r.refStyle = refSel ? {{ inline: refSel.getAttribute('style'), bg: getComputedStyle(refSel).backgroundColor, color: getComputedStyle(refSel).color }} : null;
+                // 복사 옆에는 복사한 뒤 할 일이 한 줄로 있고, 복사 알림도 다음 할 일을 말한다(UX-54)
+                r.copyNext = insp().querySelector('[data-fk="copy-next"]')?.textContent || '';
+                insp().querySelector('[data-fk="copy-prompt"]').click();
+                await wait(150);
+                r.copyToast = $('toast').textContent;
+                insp().querySelector('[data-fk="copy-curl"]').click();
+                await wait(200);
+                r.copiedPrompt = window.__copied[0] || '';
+                r.copiedCurl = window.__copied[1] || '';
+                r.pathValue = insp().querySelector('[data-fk="rn-path-slug"]')?.value ?? null;
+                return r;
             ''')
+            check("'반영할 확정 세션' 펼침 목록은 인라인 색 없이 인스펙터 규칙으로 어두운 바탕·밝은 글자",
+                  ((basis_ui or {}).get('refStyle') or {}).get('inline') is None and ((basis_ui or {}).get('refStyle') or {}).get('bg') == 'rgb(2, 10, 5)'
+                  and ((basis_ui or {}).get('refStyle') or {}).get('color') == 'rgb(220, 255, 232)',
+                  (basis_ui or {}).get('refStyle'))
+            check("[백엔드 수정 지시문 복사] 옆에 복사한 뒤 할 일(코드 에이전트에 붙여 넣기 · 세션 전체는 [설계 작업])이 한 줄로 있고, 복사 알림도 다음 할 일을 말함",
+                  '코드 에이전트에 붙여 넣어' in (basis_ui or {}).get('copyNext', '') and '[설계 작업]' in (basis_ui or {}).get('copyNext', '')
+                  and (basis_ui or {}).get('copyToast') == '백엔드 수정 지시문을 복사했습니다 · 다음: 코드 에이전트에 붙여 넣으십시오',
+                  {k: (basis_ui or {}).get(k) for k in ('copyNext', 'copyToast')})
             sent_basis = ((basis_ui or {}).get('body') or {}).get('basis')
-            check('코멘트를 근거로 고르면 근거를 잡은 채 작업본으로 옮기고, 근거 칩을 보이며, 보낼 때는 세션·코멘트 번호만 보냄',
+            check('확정한 세션의 코멘트를 근거로 고르면 근거를 잡은 채 작업본으로 옮기고, 근거 칩을 보이며, 보낼 때는 세션·코멘트 번호만 보냄',
                   basis_ui.get('version') == 'work' and basis_ui.get('chip') == f"근거: {basis_comment['id']}"
-                  and sent_basis == {'session': ui_sid, 'comment': basis_comment['id']} and basis_ui.get('chipAfter') is False,
+                  and sent_basis == {'session': bsid, 'comment': basis_comment['id']} and basis_ui.get('chipAfter') is False,
                   basis_ui)
+            check('근거 칸에 근거 코멘트의 발언자·세션(기준 버전)·글 앞부분을 보이고, 작업본에서도 고른 확정 세션의 코멘트를 읽기 전용으로 보임',
+                  f'고객 · {bsid}(기준 v0.2)' in basis_ui.get('detail', '') and '목록 화면에서도' in basis_ui.get('detail', '')
+                  and f'확정 코멘트 · {bsid}(기준 v0.2)' in basis_ui.get('refBox', '') and '목록 화면에서도 읽기 시간을' in basis_ui.get('refBox', '')
+                  and '철회한 요청' not in basis_ui.get('refBox', '') and basis_ui.get('workRefSelect') == bsid,
+                  {k: basis_ui.get(k) for k in ('detail', 'refBox', 'workRefSelect')})
+            check('공유에서 뺀 코멘트는 근거 단추도 지시문도 없고(뺀 건수만 알림), 지시문은 확정 세션의 확정본 코멘트로 만듦',
+                  basis_ui.get('refSelect') == bsid and basis_ui.get('droppedButton') is False and '1건은 넣지 않았습니다' in basis_ui.get('excludedNote', '')
+                  and f'확정한 피드백 세션 {bsid}' in basis_ui.get('prompt', '') and '목록 화면에서도 읽기 시간을' in basis_ui.get('prompt', '') and '철회한 요청' not in basis_ui.get('prompt', ''),
+                  {k: basis_ui.get(k) for k in ('refSelect', 'droppedButton', 'excludedNote', 'prompt')})
+            check("작업본에서 복사한 지시문은 '계약 기준: 작업본(최신 계약)'과 확정 세션 코멘트를 담고, cURL 은 실행 탭의 경로값을 채움({slug} 자리 표시 없이)",
+                  '계약 기준: 작업본(최신 계약)' in basis_ui.get('copiedPrompt', '') and '목록 화면에서도 읽기 시간을' in basis_ui.get('copiedPrompt', '')
+                  and basis_ui.get('copiedCurl', '').startswith('curl -X GET ') and '{slug}' not in basis_ui.get('copiedCurl', '') and ':slug' not in basis_ui.get('copiedCurl', '')
+                  and (basis_ui.get('pathValue') is None or str(basis_ui.get('pathValue')) in basis_ui.get('copiedCurl', '')),
+                  {k: basis_ui.get(k) for k in ('copiedPrompt', 'copiedCurl', 'pathValue')})
             work_model_now = json.loads(read_text(os.path.join(proj_dir, 'design', 'model.json')))
             basis_saved = next((i.get('basis') for i in work_model_now['interfaces'] if i['id'] == basis_iid), None)
-            who = '발주처' if basis_comment and basis_comment.get('speaker') == '고객' else '우리'
             check('작업본에 남은 근거의 이름은 서버가 세션 이름·일자·발언자로 만든 것',
-                  basis_saved == {'session': ui_sid, 'comment': basis_comment['id'], 'label': f"브라우저 매트릭스 X-Ray 라이브 검증(2026-11-28) {who} 의견"},
+                  basis_saved == {'session': bsid, 'comment': basis_comment['id'], 'label': '백엔드 계약 확정 협의(2026-11-28) 발주처 의견'},
                   basis_saved)
+            # 지시문의 AS-IS 매핑 줄(UX-33): 리빌드 초안은 코드 위치를 asIs.internal(file·line·handler)에 둔다. 위치가 있으면 '파일:줄'을, 없으면 빈 괄호 없이 쓴다
+            basis_itf_now = next((i for i in work_model_now['interfaces'] if i['id'] == basis_iid), {})
+            asis_inner = ((basis_itf_now.get('asIs') or {}) if isinstance(basis_itf_now.get('asIs'), dict) else {}).get('internal') or {}
+            asis_line = next((ln for ln in (basis_ui or {}).get('copiedPrompt', '').splitlines() if ln.startswith('AS-IS 매핑: ')), '')
+            want_where = f"{asis_inner.get('file')}:{asis_inner.get('line')}" if asis_inner.get('file') and asis_inner.get('line') else asis_inner.get('file')
+            check("백엔드 지시문의 AS-IS 매핑 줄은 리빌드 초안의 코드 위치(asIs.internal 의 파일:줄)를 쓰고 빈 괄호 '()'를 붙이지 않음",
+                  asis_line != '' and '()' not in asis_line and (not want_where or want_where in asis_line),
+                  {'line': asis_line, 'asIs': basis_itf_now.get('asIs')})
+            # 확정 전 세션(ui_sid)을 고르면 그 코멘트는 '확정 전'으로 보이고 근거 단추가 없으며 지시문에는 넣지 않았다고 적는다(고른 확정 세션은 그대로)
+            pending_ui = page_js(cdp, f'''
+                await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(ui_sid)});
+                await wait(400);
+                await pickApi({json.dumps(basis_iid)});
+                tabBtn('코멘트').click();
+                await until(() => insp().querySelector('[data-fk="pending-note"]'));
+                return {{
+                  pendingCards: insp().querySelectorAll('[data-fk^="amend-pending-"]').length,
+                  pendingBasis: [...insp().querySelectorAll('[data-fk^="amend-pending-"] [data-fk^="basis-"]')].length,
+                  chip: [...insp().querySelectorAll('[data-fk^="amend-pending-"] .chip')].map((x) => x.textContent).includes('확정 전'),
+                  refSelect: insp().querySelector('[data-fk="ref-session"]')?.value || '',
+                  prompt: insp().querySelector('[data-fk="prompt-preview"]')?.textContent || '',
+                }};
+            ''')
+            check("확정 전 세션의 코멘트는 '확정 전'으로 보이되 근거 단추가 없고, 지시문은 고른 확정 세션의 코멘트만 담으며 확정 전 코멘트는 넣지 않았다고 적음",
+                  pending_ui.get('pendingCards', 0) > 0 and pending_ui.get('pendingBasis') == 0 and pending_ui.get('chip') is True and pending_ui.get('refSelect') == bsid
+                  and f'확정 전 세션 {ui_sid}' in pending_ui.get('prompt', '') and (ui_comment or {}).get('text', '@@') not in pending_ui.get('prompt', ''),
+                  pending_ui)
+
+            # F27) 버전을 바꿔도 세션을 닫지 않는다(UX-35): 다른 버전의 세션은 읽기 전용으로 남아 코멘트가 그대로 보이고, 고치기·코멘트 단추는 없다.
+            #      고르기 칸·상태 표시에 기준 버전과 '읽기 전용'을 보이고, [v0.2 버전으로 돌아가 코멘트 달기]로 돌아가면 다시 코멘트를 달 수 있다
+            kept_ui = page_js(cdp, f'''
+                await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(ui_sid)} && $('session-status').textContent.startsWith('진행 중'), 6000);
+                $('mode-demo').click();
+                await wait(300);
+                document.querySelector('[data-scope="all"]')?.click();
+                await wait(150);
+                const cards = () => document.querySelectorAll('#comment-list article').length;
+                const editable = () => [...document.querySelectorAll('#comment-list article button')].some((b) => ['수정', '삭제'].includes(b.textContent));
+                const itemButtons = () => document.querySelectorAll('#items button[title="이 항목에 코멘트"]').length;
+                const r = {{ v02: {{ cards: cards(), editable: editable(), itemButtons: itemButtons() }} }};
+                await selectVersion('work');
+                await until(() => $('composer').textContent.includes('읽기만'), 6000);
+                await wait(300);
+                document.querySelector('[data-scope="all"]')?.click();
+                await wait(150);
+                r.work = {{ version: $('sel-version').value, session: $('sel-session').value, option: $('sel-session').selectedOptions[0]?.textContent || '',
+                           pill: $('session-status').textContent, composer: $('composer').textContent,
+                           back: document.querySelector('#composer [data-fk="session-back"]')?.textContent || '',
+                           cards: cards(), editable: editable(), itemButtons: itemButtons() }};
+                $('mode-comment').click();
+                await wait(200);
+                r.work.modeToast = $('toast').textContent;
+                r.work.commentMode = $('mode-comment').getAttribute('aria-pressed');
+                // 돌아가기는 앱이 v0.2 원본을 받아 화면을 다시 띄운 뒤에야 끝난다(고르기 칸 값·남은 화면의 data-screen 은 그 전에도 맞다)
+                const backFrom = $('screen').contentDocument;
+                document.querySelector('#composer [data-fk="session-back"]')?.click();
+                await untilVersion('v0.2', backFrom);
+                await wait(500);
+                r.back = {{ version: $('sel-version').value, session: $('sel-session').value, pill: $('session-status').textContent,
+                           backButton: Boolean(document.querySelector('#composer [data-fk="session-back"]')), itemButtons: itemButtons(), editable: editable() }};
+                return r;
+            ''')
+            check("버전을 작업본으로 바꿔도 고른 세션(v0.2 · 진행 중)을 닫지 않고 읽기 전용으로 둠: 코멘트는 그대로 보이고 고치기·[코멘트] 단추가 없으며, 고르기 칸·상태 표시에 '기준 v0.2 · 읽기 전용'",
+                  kept_ui['v02']['cards'] > 0 and kept_ui['v02']['editable'] is True and kept_ui['v02']['itemButtons'] > 0
+                  and kept_ui['work']['version'] == 'work' and kept_ui['work']['session'] == ui_sid and '기준 v0.2 · 읽기 전용' in kept_ui['work']['option']
+                  and '기준 v0.2 · 읽기 전용' in kept_ui['work']['pill'] and kept_ui['work']['cards'] == kept_ui['v02']['cards']
+                  and kept_ui['work']['editable'] is False and kept_ui['work']['itemButtons'] == 0,
+                  kept_ui)
+            check("작업본에서 다른 버전의 세션이면 코멘트 칸이 '읽기만'과 돌아갈 길을 알리고, 코멘트 모드는 같은 말로 막으며, [v0.2 버전으로 돌아가 코멘트 달기]로 돌아가면 다시 코멘트를 달 수 있음",
+                  '지금 보는 작업본에서는 코멘트를 읽기만 할 수 있습니다' in kept_ui['work']['composer'] and kept_ui['work']['back'] == 'v0.2 버전으로 돌아가 코멘트 달기'
+                  and '읽기만' in kept_ui['work']['modeToast'] and kept_ui['work']['commentMode'] == 'false'
+                  and kept_ui['back']['version'] == 'v0.2' and kept_ui['back']['session'] == ui_sid and '읽기 전용' not in kept_ui['back']['pill']
+                  and kept_ui['back']['backButton'] is False and kept_ui['back']['itemButtons'] > 0 and kept_ui['back']['editable'] is True,
+                  kept_ui)
+
+            # F27b) 확정 세션(v0.2)을 작업본에서 읽기 전용으로 볼 때: 작업본으로는 세션을 열 수 없으므로 담당자 안내는 고정 버전을 먼저 고른 뒤
+            #       [새 세션]을 누르라고 하고, 코멘트 칸에는 [새 세션] 대신 [v0.2 버전으로 돌아가기]만 둔다. v0.2 로 돌아오면 [새 세션]이 다시 있다
+            shared_ro = page_js(cdp, f'''
+                await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = {json.dumps(bsid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(bsid)} && $('session-status').textContent.startsWith('확정'), 6000);
+                $('mode-demo').click();
+                await wait(300);
+                const buttons = () => [...$('composer').querySelectorAll('button')].map((b) => b.textContent);
+                await selectVersion('work');
+                // v0.2 확정 세션의 코멘트 칸도 '읽기만'이라 그 글로는 기다릴 수 없다. 작업본을 그린 뒤에만 보이는 상태 표시('기준 v0.2 · 읽기 전용')를 기다린다
+                await until(() => $('session-status').textContent.includes('기준 v0.2 · 읽기 전용'), 6000);
+                const r = {{ work: {{ version: $('sel-version').value, session: $('sel-session').value, composer: $('composer').textContent, buttons: buttons(), pill: $('session-status').textContent }} }};
+                const backFrom = $('screen').contentDocument;
+                $('composer').querySelector('[data-fk="session-back"]')?.click();
+                await untilVersion('v0.2', backFrom);
+                await wait(500);
+                r.v02 = {{ version: $('sel-version').value, session: $('sel-session').value, composer: $('composer').textContent, buttons: buttons() }};
+                return r;
+            ''')
+            check("작업본에서 확정 세션(v0.2)을 읽기 전용으로 볼 때 담당자 안내는 '고정된 버전을 고른 뒤 [새 세션]'이고, 코멘트 칸에는 [v0.2 버전으로 돌아가기]만 있음(작업본으로는 세션을 열 수 없음)",
+                  shared_ro['work']['version'] == 'work' and shared_ro['work']['session'] == bsid and '기준 v0.2 · 읽기 전용' in shared_ro['work']['pill']
+                  and shared_ro['work']['composer'].startswith('확정해 공유한 세션(기준 v0.2)입니다. 코멘트는 읽기만 할 수 있습니다.')
+                  and '위의 [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오.' in shared_ro['work']['composer']
+                  and shared_ro['work']['buttons'] == ['v0.2 버전으로 돌아가기'],
+                  shared_ro['work'])
+            check("[v0.2 버전으로 돌아가기]로 돌아오면 같은 확정 세션이고, 안내는 '[새 세션]으로 다음 세션을 여십시오'와 [새 세션] 단추",
+                  shared_ro['v02']['version'] == 'v0.2' and shared_ro['v02']['session'] == bsid and shared_ro['v02']['buttons'] == ['새 세션']
+                  and '더 받을 의견이 있으면 [새 세션]으로 다음 세션을 여십시오.' in shared_ro['v02']['composer'] and '고정된 버전을 고른 뒤' not in shared_ro['v02']['composer'],
+                  shared_ro['v02'])
+
+            # F28) 공유에서 뺀 코멘트(include=false, UX-17): 내부용 보기에서는 '공유 제외' 표시와 함께 보이고, 회의용 보기에서는 목록·건수·검토 표에서 빠진다
+            excl_ui = page_js(cdp, f'''
+                await selectVersion('v0.2');
+                if ($('view-internal').getAttribute('aria-pressed') !== 'true') {{ $('view-internal').click(); await wait(900); }}
+                const ss = $('sel-session');
+                ss.value = {json.dumps(bsid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(bsid)});
+                document.querySelector('[data-scope="all"]')?.click();
+                const ids = () => [...document.querySelectorAll('#comment-list article')].map((a) => a.querySelector('.mono')?.textContent || '');
+                await until(() => ids().includes({json.dumps(dropped_comment['id'])}) && ids().includes({json.dumps(basis_comment['id'])}), 6000);
+                await wait(300);
+                const card = (id) => [...document.querySelectorAll('#comment-list article')].find((a) => a.querySelector('.mono')?.textContent === id)?.textContent || '';
+                const review = () => {{
+                  $('btn-review').click();
+                  const out = {{ rows: [...document.querySelectorAll('#rv-body tbody tr')].map((tr) => tr.querySelector('.mono')?.textContent || ''),
+                                excludedChips: [...document.querySelectorAll('#rv-body tbody tr.is-excluded .chip')].map((x) => x.textContent),
+                                count: $('rv-count').textContent, hidden: document.querySelector('#rv-body [data-fk="rv-hidden"]')?.textContent || '' }};
+                  $('dlg-review').close();
+                  return out;
+                }};
+                const r = {{ internal: {{ ids: ids(), count: $('n-comments').textContent, pill: $('session-status').textContent, dropped: card({json.dumps(dropped_comment['id'])}), review: review() }} }};
+                $('view-external').click();
+                await until(() => !ids().includes({json.dumps(dropped_comment['id'])}), 6000);
+                await wait(400);
+                r.external = {{ ids: ids(), count: $('n-comments').textContent, pill: $('session-status').textContent, review: review() }};
+                $('view-internal').click();
+                await until(() => ids().includes({json.dumps(dropped_comment['id'])}), 6000);
+                await wait(400);
+                return r;
+            ''')
+            dropped_id, kept_id = dropped_comment['id'], basis_comment['id']
+            check("공유에서 뺀 코멘트는 내부용 보기의 목록·검토 표에 '공유 제외' 표시와 함께 보이고, 건수는 모두 셈",
+                  dropped_id in excl_ui['internal']['ids'] and kept_id in excl_ui['internal']['ids'] and '공유 제외' in excl_ui['internal']['dropped']
+                  and excl_ui['internal']['count'] == str(len(excl_ui['internal']['ids'])) and dropped_id in excl_ui['internal']['review']['rows']
+                  and '공유 제외' in excl_ui['internal']['review']['excludedChips'] and excl_ui['internal']['review']['count'].startswith('코멘트 2건 · 공유 대상 1건 · 제외 1건'),
+                  excl_ui['internal'])
+            check("회의용 보기에서는 공유에서 뺀 코멘트가 목록·건수·상태 표시·검토 표에서 빠지고, 검토 표는 숨긴 건수를 알림",
+                  dropped_id not in excl_ui['external']['ids'] and kept_id in excl_ui['external']['ids']
+                  and excl_ui['external']['count'] == str(len(excl_ui['internal']['ids']) - 1) and f"코멘트 {len(excl_ui['internal']['ids']) - 1}" in excl_ui['external']['pill']
+                  and dropped_id not in excl_ui['external']['review']['rows'] and excl_ui['external']['review']['count'] == '코멘트 1건 · 회의용 보기에서 숨김 1건'
+                  and excl_ui['external']['review']['hidden'] == '공유에서 뺀 코멘트 1건은 회의용 보기에서 숨겼습니다.',
+                  excl_ui['external'])
+
+            # F28b) 회의용 보기의 검토 표에 숨긴 코멘트(내부 메모·공유 제외)만 있으면 '코멘트가 없다'고 하지 않고 '회의용 보기에 보일 코멘트가 없습니다'와
+            #       숨긴 건수(내부 메모 1건과 공유에서 뺀 코멘트 1건)를 알림. 내부용 보기에서는 두 행이 그대로 보임.
+            #       같은 세션에서, 이모지가 대상 이름을 자르는 자리에 걸린 글(UTF-16 반쪽 글자)도 코멘트 대상 이름으로 보낼 수 있음(clipUnits). 끝에 세션을 폐기한다
+            hid_sess = expect('숨긴 코멘트만 있는 세션 생성(v0.2)', 'admin', 'POST', '/p/conduit-ade/api/sessions', 201, {
+                'versionId': 'v0.2', 'title': '회의용 숨김 확인', 'date': '2026-11-29', 'owner': '시험 관리자',
+            })
+            hid_sid = hid_sess['id']
+            hid_target = (ui_comment or {}).get('target')
+            expect('숨김 확인 세션에 내부 메모 등록', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{hid_sid}/comments', 201, {
+                'target': hid_target, 'kind': '의견', 'speaker': '우리', 'internal': True, 'text': '우리끼리 확인할 메모',
+            })
+            hid_ex = expect('숨김 확인 세션에 공유에서 뺄 코멘트 등록', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{hid_sid}/comments', 201, {
+                'target': hid_target, 'kind': '의견', 'speaker': '고객', 'text': '회의에서 철회한 의견',
+            })
+            expect('숨김 확인 세션의 코멘트를 공유 제외로 바꿈', 'admin', 'PATCH', f"/p/conduit-ade/api/sessions/{hid_sid}/comments/{hid_ex['id']}", 200, {'include': False})
+            hid_ui = page_js(cdp, f'''
+                const SID = {json.dumps(hid_sid)};
+                const ss = $('sel-session');
+                // 방금 만든 세션은 10초 받아 오기로 세션 목록에 들어오고, 버전을 다시 고르면 고르기 칸에 보인다
+                for (let i = 0; i < 10 && ![...ss.options].some((o) => o.value === SID); i++) {{
+                  await selectVersion('v0.2');
+                  if (![...ss.options].some((o) => o.value === SID)) await wait(1500);
+                }}
+                if (![...ss.options].some((o) => o.value === SID)) return {{ error: 'no session option', options: [...ss.options].map((o) => o.value) }};
+                ss.value = SID; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === SID && $('session-status').textContent.startsWith('진행 중'), 6000);
+                const review = () => {{
+                  $('btn-review').click();
+                  const out = {{ rows: document.querySelectorAll('#rv-body tbody tr').length, empty: document.querySelector('#rv-body [data-fk="rv-empty"]')?.textContent || '',
+                                hidden: document.querySelector('#rv-body [data-fk="rv-hidden"]')?.textContent || '', count: $('rv-count').textContent }};
+                  $('dlg-review').close();
+                  return out;
+                }};
+                if ($('view-external').getAttribute('aria-pressed') !== 'true') {{ $('view-external').click(); await wait(900); }}
+                const r = {{ external: review() }};
+                $('view-internal').click();
+                await until(() => $('view-internal').getAttribute('aria-pressed') === 'true', 6000);
+                await wait(900);
+                r.internal = review();
+                // 대상 이름: 앞 59단위에서 자르는 글의 끝이 이모지(두 단위)의 가운데면 반쪽을 '�'로 바꿔 보낸다(Rust 쪽과 같은 이름).
+                // 반쪽 글자를 그대로 보내면 서버가 요청을 읽지 못한다(그 항목에 코멘트를 달 수 없던 문제)
+                const pm = await import(new URL('app/prose-model.js', location.href).href);
+                const para = '가'.repeat(58) + '😀' + '끝끝';
+                const label = pm.parseProse('# 시험 문서\\n\\n' + para, {{ no: '99' }}).sections.flatMap((s) => s.blocks).find((b) => b.kind === 'p')?.target.label ?? '';
+                const post = async (name) => (await fetch(`api/sessions/${{SID}}/comments`, {{ method: 'POST', headers: {{ 'content-type': 'application/json' }},
+                  body: JSON.stringify({{ target: {{ type: 'section', id: 'D99-0-b1', label: name, context: '', screen: '', state: '' }}, kind: '의견', speaker: '우리', text: `대상 이름 시험 ${{name.length}}` }}) }})).status;
+                r.label = label;
+                r.labelBroken = /[\\uD800-\\uDFFF]/.test(label);
+                r.clipped = pm.clipUnits('가😀', 2);
+                r.status = await post(label);
+                r.naiveStatus = await post(para.slice(0, 59) + '…');
+                const sess = await (await fetch(`api/sessions/${{SID}}`)).json();
+                r.stored = (sess.comments || []).filter((c) => c.target?.id === 'D99-0-b1').map((c) => c.target.label);
+                return r;
+            ''')
+            check("회의용 보기의 검토 표에 숨긴 코멘트만 있으면 '회의용 보기에 보일 코멘트가 없습니다'와 숨긴 건수(내부 메모 1건과 공유에서 뺀 코멘트 1건)를 알림",
+                  (hid_ui.get('external') or {}).get('rows') == 0 and (hid_ui.get('external') or {}).get('empty') == '회의용 보기에 보일 코멘트가 없습니다.'
+                  and (hid_ui.get('external') or {}).get('hidden') == '내부 메모 1건과 공유에서 뺀 코멘트 1건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.'
+                  and (hid_ui.get('external') or {}).get('count') == '코멘트 0건 · 회의용 보기에서 숨김 2건',
+                  hid_ui.get('external') or hid_ui)
+            check('내부용 보기의 검토 표에는 숨김 확인 세션의 두 코멘트가 그대로 있고 빈 안내가 없음',
+                  (hid_ui.get('internal') or {}).get('rows') == 2 and (hid_ui.get('internal') or {}).get('empty') == ''
+                  and (hid_ui.get('internal') or {}).get('count') == '코멘트 2건 · 공유 대상 1건 · 제외 1건',
+                  hid_ui.get('internal') or hid_ui)
+            check("코멘트 대상 이름을 자르는 자리에 이모지가 걸리면 반쪽 글자 대신 '�'로 바꿔(Rust 쪽 이름과 같음) 서버가 받음. 예전처럼 반쪽 글자를 보내면 서버가 요청을 읽지 못함",
+                  hid_ui.get('label') == '가' * 58 + '\ufffd…' and hid_ui.get('labelBroken') is False and hid_ui.get('clipped') == '가\ufffd'
+                  and hid_ui.get('status') == 201 and hid_ui.get('stored') == ['가' * 58 + '\ufffd…'] and (hid_ui.get('naiveStatus') or 0) >= 400,
+                  {k: hid_ui.get(k) for k in ('label', 'labelBroken', 'clipped', 'status', 'naiveStatus', 'stored')})
+            expect('숨김 확인 세션 폐기(뒤 시험에 남기지 않음)', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{hid_sid}/discard', 200, {'reason': '시험 끝'})
+
+            # F29) AS-IS 표시(UX-33): 리빌드 초안은 화면의 원본 경로를 internal.asIsSource 에, 인터페이스의 코드 위치를 asIs.internal(file·line·handler)에 둔다.
+            #      내부용 보기에서는 화면 항목 카드와 호출 흐름 카드에 그 값이 보이고(빈 괄호 없음), 회의용 보기에서는 AS-IS 칩이 아예 없다
+            model_v02_int = c.call('dev', 'GET', '/p/conduit-ade/api/versions/v0.2/model?view=internal')[1]
+            asis_screen = next((s for s in model_v02_int.get('screens', []) if (s.get('internal') or {}).get('asIsSource')), None)
+            asis_pick = None
+            for a in model_v02_int.get('actions', []):
+                itf = next((i for i in model_v02_int.get('interfaces', []) if i['id'] == a.get('interface')), None)
+                inner = ((itf or {}).get('asIs') or {}).get('internal') or {}
+                host = next((s for s in model_v02_int.get('screens', []) if any(e.get('action') == a['id'] for e in s.get('elements', []))), None)
+                if inner.get('file') and host:
+                    asis_pick = {'action': a['id'], 'screen': host['id'], 'file': inner['file'], 'line': inner.get('line'), 'handler': inner.get('handler') or ''}
+                    break
+            check('리빌드 초안의 화면·인터페이스에 새 자리의 AS-IS 값이 있음(시험 재료)', asis_screen is not None and asis_pick is not None,
+                  {'screen': (asis_screen or {}).get('internal'), 'pick': asis_pick})
+            if asis_screen and asis_pick:
+                asis_ui = page_js(cdp, f'''
+                    const openScreen = async (id) => {{
+                      document.querySelector('[data-left="screens"]').click();
+                      await wait(100);
+                      [...document.querySelectorAll('#nav-screens .nav-item')].find((b) => b.querySelector('.s')?.textContent === id)?.click();
+                      await until(() => $('screen').contentDocument?.body?.dataset.screen === id, 6000);
+                      await wait(300);
+                      document.querySelector('[data-right="items"]').click();
+                      await wait(150);
+                    }};
+                    await selectVersion('v0.2');
+                    $('mode-demo').click();
+                    await wait(300);
+                    await openScreen({json.dumps(asis_screen['id'])});
+                    const r = {{ screenChip: document.querySelector('#items [data-fk="screen-as-is"]')?.textContent || '' }};
+                    await openScreen({json.dumps(asis_pick['screen'])});
+                    [...document.querySelectorAll('#items button')].find((b) => b.textContent === '▶ ' + {json.dumps(asis_pick['action'])})?.click();
+                    await until(() => document.querySelector('#flow-current [data-fk="flow-as-is"]'), 4000);
+                    r.flowLine = document.querySelector('#flow-current [data-fk="flow-as-is"]')?.textContent || '';
+                    $('view-external').click();
+                    await until(() => $('view-external').getAttribute('aria-pressed') === 'true' && !document.querySelector('#flow-current [data-fk="flow-as-is"]'), 6000);
+                    await wait(500);
+                    await openScreen({json.dumps(asis_screen['id'])});
+                    r.external = {{ chips: document.querySelectorAll('#items .chip.as-is, #flow-current .chip.as-is').length,
+                                   text: document.querySelector('#items')?.textContent + ' ' + (document.querySelector('#flow-current')?.textContent || '') }};
+                    $('view-internal').click();
+                    await until(() => $('view-internal').getAttribute('aria-pressed') === 'true' && document.querySelector('#items [data-fk="screen-as-is"]'), 6000);
+                    await wait(400);
+                    return r;
+                ''')
+                where = f"{asis_pick['file']}:{asis_pick['line']}" if asis_pick.get('line') else asis_pick['file']
+                check("내부용 보기: 화면 항목 카드의 AS-IS 칩은 internal.asIsSource 를, 호출 흐름 카드는 asIs.internal 의 파일:줄 · 처리 함수를 보임(빈 괄호 없음)",
+                      asis_screen['internal']['asIsSource'] in asis_ui.get('screenChip', '') and where in asis_ui.get('flowLine', '')
+                      and (not asis_pick['handler'] or f"{where} · {asis_pick['handler']}" in asis_ui.get('flowLine', '')) and '()' not in asis_ui.get('flowLine', ''),
+                      {'ui': asis_ui, 'pick': asis_pick, 'screen': asis_screen['internal']})
+                check('회의용 보기: 화면 항목 카드·호출 흐름 카드에 AS-IS 칩과 소스 경로가 없음',
+                      asis_ui.get('external', {}).get('chips') == 0 and asis_pick['file'] not in asis_ui.get('external', {}).get('text', '')
+                      and asis_screen['internal']['asIsSource'] not in asis_ui.get('external', {}).get('text', ''),
+                      asis_ui.get('external'))
+                # F29b) 백엔드 API 목록 카드의 AS-IS 표시도 내부용 보기에서만: 내부용 보기에서는 마우스를 올리면 기존 API 와 코드 위치(파일:줄 · 처리 함수)가 보이고,
+                #       회의용 보기에서는 목록 카드에 AS-IS 표시가 없다(화면 항목·호출 흐름 카드와 같은 규칙)
+                asis_if = next((a.get('interface') for a in model_v02_int.get('actions', []) if a['id'] == asis_pick['action']), '')
+                api_asis = page_js(cdp, f'''
+                    await selectVersion('v0.2');
+                    if ($('view-internal').getAttribute('aria-pressed') !== 'true') {{ $('view-internal').click(); await wait(900); }}
+                    if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
+                    await until(() => insp().querySelector('.bx-api-pick') && insp().querySelector('.bx-tabs'), 8000);
+                    const scopeAll = btnIn(insp().querySelector('.bx-toolbar'), '전체 API');
+                    if (scopeAll && scopeAll.getAttribute('aria-pressed') !== 'true') {{ scopeAll.click(); await wait(150); }}
+                    const chipOf = () => insp().querySelector({json.dumps(f'[data-fk="api-as-is-{asis_if}"]')});
+                    await until(() => chipOf(), 6000);
+                    const r = {{ internal: {{ chip: chipOf()?.textContent || '', title: chipOf()?.getAttribute('title') || '', all: insp().querySelectorAll('.bx-api-card .chip.as-is').length }} }};
+                    $('view-external').click();
+                    await until(() => $('view-external').getAttribute('aria-pressed') === 'true' && insp().querySelector('.bx-api-card') && !insp().querySelector('.bx-api-card .chip.as-is'), 8000);
+                    await wait(600);
+                    r.external = {{ all: insp().querySelectorAll('.bx-api-card .chip.as-is').length, cards: insp().querySelectorAll('.bx-api-card').length,
+                                   titles: [...insp().querySelectorAll('.bx-api-card [title]')].map((x) => x.getAttribute('title')).join(' | ') }};
+                    $('view-internal').click();
+                    await until(() => $('view-internal').getAttribute('aria-pressed') === 'true' && insp().querySelector('.bx-api-card .chip.as-is'), 8000);
+                    await wait(400);
+                    $('mode-demo').click();
+                    await wait(600);
+                    return r;
+                ''')
+                check("백엔드 API 목록 카드(내부용 보기)의 AS-IS 표시는 마우스를 올리면 기존 API 와 코드 위치(파일:줄 · 처리 함수)를 보임",
+                      bool(asis_if) and api_asis['internal']['chip'] == 'AS-IS' and api_asis['internal']['all'] >= 1 and where in api_asis['internal']['title']
+                      and (not asis_pick['handler'] or f"{where} · {asis_pick['handler']}" in api_asis['internal']['title']) and '()' not in api_asis['internal']['title'],
+                      {'ui': api_asis.get('internal'), 'if': asis_if, 'pick': asis_pick})
+                check('회의용 보기: 백엔드 API 목록 카드에 AS-IS 표시와 소스 경로가 없음',
+                      api_asis['external']['all'] == 0 and api_asis['external']['cards'] > 0 and asis_pick['file'] not in api_asis['external']['titles'],
+                      api_asis.get('external'))
+
+            # F30) 머리띠(UX-원래 있던 문제): 1024·1280 폭의 담당자 보기(세션을 고른 상태)에서도 [검토 · 확정]·모드·보기 단추가 잘리지 않고 눌림.
+            #      한 줄에 다 들어가지 않으면 오른쪽 묶음이 아랫줄로 내려가고, 머리띠가 가로로 밀리지 않는다
+            page_js(cdp, f'''
+                const ss = $('sel-session');
+                ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(ui_sid)} && $('session-status').textContent.startsWith('진행 중'), 6000);
+            ''')
+            top_ui = {}
+            for width in (1024, 1280):
+                cdp.send('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 800, 'deviceScaleFactor': 1, 'mobile': False})
+                top_ui[width] = page_js(cdp, '''
+                    await wait(800);
+                    const top = document.querySelector('.top');
+                    const hit = (el) => { const q = el.getBoundingClientRect(); return q.width > 0 && q.left >= -0.5 && q.right <= window.innerWidth + 0.5
+                                            && document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2) === el; };
+                    return { review: hit($('btn-review')), backend: hit($('mode-backend')), internal: hit($('view-internal')), session: hit($('sel-session')),
+                             pill: !$('session-status').hidden, overflow: top.scrollWidth > top.clientWidth + 1, height: Math.round(top.getBoundingClientRect().height) };
+                ''')
+            cdp.send('Emulation.clearDeviceMetricsOverride')
+            page_js(cdp, 'await wait(600);')
+            check('1024·1280 폭 담당자 보기(세션 상태 표시까지)에서 [검토 · 확정]·[백엔드 API]·[내부용]·세션 고르기가 화면 안에서 눌리고 머리띠가 가로로 넘치지 않음',
+                  all(top_ui[w]['review'] is True and top_ui[w]['backend'] is True and top_ui[w]['internal'] is True and top_ui[w]['session'] is True
+                      and top_ui[w]['pill'] is True and top_ui[w]['overflow'] is False for w in (1024, 1280)),
+                  top_ui)
 
             # F7) 고치던 코멘트 보호(확인창) · 미리 채운 글은 쓰던 글 뒤에 붙임
             edit_ui = page_js(cdp, f'''
@@ -2374,6 +3254,106 @@ export default router;
             check("관리자의 회의용 보기 인스펙터·화면 배지·안내문과 툴팁(title)에 작업본·실호출·도구 표기(X-Ray·Mock·Drift·onLoad·SYS://·매트릭스)와 영어 덧말(OK·EMPTY·(Rules)·Request)이 없음",
                   flash_ui['leakWords'] == [] and len(flash_ui['tabs']) == 3 and flash_ui['hint'].startswith('백엔드 API 모드'),
                   flash_ui)
+            # F24) 내부용 보기에서 레거시를 실호출한 뒤 [회의용]으로 바꾸면(UX-13): 실호출 결과(이 컴퓨터 주소·실제 응답 본문·차이)와
+            #      내부용에서 친 경로값이 회의용 보기에 남지 않는다. 내부용으로 돌아와도 앞 결과는 버려져 있다(다시 실행해야 보임)
+            leak_ui = page_js(cdp, f'''
+                await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(ui_sid)});
+                if ($('view-internal').getAttribute('aria-pressed') !== 'true') {{ $('view-internal').click(); await wait(700); }}
+                if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'));
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('실행').click();
+                (await until(() => insp().querySelector('[data-fk="rn-live"]'))).click();
+                const base = await until(() => insp().querySelector('[data-fk="rn-base"]'));
+                base.value = {json.dumps(live_base)}; base.dispatchEvent(new Event('input'));
+                const slug = insp().querySelector('[data-fk="rn-path-slug"]');
+                if (slug) {{ slug.value = 'ade-e2e-verified'; slug.dispatchEvent(new Event('input')); }}
+                insp().querySelector('[data-fk="rn-run"]').click();
+                await until(() => (insp().innerText || '').includes('실서버 응답'), 10000);
+                await wait(200);
+                const r = {{ before: insp().innerText.includes('127.0.0.1') && insp().innerText.includes('ADE 백엔드 모드 실호출 검증 아티클') }};
+                $('view-external').click();
+                await until(() => insp().querySelector('.bx-title')?.textContent === '백엔드 API' && insp().querySelector('.bx-tabs'), 8000);
+                await wait(300);
+                const runner = tabBtn('응답');
+                runner?.click();
+                await wait(250);
+                const t = insp().innerText;
+                Object.assign(r, {{ host: t.includes('127.0.0.1'), live: t.includes('실서버 응답'), body: t.includes('ADE 백엔드 모드 실호출 검증 아티클'), typed: [...insp().querySelectorAll('input')].some((i) => i.value === 'ade-e2e-verified'),
+                                   drift: Boolean(insp().querySelector('.bx-drift')), leakWords: leaksIn([t]), runnerTab: Boolean(runner) }});
+                $('view-internal').click();
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'), 8000);
+                await wait(300);
+                tabBtn('실행').click();
+                await wait(250);
+                r.backLive = insp().innerText.includes('실서버 응답');
+                return r;
+            ''')
+            check('내부용에서 실호출한 결과(이 컴퓨터 주소·레거시 응답 본문·판정)와 친 경로값이 [회의용]으로 바꾼 뒤의 응답 확인 탭에 남지 않고, 내부용으로 돌아와도 버려져 있음',
+                  leak_ui.get('before') is True and leak_ui.get('runnerTab') is True and leak_ui.get('host') is False and leak_ui.get('live') is False
+                  and leak_ui.get('body') is False and leak_ui.get('typed') is False and leak_ui.get('drift') is False and leak_ui.get('leakWords') == []
+                  and leak_ui.get('backLive') is False,
+                  leak_ui)
+            # F25) 고정 버전(v0.2)을 보며 세션 없이 실호출해 차이가 나오면(UX-53): 다음 할 일([작업본에서 계약에 반영], 세션을 여는 길)과
+            #      [결과 복사](판정·차이만 담은 Markdown, 응답 본문·이 컴퓨터 주소는 뺌)를 보이고, [작업본에서 계약에 반영]은 작업본으로 옮겨 같은 요청을 다시 보낸다
+            next_ui = page_js(cdp, f'''
+                window.__copied = [];
+                navigator.clipboard.writeText = async (t) => {{ window.__copied.push(String(t)); }};
+                await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = ''; ss.dispatchEvent(new Event('change'));
+                await wait(400);
+                if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'));
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('실행').click();
+                (await until(() => insp().querySelector('[data-fk="rn-live"]'))).click();
+                const base = await until(() => insp().querySelector('[data-fk="rn-base"]'));
+                base.value = {json.dumps(wrong_base)}; base.dispatchEvent(new Event('input'));
+                insp().querySelector('[data-fk="rn-run"]').click();
+                const box = await until(() => insp().querySelector('[data-fk="rn-next"]'), 10000);
+                if (!box) return {{ error: 'no next steps', text: insp().innerText.slice(0, 600) }};
+                const r = {{ next: box.textContent, toWork: Boolean(insp().querySelector('[data-fk="rn-to-work"]')), noSession: insp().querySelector('[data-fk="rn-no-session"]')?.textContent || '',
+                             registerOnVersion: Boolean(insp().querySelector('[data-fk^="register-"]')), expect: insp().querySelector('[data-fk="rn-expect"]')?.value ?? null,
+                             cookieNote: insp().querySelector('[data-fk="rn-cookie-note"]')?.textContent || '' }};
+                insp().querySelector('[data-fk="rn-copy-result"]').click();
+                await wait(200);
+                r.md = window.__copied[0] || '';
+                insp().querySelector('[data-fk="rn-to-work"]').click();
+                await until(() => $('sel-version').value === 'work', 8000);
+                // 작업본에서 다시 보낸 결과(버전을 바꾸면 앞 결과는 버리므로 '실서버 응답'은 새로 보낸 결과다)와 작업본에서 고치는 안내
+                const again = await until(() => insp().innerText.includes('실서버 응답') && insp().querySelector('[data-fk="rn-next"]'), 10000);
+                r.afterVersion = $('sel-version').value;
+                r.liveAfter = Boolean(again);
+                r.editHere = Boolean(insp().querySelector('[data-fk="rn-edit-here"]'));
+                r.toWorkAfter = Boolean(insp().querySelector('[data-fk="rn-to-work"]'));
+                r.head = insp().querySelector('.bx-head .chip')?.textContent || '';
+                // 작업본에서 다시 보낸 결과의 코멘트 안내: 작업본으로는 세션을 열 수 없으니 고정 버전을 고른 뒤 [새 세션](web-6)
+                r.noSessionWork = insp().querySelector('[data-fk="rn-no-session"]')?.textContent || '';
+                r.composerWork = $('composer').textContent;
+                return r;
+            ''')
+            # v0.2 에는 진행 중 세션(ui_sid)이 있어, 세션을 고르지 않은 채면 새 세션을 열라고 하지 않고 [피드백 세션]에서 고르라고 한다(코멘트 칸 안내와 같은 판단)
+            check("고정 버전에서 세션 없이 실호출해 차이가 나오면 '다음 할 일'에 [작업본에서 계약에 반영]과 세션을 여는 길(이 버전의 진행 중 세션 고르기)을 보이고(등록 단추는 작업본에서만), 성공 경로가 기본이며 쿠키를 보내지 않는다고 알림",
+                  '다음 할 일' in next_ui.get('next', '') and next_ui.get('toWork') is True
+                  and next_ui.get('noSession') == '차이를 코멘트로 남기려면 위의 [피드백 세션]에서 진행 중인 세션을 고르십시오.'
+                  and next_ui.get('registerOnVersion') is False and next_ui.get('expect') == '' and '쿠키(Cookie) 머리글은 보내지 않습니다' in next_ui.get('cookieNote', ''),
+                  next_ui)
+            check("작업본에서 다시 보낸 결과의 '다음 할 일'은 그 자리에서 쓸 수 없는 [새 세션]을 바로 권하지 않고, 고정된 버전을 고른 뒤 [새 세션]이라고 코멘트 칸과 같은 판단으로 안내",
+                  '위의 [버전]에서 고정된 버전을 고른 뒤 [새 세션]' in next_ui.get('noSessionWork', '') and '작업본에는 세션을 열 수 없습니다' in next_ui.get('noSessionWork', '')
+                  and '작업본에는 피드백 세션을 열 수 없습니다' in next_ui.get('composerWork', ''),
+                  {k: next_ui.get(k) for k in ('noSessionWork', 'composerWork')})
+            check('[결과 복사]는 판정과 차이를 Markdown 으로 담고 응답 본문과 이 컴퓨터 주소는 넣지 않음',
+                  next_ui.get('md', '').startswith('### 레거시 실호출 결과') and '판정: ⚠' in next_ui.get('md', '') and '미선언 응답 필드: unexpected' in next_ui.get('md', '')
+                  and '127.0.0.1' not in next_ui.get('md', '') and '"unexpected": true' not in next_ui.get('md', '') and '기준 계약: v0.2' in next_ui.get('md', ''),
+                  next_ui.get('md'))
+            check("[작업본에서 계약에 반영]은 작업본으로 옮겨 같은 요청을 다시 보내고, 작업본에서는 '작업본 계약에 바로 반영할 수 있습니다'로 고치는 길을 알림(옮기는 단추는 없어짐)",
+                  next_ui.get('afterVersion') == 'work' and next_ui.get('liveAfter') is True and next_ui.get('editHere') is True
+                  and next_ui.get('toWorkAfter') is False and next_ui.get('head', '').startswith('work · 계약 편집 가능'),
+                  {k: next_ui.get(k) for k in ('afterVersion', 'liveAfter', 'editHere', 'toWorkAfter', 'head')})
 
             # F22) 번들이 지금 버전·보기의 것이 아닌 동안(받는 중·받지 못함·늦게 옴): 고른 탭·실행 방식을 바꾸지 않고, 앞 번들의 내용(DDL 등)을 그리지 않으며,
             #      늦게 온 앞 요청의 응답은 버리고 지금 열쇠로 다시 받는다. 받지 못하면 까닭과 [다시 시도]를 보인다
@@ -2392,7 +3372,9 @@ export default router;
                 const unhook = () => {{ window.fetch = origFetch; }};
                 const active = () => [...insp().querySelectorAll('.bx-tabs button')].find((b) => b.getAttribute('aria-pressed') === 'true')?.getAttribute('data-fk') || '';
                 const title = () => insp().querySelector('.bx-title')?.textContent || '';
-                const tool = () => until(() => title() === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'), 8000);
+                // 도구 화면(지금 버전·보기의 번들로 그림). ver 를 주면 머리의 버전도 그 버전이어야 한다(남아 있던 앞 버전의 도구 화면에 맞지 않게)
+                const headVersion = () => (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0];
+                const tool = (ver) => until(() => title() === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs') && (!ver || headVersion() === ver), 8000);
                 await selectVersion('v0.2');
                 const ss = $('sel-session');
                 ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
@@ -2408,25 +3390,25 @@ export default router;
                 const obs = new MutationObserver(() => seen.push({{ title: title(), tabs: [...insp().querySelectorAll('.bx-tabs button')].map((b) => b.textContent.trim()) }}));
                 obs.observe(insp(), {{ childList: true, subtree: true, characterData: true }});
                 hook([{{ match: '/backend?view=internal', delay: 800 }}]);
-                await selectVersion('work'); await tool(); await wait(200);
+                await selectVersion('work'); await tool('work'); await wait(200);
                 r.workTab = active();
                 r.hintWork = $('mode-hint').textContent;
-                await selectVersion('v0.2'); await tool(); await wait(200);
+                await selectVersion('v0.2'); await tool('v0.2'); await wait(200);
                 r.backTab = active();
                 // (나) 실행 탭에서 실호출을 고른 채 버전을 바꿔도 실호출 그대로
                 tabBtn('실행').click();
                 (await until(() => insp().querySelector('[data-fk="rn-live"]'))).click();
                 await wait(150);
-                await selectVersion('work'); await tool(); await wait(200);
+                await selectVersion('work'); await tool('work'); await wait(200);
                 r.liveWork = insp().querySelector('[data-fk="rn-live"]')?.getAttribute('aria-pressed') || '';
-                await selectVersion('v0.2'); await tool(); await wait(200);
+                await selectVersion('v0.2'); await tool('v0.2'); await wait(200);
                 r.liveBack = insp().querySelector('[data-fk="rn-live"]')?.getAttribute('aria-pressed') || '';
                 obs.disconnect();
                 r.customerLook = seen.filter((s) => s.title === '백엔드 API' || s.tabs.includes('응답 확인')).length;
                 r.loadingSeen = seen.filter((s) => s.title === '백엔드 API · 불러오는 중').length;
                 unhook();
                 // (다) 늦게 온 번들: 회의용 번들은 0.9초, 내부용은 0.05초 늦추고 [회의용] → 0.15초 뒤 [내부용]. 끝에는 내부용 도구가 돌아와 있어야 한다
-                await selectVersion('work'); await tool();
+                await selectVersion('work'); await tool('work');
                 tabBtn('페이로드').click(); await wait(200);
                 hook([{{ match: '/backend?view=external', delay: 900 }}, {{ match: '/backend?view=internal', delay: 50 }}]);
                 $('view-external').click(); await wait(150); $('view-internal').click();
@@ -2434,9 +3416,12 @@ export default router;
                 r.rapid = {{ view: $('view-internal').getAttribute('aria-pressed'), title: title(), agent: Boolean(tabBtn('에이전트')), edit: insp().querySelectorAll('[data-fk^="edit-"]').length }};
                 unhook();
                 // (라) 내부용 '데이터 · 규칙' 탭에서 [회의용](번들 1.5초 늦춤): 받는 동안에도 내부용 DDL(FEEDEV·DDL·schema.sql)이 보이지 않음
-                await selectVersion('v0.2'); await tool();
-                tabBtn('데이터').click(); await wait(250);
-                r.ddlBefore = insp().innerText.includes('schema.sql');
+                // 버전을 고른 뒤 그 버전 원본을 받는 동안(컴퓨터가 바쁘면 0.5초를 넘는다)에는 앞 버전(작업본)을 그린 도구 화면이 남아 있다.
+                // 그 화면에서 탭을 누르면 v0.2 번들을 받는 중이라 DDL 이 아직 없다(통합 1차 전체 시험에서 흔들린 까닭). 머리의 버전이 v0.2 인 도구 화면을 기다린다
+                await selectVersion('v0.2');
+                await tool('v0.2');
+                tabBtn('데이터').click();
+                r.ddlBefore = Boolean(await until(() => insp().innerText.includes('schema.sql'), 4000));
                 const leaks = [];
                 const watch = () => {{ const t = insp().innerText; if (['FEEDEV', 'DDL', 'schema.sql'].some((w) => t.includes(w))) leaks.push(t.slice(0, 120)); }};
                 const obs2 = new MutationObserver(watch);
@@ -2647,6 +3632,778 @@ export default router;
             ''')
             check('단추를 누르는 중에 코멘트를 받아 와도 인스펙터를 다시 그리지 않고, 손을 뗀 뒤에 다시 그림',
                   hold_ui['kept'] is True and hold_ui['redrawn'] is True, hold_ui)
+            # F26) 앱(데스크톱)의 확정 세션 코멘트 카드 [근거로 계약 편집](UX-35): 앱이 작업본으로 옮긴 뒤 mode·focus(코멘트의 대상 + basis)를 보내면
+            #      인스펙터가 그 API 의 페이로드 탭을 열고 근거를 잡아 근거 칸에 발언자·세션·글을 보인다. 모양이 틀린 근거는 받지 않는다
+            embed_basis = page_js(cdp, f'''
+                window.__feedev.cmd({{ type: 'mode', mode: 'backend' }});
+                const target = {json.dumps(basis_comment['target'])};
+                window.__feedev.cmd({{ type: 'focus', target: {{ ...target, basis: {{ session: '../x', comment: {json.dumps(basis_comment['id'])} }} }} }});
+                await wait(400);
+                const r = {{ badChip: [...insp().querySelectorAll('.chip')].some((x) => x.textContent.startsWith('근거:')) }};
+                window.__feedev.cmd({{ type: 'focus', target: {{ ...target, basis: {{ session: {json.dumps(bsid)}, comment: {json.dumps(basis_comment['id'])}, speaker: '고객', text: '목록 화면에서도 읽기 시간을 보여 주세요', version: 'v0.2' }} }} }});
+                await until(() => [...insp().querySelectorAll('.chip')].some((x) => x.textContent === '근거: {basis_comment['id']}'), 6000);
+                Object.assign(r, {{ chip: [...insp().querySelectorAll('.chip')].map((x) => x.textContent).find((t) => t.startsWith('근거:')) || '',
+                  head: insp().querySelector('.bx-head .chip')?.textContent || '', detail: insp().querySelector('[data-fk="basis-detail"]')?.textContent || '',
+                  editor: Boolean(insp().querySelector('[data-fk="fd-apply"]')), errors: window.__e2eErrors || [] }});
+                insp().querySelector('[data-fk="basis-clear"]')?.click();
+                await wait(150);
+                r.cleared = ![...insp().querySelectorAll('.chip')].some((x) => x.textContent.startsWith('근거:'));
+                return r;
+            ''')
+            check('끼워 넣기: 앱이 보낸 focus 의 basis(확정 세션·코멘트)로 작업본 페이로드 탭에 근거를 잡아 발언자·세션·글을 보이고, 모양이 틀린 근거(../x)는 받지 않음',
+                  embed_basis.get('badChip') is False and embed_basis.get('chip') == f"근거: {basis_comment['id']}" and embed_basis.get('head', '').startswith('work')
+                  and f'고객 · {bsid}(기준 v0.2)' in embed_basis.get('detail', '') and embed_basis.get('editor') is True and embed_basis.get('cleared') is True
+                  and embed_basis.get('errors') == [],
+                  embed_basis)
+            # F26b) 앱의 [근거로 계약 편집]을 앱이 보내는 차례 그대로: 고정 버전(v0.2)을 보던 중에 version(work) → mode(backend) → focus(대상 + basis)를
+            #       잇달아 보내면(앞 명령이 끝나기를 기다리지 않음) 작업본으로 옮겨 그 API 의 페이로드 탭에 근거를 잡는다. 앱이 연 세션(v0.2 · 진행 중)은
+            #       작업본에서도 닫히지 않고 읽기 전용으로 남는다(작업본에서는 코멘트 단추가 없고, v0.2 로 돌아오면 다시 생김). 화면은 버전을 따로 부탁하지 않는다.
+            #       모드 명령이 빠져도(시연 모드에서 근거가 붙은 focus 만 와도) 백엔드 모드로 바꿔 근거를 받는다
+            basis_target = json.dumps({**basis_comment['target'], 'basis': {'session': bsid, 'comment': basis_comment['id'], 'speaker': '고객', 'text': '목록 화면에서도 읽기 시간을 보여 주세요', 'version': 'v0.2'}})
+            embed_seq = page_js(cdp, f'''
+                const chipOf = () => [...insp().querySelectorAll('.chip')].map((x) => x.textContent).find((t) => t.startsWith('근거:')) || '';
+                window.__feedev.cmd({{ type: 'version', id: 'v0.2' }});
+                await until(() => $('sel-version').value === 'v0.2' && (insp().querySelector('.bx-head .chip')?.textContent || '').startsWith('v0.2') && insp().querySelector('.bx-tabs'), 8000);
+                await wait(400);
+                const r = {{ v02: {{ session: $('sel-session').value, apiComment: Boolean(btnIn(insp(), '이 API 코멘트')) }} }};
+                const mark = window.__msgs.length;
+                window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                window.__feedev.cmd({{ type: 'mode', mode: 'backend' }});
+                window.__feedev.cmd({{ type: 'focus', target: {basis_target} }});
+                await until(() => $('sel-version').value === 'work' && chipOf() && insp().querySelector('[data-fk="fd-apply"]') && (insp().querySelector('.bx-head .chip')?.textContent || '').startsWith('work'), 10000);
+                await wait(400);
+                r.work = {{ version: $('sel-version').value, chip: chipOf(), head: insp().querySelector('.bx-head .chip')?.textContent || '', shown: shownIf(),
+                           detail: insp().querySelector('[data-fk="basis-detail"]')?.textContent || '', session: $('sel-session').value,
+                           apiComment: Boolean(btnIn(insp(), '이 API 코멘트')), versionRequests: window.__msgs.slice(mark).filter((m) => m.type === 'version-request').length }};
+                // 끝까지: 그 근거를 잡은 채 작업본 계약에 반영하면 PATCH 본문에 근거(세션·코멘트 번호)가 실리고, 반영한 뒤 근거는 풀린다
+                const nm = insp().querySelector('[data-fk="fd-name"]');
+                nm.value = 'embedBasisProbe'; nm.dispatchEvent(new Event('input'));
+                const ds = insp().querySelector('[data-fk="fd-desc"]');
+                ds.value = '앱에서 넘긴 근거로 반영한 시험 필드'; ds.dispatchEvent(new Event('input'));
+                window.__patches = [];
+                insp().querySelector('[data-fk="fd-apply"]').click();
+                await until(() => window.__patches.length > 0, 6000);
+                await settle();
+                r.applied = {{ body: window.__patches[0]?.body ?? null, chipAfter: Boolean(chipOf()) }};
+                insp().querySelector('[data-fk="basis-clear"]')?.click();
+                await wait(150);
+                window.__feedev.cmd({{ type: 'mode', mode: 'demo' }});
+                await wait(500);
+                const mark2 = window.__msgs.length;
+                window.__feedev.cmd({{ type: 'focus', target: {basis_target} }});
+                await until(() => document.documentElement.classList.contains('is-backend') && chipOf(), 8000);
+                await wait(300);
+                r.noMode = {{ backend: $('mode-backend').getAttribute('aria-pressed'), chip: chipOf(), modeMsgs: window.__msgs.slice(mark2).filter((m) => m.type === 'mode').map((m) => m.mode) }};
+                insp().querySelector('[data-fk="basis-clear"]')?.click();
+                window.__feedev.cmd({{ type: 'version', id: 'v0.2' }});
+                await until(() => $('sel-version').value === 'v0.2' && (insp().querySelector('.bx-head .chip')?.textContent || '').startsWith('v0.2') && insp().querySelector('.bx-tabs'), 8000);
+                await wait(400);
+                r.back = {{ session: $('sel-session').value, apiComment: Boolean(btnIn(insp(), '이 API 코멘트')) }};
+                r.errors = window.__e2eErrors || [];
+                return r;
+            ''')
+            basis_api = basis_comment['target']['id'].split(':')[0].split('.')[0]
+            check('끼워 넣기: 앱이 version(work)·mode·focus(근거)를 잇달아 보내면 작업본 페이로드 탭에 그 API 와 근거를 잡고(발언자·세션·글), 화면이 버전을 따로 부탁하지 않음',
+                  embed_seq['work']['version'] == 'work' and embed_seq['work']['chip'] == f"근거: {basis_comment['id']}" and embed_seq['work']['head'].startswith('work')
+                  and embed_seq['work']['shown'] == basis_api and f'고객 · {bsid}(기준 v0.2)' in embed_seq['work']['detail'] and embed_seq['work']['versionRequests'] == 0
+                  and embed_seq['errors'] == [],
+                  embed_seq)
+            check('끼워 넣기: 앱이 연 세션(v0.2 · 진행 중)은 작업본으로 옮겨도 닫히지 않고 읽기 전용(작업본에서는 [이 API 코멘트] 없음), v0.2 로 돌아오면 다시 코멘트를 달 수 있음',
+                  embed_seq['v02']['session'] == ui_sid and embed_seq['v02']['apiComment'] is True and embed_seq['work']['session'] == ui_sid and embed_seq['work']['apiComment'] is False
+                  and embed_seq['back']['session'] == ui_sid and embed_seq['back']['apiComment'] is True,
+                  {k: embed_seq.get(k) for k in ('v02', 'work', 'back')})
+            check("끼워 넣기: 모드 명령 없이 근거가 붙은 focus 만 와도(시연 모드) 백엔드 모드로 바꿔 근거를 받고 앱에 모드를 알림",
+                  embed_seq['noMode']['backend'] == 'true' and embed_seq['noMode']['chip'] == f"근거: {basis_comment['id']}" and 'backend' in embed_seq['noMode']['modeMsgs'],
+                  embed_seq['noMode'])
+            applied_body = ((embed_seq.get('applied') or {}).get('body') or {})
+            check('끼워 넣기: 앱이 넘긴 근거로 작업본 계약에 반영하면 PATCH 본문에 근거(세션·코멘트 번호만)가 실리고, 반영한 뒤 근거 칩이 풀림',
+                  applied_body.get('basis') == {'session': bsid, 'comment': basis_comment['id']} and (applied_body.get('payload') or {}).get('name') == 'embedBasisProbe'
+                  and applied_body.get('interfaceId') == basis_api and (embed_seq.get('applied') or {}).get('chipAfter') is False,
+                  embed_seq.get('applied'))
+            embed_work = json.loads(read_text(os.path.join(proj_dir, 'design', 'model.json')))
+            embed_probe = next((i.get('basis') for i in embed_work['interfaces'] if i['id'] == basis_api), None)
+            check('끼워 넣기: 작업본 원본에 남은 근거는 서버가 세션 기록으로 만든 이름(확정 세션의 공유 대상 코멘트)',
+                  embed_probe == {'session': bsid, 'comment': basis_comment['id'], 'label': '백엔드 계약 확정 협의(2026-11-28) 발주처 의견'},
+                  embed_probe)
+            expect('앱 근거 시험 필드를 작업본 계약에서 지움', 'dev', 'PATCH', '/p/conduit-ade/api/backend/contract', 200,
+                   {'op': 'remove_field', 'interfaceId': basis_api, 'section': 'response', 'key': 'embedBasisProbe'})
+
+            # F31) 끼워 넣기: 지시문 탭 '다음:' 옆 [설계 작업으로]는 반영할 확정 세션을 앱에 넘긴다(open-work). 세션을 고르기 전에는 꺼져 있고 까닭을 알린다
+            to_work_ui = page_js(cdp, f"""
+                window.__feedev.cmd({{ type: 'mode', mode: 'backend' }});
+                await until(() => insp().querySelector('.bx-api-pick') && insp().querySelector('.bx-tabs'), 8000);
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('에이전트').click();
+                await until(() => insp().querySelector('[data-fk="ref-session"]'), 6000);
+                const sel = insp().querySelector('[data-fk="ref-session"]');
+                sel.value = ''; sel.dispatchEvent(new Event('change'));
+                await wait(300);
+                const r = {{ before: {{ disabled: insp().querySelector('[data-fk="to-work-session"]')?.disabled ?? null, hint: insp().querySelector('[data-fk="to-work-hint"]')?.textContent || '' }} }};
+                const sel2 = insp().querySelector('[data-fk="ref-session"]');
+                sel2.value = {json.dumps(bsid)}; sel2.dispatchEvent(new Event('change'));
+                await until(() => insp().querySelector('[data-fk="to-work-session"]') && !insp().querySelector('[data-fk="to-work-session"]').disabled, 6000);
+                const mark = window.__msgs.length;
+                insp().querySelector('[data-fk="to-work-session"]')?.click();
+                await wait(200);
+                r.msgs = window.__msgs.slice(mark).filter((m) => m.type === 'open-work');
+                r.next = insp().querySelector('[data-fk="copy-next"]')?.textContent || '';
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            check("끼워 넣기: 지시문 탭 '다음:' 옆 [설계 작업으로]는 반영할 확정 세션을 고르기 전에는 꺼져 있고(까닭 안내), 고르면 그 세션을 앱에 넘김(open-work)",
+                  to_work_ui['before']['disabled'] is True and '반영할 확정 세션을 고르면' in to_work_ui['before']['hint']
+                  and to_work_ui['msgs'] == [{'type': 'open-work', 'session': bsid}] and f'이 세션({bsid})' in to_work_ui['next'] and to_work_ui['errors'] == [],
+                  to_work_ui)
+
+            # F31b) 끼워 넣기에서는 웹의 위쪽 막대가 감춰지고 버전·세션 고르기 칸이 앱의 왼쪽 패널에 있다. 코멘트 안내도 '왼쪽 [버전]'·'왼쪽 [피드백 세션]'을 가리킨다(web-7)
+            pickers_ui = page_js(cdp, f"""
+                const v0 = $('screen').contentDocument;
+                window.__feedev.cmd({{ type: 'version', id: 'v0.2' }});
+                await untilVersion('v0.2', v0);
+                window.__feedev.cmd({{ type: 'session', id: '' }});
+                await until(() => $('sel-session').value === '', 4000);
+                await wait(300);
+                const mark = window.__msgs.length;
+                // 코멘트를 달 수 없으면 코멘트 모드로 바꾸지 않고 안내를 앱에 알린다(v0.2 에는 진행 중 세션이 있다)
+                window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                await wait(300);
+                const r = {{ composer: $('composer').textContent, toasts: window.__msgs.slice(mark).filter((m) => m.type === 'toast').map((m) => m.text) }};
+                const v1 = $('screen').contentDocument;
+                window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                await untilVersion('work', v1);
+                await until(() => $('composer').textContent.includes('작업본에는'), 4000);
+                r.work = $('composer').textContent;
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            picker_texts = (pickers_ui or {}).get('composer', '') + (pickers_ui or {}).get('work', '') + ''.join((pickers_ui or {}).get('toasts') or [])
+            check("끼워 넣기(데스크톱 앱)의 코멘트 안내는 앱의 고르기 칸 '왼쪽 [피드백 세션]'·'왼쪽 [버전]'을 가리키고 '위의 ['를 쓰지 않음(앱 패널의 안내와 같은 낱말)",
+                  '왼쪽 [피드백 세션]에서 진행 중인 세션을 고르면 코멘트를 달 수 있습니다.' in (pickers_ui or {}).get('composer', '')
+                  and any('왼쪽 [피드백 세션]' in t for t in (pickers_ui or {}).get('toasts') or [])
+                  and '작업본에는 피드백 세션을 열 수 없습니다. 왼쪽 [버전]에서 고정된 버전을 고르십시오.' in (pickers_ui or {}).get('work', '')
+                  and '위의 [' not in picker_texts and (pickers_ui or {}).get('errors') == [],
+                  pickers_ui)
+
+            # F31c) 끼워 넣기에서 진행 중 세션(v0.2)을 고른 채 작업본으로 옮기면(세션은 닫지 않는다) 실호출 차이의 '다음 할 일'은 그 세션의 기준 버전으로 돌아가라고 하고,
+            #       앱 코멘트 칸의 단추 이름('v0.2 로 돌아가 코멘트 달기', 데스크톱 review/right.rs)을 쓴다. 웹 코멘트 칸의 'v0.2 버전으로 …' 단추는 앱 안에서는 보이지 않는다(web-6)
+            back_ui = page_js(cdp, f"""
+                const savedBase = localStorage.getItem('feedev-live-backend-url');
+                const v0 = $('screen').contentDocument;
+                window.__feedev.cmd({{ type: 'session', id: {json.dumps(ui_sid)} }});
+                await untilVersion('v0.2', v0);
+                await until(() => $('sel-session').value === {json.dumps(ui_sid)}, 4000);
+                const v1 = $('screen').contentDocument;
+                window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                await untilVersion('work', v1);
+                window.__feedev.cmd({{ type: 'mode', mode: 'backend' }});
+                await until(() => insp().querySelector('.bx-tabs') && (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0] === 'work', 8000);
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('실행').click();
+                (await until(() => insp().querySelector('[data-fk="rn-live"]'), 6000))?.click();
+                const base = await until(() => insp().querySelector('[data-fk="rn-base"]'), 6000);
+                base.value = {json.dumps(wrong_base)}; base.dispatchEvent(new Event('input'));
+                insp().querySelector('[data-fk="rn-run"]').click();
+                const hint = await until(() => !insp().querySelector('[data-fk="rn-run"]')?.disabled && insp().querySelector('[data-fk="rn-no-session"]'), 10000);
+                const r = {{ hint: hint?.textContent || '', session: $('sel-session').value, version: $('sel-version').value, errors: window.__e2eErrors || [] }};
+                try {{ if (savedBase === null) localStorage.removeItem('feedev-live-backend-url'); else localStorage.setItem('feedev-live-backend-url', savedBase); }} catch {{}}
+                return r;
+            """)
+            check("끼워 넣기에서 다른 버전(v0.2)의 진행 중 세션을 고른 채 작업본에서 실호출 차이가 나면, '다음 할 일'은 그 버전으로 돌아가라고 하고 앱 코멘트 칸의 단추 이름 '[v0.2 로 돌아가 코멘트 달기]'를 씀(web-6)",
+                  (back_ui or {}).get('version') == 'work' and (back_ui or {}).get('session') == ui_sid
+                  and f'고른 세션({ui_sid})의 기준 버전(v0.2)으로 돌아가 코멘트를 다십시오' in (back_ui or {}).get('hint', '')
+                  and '[v0.2 로 돌아가 코멘트 달기]' in (back_ui or {}).get('hint', '') and '버전으로 돌아가 코멘트 달기' not in (back_ui or {}).get('hint', '')
+                  and (back_ui or {}).get('errors') == [],
+                  back_ui)
+
+            # F30) 동작 비교(UX-27) 화면: 실호출 칸의 AS-IS·TO-BE 주소로 같은 요청을 나란히 보내 왼쪽(기존)·오른쪽(새) 응답을 보이고 다른 칸의 줄을 강조한다.
+            #      다르면 '설계 계약을 고칠지, 새 코드를 고칠지' 안내와 [비교 결과 복사](주소·본문 없음). 저장된 결과는 다시 열어도 보이고, 회의용 보기에는 동작 비교 칸·주소·응답 본문이 없다.
+            #      브라우저(끼워 넣기 아님)에서는 [설계 작업으로] 단추 없이 안내만 보인다
+            # 이 시험이 바꾸는 브라우저 저장값(고른 버전·실호출 주소)은 끝에 되돌린다(뒤 시험이 여는 버전·주소가 달라지지 않게)
+            CMP_KEYS = ['rv-prefs', 'feedev-live-backend-url', 'feedev-live-tobe-url', 'feedev-compare-ignore']
+            stored_before = page_js(cdp, f'return Object.fromEntries({json.dumps(CMP_KEYS)}.map((k) => [k, localStorage.getItem(k)]));')
+            open_as(cdp, 'admin', '/p/conduit-ade/')
+            # 브라우저는 주소의 버전(v=)을 따르지 않고 회의 세션의 버전(v0.2)으로 연다. 저장된 비교가 있는 v0.1 을 고른다
+            CMP_OPEN_V01 = '''
+                if ($('view-internal').getAttribute('aria-pressed') !== 'true') { $('view-internal').click(); await wait(700); }
+                await selectVersion('v0.1');
+                if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
+                await until(() => insp().querySelector('.bx-api-pick') && insp().querySelector('.bx-tabs') && (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0] === 'v0.1', 10000);
+            '''
+            # 목록 고르기 재료(web-4): API 가 묶인 v0.1 화면과, 그 화면에 묶이지 않았지만 견준 결과가 있는 API
+            b_v1 = c.call('admin', 'GET', '/p/conduit-ade/api/versions/v0.1/backend?view=internal')[1]
+            bound = {sb.get('screenId'): set(sb.get('interfaces') or []) for sb in ((b_v1 or {}).get('screenBindings') or [])} if isinstance(b_v1, dict) else {}
+            pick_screen, pick_if = next(((sc['id'], i['id']) for sc in model_v1['screens'] if bound.get(sc['id'])
+                                         for i in model_v1['interfaces'] if i['id'] not in bound[sc['id']] and i['id'] != get_art_if['id']), (None, None))
+            check('목록 고르기 재료: v0.1 에 API 가 묶인 화면과 그 화면에 묶이지 않은 API 가 있음', pick_screen is not None and pick_if is not None, bound)
+            seen_before_ui, seen_same_before_ui = len(twin_asis.seen), len(twin_same.seen)
+            cmp_ui = page_js(cdp, CMP_OPEN_V01 + f"""
+                window.__copied = [];
+                navigator.clipboard.writeText = async (t) => {{ window.__copied.push(String(t)); }};
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('에이전트').click();
+                await wait(250);
+                const r = {{ browserToWork: Boolean(insp().querySelector('[data-fk="to-work-session"]')), browserNext: insp().querySelector('[data-fk="copy-next"]')?.textContent || '' }};
+                tabBtn('실행').click();
+                // 실호출을 고르기 전(계약 Mock): 저장된 비교 결과가 있다는 한 줄과 [비교 결과 보기]
+                const line = await until(() => insp().querySelector('[data-fk="cmp-saved-line"]'), 6000);
+                r.savedLine = line?.textContent || '';
+                insp().querySelector('[data-fk="cmp-open"]')?.click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]'), 6000);
+                r.saved = {{ verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '', when: insp().querySelector('[data-fk="cmp-when"]')?.textContent || '',
+                            live: insp().querySelector('[data-fk="rn-live"]')?.getAttribute('aria-pressed') || '', summary: insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '',
+                            base: insp().querySelector('[data-fk="rn-base"]')?.getAttribute('aria-label') || '', tobe: insp().querySelector('[data-fk="rn-tobe"]')?.getAttribute('aria-label') || '',
+                            next: insp().querySelector('[data-fk="cmp-next"]')?.textContent || '', notes: [...insp().querySelectorAll('[data-fk="cmp-note"]')].map((x) => x.textContent) }};
+                // 새로 견줌: 기존(AS-IS)·새(TO-BE) 주소를 넣고 [나란히 비교]
+                const setVal = (fk, v) => {{ const el = insp().querySelector(`[data-fk="${{fk}}"]`); el.value = v; el.dispatchEvent(new Event('input')); }};
+                setVal('rn-base', {json.dumps(asis_base)});
+                setVal('rn-tobe', {json.dumps(diff_base)});
+                const slug = insp().querySelector('[data-fk="rn-path-slug"]');
+                if (slug) {{ slug.value = 'matrix-api-xray-guide'; slug.dispatchEvent(new Event('input')); }}
+                const before = insp().querySelector('[data-fk="cmp-result"]');
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]') && insp().querySelector('[data-fk="cmp-result"]') !== before
+                                  && (insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '') === '다름' && !insp().querySelector('[data-fk="rn-compare"]')?.disabled, 10000);
+                await wait(200);
+                const hitText = (fk) => [...insp().querySelectorAll(`[data-fk="${{fk}}"] .cmp-line.cmp-hit`)].map((x) => x.textContent.trim());
+                r.fresh = {{
+                  verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '',
+                  left: Boolean(insp().querySelector('[data-fk="cmp-left-body"]')), right: Boolean(insp().querySelector('[data-fk="cmp-right-body"]')),
+                  leftHits: hitText('cmp-left'), rightHits: hitText('cmp-right'),
+                  leftHead: insp().querySelector('[data-fk="cmp-left"] strong')?.textContent || '', rightHead: insp().querySelector('[data-fk="cmp-right"] strong')?.textContent || '',
+                  rows: [...insp().querySelectorAll('[data-fk="cmp-diffs"] tbody tr')].map((tr) => tr.getAttribute('data-fk')),
+                  next: insp().querySelector('[data-fk="cmp-next"]')?.textContent || '',
+                  summary: insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '',
+                  line: insp().querySelector('[data-fk="cmp-diff-line"]')?.textContent || '',
+                }};
+                insp().querySelector('[data-fk="cmp-copy"]')?.click();
+                await wait(200);
+                r.md = window.__copied[window.__copied.length - 1] || '';
+                // 두 시스템이 같은 오류(404)를 돌려주면 같음으로 세지만, 다음 할 일로 성공 경로를 확인하지 않았으니 요청을 맞춰 다시 견주라고 알린다
+                setVal('rn-tobe', {json.dumps(same_base)});
+                const slug404 = insp().querySelector('[data-fk="rn-path-slug"]');
+                if (slug404) {{ slug404.value = 'missing-one'; slug404.dispatchEvent(new Event('input')); }}
+                const before404 = insp().querySelector('[data-fk="cmp-result"]');
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]') !== before404 && (insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '') === '같음'
+                                  && !insp().querySelector('[data-fk="rn-compare"]')?.disabled, 10000);
+                await wait(200);
+                r.sameError = {{ verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '', next: insp().querySelector('[data-fk="cmp-next"]')?.textContent || '',
+                                notes: [...insp().querySelectorAll('[data-fk="cmp-note"]')].map((x) => x.textContent),
+                                // 성공 경로 미확인(F-2): 결과·목록·요약에서 같음과 나눠 보인다
+                                unconfirmed: insp().querySelector('[data-fk="cmp-unconfirmed"]')?.textContent || '',
+                                listChip: insp().querySelector('[data-fk="cmp-unchecked-{get_art_if['id']}"]')?.textContent || '',
+                                summary: insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '' }};
+                // 세션으로 로그인하는 레거시처럼 두 시스템이 똑같이 로그인 화면으로 보내면(302) 같음이되 성공 경로 미확인이고,
+                // 다음 할 일은 쿠키 대신 Authorization 으로 다시 견주기(계약에 없는 쿼리 feedev_case=login 을 더하면 시험 서버가 302 를 준다)
+                insp().querySelector('[data-fk="rn-qx-add"]').click();
+                await wait(150);
+                setVal('rn-qx-name-0', 'feedev_case');
+                setVal('rn-qx-value-0', 'login');
+                setVal('rn-path-slug', 'matrix-api-xray-guide');
+                const beforeLogin = insp().querySelector('[data-fk="cmp-result"]');
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]') !== beforeLogin && !insp().querySelector('[data-fk="rn-compare"]')?.disabled
+                                  && (insp().querySelector('[data-fk="cmp-diff-line"]')?.textContent || '').includes('HTTP 302'), 10000);
+                await wait(200);
+                r.login = {{ verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '', unconfirmed: insp().querySelector('[data-fk="cmp-unconfirmed"]')?.textContent || '',
+                            line: insp().querySelector('[data-fk="cmp-diff-line"]')?.textContent || '', next: insp().querySelector('[data-fk="cmp-next"]')?.textContent || '' }};
+                insp().querySelector('[data-fk="rn-qx-del-0"]')?.click();
+                await wait(150);
+                // 이 버전의 모든 API 비교(같은 응답을 주는 새 시스템): 요약·목록·보내지 않은 쓰기 요청
+                setVal('rn-tobe', {json.dumps(same_base)});
+                const sumBefore = insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '';
+                insp().querySelector('[data-fk="rn-compare-all"]').click();
+                await until(() => !insp().querySelector('[data-fk="rn-compare-all"]')?.disabled && (insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '') !== sumBefore, 15000);
+                await wait(200);
+                r.all = {{ summary: insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '', verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '',
+                          list: insp().querySelectorAll('[data-fk^="cmp-item-"]').length, skipped: insp().querySelector('[data-fk="cmp-skipped"]')?.textContent || '',
+                          unconfirmedChips: insp().querySelectorAll('[data-fk^="cmp-unchecked-"]').length }};
+                // 목록에서 이 화면에 묶이지 않은 API 를 누르면(web-4) 전체 API 로 넓혀 그 API 로 옮긴다(목록의 첫 API 로 되돌아가지 않음)
+                const navTo = [...document.querySelectorAll('#nav-screens .nav-item')].find((b) => b.querySelector('.s')?.textContent === {json.dumps(pick_screen)});
+                navTo?.click();
+                await until(() => $('screen').contentDocument?.body?.dataset.screen === {json.dumps(pick_screen)}, 6000);
+                await wait(300);
+                insp().querySelector('[data-fk="scope-screen"]')?.click();
+                await wait(200);
+                r.pick = {{ screen: $('screen').contentDocument?.body?.dataset.screen || '', visibleBefore: Boolean(insp().querySelector('.bx-api-pick[data-fk="api-{pick_if}"]')),
+                           scopeBefore: insp().querySelector('[data-fk="scope-screen"]')?.getAttribute('aria-pressed') || '' }};
+                const listPick = await until(() => insp().querySelector('[data-fk="cmp-pick-{pick_if}"]'), 6000);
+                listPick?.click();
+                await until(() => shownIf() === {json.dumps(pick_if)}, 4000);
+                await wait(900);
+                r.pick.shown = shownIf();
+                r.pick.scopeAfter = insp().querySelector('[data-fk="scope-all"]')?.getAttribute('aria-pressed') || '';
+                r.pick.result = Boolean(insp().querySelector('[data-fk="cmp-result"]'));
+                // 한 API [나란히 비교]도 쓰기 요청(POST)이면 보내기 전에 두 시스템의 데이터가 바뀔 수 있다고 묻고, 그만두면 보내지 않는다(K4)
+                await pickApi({json.dumps(post_art_if['id'])});
+                await until(() => insp().querySelector('[data-fk="rn-compare"]') && !insp().querySelector('[data-fk="rn-compare"]').disabled, 6000);
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                await until(() => $('dlg-confirm').open, 4000);
+                r.oneWrite = {{ open: $('dlg-confirm').open, title: $('cf-title').textContent, text: $('cf-text').textContent, ok: $('cf-ok').textContent }};
+                $('dlg-confirm').close();
+                await wait(600);
+                r.oneWrite.busyAfter = insp().querySelector('[data-fk="rn-compare"]')?.disabled ?? null;
+                r.oneWrite.result = insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '';
+                await pickApi({json.dumps(get_art_if['id'])});
+                // [쓰기 요청도 보내기]를 켜면 보내기 전에 묻고, 그만두면 아무것도 보내지 않는다
+                const writes = insp().querySelector('[data-fk="rn-compare-writes"]');
+                writes.checked = true; writes.dispatchEvent(new Event('change'));
+                insp().querySelector('[data-fk="rn-compare-all"]').click();
+                await until(() => $('dlg-confirm').open, 4000);
+                r.confirm = {{ open: $('dlg-confirm').open, title: $('cf-title').textContent, text: $('cf-text').textContent, ok: $('cf-ok').textContent }};
+                $('dlg-confirm').close();
+                await wait(500);
+                r.confirm.busyAfter = insp().querySelector('[data-fk="rn-compare-all"]')?.disabled ?? null;
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            ui_posts = [x for x in twin_asis.seen[seen_before_ui:] + twin_same.seen[seen_same_before_ui:] if x['method'] != 'GET']
+            check("브라우저(끼워 넣기 아님)에서는 지시문 탭에 [설계 작업으로] 단추가 없고 '[설계 작업]에서 이 세션을 맡기십시오' 안내만 보임",
+                  cmp_ui.get('browserToWork') is False and '데스크톱 앱의 [설계 작업]에서' in cmp_ui.get('browserNext', '') and '맡기십시오' in cmp_ui.get('browserNext', ''),
+                  {k: cmp_ui.get(k) for k in ('browserToWork', 'browserNext')})
+            check("실호출 칸에 'AS-IS 주소(기존 시스템)'·'TO-BE 주소(새 시스템)' 두 칸이 있고, 다시 들어오면 저장된 비교 결과를 한 줄로 알린 뒤 [비교 결과 보기]로 실호출 칸에서 펼침(저장됨)",
+                  '동작 비교 오류' in cmp_ui.get('savedLine', '') and '저장된 AS-IS ↔ TO-BE 비교' in cmp_ui.get('savedLine', '')
+                  and (cmp_ui.get('saved') or {}).get('verdict') == '오류' and '저장됨' in (cmp_ui.get('saved') or {}).get('when', '')
+                  and (cmp_ui.get('saved') or {}).get('live') == 'true' and '다름 2 · 오류 1' in (cmp_ui.get('saved') or {}).get('summary', '')
+                  and (cmp_ui.get('saved') or {}).get('base') == 'AS-IS 주소(기존 시스템)' and (cmp_ui.get('saved') or {}).get('tobe') == 'TO-BE 주소(새 시스템)',
+                  {k: cmp_ui.get(k) for k in ('savedLine', 'saved')})
+            check("오류 결과의 '다음 할 일'은 까닭(연결 실패·응답 시간 초과·큰 응답)마다 할 일을 알리고, 서버가 적은 까닭(새 시스템 연결 실패)을 함께 보임",
+                  all(w in (cmp_ui.get('saved') or {}).get('next', '') for w in ('다음 할 일', '연결 실패면', '응답 시간 초과면', '256KB'))
+                  and any('TO-BE(새 시스템): 연결 실패' in n for n in (cmp_ui.get('saved') or {}).get('notes') or []),
+                  cmp_ui.get('saved'))
+            fresh_cmp = cmp_ui.get('fresh') or {}
+            check('[나란히 비교]: 왼쪽은 기존(AS-IS), 오른쪽은 새(TO-BE) 응답이고, 다른 칸(값 다른 title, 왼쪽에만 있는 favoritesCount, 오른쪽에만 있는 tagList)의 줄을 강조하며 다른 점 표를 보임',
+                  fresh_cmp.get('verdict') == '다름' and fresh_cmp.get('left') is True and fresh_cmp.get('right') is True
+                  and fresh_cmp.get('leftHead', '').startswith('AS-IS(기존)') and asis_base in fresh_cmp.get('leftHead', '') and fresh_cmp.get('rightHead', '').startswith('TO-BE(새)')
+                  and any(x.startswith('"title"') for x in fresh_cmp.get('leftHits', [])) and any(x.startswith('"favoritesCount"') for x in fresh_cmp.get('leftHits', []))
+                  and any(x.startswith('"title"') for x in fresh_cmp.get('rightHits', [])) and any(x.startswith('"tagList"') for x in fresh_cmp.get('rightHits', []))
+                  and not any(x.startswith('"slug"') for x in fresh_cmp.get('leftHits', []) + fresh_cmp.get('rightHits', []))
+                  and {'cmp-diff-value', 'cmp-diff-missing', 'cmp-diff-extra'} <= set(fresh_cmp.get('rows', [])),
+                  fresh_cmp)
+            # 요약: '같음 n · 다름 m · 오류 k'. 같지만 성공(2xx)이 아닌 API(시험 서버가 모르는 경로의 404 등)는 '성공 경로 미확인 u'로 같음과 따로 센다(F-2)
+            check("다르면 '다음 할 일'로 설계 계약을 고칠지 새 코드를 고칠지 정하라고 안내하고, 요약은 '같음 n · 다름 m · 오류 k'",
+                  '설계 계약을 고칠지, 새 코드를 고칠지' in fresh_cmp.get('next', '') and '새 코드를 고칩니다' in fresh_cmp.get('next', '') and '설계 계약을 고칩니다' in fresh_cmp.get('next', '')
+                  and re.search(r'요약: 같음 \d+( · 성공 경로 미확인 \d+)? · 다름 3 · 오류 0', fresh_cmp.get('summary', '')) is not None and 'article.title' in fresh_cmp.get('line', ''),
+                  {k: fresh_cmp.get(k) for k in ('next', 'summary', 'line')})
+            check('[쓰기 요청도 보내기]를 켠 모든 API 비교는 두 시스템의 데이터가 바뀐다고 먼저 묻고, 그만두면 쓰기 요청을 하나도 보내지 않음(화면에서 보낸 비교도 GET 만)',
+                  (cmp_ui.get('confirm') or {}).get('open') is True and (cmp_ui.get('confirm') or {}).get('title') == '쓰기 요청도 보내기'
+                  and '데이터를 바꿉니다' in (cmp_ui.get('confirm') or {}).get('text', '') and (cmp_ui.get('confirm') or {}).get('busyAfter') is False and ui_posts == [],
+                  {'confirm': cmp_ui.get('confirm'), 'posts': ui_posts})
+            check('[비교 결과 복사]는 판정과 다른 자리만 Markdown 으로 담고 이 컴퓨터 주소와 응답 값은 넣지 않음',
+                  cmp_ui.get('md', '').startswith('### 동작 비교 결과') and '값 다름: article.title' in cmp_ui.get('md', '') and '127.0.0.1' not in cmp_ui.get('md', '')
+                  and '설계 가이드' not in cmp_ui.get('md', '') and '안내서' not in cmp_ui.get('md', ''),
+                  cmp_ui.get('md'))
+            same_err = cmp_ui.get('sameError') or {}
+            check("두 시스템이 같은 오류(404)를 돌려준 같음은 성공 경로를 확인하지 않았다고 알리고(통과율에 넣지 않고 따로 셈), 다음 할 일로 경로값·요청 본문·Authorization 을 맞춰 다시 견주라고 안내",
+                  same_err.get('verdict') == '같음' and '같은 오류(HTTP 404)' in same_err.get('next', '')
+                  and '성공 경로는 확인하지 않았으니' in same_err.get('next', '') and "통과율에는 넣지 않고 '성공 경로 미확인'으로 따로 셉니다" in same_err.get('next', '')
+                  and any('성공 경로를 확인한 것은 아닙니다' in n for n in same_err.get('notes') or []),
+                  same_err)
+            check("같은 오류의 같음은 결과·목록에 '성공 경로 미확인' 표시가 붙고, 요약은 같음과 나눠 '성공 경로 미확인 n'으로 셈(F-2: 2xx 가 아님)",
+                  same_err.get('unconfirmed') == '성공 경로 미확인' and same_err.get('listChip') == '성공 경로 미확인'
+                  and re.search(r'같음 \d+ · 성공 경로 미확인 [1-9]\d* · 다름 \d+ · 오류 \d+', same_err.get('summary', '')) is not None,
+                  same_err)
+            login_ui = cmp_ui.get('login') or {}
+            check("두 시스템이 똑같이 로그인으로 보낸 302 는 화면에서도 같음 · 성공 경로 미확인이고, 다음 할 일은 쿠키 대신 Authorization 으로 다시 견주라고 안내",
+                  login_ui.get('verdict') == '같음' and login_ui.get('unconfirmed') == '성공 경로 미확인'
+                  and login_ui.get('line', '').startswith('성공 경로 미확인(HTTP 302 · 로그인 페이지로 보냄') and '같은 곳으로 보냈습니다(HTTP 302)' in login_ui.get('next', '')
+                  and 'Authorization' in login_ui.get('next', '') and '통과율에는 넣지 않고' in login_ui.get('next', ''),
+                  login_ui)
+            all_cmp = cmp_ui.get('all') or {}
+            all_sum = re.search(r'같음 (\d+)(?: · 성공 경로 미확인 (\d+))? · 다름 0 · 오류 0 / 전체 API (\d+)', all_cmp.get('summary', ''))
+            check('[이 버전의 모든 API 비교]: 요약이 같음 n(성공 경로 미확인은 따로) · 다름 0 · 오류 0 으로 바뀌고 API 목록을 보이며, 보내지 않은 쓰기 요청을 알림(그 API 는 앞서 견준 결과가 남음)',
+                  all_sum is not None and int(all_sum.group(1)) + int(all_sum.group(2) or 0) == len(v1_ids) and int(all_sum.group(3)) == len(v1_ids)
+                  and int(all_sum.group(2) or 0) == all_cmp.get('unconfirmedChips')
+                  and all_cmp.get('verdict') == '같음' and all_cmp.get('list') == len(v1_ids) and '쓰기 요청' in all_cmp.get('skipped', '') and cmp_ui.get('errors') == [],
+                  {**all_cmp, 'errors': cmp_ui.get('errors')})
+            pick_ui = cmp_ui.get('pick') or {}
+            check('동작 비교 목록에서 이 화면에 묶이지 않은 API 를 누르면 전체 API 로 넓혀 그 API 로 옮기고, 다시 그려도 목록의 첫 API 로 되돌아가지 않음(web-4)',
+                  pick_ui.get('screen') == pick_screen and pick_ui.get('visibleBefore') is False and pick_ui.get('scopeBefore') == 'true'
+                  and pick_ui.get('shown') == pick_if and pick_ui.get('scopeAfter') == 'true' and pick_ui.get('result') is True,
+                  {**pick_ui, 'want': (pick_screen, pick_if)})
+            one_write = cmp_ui.get('oneWrite') or {}
+            check('한 API [나란히 비교]도 쓰기 요청(POST)이면 보내기 전에 두 시스템의 데이터가 바뀔 수 있다고 묻고, 그만두면 보내지 않음(K4)',
+                  one_write.get('open') is True and one_write.get('title') == '쓰기 요청 나란히 보내기' and one_write.get('ok') == '두 시스템에 보내기'
+                  and f"POST {post_art_if['path']}" in one_write.get('text', '') and '데이터를 만들거나 바꾸거나 지울 수 있습니다' in one_write.get('text', '')
+                  and one_write.get('busyAfter') is False and ui_posts == [],
+                  {'oneWrite': one_write, 'posts': ui_posts})
+            # 확인하면 같은 쓰기 요청(본문 포함)을 두 시스템에 함께 보내 견준다
+            seen_ok_a, seen_ok_s = len(twin_asis.seen), len(twin_same.seen)
+            one_write_ok = page_js(cdp, f"""
+                await pickApi({json.dumps(post_art_if['id'])});
+                await until(() => insp().querySelector('[data-fk="rn-compare"]') && !insp().querySelector('[data-fk="rn-compare"]').disabled, 6000);
+                const before = insp().querySelector('[data-fk="cmp-result"]');
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                await until(() => $('dlg-confirm').open, 4000);
+                $('cf-ok').click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]') !== before && !insp().querySelector('[data-fk="rn-compare"]')?.disabled, 10000);
+                await wait(200);
+                const r = {{ verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '' }};
+                await pickApi({json.dumps(get_art_if['id'])});
+                return r;
+            """)
+            ok_posts_a = [x for x in twin_asis.seen[seen_ok_a:] if x['method'] == 'POST']
+            ok_posts_s = [x for x in twin_same.seen[seen_ok_s:] if x['method'] == 'POST']
+            check('쓰기 요청을 확인하면 같은 요청(본문 포함)을 두 시스템에 한 번씩 보내 견줌',
+                  len(ok_posts_a) == 1 and ok_posts_a == ok_posts_s and bool(ok_posts_a[0]['body']) and (one_write_ok or {}).get('verdict') in ('같음', '다름'),
+                  {'asis': ok_posts_a, 'same': ok_posts_s, 'ui': one_write_ok})
+            open_as(cdp, 'admin', '/p/conduit-ade/')
+            cmp_back = page_js(cdp, CMP_OPEN_V01 + f"""
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('실행').click();
+                await until(() => insp().querySelector('[data-fk="cmp-saved-line"]'), 6000);
+                insp().querySelector('[data-fk="cmp-open"]')?.click();
+                await until(() => insp().querySelector('[data-fk="cmp-result"]'), 6000);
+                const r = {{ verdict: insp().querySelector('[data-fk="cmp-verdict"]')?.textContent || '', right: insp().querySelector('[data-fk="cmp-right"] strong')?.textContent || '',
+                            tobe: insp().querySelector('[data-fk="rn-tobe"]')?.value || '' }};
+                // 회의용 보기: 동작 비교 칸·이 컴퓨터 주소·응답 본문을 그리지 않는다
+                $('view-external').click();
+                await until(() => insp().querySelector('.bx-title')?.textContent === '백엔드 API' && insp().querySelector('.bx-tabs'), 8000);
+                await wait(300);
+                insp().querySelector('[data-fk="tab-runner"]')?.click();
+                await wait(400);
+                const text = insp().innerText;
+                r.meeting = {{ cmp: insp().querySelectorAll('[data-fk^="cmp-"]').length, compareBtn: Boolean(insp().querySelector('[data-fk="rn-compare"]')),
+                              ports: [{twin_asis.port}, {twin_same.port}, {twin_diff.port}].filter((p) => text.includes(String(p))),
+                              body: text.includes('매트릭스 API 설계'), words: ['AS-IS', 'TO-BE', '동작 비교', '127.0.0.1'].filter((w) => text.includes(w)) }};
+                // 실호출이 막힌 서버(공유 서버·프록시 뒤): 내부용 번들의 허용을 막힘으로 바꿔 받으면, 동작 비교 칸 대신 같은 까닭으로 쓸 수 없다는 안내가 보인다
+                const origFetch = window.fetch;
+                window.fetch = async (url, opts) => {{
+                  const res = await origFetch(url, opts);
+                  if (!String(url).includes('/backend?view=internal')) return res;
+                  const data = await res.clone().json();
+                  return new Response(JSON.stringify({{ ...data, liveAllowed: false, liveBlockedReason: '시험: 이 서버에서는 로컬 백엔드 실호출이 막혀 있습니다' }}), {{ status: res.status, headers: {{ 'content-type': 'application/json' }} }});
+                }};
+                $('view-internal').click();
+                await until(() => insp().querySelector('[data-fk="rn-blocked"]'), 8000);
+                r.blocked = {{ reason: insp().querySelector('[data-fk="rn-blocked"]')?.textContent || '', compare: insp().querySelector('[data-fk="rn-blocked-compare"]')?.textContent || '',
+                              card: Boolean(insp().querySelector('[data-fk="cmp-card"]')), line: Boolean(insp().querySelector('[data-fk="cmp-saved-line"]')), live: Boolean(insp().querySelector('[data-fk="rn-live"]')) }};
+                window.fetch = origFetch;
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            page_js(cdp, f'''
+                const before = {json.dumps(stored_before)};
+                for (const [k, v] of Object.entries(before)) {{ if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }}
+                return true;
+            ''')
+            check('다시 열면(새로 고침) 저장된 마지막 결과(모든 API 비교의 같음)와 새 시스템 주소가 그대로 보임',
+                  cmp_back.get('verdict') == '같음' and same_base in cmp_back.get('right', '') and cmp_back.get('tobe') == same_base,
+                  {k: cmp_back.get(k) for k in ('verdict', 'right', 'tobe')})
+            check('회의용 보기의 응답 확인 탭에는 동작 비교 칸·이 컴퓨터 주소·실제 응답 본문이 없음(C-G)',
+                  (cmp_back.get('meeting') or {}) == {'cmp': 0, 'compareBtn': False, 'ports': [], 'body': False, 'words': []} and cmp_back.get('errors') == [],
+                  cmp_back)
+            check('실호출이 막힌 서버에서는 동작 비교 칸·저장된 결과 줄 없이, 막힌 까닭과 함께 동작 비교도 같은 까닭으로 쓸 수 없다고 알림',
+                  (cmp_back.get('blocked') or {}).get('reason', '').startswith('시험: ') and '동작 비교(나란히 비교)도 쓸 수 없습니다' in (cmp_back.get('blocked') or {}).get('compare', '')
+                  and not any((cmp_back.get('blocked') or {}).get(k) for k in ('card', 'line', 'live')),
+                  cmp_back.get('blocked'))
+
+            # F32) 적대적 검토 뒤 고친 것: [비교 기록 지우기](K5·F-3), 반영할 확정 세션의 폐기(web-1), 실호출 중 회의용으로 바꿈(web-2),
+            #      보기를 빨리 바꿀 때 늦게 온 내부용 글 문서(web-3). 이 시험이 바꾸는 브라우저 저장값(고른 버전·실호출 주소)은 끝에 되돌린다
+            stored_before2 = page_js(cdp, f'return Object.fromEntries({json.dumps(CMP_KEYS)}.map((k) => [k, localStorage.getItem(k)]));')
+            v01_rows = lambda: sql("select count(*) from equivalence_checks e join projects p on p.id = e.project_id where p.slug = 'conduit-ade' and e.version = 'v0.1'")
+            other_rows = lambda: sql("select count(*) from equivalence_checks e join projects p on p.id = e.project_id where not (p.slug = 'conduit-ade' and e.version = 'v0.1')")
+            v01_rows_before, other_rows_before = v01_rows(), other_rows()
+            open_as(cdp, 'admin', '/p/conduit-ade/')
+            clear_ui = page_js(cdp, CMP_OPEN_V01 + f"""
+                await pickApi({json.dumps(get_art_if['id'])});
+                tabBtn('실행').click();
+                await until(() => insp().querySelector('[data-fk="cmp-saved-line"]') || insp().querySelector('[data-fk="cmp-card"]'), 6000);
+                insp().querySelector('[data-fk="cmp-open"]')?.click();
+                const btn = await until(() => insp().querySelector('[data-fk="cmp-clear"]'), 6000);
+                if (!btn) return {{ error: 'no clear button', text: insp().innerText.slice(0, 800) }};
+                const r = {{ button: btn.textContent, items: insp().querySelectorAll('[data-fk^="cmp-item-"]').length }};
+                // 묻는 창에서 그만두면 지우지 않는다
+                btn.click();
+                await until(() => $('dlg-confirm').open, 4000);
+                r.ask = {{ title: $('cf-title').textContent, text: $('cf-text').textContent, ok: $('cf-ok').textContent }};
+                $('dlg-confirm').close();
+                await wait(600);
+                r.afterCancel = insp().querySelectorAll('[data-fk^="cmp-item-"]').length;
+                // 확인하면 이 버전의 기록을 모두 지우고 결과·목록이 비며, 지운 수와 다시 견주는 길을 알린다.
+                // 지우는 동안(DELETE 응답을 0.8초 늦춤)에는 [비교 기록 지우기]와 함께 [나란히 비교]·[이 버전의 모든 API 비교]도 꺼져 있다(방금 견준 결과가 함께 지워지지 않게)
+                insp().querySelector('[data-fk="cmp-clear"]').click();
+                await until(() => $('dlg-confirm').open, 4000);
+                // DELETE 는 지우는 중 화면을 읽은 뒤에 보낸다(시간 간격에 기대지 않게)
+                const origFetch = window.fetch;
+                let releaseDelete;
+                const deleteGate = new Promise((res) => {{ releaseDelete = res; }});
+                window.fetch = (url, opts) => (opts && opts.method === 'DELETE' ? deleteGate.then(() => origFetch(url, opts)) : origFetch(url, opts));
+                $('cf-ok').click();
+                await until(() => insp().querySelector('[data-fk="cmp-clear"]')?.textContent === '지우는 중…', 4000);
+                r.during = {{ clear: insp().querySelector('[data-fk="cmp-clear"]')?.textContent || '', clearOff: insp().querySelector('[data-fk="cmp-clear"]')?.disabled ?? null,
+                             compareOff: insp().querySelector('[data-fk="rn-compare"]')?.disabled ?? null, compareAllOff: insp().querySelector('[data-fk="rn-compare-all"]')?.disabled ?? null }};
+                releaseDelete();
+                await until(() => insp().querySelector('[data-fk="cmp-none"]') && !insp().querySelector('[data-fk="cmp-clear"]'), 8000);
+                window.fetch = origFetch;
+                await wait(200);
+                r.after = {{ none: insp().querySelector('[data-fk="cmp-none"]')?.textContent || '', items: insp().querySelectorAll('[data-fk^="cmp-item-"]').length,
+                            summary: insp().querySelector('[data-fk="cmp-summary"]')?.textContent || '', toast: $('toast').textContent,
+                            clear: Boolean(insp().querySelector('[data-fk="cmp-clear"]')) }};
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            clear_ask = (clear_ui or {}).get('ask') or {}
+            clear_after = (clear_ui or {}).get('after') or {}
+            check("[비교 기록 지우기]는 지우기 전에 묻고(그 버전의 API 수 · 되돌릴 수 없음 · 통과율도 다시 셈), 그만두면 지우지 않음",
+                  (clear_ui or {}).get('button') == '비교 기록 지우기' and (clear_ui or {}).get('items', 0) > 0 and (clear_ui or {}).get('afterCancel') == (clear_ui or {}).get('items')
+                  and clear_ask.get('title') == '비교 기록 지우기' and clear_ask.get('ok') == '지우기' and 'v0.1 버전에서 견준 API' in clear_ask.get('text', '')
+                  and '되돌릴 수 없습니다' in clear_ask.get('text', '') and '통과율' in clear_ask.get('text', ''),
+                  clear_ui)
+            check("지우는 동안에는 [비교 기록 지우기]('지우는 중…')와 [나란히 비교]·[이 버전의 모든 API 비교]가 모두 꺼져 있음(지우기와 새 비교가 겹치지 않게)",
+                  (clear_ui or {}).get('during') == {'clear': '지우는 중…', 'clearOff': True, 'compareOff': True, 'compareAllOff': True},
+                  (clear_ui or {}).get('during'))
+            after_clear = expect('지운 뒤 v0.1 의 저장된 결과(없음)', 'dev', 'GET', f'{CMP}?version=v0.1&view=internal', 200)
+            check("확인하면 이 버전의 동작 비교 기록을 모두 지워 결과·목록이 비고 요약은 '아직 견주지 않음'으로 세며, 지운 수와 다시 견주는 길을 알림",
+                  clear_after.get('items') == 0 and clear_after.get('clear') is False and '이 API 는 아직 견주지 않았습니다' in clear_after.get('none', '')
+                  and f'같음 0 · 다름 0 · 오류 0 / 전체 API {len(v1_ids)} · 아직 견주지 않음 {len(v1_ids)}' in clear_after.get('summary', '')
+                  and 'v0.1 버전의 동작 비교 기록' in clear_after.get('toast', '') and '지웠습니다' in clear_after.get('toast', '') and '[나란히 비교]' in clear_after.get('toast', '')
+                  and isinstance(after_clear, dict) and after_clear.get('results') == [] and ((after_clear.get('summary') or {}).get('items')) == []
+                  and (clear_ui or {}).get('errors') == [],
+                  {'ui': clear_after, 'api': after_clear})
+            if DB_NAME:
+                check('[비교 기록 지우기]는 그 버전의 기록만 지우고(다른 기록은 그대로) 지운 일과 지운 수를 감사 기록에 남김',
+                      v01_rows() == '0' and other_rows() == other_rows_before
+                      and compare_audit(f"detail->>'phase' = 'delete' and detail->>'version' = 'v0.1' and detail->>'interface' = '*' and (detail->>'deleted')::int = {int(v01_rows_before or 0)}") == 1,
+                      {'v01': (v01_rows_before, v01_rows()), 'others': (other_rows_before, other_rows())})
+
+            # 한 API [나란히 비교]의 쓰기 요청 확인 창이 떠 있는 동안 버전이 바뀌면(앱의 버전 명령·받아 오기가 버전을 옮김) 확인을 눌러도 보내지 않고,
+            # 그 까닭을 내부용 보기에 알린다(확인한 API·계약과 다른 버전으로 쓰기 요청을 두 시스템에 보내지 않게, K4)
+            seen_k4_a, seen_k4_s = len(twin_asis.seen), len(twin_same.seen)
+            k4_ui = page_js(cdp, f"""
+                await pickApi({json.dumps(post_art_if['id'])});
+                tabBtn('실행').click();
+                (await until(() => insp().querySelector('[data-fk="rn-live"]'), 6000))?.click();
+                await until(() => insp().querySelector('[data-fk="rn-tobe"]'), 6000);
+                const setVal = (fk, v) => {{ const el = insp().querySelector(`[data-fk="${{fk}}"]`); el.value = v; el.dispatchEvent(new Event('input')); }};
+                setVal('rn-base', {json.dumps(asis_base)});
+                setVal('rn-tobe', {json.dumps(same_base)});
+                await until(() => insp().querySelector('[data-fk="rn-compare"]') && !insp().querySelector('[data-fk="rn-compare"]').disabled, 6000);
+                const toasts = [];
+                const obs = new MutationObserver(() => {{ if (!$('toast').hidden) toasts.push($('toast').textContent); }});
+                obs.observe($('toast'), {{ childList: true, subtree: true, characterData: true, attributes: true }});
+                insp().querySelector('[data-fk="rn-compare"]').click();
+                const asked = await until(() => $('dlg-confirm').open && $('cf-title').textContent === '쓰기 요청 나란히 보내기', 4000);
+                const v0 = $('screen').contentDocument;
+                const sel = $('sel-version');
+                sel.value = 'v0.2'; sel.dispatchEvent(new Event('change'));
+                await wait(50);
+                $('cf-ok').click();
+                await untilVersion('v0.2', v0);
+                await until(() => (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0] === 'v0.2' && insp().querySelector('.bx-tabs'), 8000);
+                await wait(600);
+                obs.disconnect();
+                return {{ asked: Boolean(asked), closed: !$('dlg-confirm').open, version: $('sel-version').value, toasts, busy: insp().querySelector('[data-fk="rn-compare"]')?.disabled ?? null,
+                         errors: window.__e2eErrors || [] }};
+            """)
+            k4_posts = [x for x in twin_asis.seen[seen_k4_a:] + twin_same.seen[seen_k4_s:] if x['method'] != 'GET']
+            check("쓰기 요청 확인 창이 떠 있는 동안 버전이 바뀌면 [두 시스템에 보내기]를 눌러도 두 시스템에 아무것도 보내지 않고, 보내지 않았다고 내부용 보기에 알림(K4)",
+                  (k4_ui or {}).get('asked') is True and (k4_ui or {}).get('closed') is True and (k4_ui or {}).get('version') == 'v0.2' and k4_posts == []
+                  and any('묻는 동안 버전·보기가 바뀌어 보내지 않았습니다' in t for t in (k4_ui or {}).get('toasts') or []) and (k4_ui or {}).get('errors') == [],
+                  {'ui': k4_ui, 'posts': k4_posts})
+
+            # 반영할 확정 세션이 그 뒤 폐기되면(web-1): 10초 받아 오기가 세션 목록의 '폐기'를 받으면 고르기를 풀고 알린다(받아 둔 옛 사본을 확정본으로 쓰지 않음)
+            ref_sess = expect('반영할 확정 세션 시험용 세션 생성(v0.2)', 'admin', 'POST', '/p/conduit-ade/api/sessions', 201, {
+                'versionId': 'v0.2', 'title': '확정 뒤 폐기할 세션', 'date': '2026-11-30', 'owner': '시험 관리자',
+            })
+            ref_sid = ref_sess['id']
+            ref_text = '폐기될 세션의 확정 코멘트: 목록에 작성자 이름을 보여 주세요'
+            expect('그 세션에 API 코멘트 등록(고객)', 'cust', 'POST', f'/p/conduit-ade/api/sessions/{ref_sid}/comments', 201, {
+                'target': {'type': 'interface', 'id': get_art_if['id'], 'label': f"{get_art_if['method']} {get_art_if['path']}", 'screen': '', 'state': ''},
+                'kind': '의견', 'speaker': '고객', 'text': ref_text,
+            })
+            expect('그 세션 확정', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{ref_sid}/share', 200, {})
+            ref_ui = page_js(cdp, f"""
+                window.__copied = [];
+                navigator.clipboard.writeText = async (t) => {{ window.__copied.push(String(t)); }};
+                await selectVersion('v0.2');
+                await until(() => insp().querySelector('.bx-tabs') && (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0] === 'v0.2', 8000);
+                await pickApi({json.dumps(get_art_if['id'])});
+                // 방금 확정한 세션은 10초 받아 오기로 세션 목록에 들어온다(탭을 다시 눌러 다시 그린다)
+                let opt = null;
+                for (let i = 0; i < 12 && !opt; i++) {{
+                  tabBtn('에이전트').click();
+                  await wait(250);
+                  opt = [...(insp().querySelector('[data-fk="ref-session"]')?.options || [])].find((o) => o.value === {json.dumps(ref_sid)});
+                  if (!opt) await wait(1200);
+                }}
+                if (!opt) return {{ error: 'no ref option' }};
+                const sel = insp().querySelector('[data-fk="ref-session"]');
+                sel.value = {json.dumps(ref_sid)}; sel.dispatchEvent(new Event('change'));
+                await until(() => (insp().querySelector('[data-fk="prompt-preview"]')?.textContent || '').includes({json.dumps(ref_text)}), 6000);
+                return {{ prompt: insp().querySelector('[data-fk="prompt-preview"]')?.textContent || '', sel: insp().querySelector('[data-fk="ref-session"]')?.value || '' }};
+            """)
+            check('반영할 확정 세션으로 고르면 그 세션의 확정 코멘트가 지시문에 들어감(시험 재료)',
+                  (ref_ui or {}).get('sel') == ref_sid and ref_text in (ref_ui or {}).get('prompt', '') and f'확정한 피드백 세션 {ref_sid}' in (ref_ui or {}).get('prompt', ''),
+                  ref_ui)
+            expect('반영할 확정 세션으로 고른 세션을 관리자가 폐기', 'admin', 'POST', f'/p/conduit-ade/api/sessions/{ref_sid}/discard', 200, {'reason': '시험: 확정 뒤 폐기'})
+            ref_after = page_js(cdp, f"""
+                await until(() => (insp().querySelector('[data-fk="ref-session"]')?.value ?? 'x') === '', 16000);
+                await wait(300);
+                const r = {{ sel: insp().querySelector('[data-fk="ref-session"]')?.value ?? null, prompt: insp().querySelector('[data-fk="prompt-preview"]')?.textContent || '',
+                            box: [...insp().querySelectorAll('.sec')].map((x) => x.textContent).find((t) => t.startsWith('반영할 확정 코멘트')) || '', toast: $('toast').textContent,
+                            option: [...(insp().querySelector('[data-fk="ref-session"]')?.options || [])].some((o) => o.value === {json.dumps(ref_sid)}) }};
+                insp().querySelector('[data-fk="copy-prompt"]')?.click();
+                await wait(200);
+                r.copied = window.__copied[window.__copied.length - 1] || '';
+                return r;
+            """)
+            check("반영할 확정 세션이 그 뒤 폐기되면 10초 받아 오기 뒤 고르기를 풀고 알리며, 지시문·복사한 글·확정 코멘트 목록에 그 세션의 코멘트가 남지 않음(web-1)",
+                  (ref_after or {}).get('sel') == '' and ref_text not in (ref_after or {}).get('prompt', '') and '반영할 확정 세션을 고르지 않음' in (ref_after or {}).get('prompt', '')
+                  and (ref_after or {}).get('copied', '') != '' and ref_text not in (ref_after or {}).get('copied', '') and (ref_after or {}).get('box') == '반영할 확정 코멘트'
+                  and (ref_after or {}).get('option') is False and f'반영할 확정 세션({ref_sid})이 폐기되어 고르기를 풀었습니다' in (ref_after or {}).get('toast', ''),
+                  ref_after)
+
+            # 한 API 실호출의 [결과 복사](코멘트·이슈에 붙여 넣는 글)는 계약에 없는 쿼리 행에 친 토큰 값을 가린 경로를 쓴다(보낼 때는 실제 값. 동작 비교 결과의 보낸 주소와 같은 규칙)
+            wrong_seen0 = len(wrong_srv.paths)
+            md_ui = page_js(cdp, f"""
+                window.__copied = [];
+                navigator.clipboard.writeText = async (t) => {{ window.__copied.push(String(t)); }};
+                tabBtn('실행').click();
+                (await until(() => insp().querySelector('[data-fk="rn-live"]'), 6000))?.click();
+                const base = await until(() => insp().querySelector('[data-fk="rn-base"]'), 6000);
+                base.value = {json.dumps(wrong_base)}; base.dispatchEvent(new Event('input'));
+                insp().querySelector('[data-fk="rn-qx-add"]').click();
+                await wait(150);
+                const setVal = (fk, v) => {{ const el = insp().querySelector(`[data-fk="${{fk}}"]`); el.value = v; el.dispatchEvent(new Event('input')); }};
+                setVal('rn-qx-name-0', 'access_token');
+                setVal('rn-qx-value-0', {json.dumps(SECRET_Q)});
+                const prev = insp().querySelector('[data-fk="rn-next"]');
+                insp().querySelector('[data-fk="rn-run"]').click();
+                const copyBtn = await until(() => insp().querySelector('[data-fk="rn-next"]') && insp().querySelector('[data-fk="rn-next"]') !== prev
+                                            && !insp().querySelector('[data-fk="rn-run"]')?.disabled && insp().querySelector('[data-fk="rn-copy-result"]'), 10000);
+                copyBtn?.click();
+                await wait(200);
+                const r = {{ md: window.__copied[window.__copied.length - 1] || '' }};
+                insp().querySelector('[data-fk="rn-qx-del-0"]')?.click();
+                await wait(150);
+                r.rowsLeft = insp().querySelectorAll('[data-fk^="rn-qx-name-"]').length;
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            md_sent = wrong_srv.paths[wrong_seen0:]
+            check("한 API 실호출의 [결과 복사] 글은 쿼리에 친 토큰 값을 가린 경로(access_token=(비밀값 · 저장하지 않음))를 쓰고, 보낸 요청에는 실제 값이 갔음",
+                  (md_ui or {}).get('md', '').startswith('### 레거시 실호출 결과') and 'access_token=(비밀값 · 저장하지 않음)' in (md_ui or {}).get('md', '')
+                  and SECRET_Q not in (md_ui or {}).get('md', '') and '127.0.0.1' not in (md_ui or {}).get('md', '')
+                  and any(f'access_token={SECRET_Q}' in p for p in md_sent) and (md_ui or {}).get('rowsLeft') == 0 and (md_ui or {}).get('errors') == [],
+                  {'ui': md_ui, 'sent': md_sent})
+
+            # 실호출을 보낸 뒤 [회의용]으로 바꾸면(web-2): 응답하지 않는 서버로 보낸 실호출이 5초 뒤 실패해도, 회의용 화면에 이 컴퓨터 주소·요청 경로가 든 알림이 뜨지 않는다
+            hang = socket.socket()
+            hang.bind(('127.0.0.1', 0))
+            hang.listen(8)
+            hang_port = hang.getsockname()[1]
+            try:
+                slow_ui = page_js(cdp, f"""
+                    tabBtn('실행').click();
+                    (await until(() => insp().querySelector('[data-fk="rn-live"]'), 6000))?.click();
+                    const base = await until(() => insp().querySelector('[data-fk="rn-base"]'), 6000);
+                    base.value = 'http://127.0.0.1:{hang_port}'; base.dispatchEvent(new Event('input'));
+                    const seen = [];
+                    const obs = new MutationObserver(() => {{ if (!$('toast').hidden) seen.push($('toast').textContent); }});
+                    obs.observe($('toast'), {{ childList: true, subtree: true, characterData: true, attributes: true }});
+                    insp().querySelector('[data-fk="rn-run"]').click();
+                    await wait(400);
+                    $('view-external').click();
+                    await until(() => $('view-external').getAttribute('aria-pressed') === 'true', 4000);
+                    // 실호출은 5초까지 기다린다. 끝난 뒤(실패)에도 회의용 화면에 실패 글이 뜨지 않아야 한다
+                    await wait(6500);
+                    obs.disconnect();
+                    const r = {{ view: $('view-external').getAttribute('aria-pressed'), toasts: seen, busy: insp().querySelector('[data-fk="rn-run"]')?.disabled ?? null }};
+                    $('view-internal').click();
+                    await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'), 8000);
+                    await wait(300);
+                    r.errors = window.__e2eErrors || [];
+                    return r;
+                """)
+            finally:
+                hang.close()
+            check("실호출을 보낸 뒤 [회의용]으로 바꾸면, 그 실호출이 실패(응답 시간 초과)해도 회의용 화면에 이 컴퓨터 주소·요청 경로가 든 실패 알림이 뜨지 않음(web-2)",
+                  (slow_ui or {}).get('view') == 'true' and not any(str(hang_port) in t or '127.0.0.1' in t or '응답 시간 초과' in t for t in (slow_ui or {}).get('toasts') or [])
+                  and (slow_ui or {}).get('errors') == [],
+                  slow_ui)
+
+            # 보기를 빨리 바꿀 때(web-3): 내부용 글 문서 응답만 늦춰 [내부용] → [회의용]을 누르면, 늦게 온 내부용 응답이 회의용 보기를 덮지 않는다(내부 메모 블록이 보이지 않음)
+            race_ui = page_js(cdp, """
+                $('mode-demo').click();
+                await wait(200);
+                let found = '';
+                for (const b of [...document.querySelectorAll('#nav-docs .nav-item')]) {
+                  b.click();
+                  await wait(250);
+                  if (document.querySelector('#doc .prose-internal')) { found = b.querySelector('.t')?.textContent || ''; break; }
+                }
+                if (!found) return { error: 'no internal prose block' };
+                const r = { found, internalBlocks: document.querySelectorAll('#doc .prose-internal').length };
+                $('view-external').click();
+                await until(() => $('view-external').getAttribute('aria-pressed') === 'true' && !document.querySelector('#doc .prose-internal'), 6000);
+                await wait(500);
+                const clean = $('doc').textContent;
+                const origFetch = window.fetch;
+                window.fetch = (url, opts) => (String(url).includes('/prose?view=internal') ? new Promise((res) => setTimeout(res, 1200)).then(() => origFetch(url, opts)) : origFetch(url, opts));
+                $('view-internal').click();
+                await wait(300);
+                $('view-external').click();
+                await wait(2500);
+                window.fetch = origFetch;
+                r.view = $('view-external').getAttribute('aria-pressed');
+                r.blocks = document.querySelectorAll('#doc .prose-internal').length;
+                r.same = $('doc').textContent === clean;
+                $('view-internal').click();
+                await until(() => $('view-internal').getAttribute('aria-pressed') === 'true' && document.querySelector('#doc .prose-internal'), 6000);
+                r.backInternal = document.querySelectorAll('#doc .prose-internal').length;
+                r.errors = window.__e2eErrors || [];
+                return r;
+            """)
+            check("보기를 빨리 바꿔(내부용 → 회의용) 늦게 온 내부용 글 문서 응답이 와도 회의용 보기를 덮지 않음: [회의용]이 눌린 채 내부 메모 블록이 보이지 않고 깨끗하게 받은 글과 같음(web-3)",
+                  bool((race_ui or {}).get('found')) and (race_ui or {}).get('internalBlocks', 0) > 0 and (race_ui or {}).get('view') == 'true'
+                  and (race_ui or {}).get('blocks') == 0 and (race_ui or {}).get('same') is True and (race_ui or {}).get('backInternal', 0) > 0
+                  and (race_ui or {}).get('errors') == [],
+                  race_ui)
+            # 버전을 바꾸는 받기를 보기를 바꾸는 받기가 앞지른 채 둘 다 실패하면(그 버전의 원본을 받지 못함): 그린 원본의 버전·보기로 되돌린다.
+            # 고르기 칸이 받지 못한 버전에 남거나(앱에도 그 버전이라고 알림) 보기 단추가 그린 원본과 어긋나지 않고, 실패 까닭을 알린다
+            fail_ui = page_js(cdp, """
+                const shown = { version: $('sel-version').value, internal: $('view-internal').getAttribute('aria-pressed'), src: $('screen').src };
+                const toasts = [];
+                const obs = new MutationObserver(() => { if (!$('toast').hidden) toasts.push($('toast').textContent); });
+                obs.observe($('toast'), { childList: true, subtree: true, characterData: true, attributes: true });
+                // v0.1 원본 받기는 보기 바꾸기를 누른 뒤에야 실패로 돌려준다(두 받기가 반드시 겹치게. 시간 간격에 기대지 않음)
+                const origFetch = window.fetch;
+                let release;
+                const gate = new Promise((res) => { release = res; });
+                const broken = (u) => u.includes('/api/versions/v0.1/model') || u.includes('/api/versions/v0.1/prose');
+                window.fetch = (url, opts) => (broken(String(url))
+                  ? gate.then(() => new Promise((res) => setTimeout(res, 150))).then(() => new Response(JSON.stringify({ error: '시험: 원본을 받지 못했습니다' }), { status: 500, headers: { 'content-type': 'application/json' } }))
+                  : origFetch(url, opts));
+                const sel = $('sel-version');
+                sel.value = 'v0.1'; sel.dispatchEvent(new Event('change'));
+                await wait(50);
+                $('view-external').click();
+                release();
+                await until(() => toasts.some((t) => t.includes('시험: 원본을 받지 못했습니다')), 6000);
+                await wait(600);
+                window.fetch = origFetch;
+                obs.disconnect();
+                const r = { shown, version: $('sel-version').value, internal: $('view-internal').getAttribute('aria-pressed'), external: $('view-external').getAttribute('aria-pressed'),
+                            src: $('screen').src, toasts, errors: window.__e2eErrors || [] };
+                // 되돌린 뒤에도 평소대로 버전을 바꿀 수 있다
+                await selectVersion('v0.1');
+                r.after = $('sel-version').value;
+                return r;
+            """)
+            check("버전 바꾸기를 앞지른 보기 바꾸기가 실패하면 그린 원본의 버전·보기로 되돌림: 고르기 칸은 그린 버전, 보기 단추는 그린 보기(내부용), 화면은 그대로이고 실패 까닭을 알림(web-3)",
+                  bool((fail_ui or {}).get('shown', {}).get('version')) and (fail_ui or {}).get('shown', {}).get('version') != 'v0.1'
+                  and (fail_ui or {}).get('version') == (fail_ui or {}).get('shown', {}).get('version')
+                  and (fail_ui or {}).get('internal') == 'true' and (fail_ui or {}).get('external') == 'false'
+                  and (fail_ui or {}).get('src') == (fail_ui or {}).get('shown', {}).get('src')
+                  and any('시험: 원본을 받지 못했습니다' in t for t in (fail_ui or {}).get('toasts') or []) and (fail_ui or {}).get('after') == 'v0.1'
+                  and (fail_ui or {}).get('errors') == [],
+                  fail_ui)
+            page_js(cdp, f'''
+                const before = {json.dumps(stored_before2)};
+                for (const [k, v] of Object.entries(before)) {{ if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); }}
+                return true;
+            ''')
 
             # ==================================================================
             # Phase G. 새 프로젝트 템플릿(공지 목록) 작업본: 편집 칸의 고치기·추가 규칙, 거부 까닭, 표 줄바꿈, 무대 막대, 본문 없는 응답·선언하지 않은 403 그리기
@@ -3375,6 +5132,20 @@ export default router;
             check("설계 버전이 없는 프로젝트에서 [백엔드 API]를 실제 마우스로 누르면 '불러오는 중'이 아니라 '설계 버전이 없습니다. 버전을 먼저 만드십시오'를 보임",
                   h10['pressed'] == 'true' and h10['title'] == '백엔드 API' and h10['none'] == '설계 버전이 없습니다. 버전을 먼저 만드십시오' and h10['loading'] is False,
                   h10)
+            # 그 사이 볼 버전이 생기면(설계 원본을 놓아 작업본이 보이게 됨) 10초 받아 오기 뒤 처음 열 때와 같은 규칙(마지막 고정 버전, 없으면 작업본)으로
+            # 그 버전을 열고, 인스펙터가 '설계 버전이 없습니다'에 남지 않는다
+            page_js(cdp, H_TOASTS)
+            expect('버전이 없던 회귀 시험 프로젝트에 템플릿 놓기(작업본이 보이게 됨)', 'admin', 'POST', '/api/projects/empty-h/design/init', 201, {})
+            h10b = page_js(cdp, '''
+                await until(() => $('sel-version').value === 'work' && insp().querySelector('.bx-tabs'), 16000);
+                await wait(400);
+                return { version: $('sel-version').value, none: insp().querySelector('[data-fk="bundle-none"]')?.textContent || '', tabs: Boolean(insp().querySelector('.bx-tabs')),
+                         title: insp().querySelector('.bx-title')?.textContent || '', toasts: (window.__toasts || []).slice() };
+            ''')
+            check("버전이 없던 프로젝트에 볼 버전이 생기면 받아 오기 뒤 처음 열 때와 같은 규칙으로 그 버전(고정 버전이 없어 작업본)을 한 번만 열어 '설계 버전이 생겨 작업본을 엽니다'로 알리고, 인스펙터가 그 버전의 API 를 보임",
+                  h10b.get('version') == 'work' and h10b.get('none') == '' and h10b.get('tabs') is True
+                  and [t for t in h10b.get('toasts', []) if '생겨' in t] == ['설계 버전이 생겨 작업본을 엽니다'],
+                  h10b)
             h_collect_errors()
 
             # H11) 화면 시연에서 작업본을 보다 작업본 보이기가 꺼져 v0.1 로 옮겨지면, 앞서 백엔드 모드에서 받아 둔 v0.1 번들(작업본이 보이던 때의 것)을 다시 쓰지 않는다.
@@ -3434,6 +5205,14 @@ export default router;
                 await until(() => insp().querySelector('.bx-api-pick') && insp().querySelector('.bx-tabs'));
                 await wait(300);
                 const tabs = [...insp().querySelectorAll('.bx-tabs button')].map((b) => b.textContent.trim());
+                // 백엔드 API 목록 카드: 기존 API 대응(AS-IS) 표시는 내부용 보기에서만 있다(UX-33)
+                const allApis = btnIn(insp().querySelector('.bx-toolbar'), '전체 API');
+                const wasAll = allApis?.getAttribute('aria-pressed') === 'true';
+                if (allApis && !wasAll) {{ allApis.click(); await wait(200); }}
+                const apiCards = insp().querySelectorAll('.bx-api-card').length;
+                const asIsApiChips = insp().querySelectorAll('.bx-api-card .chip.as-is').length;
+                // 뒤의 검사는 처음 범위(이 화면 API)로 본다
+                if (!wasAll) {{ insp().querySelector('[data-fk="scope-screen"]')?.click(); await wait(200); }}
                 const texts = await shownTexts();
                 const leakWords = leaksIn(texts, ['작업본']);
                 // '응답 확인' 탭의 시나리오 단추는 '페이로드 · 필드' 탭과 같은 한국어 이름
@@ -3454,8 +5233,11 @@ export default router;
                 tobs.disconnect();
                 return {{ tabs, leakWords, leakLines: leakWords.map((p) => texts.flatMap((t) => t.split('\\n')).find((l) => new RegExp(p).test(l))),
                          hasFeedev: texts.some((t) => t.includes('FEEDEV')), hasAgent: texts.some((t) => t.includes('에이전트')), hint: $('mode-hint').textContent,
-                         backendTitle: $('mode-backend').title, payloadChips, runnerChips, toasts, errors: window.__e2eErrors || [] }};
+                         backendTitle: $('mode-backend').title, payloadChips, runnerChips, toasts, apiCards, asIsApiChips, errors: window.__e2eErrors || [] }};
             ''')
+            check('고객 화면: 백엔드 API 목록 카드에 기존 API 대응(AS-IS) 표시가 없음(내부용 보기에서만 보임)',
+                  cust_ui.get('apiCards', 0) > 0 and cust_ui.get('asIsApiChips') == 0,
+                  {k: cust_ui.get(k) for k in ('apiCards', 'asIsApiChips')})
             check('고객 화면의 인스펙터에는 코멘트 · 에이전트 탭이 없고 FEEDEV·에이전트 표기가 없음',
                   '코멘트 · 에이전트' not in cust_ui['tabs'] and len(cust_ui['tabs']) == 3 and cust_ui['hasFeedev'] is False and cust_ui['hasAgent'] is False
                   and cust_ui['errors'] == [],
@@ -3468,6 +5250,53 @@ export default router;
                   len(cust_ui['runnerChips']) == 6 and cust_ui['runnerChips'] == cust_ui['payloadChips'] and cust_ui['runnerChips'][1:] == ['200 빈 데이터', '400 입력오류', '401 미인증', '403 권한없음', '500 서버오류']
                   and '요청 본문(JSON)이 올바른 JSON 형식이 아닙니다' in cust_ui['toasts'],
                   {k: cust_ui.get(k) for k in ('payloadChips', 'runnerChips', 'toasts')})
+            # F12b) 고객: 확정 세션의 공유에서 뺀 코멘트는 목록·건수에 없고(UX-17), 화면 항목·호출 흐름 카드에 AS-IS 칩과 소스 경로가 없음(UX-33)
+            cust_more = page_js(cdp, f'''
+                $('mode-demo').click();
+                await wait(400);
+                if ($('sel-version').value !== 'v0.2') await selectVersion('v0.2');
+                const ss = $('sel-session');
+                ss.value = {json.dumps(bsid)}; ss.dispatchEvent(new Event('change'));
+                await until(() => $('sel-session').value === {json.dumps(bsid)});
+                document.querySelector('[data-scope="all"]')?.click();
+                const listed = () => [...document.querySelectorAll('#comment-list article')].map((a) => a.querySelector('.mono')?.textContent || '');
+                await until(() => listed().includes({json.dumps(basis_comment['id'])}), 6000);
+                await wait(300);
+                const ids = listed();
+                // 원본 경로가 있는 화면(내부용 원본 기준)으로 가서 화면 항목과, 기존 API 를 부르는 동작의 호출 흐름 카드를 본다
+                const openScreen = async (id) => {{
+                  if (!id) return;
+                  document.querySelector('[data-left="screens"]').click();
+                  await wait(100);
+                  [...document.querySelectorAll('#nav-screens .nav-item')].find((b) => b.querySelector('.s')?.textContent === id)?.click();
+                  await until(() => $('screen').contentDocument?.body?.dataset.screen === id, 6000);
+                  await wait(300);
+                }};
+                await openScreen({json.dumps((asis_pick or {}).get('screen', ''))});
+                document.querySelector('[data-right="items"]').click();
+                await wait(150);
+                const play = [...document.querySelectorAll('#items button')].find((b) => b.textContent === '▶ ' + {json.dumps((asis_pick or {}).get('action', ''))})
+                  || [...document.querySelectorAll('#items button')].find((b) => b.textContent.startsWith('▶ '));
+                play?.click();
+                await until(() => document.querySelector('#flow-current .card'), 4000);
+                await wait(300);
+                const flowText = document.querySelector('#flow-current')?.textContent || '';
+                await openScreen({json.dumps((asis_screen or {}).get('id', ''))});
+                document.querySelector('[data-right="items"]').click();
+                await wait(150);
+                return {{ ids, count: $('n-comments').textContent, pill: $('session-status').textContent,
+                         asIsChips: document.querySelectorAll('#items .chip.as-is, #flow-current .chip.as-is').length, flow: flowText,
+                         items: document.querySelector('#items')?.textContent || '', errors: window.__e2eErrors || [] }};
+            ''')
+            check('고객 화면: 확정 세션에서 공유에서 뺀 코멘트는 목록·건수·상태 표시에 없고 공유 대상 코멘트만 보임',
+                  dropped_comment['id'] not in cust_more['ids'] and basis_comment['id'] in cust_more['ids'] and cust_more['count'] == str(len(cust_more['ids']))
+                  and f"코멘트 {len(cust_more['ids'])}" in cust_more['pill'] and '철회한 요청' not in json.dumps(cust_more, ensure_ascii=False),
+                  cust_more)
+            cust_paths = [p for p in ((asis_pick or {}).get('file'), ((asis_screen or {}).get('internal') or {}).get('asIsSource')) if p]
+            check('고객 화면: 화면 항목·호출 흐름 카드에 AS-IS 칩과 소스 경로가 없음',
+                  cust_more['asIsChips'] == 0 and cust_more['flow'] != '' and bool(cust_paths)
+                  and not any(p in cust_more['flow'] + cust_more['items'] for p in cust_paths) and cust_more['errors'] == [],
+                  {**{k: cust_more.get(k) for k in ('asIsChips', 'flow', 'items', 'errors')}, 'paths': cust_paths})
 
             # F23) 계약 필드가 없는 API(실제 설계 저장소의 사본, 모든 API 가 그렇다): 고객에게는 '추가하거나'를 말하지 않고, 세션이 없으면 코멘트도 말하지 않음
             open_as(cdp, 'cust', '/p/isos/')

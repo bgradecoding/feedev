@@ -169,6 +169,11 @@ impl ModelPicker {
         self.selected_agent
     }
 
+    /// 이 컴퓨터의 에이전트를 한 번 다 찾았는지(그 전에는 '없음' 안내를 보이지 않는다)
+    pub fn scanned(&self) -> bool {
+        self.scanned
+    }
+
     pub fn select_agent(&mut self, id: &'static str, cx: &mut Context<Self>) {
         if self.selected_agent == Some(id) {
             return;
@@ -308,6 +313,13 @@ impl ModelPicker {
         cx.notify();
     }
 
+    /// 고른 에이전트 · 모델 · 추론 강도를 한 줄로(선택기를 바꿀 수 없을 때 그 자리에 보인다)
+    pub fn summary(&self) -> String {
+        let Some(def) = self.selected_agent.and_then(agents::agent) else { return "에이전트 없음".into() };
+        let effort = if self.effort == ReasoningEffort::Default { String::new() } else { format!(" · 추론 {}", self.effort.label()) };
+        format!("{} · {}{effort}", def.label, self.active_model_label())
+    }
+
     pub fn active_model_label(&self) -> String {
         let conn = self.settings.connection(&self.llm_id);
         let eff_model = if !self.model.trim().is_empty() {
@@ -327,7 +339,7 @@ impl ModelPicker {
     pub fn resolve_for_run(&self) -> Result<ResolvedAgentSelection, String> {
         let agent_id = self
             .selected_agent
-            .ok_or_else(|| "실행할 코드 에이전트를 찾지 못했습니다. [환경설정 (⌘,)] → [코드 에이전트]에서 확인하십시오".to_string())?;
+            .ok_or_else(|| format!("실행할 코드 에이전트를 찾지 못했습니다. 왼쪽 아래 [사용자 이름 · 설정] → [{}]에서 확인하십시오", crate::app::LOCAL_AGENTS_LABEL))?;
         let def = agents::agent(agent_id).ok_or_else(|| format!("알 수 없는 에이전트: {agent_id}"))?;
         let program = self
             .found
@@ -465,7 +477,7 @@ impl ModelPicker {
             .when(is_selected, |d| d.bg(accent))
             .hover(|s| s.bg(accent))
             .child(
-                Button::new((ElementId::Name(format!("{id_prefix}-star-{ix}").into()), ix))
+                Button::new(ElementId::Name(format!("{id_prefix}-star-{ix}").into()))
                     .xsmall()
                     .ghost()
                     .icon(Icon::new(if is_fav { IconName::StarFill } else { IconName::Star }).size_3p5())
@@ -473,7 +485,7 @@ impl ModelPicker {
             )
             .child(
                 div()
-                    .id((ElementId::Name(format!("{id_prefix}-pick-{ix}").into()), ix))
+                    .id(ElementId::Name(format!("{id_prefix}-pick-{ix}").into()))
                     .flex_1()
                     .min_w_0()
                     .cursor_pointer()
@@ -534,7 +546,7 @@ impl Render for ModelPicker {
 
         let Some(agent_id) = self.selected_agent else {
             if self.scanned {
-                root = root.child(note("설치된 코드 에이전트가 없습니다. 좌측 하단 [환경설정 (⌘,)] → [코드 에이전트]에서 설치 안내를 확인하십시오.", cx));
+                root = root.child(note(format!("설치된 코드 에이전트가 없습니다. 왼쪽 아래 [사용자 이름 · 설정] → [{}]에서 설치 안내를 확인하십시오.", crate::app::LOCAL_AGENTS_LABEL), cx));
             }
             return root;
         };

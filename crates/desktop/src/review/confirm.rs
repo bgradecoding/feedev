@@ -43,40 +43,84 @@ impl ReviewView {
         let mut body = v_flex().gap_3().p_4();
         body = body
             .child(v_flex().gap_1().child(div().text_lg().font_semibold().child(format!("{} · {}", s.id, s.title))).child(div().text_sm().text_color(muted).child(format!("기준 버전 {} · 회의 일자 {} · 참석 {attendees} · 검토·확정 담당 {}", s.version_id, s.date, s.owner))))
-            .child(div().px_3().py_2().rounded(px(4.)).border_1().border_color(border).text_sm().child(banner));
+            .child(div().px_3().py_2().rounded(px(4.)).border_1().border_color(if s.status == "shared" { cx.theme().success } else { border }).text_sm().child(banner));
+        // 확정·공유한 뒤의 다음 단계: [설계 작업]에서 이 세션을 에이전트에게 맡긴다 → 화면 확인 뒤 새 버전 → 처리 결과
+        if s.status == "shared" {
+            let mut next = v_flex()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(border)
+                .child(div().text_sm().font_semibold().child(if self.just_shared.as_deref() == Some(s.id.as_str()) { "확정해 공유했습니다. 다음 단계" } else { "다음 단계" }))
+                .child(div().text_sm().child(format!("1) [설계 작업]에서 {} 를 에이전트에게 맡겨 설계에 반영 → 2) [설계 검토]에서 작업본을 확인한 뒤 새 버전 만들기 → 3) 코멘트마다 처리 결과 적기(고객에게 보입니다)", s.id)));
+            if self.can(perm::DESIGN_WORK) {
+                let id = s.id.clone();
+                next = next.child(ui::row().child(Button::new("go-work").small().primary().label(format!("[설계 작업]에서 {} 맡기기", s.id)).on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx)))));
+            } else {
+                next = next.child(note("반영은 설계 작업 권한이 있는 담당자가 합니다.", cx));
+            }
+            body = body.child(next);
+        }
         if let Some(err) = &self.error {
             body = body.child(error_banner(err, cx));
         }
-        // 내부 메모가 가려져 있으면 확정 전에 알린다(가려진 채로 확정하면 검토하지 않은 것이 전달된다)
-        let hidden_here = s.comments.iter().filter(|c| c.internal).count();
-        if !self.internal_view && hidden_here > 0 {
-            body = body.child(note(format!("내부 메모 {hidden_here}건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오."), cx));
+        // 내부 메모 · 공유 제외 코멘트가 가려져 있으면 확정 전에 알린다(가려진 채로 확정하면 검토하지 않은 것이 전달되거나 빠진다)
+        if !self.internal_view
+            && let Some(hidden) = hidden_in_meeting_note(&s.comments)
+        {
+            body = body.child(note(hidden, cx));
         }
         if s.hidden_internal > 0 {
             body = body.child(note(format!("내부 메모 {}건은 이 계정의 권한으로는 보이지 않습니다.", s.hidden_internal), cx));
         }
 
         let rows: Vec<&Comment> = self.comments().collect();
+        let (count_line, empty_text) = review_counts(self.internal_view, &s.comments);
         if rows.is_empty() {
-            body = body.child(note("이 세션에는 코멘트가 없습니다.", cx));
+            body = body.child(note(empty_text, cx));
         } else {
             let head = |label: &'static str, w: f32| div().w(px(w)).flex_shrink_0().text_xs().text_color(muted).child(label);
-            body = body.child(h_flex().gap_3().px_2().pb_1().border_b_1().border_color(border).child(head("공유", 56.)).child(head("번호", 96.)).child(head("대상", 210.)).child(head("종류 · 발언", 180.)).child(div().flex_1().text_xs().text_color(muted).child("내용")).child(head("", 96.)));
+            body = body.child(h_flex().gap_3().px_2().pb_1().border_b_1().border_color(border).child(head("공유", 56.)).child(head("번호", 96.)).child(head("대상", 210.)).child(head("종류 · 발언", 180.)).child(div().flex_1().text_xs().text_color(muted).child("내용")).child(head("", 150.)));
         }
         for (ix, c) in rows.into_iter().enumerate() {
             let author = c.author.as_ref().and_then(|a| a.name.clone()).unwrap_or_default();
             let (target_id, target_rest) = target_line(&c.target, None);
             let (id_inc, id_del, for_edit) = (c.id.clone(), c.id.clone(), c.clone());
             let editable = self.can_edit(c);
-            let mut actions = h_flex().w(px(96.)).flex_shrink_0().gap_1();
+            let armed = editable && self.delete_armed.as_deref() == Some(c.id.as_str());
+            // [삭제]를 한 번 누르면 '한 번 더 눌러 지우기'로 길어지므로 자리를 넉넉히 둔다
+            let mut actions = v_flex().w(px(150.)).flex_shrink_0().gap_1();
             if editable {
-                actions = actions
-                    .child(Button::new(("rv-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx))))
-                    .child(Button::new(("rv-del", ix)).xsmall().ghost().label("삭제").on_click(cx.listener(move |this, _, _, cx| this.delete(id_del.clone(), cx))));
+                actions = actions.child(
+                    h_flex().gap_1().child(Button::new(("rv-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx)))).child({
+                        let del = Button::new(("rv-del", ix)).xsmall().label(self.delete_label(&c.id)).tooltip("지운 코멘트는 되돌릴 수 없습니다").on_click(cx.listener(move |this, _, _, cx| this.delete(id_del.clone(), cx)));
+                        if armed { del.danger() } else { del.ghost() }
+                    }),
+                );
+                // 한 번 누른 뒤: 웹의 확인 창과 같은 경고(5초 안에 한 번 더 누르면 지운다)
+                if armed {
+                    actions = actions.child(div().text_xs().text_color(cx.theme().danger).child(delete_warning(&c.id)));
+                }
             }
+            // 발언자는 내부용 보기 권한이 있는 사람만 바꾼다(없는 사람의 코멘트는 서버가 늘 '고객'으로 적는다)
             let kind_speaker = if editable {
                 let id_k = c.id.clone();
                 let id_sp = c.id.clone();
+                let speakers = if self.internal_permission() {
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(SPEAKERS.iter().enumerate().map(|(si, sp)| {
+                            let cid = id_sp.clone();
+                            let val = (*sp).to_string();
+                            Button::new(("rv-sp", ix * 10 + si)).xsmall().label(*sp).selected(c.speaker == *sp).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), None, Some(val.clone()), cx)))
+                        }))
+                        .into_any_element()
+                } else {
+                    chip(c.speaker.clone(), cx).into_any_element()
+                };
                 v_flex()
                     .w(px(180.))
                     .flex_shrink_0()
@@ -86,11 +130,7 @@ impl ReviewView {
                         let val = (*k).to_string();
                         Button::new(("rv-k", ix * 10 + ki)).xsmall().label(*k).selected(c.kind == *k).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), Some(val.clone()), None, cx)))
                     })))
-                    .child(h_flex().gap_1().flex_wrap().children(SPEAKERS.iter().enumerate().map(|(si, sp)| {
-                        let cid = id_sp.clone();
-                        let val = (*sp).to_string();
-                        Button::new(("rv-sp", ix * 10 + si)).xsmall().label(*sp).selected(c.speaker == *sp).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), None, Some(val.clone()), cx)))
-                    })))
+                    .child(speakers)
             } else {
                 v_flex().w(px(180.)).flex_shrink_0().gap_1().child(kind_badge(&c.kind, cx)).child(chip(c.speaker.clone(), cx))
             };
@@ -112,7 +152,7 @@ impl ReviewView {
             );
         }
 
-        body = body.child(div().text_sm().text_color(muted).child(format!("코멘트 {}건 · 공유 대상 {included}건 · 제외 {}건", s.comments.len(), s.comments.len() - included)));
+        body = body.child(div().text_sm().text_color(muted).child(count_line));
         body = body.child(self.session_actions(s, included, cx));
         div().id("review-table").flex_1().min_h_0().overflow_y_scroll().child(body).into_any_element()
     }
@@ -183,4 +223,17 @@ impl ReviewView {
         }
         b
     }
+}
+
+/// 검토·확정 표 아래의 건수 줄과, 보일 코멘트가 없을 때의 글. 웹 검토 표(shell.js renderReview)와 같은 셈이다:
+/// 내부용 보기는 전체 · 공유 대상 · 제외를 세고, 회의용 보기는 보이는 코멘트만 세고 숨긴 것(내부 메모 · 공유 제외)은 그 수만 적는다
+pub(super) fn review_counts(internal_view: bool, comments: &[Comment]) -> (String, &'static str) {
+    let included = comments.iter().filter(|c| c.include).count();
+    if internal_view {
+        return (format!("코멘트 {}건 · 공유 대상 {included}건 · 제외 {}건", comments.len(), comments.len() - included), "이 세션에는 코멘트가 없습니다.");
+    }
+    let shown = comments.iter().filter(|c| super::shown_in_view(false, c)).count();
+    let hidden = comments.len() - shown;
+    let line = if hidden > 0 { format!("코멘트 {shown}건 · 회의용 보기에서 숨김 {hidden}건") } else { format!("코멘트 {shown}건") };
+    (line, if hidden > 0 { "회의용 보기에 보일 코멘트가 없습니다." } else { "이 세션에는 코멘트가 없습니다." })
 }

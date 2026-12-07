@@ -16,6 +16,15 @@
         <p id="error" class="error" role="alert" hidden></p>
         <button type="submit">로그인</button>
       </form>
+      <form id="first-password" hidden>
+        <p class="lead">처음 비밀번호입니다. 새 비밀번호로 바꾸십시오. 바꾼 뒤에 설계 검토로 들어갑니다.</p>
+        <label>지금 비밀번호 <input id="current-password" type="password" autocomplete="current-password" required /></label>
+        <label>새 비밀번호(10자 이상) <input id="new-password" type="password" autocomplete="new-password" minlength="10" required /></label>
+        <label>새 비밀번호 확인 <input id="new-password-again" type="password" autocomplete="new-password" minlength="10" required /></label>
+        <p id="password-error" class="error" role="alert" hidden></p>
+        <button type="submit">비밀번호 바꾸기</button>
+        <button type="button" id="first-logout" class="plain">다른 계정으로 로그인</button>
+      </form>
       <section id="home" hidden>
         <div class="who"><span id="who"></span><button type="button" id="logout" class="plain">로그아웃</button></div>
         <h2>프로젝트</h2>

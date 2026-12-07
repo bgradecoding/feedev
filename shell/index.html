@@ -14,18 +14,20 @@
       <button type="button" class="tb" id="btn-new-session" title="고른 버전으로 새 피드백 세션을 만들고 회의 세션으로 엽니다">새 세션</button>
       <button type="button" class="tb" id="btn-meeting" hidden title="구성원 화면이 이 세션을 기본으로 엽니다">모두에게 이 세션 열기</button>
       <span class="pill" id="session-status" hidden></span>
-      <div class="spacer"></div>
-      <div class="seg mode-seg" role="group" aria-label="모드">
-        <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
-        <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
-        <button type="button" id="mode-backend" class="mode-backend-btn" aria-pressed="false" title="백엔드 API · 화면에 연동된 API 와 데이터 보기 (단축키 3 또는 B)">백엔드 API</button>
+      <!-- 오른쪽 묶음: 창이 좁아 한 줄에 다 들어가지 않으면 묶음째 아랫줄 오른쪽으로 내려간다([검토 · 확정]이 잘리지 않게) -->
+      <div class="top-actions">
+        <div class="seg mode-seg" role="group" aria-label="모드">
+          <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
+          <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
+          <button type="button" id="mode-backend" class="mode-backend-btn" aria-pressed="false" title="백엔드 API · 화면에 연동된 API 와 데이터 보기 (단축키 3 또는 B)">백엔드 API</button>
+        </div>
+        <div class="seg" role="group" aria-label="보기">
+          <button type="button" id="view-external" aria-pressed="true">회의용</button>
+          <button type="button" id="view-internal" aria-pressed="false">내부용</button>
+        </div>
+        <button type="button" class="tb primary" id="btn-review">검토 · 확정</button>
+        <span class="pill" id="viewer" hidden></span>
       </div>
-      <div class="seg" role="group" aria-label="보기">
-        <button type="button" id="view-external" aria-pressed="true">회의용</button>
-        <button type="button" id="view-internal" aria-pressed="false">내부용</button>
-      </div>
-      <button type="button" class="tb primary" id="btn-review">검토 · 확정</button>
-      <span class="pill" id="viewer" hidden></span>
     </header>
 
     <div class="body" id="body">
@@ -59,6 +61,7 @@
         </div>
         <div class="stage-split" id="stage-split">
           <div class="stage-primary" id="stage-primary">
+            <div class="empty-stage" id="empty-stage" hidden></div>
             <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
             <div class="stage-area" id="stage-area">
               <div class="frame-box" id="frame-box">

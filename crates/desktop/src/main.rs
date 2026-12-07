@@ -11,6 +11,7 @@ mod infra_page;
 mod llm_client;
 mod local_server;
 mod local_settings;
+mod model_picker;
 mod pages;
 mod review;
 mod settings_pages;
@@ -40,6 +41,8 @@ fn menus() -> Vec<Menu> {
 }
 
 fn main() {
+    // Finder로 연 앱도 Homebrew·Docker Desktop 등의 도구를 찾게 PATH를 넓힌다(다른 줄기를 띄우기 전에)
+    app::widen_path_for_tools();
     // Windows에서 웹뷰가 그려지려면 필요하다
     #[cfg(target_os = "windows")]
     unsafe {
@@ -64,6 +67,11 @@ fn main() {
         })
         .detach();
         cx.on_app_quit(|_| {
+            // 도는 에이전트·구현 명령의 프로세스 묶음을 끝내고(앱이 닫힌 뒤에 남아 파일을 고치지 않게), 마치지 않은 실행 기록을 '멈춤'으로 마친다.
+            // 기록을 먼저 닫아 두어 끝나는 도구가 '실패'로 덮지 않게 하고, 이 컴퓨터의 서버로 보내는 기록이 있으니 서버를 끄기 전에 한다
+            let unfinished = client::close_open_runs();
+            agents::stop_all_children();
+            unfinished.finish(client::QUIT_SUMMARY, client::QUIT_WAIT);
             local_server::stop();
             async {}
         })

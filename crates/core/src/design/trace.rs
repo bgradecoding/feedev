@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{
-    analyze,
+    analyze, infra,
     docs::{list, s, strs},
     spec,
 };
@@ -55,7 +55,7 @@ pub struct RequirementTraceRow {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DriftItem {
-    /// `missing_impl` · `shadow_api` · `missing_entity` · `untested_req`
+    /// `missing_impl` · `shadow_api` · `design_gap`(기존 시스템에 있던 API 가 설계에 없음) · `missing_entity` · `untested_req`
     pub kind: String,
     /// `P0` · `P1` · `P2`
     pub severity: String,
@@ -63,6 +63,8 @@ pub struct DriftItem {
     pub detail: String,
 }
 
+/// 기존 코드(AS-IS)의 경로·테이블 이름이 새 설계·새 코드에 있는지 견준 결과(이관률).
+/// 이름만 견준 값이다. 같은 요청에 같은 응답을 내는지(동작)는 비교하지 않는다
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AsIsParityReport {
@@ -175,7 +177,14 @@ fn canonical_table_key(raw: &str) -> String {
 }
 
 /// 기존 코드(AS-IS) 분석 결과까지 함께 대조해 리빌드 동등성(AS-IS → TO-BE Parity)을 산출한다.
+/// 인계 문서의 새 인프라 리소스 이름은 원본의 프로젝트 이름으로 짓는다. 서버의 프로젝트 주소를 알면 `analyze_code_trace_with_asis_for` 를 쓴다
 pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: &[TestRunSummary], baseline_asis: Option<&analyze::AsIsReport>) -> TraceReport {
+    analyze_code_trace_with_asis_for(model, code_root, test_runs, baseline_asis, None)
+}
+
+/// `analyze_code_trace_with_asis` 와 같고, 인계 문서 7절의 새 인프라 리소스 이름을 실제 인프라 묶음과 같은 프로젝트 주소(`project_slug`)로 짓는다
+/// (인프라 화면·로컬 AWS·인프라 PR 이 쓰는 `infra::generate_bundle_from_model_for` 와 같은 함수·같은 이름 규칙)
+pub fn analyze_code_trace_with_asis_for(model: &Value, code_root: &Path, test_runs: &[TestRunSummary], baseline_asis: Option<&analyze::AsIsReport>, project_slug: Option<&str>) -> TraceReport {
     let project = model.pointer("/meta/project").and_then(Value::as_str).unwrap_or("FEEDEV 프로젝트").to_string();
     let asis = analyze::analyze_codebase(code_root);
 
@@ -207,20 +216,13 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
 
     // 최신 시험 실행 결과만 기준으로 통과 여부를 판단한다(어제 통과한 기록이 오늘 실패를 가리지 않게 함).
     // `test_runs` 는 최신순(created_at DESC)으로 들어온다고 가정한다.
+    // 번호를 잇지 않은 실행 기록(아무 시험이나 통과)은 어느 요구사항의 '시험 통과'로도 세지 않는다
     let mut latest_by_ref: HashMap<String, bool> = HashMap::new();
-    let mut latest_global: Option<bool> = None;
     for tr in test_runs {
-        if tr.linked_refs.is_empty() {
-            if latest_global.is_none() {
-                latest_global = Some(tr.passed);
-            }
-        } else {
-            for r in &tr.linked_refs {
-                latest_by_ref.entry(r.clone()).or_insert(tr.passed);
-            }
+        for r in &tr.linked_refs {
+            latest_by_ref.entry(r.clone()).or_insert(tr.passed);
         }
     }
-    let any_global_pass = latest_global == Some(true);
     let passed_run_refs: BTreeSet<String> = latest_by_ref.into_iter().filter_map(|(k, ok)| ok.then_some(k)).collect();
 
     // 모델 관계 인덱스
@@ -325,9 +327,8 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
 
         let has_code = !c_files.is_empty();
         let has_test = !t_files.is_empty();
-        let has_exec_test = t_files.iter().any(|p| !p.ends_with(".feature"));
-        let explicit_pass = passed_run_refs.contains(&rid) || fns.iter().any(|f| passed_run_refs.contains(f)) || scenarios.iter().any(|t| passed_run_refs.contains(t));
-        let run_passed = explicit_pass || (has_exec_test && any_global_pass);
+        // 이 요구사항·기능·시나리오 번호를 잇고 통과한 실행 기록이 있을 때만 '시험 통과'다
+        let run_passed = passed_run_refs.contains(&rid) || fns.iter().any(|f| passed_run_refs.contains(f)) || scenarios.iter().any(|t| passed_run_refs.contains(t));
 
         let status = match (has_code, has_test, run_passed) {
             (true, true, true) => {
@@ -343,7 +344,7 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
             _ => "designed",
         };
         if has_code && !has_test {
-            drifts.push(DriftItem { kind: "untested_req".into(), severity: "P2".into(), target: rid.clone(), detail: "구현 코드는 연결되었으나 연결된 자동화 테스트가 없습니다".into() });
+            drifts.push(DriftItem { kind: "untested_req".into(), severity: "P2".into(), target: rid.clone(), detail: "구현 코드는 연결되었으나 이 번호를 잇는 자동화 시험이 없습니다".into() });
         }
         rows.push(RequirementTraceRow {
             requirement_id: rid,
@@ -372,17 +373,30 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
             });
         }
     }
+    // 기존 시스템(AS-IS)에 있던 경로는 '설계 누락'이다. 코드에서 지울 대상이 아니다
+    let legacy_routes: BTreeSet<String> = baseline_asis.map(|b| b.endpoints.iter().map(|ep| normalize_route_key(&ep.method, &ep.path)).collect()).unwrap_or_default();
     let mut shadow_apis = Vec::new();
+    let mut design_gaps = Vec::new();
     for ep in &asis.endpoints {
         let key = normalize_route_key(&ep.method, &ep.path);
         if ep.path != "/health" && ep.path != "/healthz" && !design_routes.contains_key(&key) {
-            shadow_apis.push(format!("{} {} ({}:{})", ep.method, ep.path, ep.file, ep.line));
-            drifts.push(DriftItem {
-                kind: "shadow_api".into(),
-                severity: "P1".into(),
-                target: format!("{} {}", ep.method, ep.path),
-                detail: format!("설계 원본(model.json)에 없는 API 라우트가 코드({}:{})에 구현되어 있습니다", ep.file, ep.line),
-            });
+            if legacy_routes.contains(&key) {
+                design_gaps.push(format!("{} {} ({}:{})", ep.method, ep.path, ep.file, ep.line));
+                drifts.push(DriftItem {
+                    kind: "design_gap".into(),
+                    severity: "P1".into(),
+                    target: format!("{} {}", ep.method, ep.path),
+                    detail: format!("기존 시스템에 있던 API 인데 설계에 없습니다(새 코드 {}:{}). 설계에 넣을지 정하십시오", ep.file, ep.line),
+                });
+            } else {
+                shadow_apis.push(format!("{} {} ({}:{})", ep.method, ep.path, ep.file, ep.line));
+                drifts.push(DriftItem {
+                    kind: "shadow_api".into(),
+                    severity: "P1".into(),
+                    target: format!("{} {}", ep.method, ep.path),
+                    detail: format!("설계에 없는 API 가 코드({}:{})에 있습니다", ep.file, ep.line),
+                });
+            }
         }
     }
     for ent in list(model, "entities") {
@@ -484,18 +498,27 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
 
     let total = rows.len();
     let coverage_pct = if total == 0 { 100 } else { ((verified_count * 100) / total) as u32 };
-    let reverse_sync_prompt = if shadow_apis.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "코드 저장소에서 설계 원본(model.json)에 선언되지 않은 API {}건이 감지되었다:\n{}\n\n\
-             각 항목이 의도된 기능이라면 design/model.json 의 interfaces/functions/actions/screens 와 설계 문서에 역동기화하고, 불필요한 라우트라면 코드에서 제거하라.",
+    let mut prompt_parts = Vec::new();
+    if !design_gaps.is_empty() {
+        prompt_parts.push(format!(
+            "기존 시스템(AS-IS)에 있던 API {}건이 새 코드에는 있으나 설계(design/model.json)에 없다(설계 누락):\n{}\n\n\
+             이 API 들은 코드에서 지우지 마라. design/model.json 의 interfaces/functions/actions/screens 와 설계 문서에 넣어 설계를 맞춰라.",
+            design_gaps.len(),
+            design_gaps.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")
+        ));
+    }
+    if !shadow_apis.is_empty() {
+        prompt_parts.push(format!(
+            "코드 저장소에서 설계 원본(model.json)에 선언되지 않은 API {}건이 감지되었다(기존 시스템에도 없던 경로):\n{}\n\n\
+             각 항목이 의도된 기능이라면 design/model.json 의 interfaces/functions/actions/screens 와 설계 문서에 역동기화하라. \
+             의도하지 않은 경로라면 지우기 전에 담당자에게 확인을 받아라.",
             shadow_apis.len(),
             shadow_apis.iter().map(|s| format!("- {s}")).collect::<Vec<_>>().join("\n")
-        )
-    };
+        ));
+    }
+    let reverse_sync_prompt = prompt_parts.join("\n\n");
 
-    let handover_markdown = render_handover_markdown_with_parity(&project, model, &rows, &drifts, test_runs, coverage_pct, as_is_parity.as_ref());
+    let handover_markdown = render_handover_markdown_with_parity(&project, model, &rows, &drifts, test_runs, coverage_pct, as_is_parity.as_ref(), project_slug);
     TraceReport {
         project,
         requirements_total: total,
@@ -512,32 +535,109 @@ pub fn analyze_code_trace_with_asis(model: &Value, code_root: &Path, test_runs: 
 
 /// 고객 제출·인계용 시험 결과서 및 최종 E2E 요구사항 추적표 Markdown 을 생성한다
 pub fn render_handover_markdown(project: &str, model: &Value, rows: &[RequirementTraceRow], drifts: &[DriftItem], test_runs: &[TestRunSummary], coverage_pct: u32) -> String {
-    render_handover_markdown_with_parity(project, model, rows, drifts, test_runs, coverage_pct, None)
+    render_handover_markdown_with_parity(project, model, rows, drifts, test_runs, coverage_pct, None, None)
 }
 
-fn render_handover_markdown_with_parity(project: &str, model: &Value, rows: &[RequirementTraceRow], drifts: &[DriftItem], test_runs: &[TestRunSummary], coverage_pct: u32, parity: Option<&AsIsParityReport>) -> String {
+/// 목록 글(`GET /api/x (src/a.java)`)에서 뒤의 위치(괄호)를 뗀다. 인계 문서에는 기존 코드 위치를 적지 않는다
+fn without_location(label: &str) -> &str {
+    match label.rfind(" (") {
+        Some(i) if label.ends_with(')') => &label[..i],
+        _ => label,
+    }
+}
+
+fn drift_kind_kr(kind: &str) -> &'static str {
+    match kind {
+        "missing_impl" => "설계에는 있으나 코드에 없음",
+        "shadow_api" => "코드에만 있음(설계에 없음)",
+        "design_gap" => "설계 누락(기존 시스템에 있던 API)",
+        "missing_entity" => "코드에 없는 테이블",
+        "untested_req" => "시험 연결 없음",
+        _ => "설계와 코드가 다름",
+    }
+}
+
+/// `project_slug` 는 서버의 프로젝트 주소다. 7절의 새 인프라 리소스 이름을 인프라 화면·로컬 AWS·인프라 PR 과 같은 함수로 짓는다(주소를 모르면 원본의 프로젝트 이름)
+#[allow(clippy::too_many_arguments)]
+fn render_handover_markdown_with_parity(project: &str, model: &Value, rows: &[RequirementTraceRow], drifts: &[DriftItem], test_runs: &[TestRunSummary], coverage_pct: u32, parity: Option<&AsIsParityReport>, project_slug: Option<&str>) -> String {
     let spec_bundle = spec::generate_bundle_from_model(model);
+    let coverage = infra::generate_bundle_from_model_for(model, project_slug).ops_coverage;
+    let names = |list: &[String], max: usize| -> String {
+        let shown: Vec<&str> = list.iter().take(max).map(|l| without_location(l)).collect();
+        let more = if list.len() > shown.len() { format!(" 외 {}건", list.len() - shown.len()) } else { String::new() };
+        format!("{}{more}", shown.join(", "))
+    };
+    // 1. 설계·코드에 반영되지 않은 것을 맨 위에 둔다(요약의 숫자에 가리지 않게)
+    let mut first = Vec::new();
+    if let Some(p) = parity {
+        if !p.missing_endpoints_in_design.is_empty() {
+            first.push(format!("- 설계에 없는 기존 API {}건: {}", p.missing_endpoints_in_design.len(), names(&p.missing_endpoints_in_design, 12)));
+        }
+        if !p.missing_entities_in_design.is_empty() {
+            first.push(format!("- 설계에 없는 기존 테이블 {}건: {}", p.missing_entities_in_design.len(), names(&p.missing_entities_in_design, 12)));
+        }
+        if !p.missing_endpoints_in_new_code.is_empty() {
+            first.push(format!("- 새 코드에 없는 기존 API {}건: {}", p.missing_endpoints_in_new_code.len(), names(&p.missing_endpoints_in_new_code, 12)));
+        }
+        if !p.missing_entities_in_new_code.is_empty() {
+            first.push(format!("- 새 코드에 없는 기존 테이블 {}건: {}", p.missing_entities_in_new_code.len(), names(&p.missing_entities_in_new_code, 12)));
+        }
+    }
+    let gaps = drifts.iter().filter(|d| d.kind == "design_gap").count();
+    if gaps > 0 {
+        first.push(format!("- 새 코드에는 있으나 설계에 빠진 기존 API {gaps}건(코드에서 지우지 말고 설계에 넣을지 정할 것)"));
+    }
+    let serious = drifts.iter().filter(|d| d.severity == "P0" || d.severity == "P1").count();
+    if serious > 0 {
+        first.push(format!("- 설계와 코드가 어긋난 곳(중요) {serious}건: 4절 참고"));
+    }
+    let missing_ops = coverage.iter().filter(|c| c.status == "빠짐").count();
+    if missing_ops > 0 {
+        first.push(format!("- 새 인프라에 없는 기존 운영 의존성 {missing_ops}건: 7절 참고"));
+    }
+    let not_verified = rows.iter().filter(|r| r.status != "verified").count();
+    if not_verified > 0 && !rows.is_empty() {
+        first.push(format!("- 연결된 시험 통과 기록이 없는 요구사항 {not_verified}건"));
+    }
     let mut lines = vec![
         format!("# {project} 시험 결과서 · E2E 요구사항 추적표"),
         String::new(),
-        "## 1. 검증 요약".into(),
+        "> 이관률은 기존 시스템의 경로·테이블 이름이 새 설계와 새 코드에 있는지 견준 값입니다. 같은 요청에 같은 응답을 내는지(동작)는 비교하지 않았습니다.".into(),
+        "> '시험 통과'는 그 요구사항·기능·시나리오 번호를 이어 기록한 시험 실행이 통과한 경우만 셉니다.".into(),
         String::new(),
-        format!("- 전체 요구사항: {}건", rows.len()),
-        format!("- 구현 완료: {}건 · 자동 테스트 검증 완료: {}건 (검증률 {coverage_pct}%)", rows.iter().filter(|r| r.status == "implemented" || r.status == "verified").count(), rows.iter().filter(|r| r.status == "verified").count()),
-        format!("- API 인터페이스: {}건 (상세 계약 {}건) · 데이터 엔티티: {}건 · 인수 시나리오: {}건", spec_bundle.coverage.interfaces_total, spec_bundle.coverage.interfaces_with_contract, spec_bundle.coverage.entities_total, spec_bundle.coverage.scenarios_total),
-        format!("- 설계-코드 불일치(Drift): {}건", drifts.len()),
+        "## 1. 먼저 확인할 것".into(),
         String::new(),
-        "## 2. E2E 요구사항 추적표 (요구사항 · 설계 · 코드 · 테스트)".into(),
-        String::new(),
-        "| 요구사항 | 내용 | 기능 | 인터페이스 | 화면 | 시나리오 | 구현 파일 | 테스트 파일 | 상태 |".into(),
-        "|---|---|---|---|---|---|---|---|---|".into(),
     ];
+    if first.is_empty() {
+        lines.push("- 설계·코드에 빠진 항목 없음".into());
+    } else {
+        lines.extend(first);
+    }
+    lines.push(String::new());
+    lines.push("## 2. 검증 요약".into());
+    lines.push(String::new());
+    lines.push(format!("- 전체 요구사항: {}건", rows.len()));
+    lines.push(format!(
+        "- 구현 연결: {}건 · 연결된 시험 통과: {}건 (시험 통과율 {coverage_pct}%)",
+        rows.iter().filter(|r| r.status == "implemented" || r.status == "verified").count(),
+        rows.iter().filter(|r| r.status == "verified").count()
+    ));
+    lines.push(format!(
+        "- API 인터페이스: {}건 (상세 계약 {}건) · 데이터 엔티티: {}건 · 인수 시나리오: {}건",
+        spec_bundle.coverage.interfaces_total, spec_bundle.coverage.interfaces_with_contract, spec_bundle.coverage.entities_total, spec_bundle.coverage.scenarios_total
+    ));
+    lines.push(format!("- 설계와 코드가 어긋난 곳: {}건", drifts.len()));
+    lines.push(String::new());
+    lines.push("## 3. E2E 요구사항 추적표 (요구사항 · 설계 · 코드 · 시험)".into());
+    lines.push(String::new());
+    lines.push("| 요구사항 | 내용 | 기능 | 인터페이스 | 화면 | 시나리오 | 구현 파일 | 시험 파일 | 상태 |".into());
+    lines.push("|---|---|---|---|---|---|---|---|---|".into());
     for r in rows {
         let state_kr = match r.status.as_str() {
-            "verified" => "검증 완료",
-            "implemented" => "구현됨",
-            "partial" => "부분 반영",
-            _ => "설계만 완료",
+            "verified" => "시험 통과",
+            "implemented" => "구현 연결",
+            "partial" => "시험만 있음",
+            _ => "설계만 있음",
         };
         lines.push(format!(
             "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
@@ -553,51 +653,63 @@ fn render_handover_markdown_with_parity(project: &str, model: &Value, rows: &[Re
         ));
     }
     lines.push(String::new());
-    lines.push("## 3. 설계-코드 정합성(Drift) 점검 결과".into());
+    lines.push("## 4. 설계와 코드가 어긋난 곳".into());
     lines.push(String::new());
     if drifts.is_empty() {
-        lines.push("- 발견된 불일치 없음".into());
+        lines.push("- 어긋난 곳 없음".into());
     } else {
         for d in drifts {
-            lines.push(format!("- [{}] `{}` ({}) — {}", d.severity, d.target, d.kind, d.detail));
+            lines.push(format!("- [{}] `{}` ({}) — {}", d.severity, d.target, drift_kind_kr(&d.kind), d.detail));
         }
     }
     lines.push(String::new());
-    lines.push("## 4. 자동화 시험 실행 이력".into());
+    lines.push("## 5. 자동화 시험 실행 이력".into());
     lines.push(String::new());
     if test_runs.is_empty() {
         lines.push("- 기록된 자동화 시험 실행 없음".into());
     } else {
-        lines.push("| 시각 | 명령 | 결과 | 요약 |".into());
-        lines.push("|---|---|---|---|".into());
+        lines.push("| 시각 | 명령 | 결과 | 이은 번호 | 요약 |".into());
+        lines.push("|---|---|---|---|---|".into());
         for tr in test_runs.iter().take(20) {
-            lines.push(format!("| {} | `{}` | {} | {} |", tr.created_at.get(..19).unwrap_or(&tr.created_at), tr.command.replace('|', "/"), if tr.passed { "통과" } else { "실패" }, tr.summary.replace('|', "/")));
+            let refs = if tr.linked_refs.is_empty() { "(없음: 요구사항 통과로 세지 않음)".to_string() } else { tr.linked_refs.join(", ") };
+            lines.push(format!(
+                "| {} | `{}` | {} | {} | {} |",
+                tr.created_at.get(..19).unwrap_or(&tr.created_at),
+                tr.command.replace('|', "/"),
+                if tr.passed { "통과" } else { "실패" },
+                refs.replace('|', "/"),
+                tr.summary.replace('|', "/")
+            ));
         }
     }
     lines.push(String::new());
     if let Some(p) = parity {
-        lines.push("## 4-1. 기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증".into());
+        lines.push("## 6. 기존 코드(AS-IS) 경로·테이블 이관률".into());
         lines.push(String::new());
-        lines.push(format!("- AS-IS API 이관률: 설계 반영 {}/{}건 · 신규 코드 구현 {}/{}건", p.endpoints_in_design, p.endpoints_total, p.endpoints_in_new_code, p.endpoints_total));
-        lines.push(format!("- AS-IS 데이터 테이블 이관률: 설계 반영 {}/{}건 · 신규 코드 반영 {}/{}건", p.entities_in_design, p.entities_total, p.entities_in_new_code, p.entities_total));
-        lines.push(format!("- 종합 리빌드 코드 동등성: {}%", p.parity_pct));
-        if !p.missing_endpoints_in_design.is_empty() {
-            lines.push(format!("- 설계 미반영 AS-IS API: {}", p.missing_endpoints_in_design.join(", ")));
-        }
-        if !p.missing_endpoints_in_new_code.is_empty() {
-            lines.push(format!("- 신규 코드 미구현 AS-IS API: {}", p.missing_endpoints_in_new_code.join(", ")));
-        }
-        if !p.missing_entities_in_new_code.is_empty() {
-            lines.push(format!("- 신규 코드 미반영 AS-IS 테이블: {}", p.missing_entities_in_new_code.join(", ")));
+        lines.push(format!("- 기존 API: 설계 반영 {}/{}건 · 새 코드 반영 {}/{}건", p.endpoints_in_design, p.endpoints_total, p.endpoints_in_new_code, p.endpoints_total));
+        lines.push(format!("- 기존 데이터 테이블: 설계 반영 {}/{}건 · 새 코드 반영 {}/{}건", p.entities_in_design, p.entities_total, p.entities_in_new_code, p.entities_total));
+        lines.push(format!("- 새 코드의 경로·테이블 이관률: {}% (이름 대조, 동작 비교 아님)", p.parity_pct));
+        lines.push(String::new());
+    }
+    // 분석에서 찾은 레거시 운영 의존성이 새 인프라에 대응하는지(빠진 것을 '정상'에 가리지 않게). 코드 위치는 적지 않는다
+    if !coverage.is_empty() {
+        lines.push("## 7. 옮길 운영 의존성(기존 시스템)".into());
+        lines.push(String::new());
+        lines.push(format!("- 대응 {}건 · 빠짐 {missing_ops}건 · 확인 필요 {}건", coverage.iter().filter(|c| c.status == "대응").count(), coverage.iter().filter(|c| c.status == "확인 필요").count()));
+        lines.push(String::new());
+        lines.push("| 종류 | 이름 | 새 인프라 | 상태 | 비고 |".into());
+        lines.push("|---|---|---|---|---|".into());
+        for c in &coverage {
+            lines.push(format!("| {} | {} | {} | {} | {} |", c.kind, c.name.replace('|', "/"), c.target.replace('|', "/"), c.status, c.note.replace('|', "/")));
         }
         lines.push(String::new());
     }
-    lines.push("## 5. 인계 확인".into());
+    lines.push("## 8. 인계 확인".into());
     lines.push(String::new());
     lines.push("| 구분 | 담당자 | 확인 일자 | 비고 |".into());
     lines.push("|---|---|---|---|".into());
     lines.push("| 개발 책임 | | | 자동 추적표·시험 이력 첨부 |".into());
-    lines.push("| 발주처 검수 | | | 요구사항 충족 여부 확인 |".into());
+    lines.push("| 발주처 검수 | | | 요구사항 충족 여부 확인(1절의 빠진 항목 포함) |".into());
     lines.push(String::new());
     lines.join("\n")
 }
@@ -624,12 +736,53 @@ mod tests {
         });
         // 최신(0번)은 실패, 어제(1번)는 통과 -> verified 는 0이어야 한다
         let runs = vec![
-            TestRunSummary { id: "new".into(), command: "npm test".into(), passed: false, summary: "fail".into(), linked_refs: vec![], created_at: "2026-11-23T01:00:00Z".into() },
-            TestRunSummary { id: "old".into(), command: "npm test".into(), passed: true, summary: "pass".into(), linked_refs: vec![], created_at: "2026-11-22T01:00:00Z".into() },
+            TestRunSummary { id: "new".into(), command: "npm test".into(), passed: false, summary: "fail".into(), linked_refs: vec!["RQ-01".into()], created_at: "2026-11-23T01:00:00Z".into() },
+            TestRunSummary { id: "old".into(), command: "npm test".into(), passed: true, summary: "pass".into(), linked_refs: vec!["RQ-01".into()], created_at: "2026-11-22T01:00:00Z".into() },
         ];
         let rep = analyze_code_trace(&model, &dir, &runs);
         assert_eq!(rep.verified_count, 0, "과거 통과가 최신 실패를 가리면 안 됨: {rep:?}");
         assert_eq!(rep.implemented_count, 1);
+        // 번호를 잇지 않은 통과 기록은 어느 요구사항의 '시험 통과'도 아니다
+        let unlinked = vec![TestRunSummary { id: "any".into(), command: "true".into(), passed: true, summary: "ok".into(), linked_refs: vec![], created_at: "2026-11-24T01:00:00Z".into() }];
+        assert_eq!(analyze_code_trace(&model, &dir, &unlinked).verified_count, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stub_code_with_matching_paths_and_an_unrelated_passing_run_is_not_verified() {
+        let dir = std::env::temp_dir().join(format!("feedev-trace-stub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        // 경로와 테이블 이름만 맞춘 껍데기 코드(null 만 돌려줌)와 아무 번호도 잇지 않은 시험
+        fs::write(dir.join("src/orders.js"), "app.get('/api/orders', () => null);\napp.post('/api/orders', () => null);\n").unwrap();
+        fs::write(dir.join("src/schema.sql"), "CREATE TABLE orders (id uuid PRIMARY KEY);\n").unwrap();
+        fs::write(dir.join("tests/orders.test.js"), "// @feedev RQ-OR-01\ntest('x', () => {});\n").unwrap();
+        let model = json!({
+            "meta": { "project": "Stub" },
+            "requirements": [{ "id": "RQ-OR-01", "text": "주문 목록 조회" }, { "id": "RQ-OR-02", "text": "주문 등록" }],
+            "functions": [{ "id": "FN-OR-01", "name": "목록", "requirements": ["RQ-OR-01"] }, { "id": "FN-OR-02", "name": "등록", "requirements": ["RQ-OR-02"] }],
+            "interfaces": [
+                { "id": "IF-OR-01", "name": "목록", "method": "GET", "path": "/api/orders", "service": "api", "function": "FN-OR-01", "asIs": { "method": "GET", "path": "/api/orders" } },
+                { "id": "IF-OR-02", "name": "등록", "method": "POST", "path": "/api/orders", "service": "api", "function": "FN-OR-02", "asIs": { "method": "POST", "path": "/api/orders" } }
+            ],
+            "entities": [{ "id": "ENT-OR-01", "name": "Order", "table": "orders", "columns": [{ "name": "id", "type": "uuid", "pk": true }] }]
+        });
+        let baseline = analyze::AsIsReport {
+            endpoints: vec![
+                analyze::DiscoveredEndpoint { method: "GET".into(), path: "/api/orders".into(), file: "legacy/O.java".into(), line: 1, ..Default::default() },
+                analyze::DiscoveredEndpoint { method: "POST".into(), path: "/api/orders".into(), file: "legacy/O.java".into(), line: 2, ..Default::default() },
+            ],
+            entities: vec![analyze::DiscoveredEntity { name: "Order".into(), table: "orders".into(), file: "legacy/s.sql".into(), columns: vec!["id".into()] }],
+            ..Default::default()
+        };
+        let runs = vec![TestRunSummary { id: "1".into(), command: "true".into(), passed: true, summary: "ok".into(), linked_refs: vec![], created_at: "2026-11-23T01:00:00Z".into() }];
+        let rep = analyze_code_trace_with_asis(&model, &dir, &runs, Some(&baseline));
+        assert_eq!(rep.verified_count, 0, "번호를 잇지 않은 통과 기록으로 시험 통과가 되면 안 됨: {:?}", rep.rows);
+        assert_eq!(rep.as_is_parity.as_ref().unwrap().parity_pct, 100);
+        let md = &rep.handover_markdown;
+        assert!(md.contains("이름 대조, 동작 비교 아님") && md.contains("(없음: 요구사항 통과로 세지 않음)") && !md.contains("동등성"), "{md}");
+        assert!(md.split("## 2.").next().unwrap().contains("연결된 시험 통과 기록이 없는 요구사항 2건"), "{md}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -685,20 +838,23 @@ mod tests {
             "entities": [{ "id": "ENT-AR-01", "name": "Article", "table": "articles", "columns": [{ "name": "id", "type": "uuid", "pk": true }] }],
             "acceptance": [{ "id": "TS-AR-01", "title": "목록 조회 성공", "requirement": "RQ-AR-01", "given": "a", "when": "b", "then": "c" }]
         });
-        let runs = vec![TestRunSummary { id: "1".into(), command: "npm test".into(), passed: true, summary: "1 passed".into(), linked_refs: vec![], created_at: "2026-11-23T01:00:00Z".into() }];
+        let runs = vec![TestRunSummary { id: "1".into(), command: "npm test".into(), passed: true, summary: "1 passed".into(), linked_refs: vec!["RQ-AR-01".into()], created_at: "2026-11-23T01:00:00Z".into() }];
         let rep = analyze_code_trace(&model, &dir, &runs);
         assert_eq!(rep.verified_count, 1);
         assert_eq!(rep.coverage_pct, 50);
         assert!(rep.drifts.iter().any(|d| d.kind == "missing_impl" && d.target == "IF-AR-02"), "{:?}", rep.drifts);
         assert!(rep.drifts.iter().any(|d| d.kind == "shadow_api" && d.target == "DELETE /api/secret-admin"), "{:?}", rep.drifts);
         assert!(rep.reverse_sync_prompt.contains("/api/secret-admin"));
-        assert!(rep.handover_markdown.contains("검증 완료") && rep.handover_markdown.contains("E2E 요구사항 추적표"));
+        assert!(rep.handover_markdown.contains("| 시험 통과 |") && rep.handover_markdown.contains("E2E 요구사항 추적표"));
+        for internal in ["model.json", "shadow_api", "Drift", "동등성", "검증 완료"] {
+            assert!(!rep.handover_markdown.contains(internal), "인계 문서에 '{internal}'");
+        }
 
         // AS-IS 동등성(Parity) 검증 테스트
         let baseline = analyze::AsIsReport {
             endpoints: vec![
-                analyze::DiscoveredEndpoint { method: "GET".into(), path: "/api/articles".into(), file: "old/a.js".into(), line: 1, summary: String::new() },
-                analyze::DiscoveredEndpoint { method: "POST".into(), path: "/api/legacy-only".into(), file: "old/b.js".into(), line: 2, summary: String::new() },
+                analyze::DiscoveredEndpoint { method: "GET".into(), path: "/api/articles".into(), file: "old/a.js".into(), line: 1, ..Default::default() },
+                analyze::DiscoveredEndpoint { method: "POST".into(), path: "/api/legacy-only".into(), file: "old/b.js".into(), line: 2, ..Default::default() },
             ],
             entities: vec![analyze::DiscoveredEntity { name: "Article".into(), table: "articles".into(), file: "old/s.sql".into(), columns: vec!["id".into()] }],
             ..Default::default()
@@ -708,7 +864,61 @@ mod tests {
         assert_eq!((p.endpoints_total, p.endpoints_in_design, p.endpoints_in_new_code), (2, 1, 1));
         assert_eq!((p.entities_total, p.entities_in_design, p.entities_in_new_code), (1, 1, 1));
         assert_eq!(p.parity_pct, 66);
-        assert!(parity_rep.handover_markdown.contains("기존 코드(AS-IS) → 리빌드(TO-BE) 동등성 검증"));
+        let md = &parity_rep.handover_markdown;
+        assert!(md.contains("## 6. 기존 코드(AS-IS) 경로·테이블 이관률") && md.contains("동작 비교 아님"), "{md}");
+        // 반영되지 않은 기존 API 는 맨 위 '먼저 확인할 것'에 기존 코드 위치 없이 나온다
+        let first = md.split("## 2.").next().unwrap();
+        assert!(first.contains("설계에 없는 기존 API 1건: POST /api/legacy-only") && first.contains("새 코드에 없는 기존 API 1건: POST /api/legacy-only"), "{first}");
+        assert!(!md.contains("old/b.js"), "{md}");
+        assert!(!md.contains("옮길 운영 의존성"), "운영 의존성이 없는 원본에는 그 절이 없다");
+        // 기존 시스템에 있던 경로가 설계에 없으면 '설계 누락'이고, 코드에서 지우라고 하지 않는다
+        let mut with_secret = baseline.clone();
+        with_secret.endpoints.push(analyze::DiscoveredEndpoint { method: "DELETE".into(), path: "/api/secret-admin".into(), file: "old/c.js".into(), line: 3, ..Default::default() });
+        let gap_rep = analyze_code_trace_with_asis(&model, &dir, &runs, Some(&with_secret));
+        assert!(gap_rep.drifts.iter().any(|d| d.kind == "design_gap" && d.target == "DELETE /api/secret-admin"), "{:?}", gap_rep.drifts);
+        assert!(!gap_rep.drifts.iter().any(|d| d.kind == "shadow_api"));
+        assert!(gap_rep.reverse_sync_prompt.contains("지우지 마라") && !gap_rep.reverse_sync_prompt.contains("제거하라"), "{}", gap_rep.reverse_sync_prompt);
+        let mut with_ops = model.clone();
+        with_ops["internal"] = json!({ "opsDependencies": [
+            { "kind": "예약 작업", "name": "exportDailyOrders", "detail": "매일 02:00", "file": "src/main/java/A.java", "line": 3 },
+            { "kind": "캐시", "name": "Redis", "file": "src/main/java/B.java", "line": 5 },
+            { "kind": "환경 변수", "name": "SMTP_HOST", "file": "src/main/resources/application.properties", "line": 4 }
+        ]});
+        let md = render_handover_markdown("Conduit", &with_ops, &[], &[], &[], 0);
+        // 예약 작업은 새 인프라의 일정(EventBridge Scheduler)으로 대응하고, 새 인프라에 캐시가 없으면 빠짐이다
+        assert!(md.contains("## 7. 옮길 운영 의존성(기존 시스템)") && md.contains("| 캐시 | Redis |  | 빠짐 |") && md.contains("빠짐 1건"), "{md}");
+        assert!(md.contains("| 예약 작업 | exportDailyOrders | EventBridge Scheduler conduit-local-export-daily-orders · cron(0 2 * * ? *) | 대응 |"), "{md}");
+        assert!(md.split("## 2.").next().unwrap().contains("새 인프라에 없는 기존 운영 의존성 1건"), "{md}");
+        assert!(!md.contains("src/main/java"), "인계 문서에는 코드 위치를 적지 않는다: {md}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 인계 문서 7절의 새 인프라 리소스 이름은 실제 묶음(서버의 프로젝트 주소로 지은 이름)과 같다.
+    /// 한국어 프로젝트 이름이어도 'app-local-…' 처럼 없는 이름을 적지 않는다
+    #[test]
+    fn handover_names_new_resources_with_the_project_address() {
+        let dir = std::env::temp_dir().join(format!("feedev-trace-slug-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let model = json!({
+            "meta": { "project": "주문 관리 리빌드" },
+            "internal": { "opsDependencies": [
+                { "kind": "메일", "name": "메일 발송", "detail": "spring.mail.host=smtp", "file": "src/main/resources/application.properties", "line": 2 },
+                { "kind": "예약 작업", "name": "exportDailyOrders", "detail": "매일 02:00 (0 0 2 * * *)", "file": "src/main/java/A.java", "line": 3 },
+                { "kind": "환경 변수", "name": "SMTP_HOST", "detail": "기본값 없음", "file": "src/main/resources/application.properties", "line": 4 }
+            ]}
+        });
+        let rep = analyze_code_trace_with_asis_for(&model, &dir, &[], None, Some("order"));
+        let md = &rep.handover_markdown;
+        let bundle = infra::generate_bundle_from_model_for(&model, Some("order"));
+        assert!(!bundle.ops_coverage.is_empty());
+        for c in &bundle.ops_coverage {
+            assert!(md.contains(&format!("| {} | {} | {} | {} |", c.kind, c.name, c.target.replace('|', "/"), c.status)), "인계 문서와 실제 묶음의 대상이 다름: {}\n{md}", c.target);
+        }
+        assert!(md.contains("order-local-export-daily-orders") && md.contains("/order/local/env/") && md.contains("no-reply@order.local.test"), "{md}");
+        assert!(!md.contains("app-local-") && !md.contains("/app/local/") && !md.contains("@app.local.test"), "{md}");
+        // 주소를 모르면(명령줄 도구 등) 원본의 프로젝트 이름으로 짓는다(예전과 같음)
+        assert!(analyze_code_trace(&model, &dir, &[]).handover_markdown.contains("app-local-export-daily-orders"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

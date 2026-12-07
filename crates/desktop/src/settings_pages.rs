@@ -94,6 +94,8 @@ fn lines_box(text: &str, cx: &App) -> Div {
     v_flex().p_2().rounded(px(4.)).bg(cx.theme().accent).children(shown.iter().map(|line| div().min_h(px(8.)).text_xs().child(line.to_string())))
 }
 
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 fn reveal_folder(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
     {
@@ -109,6 +111,8 @@ fn reveal_folder(path: &std::path::Path) {
     }
 }
 
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
     Appearance,
@@ -119,6 +123,7 @@ pub enum SettingsTab {
     Account,
 }
 
+#[allow(dead_code)]
 impl SettingsTab {
     pub const ALL: &[Self] = &[
         Self::Appearance,
@@ -180,6 +185,7 @@ impl SettingsTab {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum SettingsChanged {
     AppearanceUpdated,
@@ -187,6 +193,8 @@ pub enum SettingsChanged {
 }
 
 /// Zed 스타일 통합 환경설정 뷰 (좌측 카테고리 레일 + 검색 + 우측 세부 설정)
+// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
+#[allow(dead_code)]
 pub struct UnifiedSettingsView {
     tab: SettingsTab,
     search: Entity<InputState>,
@@ -201,13 +209,15 @@ pub struct UnifiedSettingsView {
 
 impl EventEmitter<SettingsChanged> for UnifiedSettingsView {}
 
+#[allow(dead_code)]
 impl UnifiedSettingsView {
     pub fn new(initial_tab: SettingsTab, api: Api, user: User, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("설정 검색 (예: 다크, 키체인, 타임아웃, Ollama)…"));
         let server_url = api.server.to_string();
         let llm_view = cx.new(|cx| LlmSettingsView::new(window, cx));
         let agent_view = cx.new(|cx| AgentSettingsView::new(window, cx));
-        let account_view = cx.new(|cx| AccountView::new(api, user, window, cx));
+        // 처음 비밀번호를 바꾸게 하는 안내는 앱 틀의 [내 계정]이 맡는다(로그인 직후 그 화면으로 보낸다)
+        let account_view = cx.new(|cx| AccountView::new(api, user, false, window, cx));
         Self {
             tab: initial_tab,
             search,
@@ -707,6 +717,8 @@ impl LlmSettingsView {
         this
     }
 
+    /// 설정 파일을 다시 읽는다(통합 환경설정에서 탭을 옮길 때)
+    #[allow(dead_code)]
     pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         self.settings = local_settings::load();
         self.refresh(cx);
@@ -827,8 +839,12 @@ impl LlmSettingsView {
             match res {
                 Ok(models) => {
                     if let Some(cid) = &editing_id {
-                        this.settings.cached_models.insert(cid.clone(), models.clone());
-                        let _ = local_settings::save(&this.settings);
+                        // 지금 파일의 설정에 더한다(이 화면을 연 뒤 다른 화면이 적은 것을 덮지 않게)
+                        if let Ok(saved) = local_settings::update(|s| {
+                            s.cached_models.insert(cid.clone(), models.clone());
+                        }) {
+                            this.settings = saved;
+                        }
                     }
                     this.models = Some(models);
                 }
@@ -890,17 +906,8 @@ impl LlmSettingsView {
             self.error = Some("API 키 형식이 맞지 않습니다. 발급받은 키를 그대로 붙여 넣으십시오".into());
             return cx.notify();
         }
-        let mut settings = self.settings.clone();
-        if let Some(fetched) = &self.models {
-            settings.cached_models.insert(conn.id.clone(), fetched.clone());
-        }
-        match settings.llm.iter_mut().find(|c| c.id == conn.id) {
-            Some(existing) => *existing = conn.clone(),
-            None => settings.llm.push(conn.clone()),
-        }
-        if settings.default_llm.is_empty() {
-            settings.default_llm = conn.id.clone();
-        }
+        let fetched = self.models.clone();
+        let saving = conn.clone();
         self.busy = true;
         self.error = None;
         let id = conn.id.clone();
@@ -911,8 +918,19 @@ impl LlmSettingsView {
                 if !typed.is_empty() {
                     SecretStore::current().set(&id, &typed)?;
                 }
-                local_settings::save(&settings)?;
-                Ok(settings)
+                // 지금 파일의 설정에 이 연결을 더한다(이 화면을 연 뒤 다른 화면이 적은 것을 덮지 않게)
+                local_settings::update(|settings| {
+                    if let Some(fetched) = fetched {
+                        settings.cached_models.insert(saving.id.clone(), fetched);
+                    }
+                    match settings.llm.iter_mut().find(|c| c.id == saving.id) {
+                        Some(existing) => *existing = saving.clone(),
+                        None => settings.llm.push(saving.clone()),
+                    }
+                    if settings.default_llm.is_empty() {
+                        settings.default_llm = saving.id.clone();
+                    }
+                })
             },
             move |this, res, window, cx| {
                 this.busy = false;
@@ -940,49 +958,55 @@ impl LlmSettingsView {
         );
     }
 
+    // 이 화면의 저장은 지금 파일의 설정에 바꾼 것만 더한다(`local_settings::update`: 이 화면을 연 뒤 다른 메뉴에서 도는 설계 작업 등이 적은 것을 덮지 않게)
     fn make_default(&mut self, id: String, cx: &mut Context<Self>) {
-        self.settings.default_llm = id;
-        if let Err(err) = local_settings::save(&self.settings) {
-            self.error = Some(err);
+        match local_settings::update(|s| s.default_llm = id) {
+            Ok(saved) => self.settings = saved,
+            Err(err) => self.error = Some(err),
         }
         cx.notify();
     }
 
     fn set_default_effort(&mut self, eff: ReasoningEffort, cx: &mut Context<Self>) {
-        self.settings.default_effort = eff;
-        if let Err(err) = local_settings::save(&self.settings) {
-            self.error = Some(err);
+        match local_settings::update(|s| s.default_effort = eff) {
+            Ok(saved) => self.settings = saved,
+            Err(err) => self.error = Some(err),
         }
         cx.notify();
     }
 
     fn remove_favorite(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.settings.favorite_models.len() {
-            self.settings.favorite_models.remove(ix);
-            let _ = local_settings::save(&self.settings);
-            cx.notify();
+        // 보이던 목록의 그 즐겨찾기를 지금 파일에서 뺀다(그 사이 모델 선택기에서 더한 것은 그대로 둔다)
+        let Some(fav) = self.settings.favorite_models.get(ix).cloned() else { return };
+        if let Ok(saved) = local_settings::update(|s| {
+            if let Some(pos) = s.favorite_models.iter().position(|f| *f == fav) {
+                s.favorite_models.remove(pos);
+            }
+        }) {
+            self.settings = saved;
         }
+        cx.notify();
     }
 
     fn remove(&mut self, id: String, cx: &mut Context<Self>) {
-        let mut settings = self.settings.clone();
-        settings.llm.retain(|c| c.id != id);
-        settings.cached_models.remove(&id);
-        settings.favorite_models.retain(|f| f.llm_id != id);
-        if settings.default_llm == id {
-            settings.default_llm = settings.llm.first().map(|c| c.id.clone()).unwrap_or_default();
-        }
-        for agent in settings.agents.values_mut() {
-            if agent.llm == id {
-                agent.llm.clear();
-            }
-        }
         self.confirm = None;
         self.error = None;
         ui::run(
             cx,
             move || {
-                local_settings::save(&settings)?;
+                let settings = local_settings::update(|settings| {
+                    settings.llm.retain(|c| c.id != id);
+                    settings.cached_models.remove(&id);
+                    settings.favorite_models.retain(|f| f.llm_id != id);
+                    if settings.default_llm == id {
+                        settings.default_llm = settings.llm.first().map(|c| c.id.clone()).unwrap_or_default();
+                    }
+                    for agent in settings.agents.values_mut() {
+                        if agent.llm == id {
+                            agent.llm.clear();
+                        }
+                    }
+                })?;
                 SecretStore::current().delete(&id)?;
                 Ok(settings)
             },
@@ -1232,7 +1256,7 @@ impl Render for LlmSettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = SecretStore::current();
         let rows: Vec<Div> = self.settings.llm.iter().enumerate().map(|(ix, c)| self.connection_row(ix, c, cx)).collect();
-        let mut page = ui::page("local-llm", "모델 · 공급자", cx)
+        let mut page = ui::page("local-llm", crate::app::LOCAL_LLM_LABEL, cx)
             .child(note(format!("이 컴퓨터에서 쓰는 모델 연결과 기본 추론 설정입니다. 서버에 올라가지 않으며, API 키는 {}에 안전하게 보관합니다.", store.describe()), cx))
             .children(self.error.as_ref().map(|e| error_banner(e, cx)))
             .children(self.notice.as_ref().map(|n| info_banner(n.clone(), cx)))
@@ -1317,6 +1341,8 @@ impl AgentSettingsView {
         this
     }
 
+    /// 설정 파일을 다시 읽는다(통합 환경설정에서 탭을 옮길 때)
+    #[allow(dead_code)]
     pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
         self.settings = local_settings::load();
         self.scan(cx);
@@ -1376,14 +1402,17 @@ impl AgentSettingsView {
         }
     }
 
+    // 이 화면의 저장은 지금 파일의 설정에 바꾼 것만 더한다(`local_settings::update`: 이 화면을 연 뒤 다른 메뉴에서 도는 설계 작업 등이 적은 것을 덮지 않게)
     fn toggle_star_for(&mut self, agent_id: &'static str, model: String, cx: &mut Context<Self>) {
-        let added = self.settings.toggle_favorite(FavoriteModel {
+        let fav = FavoriteModel {
             agent_id: agent_id.to_string(),
             llm_id: self.llm.clone(),
             model: model.clone(),
             effort: self.effort,
-        });
-        if local_settings::save(&self.settings).is_ok() {
+        };
+        let mut added = false;
+        if let Ok(saved) = local_settings::update(|s| added = s.toggle_favorite(fav)) {
+            self.settings = saved;
             self.notice = Some(if added {
                 format!("'{model}' 을(를) 즐겨찾기(★)에 추가했습니다.")
             } else {
@@ -1399,9 +1428,11 @@ impl AgentSettingsView {
             self.error = Some(err);
             return cx.notify();
         }
-        self.settings.agents.insert(def.id.to_string(), wanted);
-        match local_settings::save(&self.settings) {
-            Ok(()) => {
+        match local_settings::update(|s| {
+            s.agents.insert(def.id.to_string(), wanted);
+        }) {
+            Ok(saved) => {
+                self.settings = saved;
                 self.error = None;
                 self.notice = Some(format!("{} 기본 설정을 저장했습니다.", def.label));
                 self.scan(cx);
@@ -1412,9 +1443,9 @@ impl AgentSettingsView {
     }
 
     fn make_default(&mut self, def: &'static AgentDef, cx: &mut Context<Self>) {
-        self.settings.default_agent = def.id.to_string();
-        if let Err(err) = local_settings::save(&self.settings) {
-            self.error = Some(err);
+        match local_settings::update(|s| s.default_agent = def.id.to_string()) {
+            Ok(saved) => self.settings = saved,
+            Err(err) => self.error = Some(err),
         }
         cx.notify();
     }
@@ -1608,7 +1639,7 @@ impl AgentSettingsView {
             form = form.child(field("돌릴 LLM 연결 라우팅", picker, cx));
             if usable.is_empty() {
                 let what = if def.routing == agents::Routing::CodexOss { "이 컴퓨터의 Ollama 또는 LM Studio" } else { "Anthropic, 호환 서버, 또는 Ollama" };
-                form = form.child(note(format!("[모델 · 공급자] 탭에 {what} 연결을 넣어 두면 이 에이전트를 그 연결로 돌릴 수 있습니다."), cx));
+                form = form.child(note(format!("[{}]에 {what} 연결을 넣어 두면 이 에이전트를 그 연결로 돌릴 수 있습니다.", crate::app::LOCAL_LLM_LABEL), cx));
             }
         }
         form.child(
@@ -1626,7 +1657,7 @@ impl AgentSettingsView {
 impl Render for AgentSettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows: Vec<Div> = AGENTS.iter().enumerate().map(|(ix, def)| self.agent_row(ix, def, cx)).collect();
-        ui::page("local-agents", "코드 에이전트", cx)
+        ui::page("local-agents", crate::app::LOCAL_AGENTS_LABEL, cx)
             .child(note("이 컴퓨터에 설치된 CLI 코드 에이전트를 찾고 기본 모델·추론 강도·라우팅을 정합니다. 작업 중에는 [설계 작업]이나 [구현 · 추적]의 인라인 모델 선택기에서 세션별로 바로 바꿀 수도 있습니다.", cx))
             .children(self.error.as_ref().map(|e| error_banner(e, cx)))
             .children(self.notice.as_ref().map(|n| info_banner(n.clone(), cx)))
@@ -1635,5 +1666,95 @@ impl Render for AgentSettingsView {
                     .child(ui::row().child(Button::new("a-rescan").xsmall().ghost().icon(Icon::new(IconName::RefreshCw).size_3p5()).label(if self.scanning { "찾는 중…" } else { "다시 스캔" }).disabled(self.scanning).on_click(cx.listener(|this, _, _, cx| this.scan(cx)))))
                     .children(rows),
             )
+    }
+}
+
+// ---- 이 컴퓨터의 AI 준비 상태 -------------------------------------------------
+// 개요와 분석 화면에 보인다. 설정 파일과 실행 파일만 본다(키 보관소와 모델에는 아무것도 묻지 않는다)
+
+/// 쓸 수 있는 코드 에이전트 하나
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyAgent {
+    pub label: &'static str,
+    /// `--version` 의 첫 줄
+    pub version: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AiReadiness {
+    /// 설치되어 돌아가는 코드 에이전트. 기본 에이전트가 앞
+    pub agents: Vec<ReadyAgent>,
+    /// 기본(없으면 첫) LLM 연결의 이름과, 밖으로 보내는 연결인지
+    pub llm: Option<(String, bool)>,
+    pub llm_count: usize,
+    /// `git --version` 의 첫 줄. 쓸 수 있는 git 이 없으면 비어 있다
+    pub git: Option<String>,
+    /// 화면 검증(브라우저 검증)에 쓰는 크롬
+    pub chrome: Option<PathBuf>,
+}
+
+/// 설치되어 돌아가는 코드 에이전트를 찾는다(에이전트마다 `--version` 만 묻는다)
+pub fn usable_agents(settings: &LocalSettings, dirs: &[PathBuf]) -> Vec<ReadyAgent> {
+    let mut found: Vec<ReadyAgent> = AGENTS
+        .iter()
+        .filter_map(|def| {
+            let detected = agents::detect(def, &settings.agent(def.id), dirs);
+            (detected.path.is_some() && detected.problem.is_empty()).then(|| ReadyAgent { label: def.label, version: detected.version, is_default: settings.default_agent == def.id })
+        })
+        .collect();
+    found.sort_by_key(|a| !a.is_default);
+    found
+}
+
+/// macOS의 /usr/bin/git 은 개발 도구가 없으면 설치 창만 띄우는 자리표시라서, 개발 도구가 있을 때만 쓸 수 있는 것으로 본다
+fn git_usable(path: &std::path::Path) -> bool {
+    if cfg!(target_os = "macos") && path == std::path::Path::new("/usr/bin/git") {
+        return std::path::Path::new("/Library/Developer/CommandLineTools/usr/bin/git").exists() || std::path::Path::new("/Applications/Xcode.app").exists();
+    }
+    true
+}
+
+/// 이 컴퓨터에서 쓸 수 있는 git 실행 파일. macOS의 설치 창 자리표시는 고르지 않는다
+pub fn usable_git(dirs: &[PathBuf]) -> Option<PathBuf> {
+    agents::find_binary("git", dirs).filter(|path| git_usable(path))
+}
+
+fn default_llm(settings: &LocalSettings) -> Option<(String, bool)> {
+    settings.connection(&settings.default_llm).or(settings.llm.first()).map(|c| (c.label.clone(), !c.is_local()))
+}
+
+pub fn check_ai_readiness() -> AiReadiness {
+    let settings = local_settings::load();
+    let dirs = agents::search_dirs();
+    let git = usable_git(&dirs).and_then(|path| {
+        let out = agents::run(&path, &["--version".to_string()], &[], &std::env::temp_dir(), &dirs, Duration::from_secs(10));
+        out.ok.then(|| out.output.lines().next().unwrap_or("git").trim().to_string())
+    });
+    AiReadiness { agents: usable_agents(&settings, &dirs), llm: default_llm(&settings), llm_count: settings.llm.len(), git, chrome: feedev_core::design::browser::find_chrome() }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
+    use super::{Connection, LocalSettings, default_llm, usable_agents};
+
+    #[test]
+    fn default_llm_prefers_the_chosen_connection() {
+        let conn = |id: &str, label: &str, base_url: &str| Connection { id: id.into(), preset: "openai-compatible".into(), label: label.into(), base_url: base_url.into(), model: String::new(), context_window: 0, timeout_secs: 0 };
+        let mut settings = LocalSettings::default();
+        assert_eq!(default_llm(&settings), None);
+        settings.llm = vec![conn("a", "사내 GPU", "http://localhost:11434"), conn("b", "밖의 모델", "https://api.example.com/v1")];
+        assert_eq!(default_llm(&settings), Some(("사내 GPU".into(), false)));
+        settings.default_llm = "b".into();
+        assert_eq!(default_llm(&settings), Some(("밖의 모델".into(), true)));
+    }
+
+    #[test]
+    fn no_agents_when_none_are_installed() {
+        let empty = std::env::temp_dir().join(format!("feedev-no-agents-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&empty);
+        assert!(usable_agents(&LocalSettings::default(), &[empty.clone()]).is_empty());
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

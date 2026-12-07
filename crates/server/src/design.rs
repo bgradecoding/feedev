@@ -89,7 +89,8 @@ fn work_root(ctx: &ProjectCtx) -> AppResult<PathBuf> {
     match (ctx.design_source, &ctx.folder) {
         ("folder", Some(folder)) => Ok(PathBuf::from(folder)),
         ("git", _) => Err(AppError::conflict("설계 원본을 Git 저장소에서 받는 프로젝트입니다. 작업은 저장소에서 하고, 병합한 뒤 [저장소]에서 다시 받으면 여기에 나타납니다")),
-        _ => Err(AppError::conflict("이 프로젝트에는 설계 폴더가 없습니다. 시스템 관리자가 [프로젝트 설정]에서 폴더를 정해야 합니다")),
+        // 설계 원본이 없을 때는 검토 화면(rv_of)·작업본 확인(verify)과 같은 글로 알린다
+        _ => Err(crate::web::no_design_conflict(ctx)),
     }
 }
 
@@ -181,6 +182,11 @@ fn version_error(err: version::Error) -> AppError {
 pub async fn snapshot(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<version::NewVersion>) -> AppResult<(StatusCode, Json<version::Manifest>)> {
     let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
     need_design(&root)?;
+    // 적은 세션이 이 프로젝트의 기록에 있어야 한다(없는 번호가 고객에게 보이는 버전 기록에 남지 않게)
+    let missing = version::missing_sessions(&root, &body.sessions);
+    if !missing.is_empty() {
+        return Err(AppError::bad(format!("이 프로젝트에 없는 세션입니다: {}. 반영한 세션 번호를 [설계 검토]의 세션 목록에서 확인하십시오", missing.join(", "))));
+    }
     let manifest = version::snapshot(&root, &body, &now()).map_err(version_error)?;
     state.audit(Some(user.id), Some(ctx.id), "design.snapshot", json!({ "version": manifest.id, "basedOn": manifest.based_on, "sessions": manifest.sessions })).await;
     Ok((StatusCode::CREATED, Json(manifest)))
@@ -196,7 +202,8 @@ pub async fn checkout(State(state): State<Shared>, user: AuthUser, Path(slug): P
 pub async fn verify(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>) -> AppResult<Json<Value>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
     ctx.require(perm::DESIGN_WORK, "설계 작업")?;
-    let design = ctx.design.as_ref().ok_or_else(|| AppError::conflict("이 프로젝트에는 아직 설계 원본이 없습니다"))?;
+    // Git 설계 저장소면 받아 오지 못했는지, design/·versions/ 가 없는지 검토 화면과 같은 글로 알린다
+    let design = ctx.design.as_ref().ok_or_else(|| crate::web::no_design_conflict(&ctx))?;
     let _guard = state.project_lock(ctx.id).read_owned().await;
     let changed = version::verify(&design.root)?;
     Ok(Json(json!({ "versions": version::manifests(&design.root).len(), "changed": changed })))
@@ -472,6 +479,13 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
         }
         DesignCommand::Snapshot { id, title, based_on, sessions, note, root } => {
             let new = version::NewVersion { id, title, based_on, sessions: sessions.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(), note };
+            // 세션 기록을 받아 둔 폴더에서는 적은 세션이 있는지 본다(받아 두지 않은 작업 공간도 있어 막지는 않는다)
+            if root.join("data/sessions").is_dir() || root.join("data/inbox").is_dir() {
+                let missing = version::missing_sessions(&root, &new.sessions);
+                if !missing.is_empty() {
+                    eprintln!("주의: 이 폴더의 data/sessions, data/inbox 에 없는 세션입니다: {}. 번호가 맞는지 확인하십시오", missing.join(", "));
+                }
+            }
             match version::snapshot(&root, &new, &now()) {
                 Ok(m) => {
                     println!("버전 {} 을 만들었습니다 ({})", m.id, &m.tree_hash[..12]);
@@ -639,7 +653,16 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
                 if out_root.join("design/model.json").is_file() && !force {
                     bail!("이미 {} 에 design/model.json 이 있습니다. 덮어쓰려면 --force 를 붙이십시오", out_root.display());
                 }
-                let draft = analyze::synthesize_rebuild_design(&name, &as_is, &extracted);
+                // 기존 design/ 이 있으면 그 번호를 이어받고, 지우지 않고 체크포인트로 옮긴 뒤 새로 쓴다(남은 낡은 파일과 섞이지 않게)
+                let previous: Option<Value> = fs::read_to_string(out_root.join("design/model.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
+                let draft = analyze::synthesize_rebuild_design_with(&name, &as_is, &extracted, previous.as_ref());
+                if out_root.join("design").exists() {
+                    let slot = crate::pipeline::checkpoint_design(&out_root, json!({ "reason": "명령 줄 초안으로 design/ 을 바꾸기 전", "at": Utc::now().to_rfc3339() })).context("기존 design/ 을 체크포인트로 옮기지 못했습니다")?;
+                    println!("기존 design/ 을 옮겨 두었습니다: {}", slot.display());
+                }
+                for w in &draft.warnings {
+                    println!(" - {w}");
+                }
                 for f in &draft.files {
                     let target = out_root.join(&f.path);
                     if let Some(parent) = target.parent() {
@@ -740,14 +763,8 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
                 if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent)?;
                 }
-                let commit_sha = std::process::Command::new("git")
-                    .args(["rev-parse", "--short", "HEAD"])
-                    .current_dir(&code)
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .unwrap_or_else(|| "-".into());
+                // 코드 폴더의 .git 설정에 적힌 명령이 돌지 않게 git 을 띄우지 않고 .git 의 파일에서 머리 커밋을 읽는다
+                let commit_sha = code_commit_of(&code).unwrap_or_else(|| "-".into());
                 let meta_header = format!(
                     "<!-- generatedAt: {} | designVersion: {} | codeCommit: {} -->\n\n> 생성 시각: {} · 기준 설계: {} · 코드 커밋: `{}`\n\n",
                     Utc::now().to_rfc3339(),
@@ -778,9 +795,36 @@ pub fn run_cli(command: DesignCommand) -> anyhow::Result<bool> {
     })
 }
 
+/// 인계 리포트에 적을 코드 커밋(앞 7자). 코드 폴더가 저장소의 하위 폴더여도 git 처럼 가장 가까운 위 폴더의 `.git` 을 찾는다.
+/// git 을 띄우지 않고 그 `.git` 의 파일(HEAD · refs · packed-refs)에서 읽는다(`pipeline::git_head_of`)
+fn code_commit_of(code: &FsPath) -> Option<String> {
+    let code = code.canonicalize().ok()?;
+    let top = code.ancestors().find(|dir| dir.join(".git").exists())?;
+    crate::pipeline::git_head_of(top).0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 인계 리포트의 코드 커밋: 코드 폴더가 저장소의 하위 폴더여도(예: backend/) 위 폴더의 .git 에서 읽고, 가장 가까운 .git 에서 멈춘다
+    #[test]
+    fn handover_code_commit_is_read_from_the_nearest_git_folder() {
+        let root = std::env::temp_dir().join(format!("feedev-code-commit-{}", uuid::Uuid::new_v4()));
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        fs::create_dir_all(root.join("app/.git/refs/heads")).unwrap();
+        fs::create_dir_all(root.join("app/backend/src")).unwrap();
+        fs::write(root.join("app/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join("app/.git/refs/heads/main"), format!("{id}\n")).unwrap();
+        assert_eq!(code_commit_of(&root.join("app")).as_deref(), Some("0123456"));
+        assert_eq!(code_commit_of(&root.join("app/backend/src")).as_deref(), Some("0123456"), "하위 폴더에서도 위 저장소의 커밋");
+        // 가장 가까운 .git 이 아직 커밋이 없는 저장소면 더 위 저장소의 커밋을 가져오지 않는다
+        fs::create_dir_all(root.join("app/backend/.git")).unwrap();
+        fs::write(root.join("app/backend/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(code_commit_of(&root.join("app/backend/src")), None);
+        assert_eq!(code_commit_of(&root.join("없는 폴더")), None);
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn the_starter_design_passes_the_check_and_becomes_a_version() {

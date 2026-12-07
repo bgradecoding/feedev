@@ -1,8 +1,8 @@
 // 설계 검토 화면 동작.
 // 화면 시연본(iframe)은 같은 출처라서 문서를 직접 읽는다. 사용자가 적은 글은 모두 텍스트로만 넣는다.
-import { API_COMMENT_PRESETS, createBackendController } from './backend-mode.js';
+import { API_COMMENT_PRESETS, asIsSummary, createBackendController } from './backend-mode.js';
 import { DOC_OF_TARGET, buildDocs, buildTrace, composeDocs } from './docs-model.js';
-import { inlineTokens, parseProse } from './prose-model.js';
+import { clipUnits, inlineTokens, parseProse } from './prose-model.js';
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, props, ...children) => {
@@ -97,6 +97,55 @@ const S = {
 const isOwner = () => S.viewer.role === 'owner';
 // 구성원은 자기가 단 코멘트만 고치고 지운다(서버도 같은 규칙으로 막는다)
 const canEdit = (c) => isOwner() || (c.author?.login != null && c.author.login === S.viewer.login);
+// 내부용 보기 권한이 있는지(회의용으로 고정되지 않은 사람: 개발자·관리자). 고객에게는 없다.
+// 내부 메모 체크와 발언자 고르기는 이 사람에게만 보인다(서버도 고객의 내부 메모는 받지 않고, 발언자는 늘 '고객'으로 적는다)
+const canInternal = () => !S.meeting;
+// 새 코멘트의 발언자 기본값(core::review::default_speaker 와 같은 기준)
+const defaultSpeaker = () => (canInternal() ? '우리' : '고객');
+// 코멘트를 달 권한. 예전 서버는 알려 주지 않으므로 그때는 있다고 본다
+const canComment = () => S.viewer.canComment !== false;
+const isWorkVersion = () => Boolean(S.versions.find((v) => v.id === S.versionId)?.work);
+// 고른 세션이 지금 보는 버전의 세션이 아닌지. 버전을 바꿔도 세션은 닫지 않고 읽기 전용으로 둔다
+// (작업본을 보며 확정한 코멘트를 읽고 계약을 고칠 수 있게. 데스크톱 앱도 같다). 코멘트를 달려면 세션의 기준 버전으로 돌아간다
+const sessionElsewhere = () => Boolean(S.session) && S.session.versionId !== S.versionId;
+// 알림·안내에 쓰는 버전 이름: 작업본은 '작업본', 고정 버전은 'v0.2 버전'
+const versionName = (id) => (id === 'work' ? '작업본' : `${id} 버전`);
+// 코멘트를 달 수 없을 때 무엇을 하면 되는지. 세션 상태와 권한에 맞춰 그 사람이 할 수 있는 일만 안내한다(데스크톱 앱도 같은 문구를 쓴다)
+const ASK_OWNER = '담당자에게 세션을 열어 달라고 요청하십시오';
+// 버전·세션 고르기 칸이 있는 곳: 브라우저에서는 위쪽 막대, 데스크톱 앱(끼워 넣기)에서는 위쪽 막대를 감추고 앱의 왼쪽 패널에서 고른다
+// (앱의 review/mod.rs PICKERS_AT 과 같은 낱말. 가운데 영역의 시스템 단계·알림에 보이는 안내가 앱 패널의 안내와 어긋나지 않게)
+const PICKERS_AT = EMBED ? '왼쪽' : '위의';
+const commentHint = () => {
+  if (!canComment()) return '이 프로젝트에서는 코멘트를 달 권한이 없습니다. 필요하면 프로젝트 관리자에게 요청하십시오.';
+  if (!S.versions.length) return canInternal() ? '설계 버전이 없어 코멘트를 달 수 없습니다. 버전을 먼저 만드십시오.' : '아직 공유된 설계가 없어 코멘트를 달 수 없습니다.';
+  const status = S.session?.status;
+  if (status === 'shared' || status === 'discarded') {
+    const base = sessionElsewhere() ? `(기준 ${S.session.versionId})` : '';
+    const what = status === 'shared' ? `확정해 공유한 세션${base}입니다` : `폐기한 세션${base}입니다`;
+    // 작업본으로는 세션을 열 수 없다(작업본을 보며 확정 세션을 읽는 중이면 고정 버전부터 고르라고 알린다)
+    const next = isWorkVersion() ? `${PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오` : '[새 세션]으로 다음 세션을 여십시오';
+    return isOwner() ? `${what}. 코멘트는 읽기만 할 수 있습니다. 더 받을 의견이 있으면 ${next}.` : `${what}. 코멘트는 읽기만 할 수 있습니다. 더 남길 의견이 있으면 ${ASK_OWNER}.`;
+  }
+  if (sessionElsewhere())
+    return `이 세션(${S.session.id})은 ${S.session.versionId} 버전의 세션이라 지금 보는 ${versionName(S.versionId)}에서는 코멘트를 읽기만 할 수 있습니다. 코멘트를 달려면 ${S.session.versionId} 버전으로 돌아가십시오.`;
+  if (isWorkVersion()) return `작업본에는 피드백 세션을 열 수 없습니다. ${PICKERS_AT} [버전]에서 고정된 버전을 고르십시오.`;
+  if (S.sessions.some((x) => x.versionId === S.versionId && x.status === 'open')) return `${PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르면 코멘트를 달 수 있습니다.`;
+  return isOwner() ? '진행 중인 피드백 세션이 없습니다. [새 세션]으로 시작하면 코멘트를 달 수 있습니다.' : `진행 중인 피드백 세션이 없습니다. 코멘트를 남기려면 ${ASK_OWNER}.`;
+};
+// 처리 결과의 작업 요약. 회의용 보기에서 내부 메모의 처리 결과가 섞여 있으면 보이는 코멘트의 것으로 다시 센다
+// (서버가 고객에게 보내는 요약 review.rs 의 plan_of 와 같은 꼴: '코멘트 2건 처리(반영 1 · 보류 1)')
+const RESPONSE_STATUSES = ['반영', '보류', '범위 검토'];
+const responsePlan = (s) => {
+  const r = s?.responses;
+  if (!r) return '';
+  const items = r.items ?? {};
+  const internalIds = new Set((s.comments ?? []).filter((c) => c.internal).map((c) => c.id));
+  if (S.view === 'internal' || !Object.keys(items).some((id) => internalIds.has(id))) return r.plan || '';
+  const shown = Object.entries(items).filter(([id]) => !internalIds.has(id)).map(([, v]) => v);
+  if (!shown.length) return '';
+  const parts = RESPONSE_STATUSES.map((st) => [st, shown.filter((v) => v.status === st).length]).filter(([, n]) => n).map(([st, n]) => `${st} ${n}`);
+  return parts.length ? `코멘트 ${shown.length}건 처리(${parts.join(' · ')})` : `코멘트 ${shown.length}건 처리`;
+};
 const prefs = (() => {
   try {
     return JSON.parse(localStorage.getItem('rv-prefs')) ?? {};
@@ -169,8 +218,11 @@ const buildIndex = (m) => {
   for (const p of m.processes) for (const st of p.steps) ix.steps.set(st.id, { ...st, process: p });
   return ix;
 };
-const isOpen = () => S.session?.status === 'open';
-const comments = () => (S.session?.comments ?? []).filter((c) => S.view === 'internal' || !c.internal);
+// 코멘트를 달 수 있는 세션인지: 진행 중이고, 지금 보는 버전의 세션이다(다른 버전의 세션은 읽기 전용)
+const isOpen = () => S.session?.status === 'open' && S.session.versionId === S.versionId;
+// 보이는 코멘트. 내부용 보기에서는 모두(내부 메모·공유 제외에는 표시를 붙인다), 회의용 보기와 고객에게는
+// 내부 메모와 공유에서 뺀 코멘트(include=false)를 빼고 보인다. 목록·건수·핀·인스펙터가 모두 이 목록을 쓴다
+const comments = () => (S.session?.comments ?? []).filter((c) => S.view === 'internal' || (!c.internal && c.include !== false));
 const countFor = (test) => comments().filter(test).length;
 
 // ---- 화면(iframe) --------------------------------------------------------
@@ -340,8 +392,8 @@ setInterval(layoutPins, 250);
 
 // ---- 모드, 대상 선택 ------------------------------------------------------
 const setMode = (mode) => {
-  if (mode === 'comment' && !isOpen()) {
-    toast(S.session ? '확정했거나 폐기한 세션에는 코멘트를 달 수 없습니다' : '피드백 세션을 시작하면 코멘트를 달 수 있습니다');
+  if (mode === 'comment' && (!isOpen() || !canComment())) {
+    toast(commentHint(), 5000);
     mode = 'demo';
   }
   const prev = S.mode;
@@ -386,13 +438,14 @@ const mergeDraft = (current, text) => {
 };
 // preset 은 미리 채울 글과 종류({ text, kind })다. 없어도 된다(백엔드 인스펙터의 '코멘트로 기록' 등이 준다)
 const setTarget = async (target, preset) => {
-  if (target && !isOpen()) return toast('피드백 세션을 시작하면 코멘트를 달 수 있습니다');
+  if (target && (!isOpen() || !canComment())) return toast(commentHint(), 5000);
   const text = target && typeof preset?.text === 'string' && preset.text.trim() ? preset.text : '';
   const kind = target && KINDS.includes(preset?.kind) ? preset.kind : '';
   if (EMBED) {
-    // 코멘트는 앱의 오른쪽 패널에서 쓴다. 여기서는 고른 대상(과 미리 채울 글)을 알리고 강조만 한다
+    // 코멘트는 앱의 오른쪽 패널에서 쓴다. 여기서는 고른 대상(과 미리 채울 글)을 알리고 강조만 한다.
+    // 화면이 채운 글(실호출 결과, 빠른 문구)은 우리 쪽이 본 것이므로 발언자를 '우리'로 알린다(내부용 보기 권한이 있을 때)
     S.focusId = target?.id ?? null;
-    tell(text || kind ? { type: 'target', target, draft: { text, kind } } : { type: 'target', target });
+    tell(text || kind ? { type: 'target', target, draft: { text, kind, ...(canInternal() ? { speaker: '우리' } : {}) } } : { type: 'target', target });
     return renderComments();
   }
   // 고치던 코멘트에 저장하지 않은 수정이 있으면 다른 대상을 고르기 전에 묻는다(표의 행 한 번 누름으로 사라지지 않게). 취소는 묻지 않는다
@@ -401,7 +454,7 @@ const setTarget = async (target, preset) => {
     if (!answer.ok) return;
   }
   // 고치던 코멘트에서 다른 대상으로 옮기거나 취소하면 그 글은 버린다(새 코멘트로 넘어가지 않게)
-  if (S.editing) S.draft = { kind: '의견', speaker: S.draft.speaker, internal: false, text: '' };
+  if (S.editing) S.draft = { kind: '의견', speaker: defaultSpeaker(), internal: false, text: '' };
   S.target = target;
   S.editing = null;
   S.focusId = target?.id ?? null;
@@ -409,6 +462,8 @@ const setTarget = async (target, preset) => {
   if (merged.changed) {
     S.draft.text = merged.text;
     if (kind) S.draft.kind = kind;
+    // 화면이 채운 글(실호출 결과 등)은 우리 쪽이 본 것이다. 고객의 말로 남지 않게 발언자를 '우리'로 둔다(바꿀 수는 있음)
+    if (canInternal()) S.draft.speaker = '우리';
   }
   if (target) setRightTab('comments');
   renderComposer();
@@ -459,7 +514,9 @@ const focusTarget = (t) => {
   document.querySelector(`#comment-list [data-target="${CSS.escape(t.id)}"]`)?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 };
 // target 은 값이거나, 누르는 시점의 화면 상태를 읽어야 할 때는 함수다.
-const commentButton = (target, label = '코멘트') => h('button', { type: 'button', class: 'tb mini', title: '이 항목에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget(typeof target === 'function' ? target() : target)) }, label);
+// 열린 세션이 없거나 코멘트를 달 권한이 없으면 단추를 두지 않는다(눌러도 할 수 없는 일을 보이지 않게. 무엇을 하면 되는지는 코멘트 칸이 알린다)
+const commentButton = (target, label = '코멘트') =>
+  isOpen() && canComment() ? h('button', { type: 'button', class: 'tb mini', title: '이 항목에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget(typeof target === 'function' ? target() : target)) }, label) : null;
 
 // ---- 왼쪽: 프로세스, 화면 --------------------------------------------------
 const renderNav = () => {
@@ -476,7 +533,7 @@ const renderNav = () => {
           { type: 'button', class: `nav-item${st.screen ? '' : ' is-system'}${current ? ' is-current' : ''}`, onclick: st.screen ? () => go(st.screen) : () => openStep(st.id) },
           h('span', { class: `actor ${st.actor}` }, st.actor),
           h('span', {}, h('span', { class: 't' }, st.text, st.branch ? h('span', { class: 'branch' }, ` · ${st.branch}`) : null), h('span', { class: 's' }, `${st.id}${st.screen ? ` · ${st.screen}` : ''}`)),
-          h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, isOpen() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 단계에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget({ type: 'step', id: st.id, label: st.text, screen: st.screen ?? '', state: '' })) }, '＋') : null),
+          h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, isOpen() && canComment() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 단계에 코멘트', onclick: (e) => (e.stopPropagation(), setTarget({ type: 'step', id: st.id, label: st.text, screen: st.screen ?? '', state: '' })) }, '＋') : null),
         );
       }),
     ]),
@@ -500,7 +557,7 @@ const renderNav = () => {
             { class: 'nav-item is-static is-planned', title: sc.status === '보류' ? `${sc.desc}\n협의 필요: ${sc.ask ?? ''}` : sc.desc },
             h('span', {}),
             h('span', {}, h('span', { class: 't' }, sc.title), h('span', { class: 's' }, sc.id), h('span', { class: 's plan-desc' }, sc.desc)),
-            h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, h('span', { class: `plan-tag ${sc.status === '보류' ? 'is-hold' : ''}` }, sc.status), isOpen() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 화면에 코멘트', onclick: () => setTarget(target) }, '＋') : null),
+            h('span', { class: 'row' }, n ? h('span', { class: 'count' }, String(n)) : null, h('span', { class: `plan-tag ${sc.status === '보류' ? 'is-hold' : ''}` }, sc.status), isOpen() && canComment() ? h('span', { role: 'button', tabIndex: 0, class: 'tb mini', title: '이 화면에 코멘트', onclick: () => setTarget(target) }, '＋') : null),
           );
         }),
     ]),
@@ -587,7 +644,7 @@ const renderStep = () => {
     h(
       'div',
       { class: 'row' },
-      isOpen() ? commentButton(target, '이 단계에 코멘트') : h('span', { class: 'meta' }, '피드백 세션을 고르면 이 단계에 코멘트를 달 수 있습니다'),
+      commentButton(target, '이 단계에 코멘트') ?? h('span', { class: 'meta' }, commentHint()),
       n ? h('button', { type: 'button', class: 'count', title: '이 단계의 코멘트 보기', onclick: () => focusTarget(target) }, String(n)) : null,
     ),
     h('h2', {}, '관련 기능'),
@@ -638,7 +695,8 @@ const unitActions = (target, open) => {
 const unit = (tag, target, cls, open, ...children) =>
   h(tag, { 'data-target': target.id, class: `prose-unit ${cls}${S.focusId === target.id ? ' is-selected' : ''}`, onclick: (e) => S.mode === 'comment' && (e.stopPropagation(), setTarget(target)) }, h('span', { class: 'prose-body' }, ...children), unitActions(target, open));
 const proseBlock = (block, open) => {
-  if (block.kind === 'internal') return h('div', { class: 'inner prose-internal' }, block.text);
+  // 내부 메모 블록(:::internal)은 내부용 보기에서만 그린다(서버가 회의용 글 문서에서 빼지만, 늦게 온 내부용 응답 등으로 남아도 회의 화면에 두지 않게)
+  if (block.kind === 'internal') return S.view === 'internal' ? h('div', { class: 'inner prose-internal' }, block.text) : null;
   if (block.kind === 'p') return unit('div', block.target, 'prose-p', open, inline(block.text));
   if (block.kind === 'figure') return unit('figure', block.target, 'prose-figure', open, h('img', { src: `${BASE}/v/${S.versionId}/assets/${block.src}`, alt: block.alt }), h('figcaption', {}, block.alt));
   if (block.kind === 'list') return h(block.ordered ? 'ol' : 'ul', { class: 'prose-list' }, ...block.items.map((item) => unit('li', item.target, `prose-item${item.depth ? ' is-sub' : ''}`, open, inline(item.text))));
@@ -768,19 +826,29 @@ const picker = (options, value, onPick) => h('span', { class: 'pick', role: 'gro
 
 const renderComposer = () => {
   const host = $('composer');
-  if (!S.session)
+  if (!isOpen() || !canComment()) {
+    // 코멘트를 달 수 없을 때: 세션 상태와 권한에 맞춰 무엇을 하면 되는지 알린다. [새 세션]은 세션을 열 수 있는 사람에게만 둔다
+    // 회의용 보기·고객에게도 보이므로 계약을 고칠 수 있다는 말과 도구 이름을 쓰지 않는다
+    const hint = S.mode === 'backend' && !S.session ? `백엔드 API 보기에서 API 데이터와 계약을 볼 수 있습니다. ${commentHint()}` : commentHint();
+    const canStart = isOwner() && canComment() && S.versions.length > 0 && !isWorkVersion();
+    // 다른 버전의 세션을 읽기 전용으로 보는 중이면 그 세션의 기준 버전으로 돌아가는 길을 둔다(목록에 그 버전이 있을 때)
+    const back =
+      sessionElsewhere() && S.versions.some((v) => v.id === S.session.versionId)
+        ? h(
+            'button',
+            { type: 'button', class: 'tb mini', 'data-fk': 'session-back', onclick: guard(() => selectSession(S.session.id)) },
+            S.session.status === 'open' ? `${S.session.versionId} 버전으로 돌아가 코멘트 달기` : `${S.session.versionId} 버전으로 돌아가기`,
+          )
+        : null;
     return host.replaceChildren(
       h(
         'div',
         { class: 'card empty' },
-        S.mode === 'backend'
-          ? // 회의용 보기·고객에게도 보이므로 계약을 고칠 수 있다는 말과 도구 이름을 쓰지 않는다
-            '백엔드 API 보기에서 API 데이터와 계약을 볼 수 있습니다. 코멘트를 남기려면 세션을 시작하십시오.'
-          : '피드백 세션을 선택하거나 새로 시작하면 코멘트를 달 수 있습니다.',
-        h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb primary', onclick: openNewSession }, '새 세션')),
+        hint,
+        canStart || back ? h('div', { class: 'row' }, back, canStart ? h('button', { type: 'button', class: 'tb primary', onclick: openNewSession }, '새 세션') : null) : null,
       ),
     );
-  if (!isOpen()) return host.replaceChildren(h('div', { class: 'card empty' }, S.session.status === 'shared' ? '확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다.' : '폐기한 세션입니다. 코멘트는 읽기만 할 수 있습니다.'));
+  }
   if (!S.target)
     return host.replaceChildren(
       h(
@@ -803,15 +871,16 @@ const renderComposer = () => {
   const isApiTarget = API_TARGETS.includes(S.target.type) || S.mode === 'backend';
   const text = h('textarea', {
     placeholder: isApiTarget
-      ? 'API 입출력 필드, 검증 조건, 응답 형식, 데이터 모델 변경 사항을 적습니다 (⌘+Enter 등록). 실제 환자 정보는 적지 않습니다.'
-      : '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 환자 정보는 적지 않습니다.',
+      ? 'API 입출력 필드, 검증 조건, 응답 형식, 데이터 모델 변경 사항을 적습니다 (⌘+Enter 등록). 실제 개인정보는 적지 않습니다.'
+      : '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 개인정보는 적지 않습니다.',
     value: d.text,
     oninput: (e) => (d.text = e.target.value),
     onkeydown: (e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && submit(),
   });
   const submit = guard(async () => {
     if (!d.text.trim()) return toast('내용을 적어 주십시오');
-    const body = { kind: d.kind, speaker: d.speaker, internal: d.internal, text: d.text };
+    // 내부용 보기 권한이 없는 사람(고객)은 발언자를 고르지 않고 내부 메모로 쓰지 않는다(서버도 그렇게 적는다)
+    const body = canInternal() ? { kind: d.kind, speaker: d.speaker, internal: Boolean(d.internal), text: d.text } : { kind: d.kind, speaker: '고객', text: d.text };
     if (S.editing) await api('PATCH', `/api/sessions/${S.session.id}/comments/${S.editing}`, body);
     else await api('POST', `/api/sessions/${S.session.id}/comments`, { ...body, target: S.target });
     Object.assign(d, { text: '', kind: '의견', internal: false });
@@ -828,7 +897,7 @@ const renderComposer = () => {
       { class: 'card composer' },
       h('div', { class: 'row' }, h('strong', {}, S.editing ? `${S.editing} 수정` : '새 코멘트'), targetLine(S.target, false)),
       el ? h('p', { class: 'note' }, el.desc) : S.target.context ? h('p', { class: 'note' }, S.target.context) : null,
-      h('div', { class: 'row' }, picker(KINDS, d.kind, (v) => ((d.kind = v), renderComposer())), picker(SPEAKERS, d.speaker, (v) => ((d.speaker = v), renderComposer()))),
+      h('div', { class: 'row' }, picker(KINDS, d.kind, (v) => ((d.kind = v), renderComposer())), canInternal() ? picker(SPEAKERS, d.speaker, (v) => ((d.speaker = v), renderComposer())) : null),
       isApiTarget
         ? h(
             'div',
@@ -842,6 +911,8 @@ const renderComposer = () => {
                   onclick: () => {
                     d.kind = pr.kind;
                     d.text = d.text.trim() ? `${d.text.trim()}\n${pr.text}` : pr.text;
+                    // 빠른 문구는 우리 쪽이 정리한 글이다(고객의 말로 남지 않게. 바꿀 수는 있음)
+                    if (canInternal()) d.speaker = '우리';
                     renderComposer();
                     $('composer').querySelector('textarea')?.focus();
                   },
@@ -852,7 +923,15 @@ const renderComposer = () => {
           )
         : null,
       text,
-      h('div', { class: 'row' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모(회의용 보기에서 숨김)'), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb', onclick: () => setTarget(null) }, '취소'), h('button', { type: 'button', class: 'tb primary', onclick: submit }, S.editing ? '저장' : '등록')),
+      h(
+        'div',
+        { class: 'row' },
+        // 내부 메모 체크는 내부용 보기 권한이 있는 사람에게만 그린다(고객이 체크해도 서버는 받지 않는다)
+        canInternal() ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모(회의용 보기에서 숨김)') : null,
+        h('span', { class: 'spacer' }),
+        h('button', { type: 'button', class: 'tb', onclick: () => setTarget(null) }, '취소'),
+        h('button', { type: 'button', class: 'tb primary', onclick: submit }, S.editing ? '저장' : '등록'),
+      ),
     ),
   );
 };
@@ -870,16 +949,30 @@ const renderComments = () => {
           return h(
             'article',
             { class: `card${S.focusId === c.target.id ? ' is-selected' : ''}`, 'data-target': c.target.id },
-            h('div', { class: 'row' }, h('span', { class: 'mono' }, c.id), h('span', { class: `chip ${cls(c.kind)}` }, c.kind), h('span', { class: 'chip' }, c.speaker), c.author?.name ? h('span', { class: 'meta' }, c.author.name) : null, c.internal ? h('span', { class: 'chip 내부' }, '내부') : null, c.include === false ? h('span', { class: 'chip' }, '공유 제외') : null, h('span', { class: 'spacer' }), h('span', { class: 'meta' }, when(c.updatedAt ?? c.createdAt))),
+            h('div', { class: 'row' }, h('span', { class: 'mono' }, c.id), h('span', { class: `chip ${cls(c.kind)}` }, c.kind), h('span', { class: 'chip' }, c.speaker), c.author?.name ? h('span', { class: 'meta' }, c.author.name) : null, c.internal ? h('span', { class: 'chip 내부' }, '내부') : null, c.include === false ? h('span', { class: 'chip', title: '확정해 공유할 때 빠지고, 회의용 보기와 고객 화면에 나오지 않습니다' }, '공유 제외') : null, h('span', { class: 'spacer' }), h('span', { class: 'meta' }, when(c.updatedAt ?? c.createdAt))),
             targetLine(c.target, true),
             h('p', { class: 'text' }, c.text),
-            reply ? h('div', { class: 'reply' }, h('div', { class: 'row' }, h('span', { class: `chip ${cls(reply.status)}` }, reply.status), reply.version ? h('span', { class: 'meta' }, `반영 버전 ${reply.version}`) : null), reply.note ? h('p', { class: 'text' }, reply.note) : null) : null,
+            reply
+              ? h(
+                  'div',
+                  { class: 'reply' },
+                  h(
+                    'div',
+                    { class: 'row' },
+                    h('span', { class: `chip ${cls(reply.status)}` }, reply.status),
+                    reply.version ? h('span', { class: 'meta' }, `반영 버전 ${reply.version}`) : null,
+                    // 내부 메모의 처리 결과는 고객에게 보내지 않는다(서버가 뺀다)
+                    c.internal ? h('span', { class: 'chip 내부', title: '내부 메모의 처리 결과는 회의용 보기와 고객 화면에 나오지 않습니다' }, '내부(고객에게 안 보임)') : null,
+                  ),
+                  reply.note ? h('p', { class: 'text' }, reply.note) : null,
+                )
+              : null,
             isOpen() && canEdit(c)
               ? h(
                   'div',
                   { class: 'row' },
                   h('button', { type: 'button', class: 'tb mini', onclick: () => editComment(c) }, '수정'),
-                  h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => ((await confirmBox({ title: '코멘트 삭제', text: `${c.id} 코멘트를 지웁니다.`, ok: '삭제' })).ok ? (await api('DELETE', `/api/sessions/${S.session.id}/comments/${c.id}`), await reloadSession()) : null)) }, '삭제'),
+                  h('button', { type: 'button', class: 'tb mini danger', onclick: guard(() => deleteComment(c)) }, '삭제'),
                 )
               : null,
           );
@@ -889,6 +982,14 @@ const renderComments = () => {
   if (S.docId) renderDoc();
   if (S.stepId) renderStep();
   backend?.onCommentsChanged();
+};
+// 코멘트 지우기. 되돌릴 수 없으므로 한 번 더 묻는다(코멘트 목록과 검토 · 확정 표가 함께 쓴다). 지운 것은 서버가 세션 기록에 남긴다
+const deleteComment = async (c) => {
+  const answer = await confirmBox({ title: '코멘트 삭제', text: `${c.id} 코멘트를 지웁니다. 되돌릴 수 없습니다. 세션 기록에 지운 사람과 글 앞부분이 남습니다.`, ok: '삭제' });
+  if (!answer.ok) return false;
+  await api('DELETE', `/api/sessions/${S.session.id}/comments/${c.id}`);
+  await reloadSession();
+  return true;
 };
 const editComment = (c) => {
   S.target = c.target;
@@ -953,20 +1054,16 @@ const actionCard = (a) => {
   const fn = S.ix.functions.get(a.function);
   const itf = S.ix.interfaces.get(a.interface);
   const chips = (ids) => (ids ?? []).map((id) => h('span', { class: `chip ${cls(S.ix.rules.get(id)?.status ?? '')}`, title: S.ix.rules.get(id)?.text ?? '' }, id));
-  const asIsText = (() => {
-    const v = itf?.asIs;
-    if (!v) return null;
-    if (typeof v === 'string') return v;
-    const joined = [v.method, v.path].filter(Boolean).join(' ').trim();
-    return joined ? (v.source ? `${joined} (${v.source})` : joined) : null;
-  })();
+  // 기존 코드의 대응(기존 API 와 소스 위치)은 내부용 보기에서만 보인다(회의용 보기와 고객 화면에는 칩을 두지 않는다. 서버도 위치를 보내지 않는다).
+  // 리빌드 초안은 위치를 asIs.internal(file·line·handler)에, 예전 원본은 asIs.file(그보다 앞은 source)에 둔다(asIsSummary)
+  const asIsText = S.view === 'internal' ? asIsSummary(itf?.asIs) || null : null;
   return h(
     'div',
     { class: 'card' },
     h('div', { class: 'row' }, h('strong', {}, a.label), h('span', { class: 'meta' }, a.trigger), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb mini', onclick: () => showAction(a, true) }, '다시 재생')),
     h('dl', { class: 'kv' }, a.access ? h('dt', {}, '권한') : null, a.access ? h('dd', {}, a.access) : null, h('dt', {}, '기능'), h('dd', { class: 'row' }, h('span', { class: 'mono' }, fn.id), fn.name, commentButton({ type: 'function', id: fn.id, label: fn.name, screen: '', state: '' })), itf ? h('dt', {}, '인터페이스') : null, itf ? h('dd', { class: 'row' }, h('span', { class: 'mono' }, itf.id), itf.name, commentButton({ type: 'interface', id: itf.id, label: `${itf.method} ${itf.path}`, screen: '', state: '' })) : null),
     itf ? h('div', { class: 'api' }, h('b', {}, itf.method), ` ${itf.path}`) : h('div', { class: 'api' }, '화면이 부르지 않는 처리(시스템)'),
-    asIsText ? h('div', { class: 'row' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, asIsText)) : null,
+    asIsText ? h('div', { class: 'row', 'data-fk': 'flow-as-is' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, asIsText)) : null,
     h(
       'ol',
       { class: 'steps' },
@@ -1045,13 +1142,23 @@ const renderItems = () => {
   const ruleIds = [...new Set(sc.elements.flatMap((e) => e.rules ?? []))];
   const fnIds = [...new Set(sc.elements.map((e) => e.function).filter(Boolean))];
   const reqIds = [...new Set(fnIds.flatMap((id) => S.ix.functions.get(id)?.requirements ?? []))];
+  // 이 화면에 대응하는 기존 화면의 소스 경로. 리빌드 초안은 internal.asIsSource 에, 예전 원본은 맨 위 asIsSource 에 둔다.
+  // 내부용 보기에서만 그린다(회의용 보기·고객 화면에는 칩이 없고, 서버도 경로를 보내지 않는다)
+  const asIsSource = S.view === 'internal' ? String(sc.internal?.asIsSource || sc.asIsSource || '').trim() : '';
   const ruleRow = (id) => {
     const r = S.ix.rules.get(id);
     return h('div', { class: 'rule' }, h('span', { class: `chip ${cls(r.status)}`, title: r.status === '기본안' ? `협의 필요: ${r.ask ?? ''}` : '' }, r.status), h('span', {}, h('span', { class: 'mono' }, `${r.id} `), h('strong', {}, r.name), h('div', {}, r.text)), commentButton({ type: 'rule', id: r.id, label: r.name, context: r.text, screen: S.screenId, state: '' }));
   };
   $('items').replaceChildren(
     ...[
-      h('div', { class: 'card' }, h('div', { class: 'row' }, h('span', { class: 'mono' }, sc.id), h('strong', {}, sc.title), h('span', { class: 'spacer' }), commentButton(targetOfScreen)), h('p', { class: 'note' }, sc.desc), sc.asIsSource ? h('div', { class: 'row' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, sc.asIsSource)) : null, h('div', { class: 'row' }, sc.states.map((st) => h('button', { type: 'button', class: 'tb mini', onclick: () => setState(st.id) }, st.label)))),
+      h(
+        'div',
+        { class: 'card' },
+        h('div', { class: 'row' }, h('span', { class: 'mono' }, sc.id), h('strong', {}, sc.title), h('span', { class: 'spacer' }), commentButton(targetOfScreen)),
+        h('p', { class: 'note' }, sc.desc),
+        asIsSource ? h('div', { class: 'row', 'data-fk': 'screen-as-is' }, h('span', { class: 'chip as-is' }, 'AS-IS'), h('span', { class: 'meta' }, asIsSource)) : null,
+        h('div', { class: 'row' }, sc.states.map((st) => h('button', { type: 'button', class: 'tb mini', onclick: () => setState(st.id) }, st.label))),
+      ),
       h('div', { class: 'sec' }, '화면 항목'),
       ...sc.elements.map((e) =>
         h(
@@ -1064,7 +1171,8 @@ const renderItems = () => {
       ruleIds.length ? h('div', { class: 'sec' }, '동작 조건') : null,
       ruleIds.length ? h('div', { class: 'card' }, ruleIds.map(ruleRow)) : null,
       reqIds.length ? h('div', { class: 'sec' }, '관련 요구사항') : null,
-      reqIds.length ? h('div', { class: 'card' }, reqIds.map((id) => h('div', { class: 'rule' }, h('span', { class: 'mono' }, id), h('span', {}, S.ix.requirements.get(id).text), commentButton({ type: 'requirement', id, label: S.ix.requirements.get(id).text.slice(0, 40), screen: '', state: '' })))) : null,
+      // 코멘트 대상 이름은 요구사항 글의 앞부분(이모지를 반으로 자르면 서버가 그 요청을 읽지 못한다: clipUnits)
+      reqIds.length ? h('div', { class: 'card' }, reqIds.map((id) => h('div', { class: 'rule' }, h('span', { class: 'mono' }, id), h('span', {}, S.ix.requirements.get(id).text), commentButton({ type: 'requirement', id, label: clipUnits(S.ix.requirements.get(id).text, 40), screen: '', state: '' })))) : null,
     ].filter(Boolean),
   );
 };
@@ -1075,8 +1183,11 @@ const renderSelectors = () => {
   $('sel-version').value = S.versionId;
   // 세션은 버전에 묶이므로 고른 버전의 세션만 보인다. 회의 세션(담당자가 연 세션)에는 표시를 붙인다
   const ofVersion = S.sessions.filter((s) => s.versionId === S.versionId);
+  // 다른 버전의 세션을 읽기 전용으로 보는 중이면 그 세션도 목록 맨 위에 두어, 지금 어느 세션의 코멘트를 보는지 보이게 한다
+  const kept = sessionElsewhere() ? S.session : null;
   $('sel-session').replaceChildren(
     h('option', { value: '' }, ofVersion.length ? `세션 고르기 (이 버전 ${ofVersion.length}개)` : '이 버전의 세션 없음'),
+    kept ? h('option', { value: kept.id }, `${kept.id} · ${kept.title} · 기준 ${kept.versionId} · 읽기 전용`) : null,
     ...ofVersion.map((s) => h('option', { value: s.id }, `${s.id === S.meetingSession ? '● 회의 세션 · ' : ''}${s.id} · ${s.title} · ${STATUS_LABEL[s.status]}`)),
   );
   $('sel-session').value = S.session?.id ?? '';
@@ -1085,13 +1196,27 @@ const renderSelectors = () => {
   pill.hidden = !S.session;
   if (S.session) {
     pill.className = `pill ${S.session.status}`;
-    pill.textContent = `${STATUS_LABEL[S.session.status]} · 코멘트 ${S.session.comments.length}`;
+    // 건수는 지금 보기에서 보이는 코멘트로 센다(회의용 보기에서는 내부 메모·공유 제외를 빼고)
+    pill.textContent = `${STATUS_LABEL[S.session.status]} · 코멘트 ${comments().length}${kept ? ` · 기준 ${kept.versionId} · 읽기 전용` : ''}`;
   }
   $('btn-review').disabled = !S.session;
   $('btn-review').hidden = !isOwner();
   $('btn-new-session').hidden = !isOwner();
+  // 고정된 버전이 없으면 세션을 열 수 없다(작업본으로는 열지 않는다)
+  $('btn-new-session').disabled = !S.versions.some((v) => !v.work);
+  $('sel-session').disabled = !S.versions.length;
   $('viewer').hidden = isOwner();
   $('viewer').textContent = `접속: ${S.viewer.name ?? ''}`;
+};
+// 오른쪽 호출 흐름 카드의 [코멘트] 단추는 세션이 열려 있을 때만 있다. 세션이 열리거나 닫히면 카드를 다시 그린다
+let flowOpen = null;
+const refreshFlowCard = () => {
+  const open = isOpen() && canComment();
+  if (open === flowOpen) return;
+  flowOpen = open;
+  if (!S.flow.current) return;
+  clearInterval(S.flow.timer);
+  showAction(S.flow.current, false);
 };
 const renderAll = () => {
   renderSelectors();
@@ -1101,13 +1226,33 @@ const renderAll = () => {
   renderComments();
   renderItems();
   renderDoc();
+  refreshFlowCard();
   lastPins = '';
 };
-// 원본과 글 문서를 다 받은 뒤에 바꾼다(하나라도 받지 못하면 보던 원본을 그대로 두어 selectVersion 이 보던 버전으로 되돌릴 수 있게)
+// 받는 원본의 차례 번호와 지금 그린 원본의 버전·보기. 버전·보기를 빨리 바꿔 받기가 겹치면 마지막에 시작한 것만 그린다
+let modelSeq = 0;
+const shownModel = { versionId: null, view: null };
+// 원본과 글 문서를 다 받은 뒤에 바꾼다(하나라도 받지 못하면 보던 원본을 그대로 두어 selectVersion 이 보던 버전으로 되돌릴 수 있게).
+// 두 요청은 시작할 때의 버전·보기로 보내고, 그사이 더 새 받기가 시작되었으면 받은 것을 버리고 false 를 돌려준다
+// (늦게 온 내부용 원본·글 문서가 회의용 보기를 덮지 않게, 버전 A 의 원본이 버전 B 로 남지 않게). 그렸으면 true
 const loadModel = async () => {
-  const model = await api('GET', `/api/versions/${S.versionId}/model?view=${S.view}`);
-  // 설계 문서 10종: 원본에서 뽑는 문서와 글로 쓴 문서를 번호 순으로 함께 둔다.
-  const prose = await api('GET', `/api/versions/${S.versionId}/prose?view=${S.view}`);
+  const seq = ++modelSeq;
+  const versionId = S.versionId;
+  const view = S.view;
+  let model;
+  let prose;
+  try {
+    model = await api('GET', `/api/versions/${versionId}/model?view=${view}`);
+    // 설계 문서 10종: 원본에서 뽑는 문서와 글로 쓴 문서를 번호 순으로 함께 둔다.
+    prose = await api('GET', `/api/versions/${versionId}/prose?view=${view}`);
+  } catch (err) {
+    // 더 새 받기가 그리므로 앞 받기의 실패는 알리지 않는다
+    if (seq !== modelSeq) return false;
+    throw err;
+  }
+  if (seq !== modelSeq || versionId !== S.versionId || view !== S.view) return false;
+  shownModel.versionId = versionId;
+  shownModel.view = view;
   S.model = model;
   S.ix = buildIndex(S.model);
   const proseDocs = prose.map((p) => parseProse(p.text, { no: p.no }));
@@ -1133,20 +1278,28 @@ const loadModel = async () => {
       targets: [...new Set(d.sections.flatMap((sec) => sec.rows.map((r) => r.target.id)))],
     })),
   });
+  return true;
 };
 const selectVersion = async (id, keepScreen = true) => {
-  // 원본을 받지 못하면(없는 버전 등) 보던 버전으로 되돌리고 고르기 칸도 맞춘다. 그대로 두면 고르기 칸은 보던 버전인데
+  // 원본을 받지 못하면(없는 버전 등) 그린 원본의 버전으로 되돌리고 고르기 칸도 맞춘다. 그대로 두면 고르기 칸은 보던 버전인데
   // 버전 번호만 없는 버전에 남아, 인스펙터가 없는 버전의 번들을 기다리며 '불러오는 중'에 갇힌다
   const prev = S.versionId;
   S.versionId = id;
+  let fresh;
   try {
-    await loadModel();
+    fresh = await loadModel();
   } catch (err) {
-    S.versionId = prev;
-    renderSelectors();
+    backToShown(prev);
     throw err;
   }
-  if (S.session && S.session.versionId !== id) S.session = null;
+  // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다(버전을 바꾼 뒤 처리도 그쪽이 한다: setView)
+  if (!fresh) return;
+  afterVersionLoaded(keepScreen);
+};
+// 버전을 바꿔 원본을 받은 뒤의 처리: 화면을 그 버전 것으로 띄우고 모두 다시 그린다
+const afterVersionLoaded = (keepScreen) => {
+  // 고른 세션은 닫지 않는다. 다른 버전의 세션이면 읽기 전용으로 남아(isOpen 이 거짓) 작업본을 보면서도 확정한 코멘트를 읽을 수 있다.
+  // 코멘트를 달려면 세션을 다시 고르거나 [그 버전으로 돌아가기]를 누른다(selectSession 이 세션의 기준 버전으로 옮긴다)
   S.target = null;
   // 화면을 아직 하나도 그리지 않은 원본이면 문서만 볼 수 있다
   const first = keepScreen && S.ix.screens.has(S.screenId) ? S.screenId : S.model.screens[0]?.id;
@@ -1155,21 +1308,51 @@ const selectVersion = async (id, keepScreen = true) => {
   if (!isOpen() && S.mode === 'comment') setMode('demo');
   backend?.onModelOrScreenChanged(true);
   renderAll();
+  renderEmpty();
+  if ($('dlg-review').open) renderReview();
   savePrefs();
+};
+// 볼 설계 버전이 없을 때(또는 검토 기록을 읽지 못했을 때) 가운데에 두는 안내. 사라지는 알림 대신 그대로 남아
+// 무엇이 없는지와 누가 무엇을 하면 되는지 알린다. 고객에게는 '아직 공유된 설계가 없습니다'를 보인다
+const renderEmpty = (error) => {
+  const empty = Boolean(error) || !S.versions.length;
+  $('empty-stage').hidden = !empty;
+  $('body').classList.toggle('is-empty', empty);
+  if (!empty) return;
+  $('stage-area').hidden = true;
+  $('doc-area').hidden = true;
+  // 볼 화면이 없으니 화면 폭·상태 고르기도 감춘다(버전을 열면 showStage 가 되돌린다)
+  $('width-seg').hidden = true;
+  $('sel-state').parentElement.hidden = true;
+  const auto = EMBED ? [] : ['버전이 생기면 이 화면이 저절로 엽니다.'];
+  const [title, ...lines] = error
+    ? ['설계 검토를 열 수 없습니다', error, ...(EMBED ? [] : ['문제가 풀리면 이 화면이 저절로 다시 엽니다.'])]
+    : canInternal()
+      ? ['아직 설계 버전이 없습니다', `검토는 고정된 설계 버전으로 합니다. ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 작업본을 검사하고 버전을 만드십시오.`, '기존 코드에서 시작하는 프로젝트라면 [분석 · 설계]에서 초안과 첫 버전(v0.1)을 만들 수 있습니다.', ...auto]
+      : ['아직 공유된 설계가 없습니다', '담당자가 설계 버전을 공유하면 이 화면에서 화면과 문서를 보고 의견을 남길 수 있습니다.', ...(EMBED ? [] : ['공유되면 이 화면이 저절로 엽니다.'])];
+  $('empty-stage').replaceChildren(h('div', { class: 'empty-card', role: 'status' }, h('h2', {}, title), ...lines.map((t) => h('p', {}, t))));
+  $('screen-id').textContent = '';
+  setStageTitle(title);
+  $('composer').replaceChildren(h('div', { class: 'card empty' }, title));
+  $('comment-list').replaceChildren();
 };
 const refreshState = async () => {
   const state = await api('GET', '/api/state');
   S.versions = state.versions;
   S.sessions = state.sessions;
   // 회의용으로 띄운 서버: 보기 전환을 숨기고 회의용 보기로 고정한다(서버도 내부용 내용을 내보내지 않는다).
+  const wasMeeting = S.meeting;
   S.meeting = Boolean(state.meeting);
   $('view-internal').parentElement.hidden = S.meeting;
   if (S.meeting) S.view = 'external';
-  const wasOwner = S.viewer.role === 'owner';
   S.viewer = state.viewer ?? { role: 'owner', name: null, login: null };
   S.meetingSession = state.meetingSession ?? null;
-  // 구성원은 우리 쪽 사람이므로 새 코멘트의 발언자 기본값을 '우리'로(고를 수는 있음)
-  if (wasOwner && !isOwner() && !S.draft.text) S.draft.speaker = '우리';
+  // 발언자 기본값은 내부용 보기 권한으로 정한다: 있으면 '우리'(개발자·관리자, 고를 수 있음), 없으면 늘 '고객'(고르는 칸도 없다).
+  // 처음 받았을 때와 권한이 바뀌었을 때만 맞춘다(쓰던 글이 있으면 고른 것을 그대로 둔다)
+  if (S.meeting) {
+    S.draft.speaker = '고객';
+    S.draft.internal = false;
+  } else if (wasMeeting !== S.meeting && !S.draft.text) S.draft.speaker = defaultSpeaker();
 };
 // 여럿이 함께 코멘트를 다는 동안 다른 사람의 코멘트를 10초마다 받아 온다. 바뀐 것이 있을 때만 목록을 다시 그린다(작성 중인 글은 그대로).
 const signature = (s) => (s ? `${s.status}|${s.comments.map((c) => `${c.id}:${c.updatedAt ?? ''}`).join(',')}` : '');
@@ -1181,6 +1364,25 @@ setInterval(async () => {
     const before = S.meetingSession;
     const versionsBefore = versionsSignature();
     await refreshState();
+    if (!S.versionId) {
+      // 아직 연 버전이 없다(버전이 없었거나 검토 기록을 읽지 못했다): 버전이 생겼으면 처음 열 때와 같은 규칙(마지막 고정 버전, 없으면 작업본)으로
+      // 연다. 버전을 여는 곳은 여기 하나다(백엔드 인스펙터는 따로 고르지 않고 빈 상태만 다시 그린다). 앱 안(끼워 넣기)에서는 앱이 고른다.
+      // 아직 없으면 빈 상태 안내를 지금 권한에 맞춰 다시 그린다
+      S.loadError = null;
+      if (S.versions.length && !EMBED) {
+        try {
+          if (await openInitial()) toast(`${canInternal() ? '설계 버전이' : '공유된 설계가'} 생겨 ${versionName(S.versionId)}을 엽니다`, 6000);
+        } catch (err) {
+          toast(`새 버전을 열지 못했습니다: ${err.message}. 위의 [버전]에서 고르십시오`, 6000);
+        }
+      } else if (!S.versions.length) {
+        renderSelectors();
+        renderEmpty();
+      } else renderSelectors();
+      // 아직 연 버전이 없으면 인스펙터의 빈 상태 안내를 맞춘다(열었으면 selectVersion 이 이미 번들을 받는다)
+      if (!S.versionId) backend?.onVersionsPolled(true);
+      return;
+    }
     // 버전 목록이 바뀌면 고르기 칸을 다시 그린다. 백엔드 번들은 목록이 바뀌었거나 번들의 작업본 여부가 목록과 어긋나면 다시 받는다
     // (작업본 여부·근거 단추가 새 설정을 따르게)
     const versionsChanged = versionsSignature() !== versionsBefore;
@@ -1215,7 +1417,13 @@ setInterval(async () => {
   try {
     const fresh = await api('GET', `/api/sessions/${S.session.id}`);
     if (!S.session || fresh.id !== S.session.id || signature(fresh) === signature(S.session)) return;
+    const statusChanged = fresh.status !== S.session.status;
     S.session = fresh;
+    // 다른 사람이 세션을 확정·폐기했으면 코멘트 칸과 [코멘트] 단추도 맞춘다(쓰던 칸에 계속 쓰다 409 를 받지 않게)
+    if (statusChanged) {
+      if (!isOpen() && S.mode === 'comment') setMode('demo');
+      return renderAll();
+    }
     renderSelectors();
     renderComments();
   } catch {
@@ -1236,11 +1444,37 @@ const selectSession = async (id) => {
   renderAll();
   savePrefs();
 };
+const syncViewButtons = () => {
+  $('view-external').setAttribute('aria-pressed', String(S.view === 'external'));
+  $('view-internal').setAttribute('aria-pressed', String(S.view === 'internal'));
+};
+// 가장 새 받기가 실패했을 때: 지금 그린 원본의 버전·보기로 되돌리고 고르기 칸·보기 단추를 맞춘다(아직 그린 원본이 없으면 prevVersion).
+// 버전을 바꾸던 받기를 앞지른 보기 받기(또는 그 반대)가 실패해도 버전 번호·보기만 바뀐 채 앞 원본이 남지 않게
+// (고르기 칸·앱에 알리는 버전과 그린 원본이 어긋나거나, 인스펙터가 그리지 않은 버전의 번들을 받지 않게)
+const backToShown = (prevVersion) => {
+  S.versionId = shownModel.versionId ?? prevVersion;
+  if (shownModel.view) S.view = shownModel.view;
+  syncViewButtons();
+  renderSelectors();
+  // 받는 동안 인스펙터를 다시 그렸으면(받아 오기 등) '불러오는 중'에 남지 않게 되돌린 버전·보기로 다시 그린다(그 번들은 이미 받아 두었다)
+  backend?.onModelOrScreenChanged(false);
+};
 const setView = async (view) => {
+  // 지금 그린 원본의 버전. 버전을 바꾸던 중에 보기를 바꿨으면(앱이 버전·보기 명령을 잇달아 보냄) 버전을 바꾼 뒤 처리도 여기서 한다
+  const versionBefore = shownModel.versionId;
   S.view = view;
-  $('view-external').setAttribute('aria-pressed', String(view === 'external'));
-  $('view-internal').setAttribute('aria-pressed', String(view === 'internal'));
-  await loadModel();
+  syncViewButtons();
+  let fresh;
+  try {
+    fresh = await loadModel();
+  } catch (err) {
+    // 받지 못했으면 그린 원본의 보기(와, 버전을 바꾸던 중이었으면 그 버전)로 되돌린다(보기 단추는 회의용인데 내부용 원본이 남아 그려지지 않게)
+    backToShown(S.versionId);
+    throw err;
+  }
+  // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다
+  if (!fresh) return;
+  if (versionBefore !== S.versionId) return afterVersionLoaded(true);
   backend?.onModelOrScreenChanged(true);
   renderAll();
   if ($('dlg-review').open) renderReview();
@@ -1248,7 +1482,8 @@ const setView = async (view) => {
 
 const openNewSession = () => {
   const v = S.versions.find((x) => x.id === S.versionId);
-  if (v?.work) return toast('작업본으로는 세션을 시작할 수 없습니다. 버전을 고르십시오');
+  if (!v) return toast('세션을 열 설계 버전이 없습니다. 버전을 먼저 만드십시오');
+  if (v.work) return toast('작업본으로는 세션을 시작할 수 없습니다. 버전을 고르십시오');
   $('ns-version').value = `${v.id} · ${v.title}`;
   const d = new Date();
   $('ns-date').value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -1289,20 +1524,35 @@ const renderReview = () => {
   $('rv-title').textContent = `${s.id} · ${s.title}`;
   $('rv-meta').textContent = `기준 버전 ${s.versionId} · 회의 일자 ${s.date} · 참석 ${s.attendees || '(적지 않음)'} · 검토·확정 담당 ${s.owner}`;
   const included = s.comments.filter((c) => c.include !== false).length;
-  $('rv-count').textContent = `코멘트 ${s.comments.length}건 · 공유 대상 ${included}건 · 제외 ${s.comments.length - included}건`;
+  // 회의용 보기의 표에는 내부 메모와 공유에서 뺀 코멘트가 없다(코멘트 목록과 같은 기준). 숨긴 건수는 위의 띠와 아래 줄에 알린다
+  const rows = s.comments.filter((c) => S.view === 'internal' || (!c.internal && c.include !== false));
+  const hiddenInternal = S.view === 'internal' ? 0 : s.comments.filter((c) => c.internal).length;
+  const hiddenExcluded = S.view === 'internal' ? 0 : s.comments.filter((c) => !c.internal && c.include === false).length;
+  const hiddenParts = [hiddenInternal ? `내부 메모 ${hiddenInternal}건` : '', hiddenExcluded ? `공유에서 뺀 코멘트 ${hiddenExcluded}건` : ''].filter(Boolean);
+  $('rv-count').textContent =
+    S.view === 'internal'
+      ? `코멘트 ${s.comments.length}건 · 공유 대상 ${included}건 · 제외 ${s.comments.length - included}건`
+      : `코멘트 ${rows.length}건${hiddenParts.length ? ` · 회의용 보기에서 숨김 ${hiddenInternal + hiddenExcluded}건` : ''}`;
   $('rv-share').hidden = !open || S.meeting;
   $('rv-share').disabled = !included;
   $('rv-unshare').hidden = s.status !== 'shared' || Boolean(s.responses) || S.meeting;
   $('rv-discard').hidden = s.status === 'discarded' || S.meeting;
-  const banner = s.status === 'shared' ? h('div', { class: 'banner' }, `${when(s.sharedAt)}에 확정해 공유한 세션입니다. 공유한 내용은 고칠 수 없습니다.`, s.responses ? h('div', {}, `반영 작업: ${s.responses.plan ?? '진행 중'}${s.responses.resultVersion ? ` · 결과 버전 ${s.responses.resultVersion}` : ''}`) : h('div', {}, '반영 작업을 시작하기 전이라면 [공유 취소]로 되돌릴 수 있습니다.')) : s.status === 'discarded' ? h('div', { class: 'banner warn' }, `폐기한 세션입니다.${s.discardReason ? ` 사유: ${s.discardReason}` : ''}`) : h('div', { class: 'banner' }, '회의에서 적은 코멘트를 검토합니다. 내용을 고치거나 공유에서 제외한 뒤 [피드백 확정 및 공유]를 누르면 이 버전 기준의 확정본이 전달됩니다. 그 전에는 전달되지 않습니다.');
-  const rows = s.comments.filter((c) => S.view === 'internal' || !c.internal);
-  const hiddenCount = s.comments.length - rows.length;
+  // 작업 요약은 회의용 보기에서 내부 메모의 처리 결과를 뺀 건수로 보인다(responsePlan)
+  const banner = s.status === 'shared' ? h('div', { class: 'banner' }, `${when(s.sharedAt)}에 확정해 공유한 세션입니다. 공유한 내용은 고칠 수 없습니다.`, s.responses ? h('div', {}, `반영 작업: ${responsePlan(s) || '진행 중'}${s.responses.resultVersion ? ` · 결과 버전 ${s.responses.resultVersion}` : ''}`) : h('div', {}, '반영 작업을 시작하기 전이라면 [공유 취소]로 되돌릴 수 있습니다.')) : s.status === 'discarded' ? h('div', { class: 'banner warn' }, `폐기한 세션입니다.${s.discardReason ? ` 사유: ${s.discardReason}` : ''}`) : h('div', { class: 'banner' }, '회의에서 적은 코멘트를 검토합니다. 내용을 고치거나 공유에서 제외한 뒤 [피드백 확정 및 공유]를 누르면 이 버전 기준의 확정본이 전달됩니다. 그 전에는 전달되지 않습니다.');
   const select = (options, value, onChange) => h('select', { disabled: !open, onchange: (e) => onChange(e.target.value) }, options.map((o) => h('option', { value: o, selected: o === value }, o)));
+  const hiddenText = hiddenParts.join('과 ');
   $('rv-body').replaceChildren(
     ...[
       S.meeting ? h('div', { class: 'banner warn' }, `회의용으로 띄운 서버입니다. 검토와 확정은 회의가 끝난 뒤 다시 띄워서 하십시오.${s.hiddenInternal ? ` 내부 메모 ${s.hiddenInternal}건은 지금 보이지 않습니다.` : ''}`) : null,
       banner,
-      hiddenCount ? h('div', { class: 'banner warn' }, `내부 메모 ${hiddenCount}건은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.`) : null,
+      // 확정 전이면 숨긴 코멘트도 함께 검토하라고(공유에서 뺀 것을 다시 넣으려면 내부용 보기에서), 이미 확정·폐기했으면 숨겼다는 사실만 알린다
+      hiddenText
+        ? h(
+            'div',
+            { class: 'banner warn', 'data-fk': 'rv-hidden' },
+            open ? `${hiddenText}은 회의용 보기에서 숨겼습니다. 확정 전에 내부용 보기로 바꿔 함께 검토하십시오.` : `${hiddenText}은 회의용 보기에서 숨겼습니다.`,
+          )
+        : null,
       rows.length
         ? h(
             'table',
@@ -1316,17 +1566,27 @@ const renderReview = () => {
                   'tr',
                   { class: c.include === false ? 'is-excluded' : '' },
                   h('td', {}, h('input', { type: 'checkbox', checked: c.include !== false, disabled: !open, 'aria-label': `${c.id} 공유에 포함`, onchange: (e) => patchComment(c, { include: e.target.checked }) })),
-                  h('td', {}, h('span', { class: 'mono' }, c.id), c.author?.name ? h('div', { class: 'meta' }, c.author.name) : null, c.internal ? h('div', {}, h('span', { class: 'chip 내부' }, '내부')) : null),
+                  h(
+                    'td',
+                    {},
+                    h('span', { class: 'mono' }, c.id),
+                    c.author?.name ? h('div', { class: 'meta' }, c.author.name) : null,
+                    c.internal ? h('div', {}, h('span', { class: 'chip 내부' }, '내부')) : null,
+                    // 공유에서 뺀 코멘트는 내부용 보기에서만 보이며 확정본·지시문·근거에 들어가지 않는다
+                    c.include === false ? h('div', {}, h('span', { class: 'chip', title: '확정해 공유할 때 빠지고, 회의용 보기와 고객 화면에 나오지 않습니다' }, '공유 제외')) : null,
+                  ),
                   h('td', { style: 'min-width:200px' }, targetLine(c.target, false)),
                   h('td', {}, select(KINDS, c.kind, (v) => patchComment(c, { kind: v }))),
                   h('td', {}, select(SPEAKERS, c.speaker, (v) => patchComment(c, { speaker: v }))),
                   h('td', { style: 'width:42%' }, open ? h('textarea', { value: c.text, onchange: (e) => (e.target.value.trim() ? patchComment(c, { text: e.target.value }) : (e.target.value = c.text)) }) : h('p', { class: 'text' }, c.text)),
-                  h('td', {}, open ? h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => (await api('DELETE', `/api/sessions/${s.id}/comments/${c.id}`), await reloadSession(), renderReview())) }, '삭제') : null),
+                  // 지우기 전에 한 번 더 묻는다(코멘트 목록의 [삭제]와 같음). 되돌릴 수 없고, 지운 것은 세션 기록에 남는다
+                  h('td', {}, open ? h('button', { type: 'button', class: 'tb mini danger', onclick: guard(async () => (await deleteComment(c)) && renderReview()) }, '삭제') : null),
                 ),
               ),
             ),
           )
-        : h('div', { class: 'card empty' }, '이 세션에는 코멘트가 없습니다.'),
+        : // 숨긴 코멘트만 있으면 코멘트가 없다고 하지 않는다(숨긴 까닭과 건수는 위의 띠가 알린다)
+          h('div', { class: 'card empty', 'data-fk': 'rv-empty' }, hiddenText ? '회의용 보기에 보일 코멘트가 없습니다.' : '이 세션에는 코멘트가 없습니다.'),
     ].filter(Boolean),
   );
 };
@@ -1403,7 +1663,8 @@ $('btn-reset-demo').addEventListener('click', () => {
   }
   S.flow.log = [];
   renderFlowLog();
-  if (S.model.screens[0]) go(S.model.screens[0].id);
+  // 버전이 없어 원본을 받지 않았으면 돌릴 화면이 없다
+  if (S.model?.screens[0]) go(S.model.screens[0].id);
   toast('시연 데이터를 처음 상태로 돌렸습니다');
 });
 for (const b of document.querySelectorAll('[data-left]'))
@@ -1445,7 +1706,18 @@ backend = createBackendController({
   tell,
   reloadModelAndRender: async () => {
     await refreshState();
-    await loadModel();
+    const versionBefore = shownModel.versionId;
+    // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다. 이 받기가 버전을 바꾼 받기를 앞질렀으면 버전을 바꾼 뒤 처리도 한다.
+    // 받지 못했으면 그린 원본의 버전·보기로 되돌린다(앞지른 버전 바꾸기가 버전 번호만 남기지 않게)
+    let fresh;
+    try {
+      fresh = await loadModel();
+    } catch (err) {
+      backToShown(S.versionId);
+      throw err;
+    }
+    if (!fresh) return;
+    if (versionBefore !== S.versionId) return afterVersionLoaded(true);
     renderAll();
   },
 });
@@ -1469,8 +1741,15 @@ if (EMBED) {
       fit();
     },
     hover: (c) => showHover(c.id ? String(c.id) : null),
-    // 앱의 코멘트 목록에서 대상을 눌렀을 때: 그 대상이 있는 화면·문서·단계로 간다
-    focus: (c) => c.target && typeof c.target.id === 'string' && focusTarget(c.target),
+    // 앱의 코멘트 목록에서 대상을 눌렀을 때: 그 대상이 있는 화면·문서·단계로 간다.
+    // 앱의 확정 세션 코멘트 카드 [근거로 계약 편집]은 같은 명령에 근거(target.basis: 세션·코멘트 번호와 보일 글)를 붙여 보낸다
+    // (앱은 작업본으로 옮기고 백엔드 모드로 바꾼 뒤 보낸다). 근거는 백엔드 모드의 인스펙터(backend-mode.js onFocusTarget)가 받아
+    // 작업본 계약 편집의 근거로 잡는다. 모드 명령이 늦거나 빠졌어도 근거를 버리지 않게, 근거가 붙은 API 대상이면 백엔드 모드로 바꿔 받는다
+    focus: (c) => {
+      if (!c.target || typeof c.target.id !== 'string') return;
+      if (c.target.basis && API_TARGETS.includes(c.target.type) && S.mode !== 'backend') setMode('backend');
+      focusTarget(c.target);
+    },
     // 앱이 코멘트 쓰기를 닫았을 때 강조를 지운다(id 를 주면 그 대상을 강조한다)
     select: (c) => ((S.focusId = c.id ? String(c.id) : null), renderComments()),
     // 앱에서 코멘트나 세션이 바뀌었을 때 다시 받는다
@@ -1491,11 +1770,13 @@ if (EMBED) {
   }, 200);
 }
 
-guard(async () => {
-  await refreshState();
+// 처음 열 버전과 세션을 고른다. 볼 버전이 없으면 빈 상태 안내를 두고 기다린다(10초마다 다시 본다)
+const openInitial = async () => {
   if (!S.versions.length) {
+    renderSelectors();
+    renderEmpty();
     tell({ type: 'ready', empty: true });
-    return toast('설계 버전이 없습니다. 버전을 먼저 만드십시오');
+    return false;
   }
   const fixed = S.versions.filter((v) => !v.work);
   // 끼워 넣었을 때는 앱이 주소에 적어 준 버전·세션·보기로 연다
@@ -1505,8 +1786,22 @@ guard(async () => {
   await selectVersion(versionId, false);
   if (EMBED) {
     if (QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
-    return tell({ type: 'ready', empty: false });
+    tell({ type: 'ready', empty: false });
+    return true;
   }
   if (S.meetingSession) await selectSession(S.meetingSession);
   else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
+  return true;
+};
+(async () => {
+  try {
+    await refreshState();
+  } catch (err) {
+    // 검토 기록을 읽지 못했다(설계 원본을 아직 받지 못함 등): 서버가 알려 준 까닭과 할 일을 가운데에 남긴다
+    S.loadError = err.message;
+    renderSelectors();
+    renderEmpty(err.message);
+    return toast(err.message, 6000);
+  }
+  await guard(openInitial)();
 })();

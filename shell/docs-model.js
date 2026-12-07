@@ -10,6 +10,8 @@
 //   no 는 설계 문서 10종 안에서의 번호다. 01·06·07·09·10 은 글로 쓰는 문서이고 prose-model.js 가 읽는다.
 //   11 요구사항 추적표(buildTrace)는 위 문서들의 연결을 다시 모아 보이는 표다. 따로 써서 맞추지 않는다.
 
+import { clipUnits } from './prose-model.js';
+
 const join = (values) => [...new Set(values.filter(Boolean))].join(' · ');
 const byId = (list) => new Map((list ?? []).map((item) => [item.id, item]));
 
@@ -210,7 +212,8 @@ function fillSlots(modelDoc, proseDoc) {
   const sectionTarget = (id, label) => ({ type: 'section', id, label, context: docLabel, screen: '', state: '' });
   // 뽑은 절 하나가 차지하는 블록: 절의 설명(있으면)과 표
   const blocksOf = (gs) => {
-    const note = gs.note ? [{ kind: 'p', target: sectionTarget(`${proseDoc.id}-${gs.id}-note`, gs.note.slice(0, 60)), text: gs.note }] : [];
+    // 대상 이름은 앞 60단위(Rust 쪽 docs.rs 와 같은 셈). 이모지를 반으로 자르지 않는다(clipUnits)
+    const note = gs.note ? [{ kind: 'p', target: sectionTarget(`${proseDoc.id}-${gs.id}-note`, clipUnits(gs.note, 60)), text: gs.note }] : [];
     return [...note, { kind: 'table', columns: gs.columns, rows: gs.rows, generated: gs.id, plain: Boolean(gs.plain) }];
   };
   const rowsOf = (gs, blocks) => [...blocks.filter((b) => b.kind === 'p').map((b) => ({ target: b.target })), ...gs.rows.map((r) => ({ target: r.target }))];
