@@ -5118,19 +5118,26 @@ export default router;
                   h9)
             h_collect_errors()
 
-            # H10) 설계 버전이 하나도 없는 프로젝트에서 [백엔드 API]를 누르면 '불러오는 중' 대신 버전이 없다는 빈 상태를 보인다
+            # H10) 설계 버전이 하나도 없는 프로젝트에서 [백엔드 API]를 누르면 '불러오는 중' 대신 버전이 없다는 빈 상태를 보인다.
+            #      인스펙터의 안내는 가운데 안내와 같은 글이다(내부용 보기 권한이 있는 사람: 버전을 만드는 곳. 브라우저에는 버전을 만드는 곳이 없어 데스크톱 앱의 [설계 작업]으로 안내)
             he_dir = os.path.join(WORK, 'empty-h')
             os.makedirs(he_dir, exist_ok=True)
             expect('버전이 없는 회귀 시험 프로젝트 생성', 'admin', 'POST', '/api/projects', 201, {'slug': 'empty-h', 'name': '버전 없는 회귀 시험', 'rootPath': he_dir, 'description': '설계 원본이 없는 폴더'})
             open_as(cdp, 'admin', '/p/empty-h/')
             real_click(cdp, "document.getElementById('mode-backend')")
-            h10 = page_js(cdp, '''
-                await wait(1500);
-                return { pressed: $('mode-backend').getAttribute('aria-pressed'), title: insp().querySelector('.bx-title')?.textContent || '', none: insp().querySelector('[data-fk="bundle-none"]')?.textContent || '',
-                         loading: Boolean(insp().querySelector('[data-fk="bundle-loading"]')) };
-            ''')
-            check("설계 버전이 없는 프로젝트에서 [백엔드 API]를 실제 마우스로 누르면 '불러오는 중'이 아니라 '설계 버전이 없습니다. 버전을 먼저 만드십시오'를 보임",
-                  h10['pressed'] == 'true' and h10['title'] == '백엔드 API' and h10['none'] == '설계 버전이 없습니다. 버전을 먼저 만드십시오' and h10['loading'] is False,
+            # 인스펙터의 빈 상태 안내(제목·줄·[다시 시도])와 가운데 안내(제목·줄)
+            H_NONE = '''
+                const card = insp().querySelector('[data-fk="bundle-none"]');
+                return { pressed: $('mode-backend').getAttribute('aria-pressed'), title: insp().querySelector('.bx-title')?.textContent || '', none: card?.textContent || '',
+                         noneTitle: card?.querySelector('strong')?.textContent || '', noneLines: [...(card?.querySelectorAll('p') || [])].map((p) => p.textContent),
+                         stageTitle: $('empty-stage').hidden ? '' : ($('empty-stage').querySelector('h2')?.textContent || ''), stageLines: [...$('empty-stage').querySelectorAll('p')].map((p) => p.textContent),
+                         retry: Boolean(insp().querySelector('[data-fk="bundle-none-retry"]')), loading: Boolean(insp().querySelector('[data-fk="bundle-loading"]')) };
+            '''
+            h10 = page_js(cdp, 'await wait(1500);' + H_NONE)
+            check("설계 버전이 없는 프로젝트에서 [백엔드 API]를 실제 마우스로 누르면 '불러오는 중'이 아니라 가운데와 같은 '아직 설계 버전이 없습니다' 안내(데스크톱 앱의 [설계 작업]에서 버전을 만듦)를 보임",
+                  h10['pressed'] == 'true' and h10['title'] == '백엔드 API' and h10['loading'] is False and h10['retry'] is False
+                  and h10['noneTitle'] == h10['stageTitle'] == '아직 설계 버전이 없습니다' and h10['noneLines'] == h10['stageLines']
+                  and any(line.startswith('검토는 고정된 설계 버전으로 합니다. 데스크톱 앱의 [설계 작업]에서') for line in h10['noneLines']),
                   h10)
             # 그 사이 볼 버전이 생기면(설계 원본을 놓아 작업본이 보이게 됨) 10초 받아 오기 뒤 처음 열 때와 같은 규칙(마지막 고정 버전, 없으면 작업본)으로
             # 그 버전을 열고, 인스펙터가 '설계 버전이 없습니다'에 남지 않는다
@@ -5148,7 +5155,20 @@ export default router;
                   h10b)
             h_collect_errors()
 
-            # H11) 화면 시연에서 작업본을 보다 작업본 보이기가 꺼져 v0.1 로 옮겨지면, 앞서 백엔드 모드에서 받아 둔 v0.1 번들(작업본이 보이던 때의 것)을 다시 쓰지 않는다.
+            # H10c) 고객: 공유된 설계 버전이 없는 프로젝트(작업본만 있음)에서 [백엔드 API]를 누르면 가운데와 같은 '아직 공유된 설계가 없습니다'를 보이고,
+            #       버전을 만들라고 하지 않는다(고객에게는 버전을 만들 권한도 메뉴도 없다)
+            expect('버전이 없던 회귀 시험 프로젝트에 고객을 넣음', 'admin', 'POST', '/api/projects/empty-h/members', 200, {'email': 'cust@test.example', 'roleId': 'customer'})
+            open_as(cdp, 'cust', '/p/empty-h/')
+            real_click(cdp, "document.getElementById('mode-backend')")
+            h10c = page_js(cdp, 'await wait(1500);' + H_NONE)
+            check("고객: 공유된 설계 버전이 없는 프로젝트에서 [백엔드 API]를 누르면 가운데와 같은 '아직 공유된 설계가 없습니다' 안내를 보이고 버전을 만들라고 하지 않음",
+                  h10c['pressed'] == 'true' and h10c['loading'] is False and h10c['retry'] is False
+                  and h10c['noneTitle'] == h10c['stageTitle'] == '아직 공유된 설계가 없습니다' and h10c['noneLines'] == h10c['stageLines']
+                  and '만드십시오' not in h10c['none'] and '[설계 작업]' not in h10c['none'],
+                  h10c)
+            h_collect_errors()
+
+            # H11)화면 시연에서 작업본을 보다 작업본 보이기가 꺼져 v0.1 로 옮겨지면, 앞서 백엔드 모드에서 받아 둔 v0.1 번들(작업본이 보이던 때의 것)을 다시 쓰지 않는다.
             #      옮겨진 뒤 10초 안에 [백엔드 API]를 눌러도 v0.1 번들을 새로 받고 [작업본 편집]이 없다. 받아 오기 전에 [작업본 편집]을 눌러 작업본을 열지 못하면
             #      v0.1 에 그대로 남는다('불러오는 중'에 갇히지 않음)
             H_BUNDLES = '''
@@ -5196,7 +5216,655 @@ export default router;
                   and h11['polled']['headWork'] is False and h11['polled']['loading'] is False and h11['polled']['bundles'] == ['v0.1/backend?view=internal 200'],
                   h11)
             h_collect_errors()
+
+            # H12) 설계 원본을 읽지 못한 프로젝트(설계 폴더도 설계 저장소도 없어 검토 기록이 409): [백엔드 API]는 버전을 만들라고 하지 않고
+            #      가운데와 같은 '설계 검토를 열 수 없습니다'와 서버가 알려 준 까닭, [다시 시도]를 보인다. 원본이 생긴 뒤 [다시 시도]를 누르면
+            #      받아 오기(10초)를 기다리지 않고 처음 열 때와 같은 규칙으로 그 버전을 연다
+            hn_dir = os.path.join(WORK, 'nodesign-h')
+            os.makedirs(hn_dir, exist_ok=True)
+            expect('설계 원본이 없는 회귀 시험 프로젝트 생성(설계 폴더 없음)', 'admin', 'POST', '/api/projects', 201, {'slug': 'nodesign-h', 'name': '원본 없는 회귀 시험', 'rootPath': '', 'description': '설계 폴더도 설계 저장소도 없는 프로젝트'})
+            open_as(cdp, 'admin', '/p/nodesign-h/')
+            page_js(cdp, H_TOASTS + '''
+                window.__polls = 0;
+                const orig = window.fetch;
+                window.fetch = async (url, opts) => { if (String(url).includes('/api/state')) window.__polls++; return orig(url, opts); };
+            ''')
+            # [코멘트]를 눌러도 코멘트를 달 수 없는 까닭으로 버전을 만들라고 하지 않고 가운데와 같은 까닭을 알린다
+            real_click(cdp, "document.getElementById('mode-comment')")
+            h12 = {'comment': page_js(cdp, "await until(() => window.__toasts.some((t) => t.includes('코멘트')), 4000); await wait(200); return window.__toasts.slice();")}
+            real_click(cdp, "document.getElementById('mode-backend')")
+            h12['failed'] = page_js(cdp, 'await wait(800);' + H_NONE)
+            # 받아 오기가 막 지난 뒤에 원본(설계 폴더와 템플릿)을 놓고 곧바로 [다시 시도]를 누른다(다음 받아 오기 전에 열리는지 본다)
+            page_js(cdp, 'const p0 = window.__polls; await until(() => window.__polls > p0, 12000); await wait(300); window.__toasts = [];')
+            expect('원본 없는 회귀 시험 프로젝트에 설계 폴더 지정', 'admin', 'PATCH', '/api/projects/nodesign-h', 200, {'rootPath': hn_dir})
+            expect('원본 없는 회귀 시험 프로젝트에 템플릿 놓기', 'admin', 'POST', '/api/projects/nodesign-h/design/init', 201, {})
+            h12['clicked'] = real_click(cdp, H_FK('bundle-none-retry'))
+            h12['retried'] = page_js(cdp, '''
+                await until(() => $('sel-version').value === 'work' && insp().querySelector('.bx-tabs'), 8000);
+                await wait(300);
+                return { version: $('sel-version').value, tabs: Boolean(insp().querySelector('.bx-tabs')), none: Boolean(insp().querySelector('[data-fk="bundle-none"]')),
+                         stage: !$('empty-stage').hidden, toasts: window.__toasts.slice() };
+            ''')
+            check("설계 원본을 읽지 못한 프로젝트에서 [백엔드 API]를 누르면 가운데와 같은 '설계 검토를 열 수 없습니다'와 서버가 알려 준 까닭, [다시 시도]를 보이고 버전을 만들라고 하지 않음",
+                  h12['failed']['noneTitle'] == h12['failed']['stageTitle'] == '설계 검토를 열 수 없습니다' and h12['failed']['noneLines'] == h12['failed']['stageLines']
+                  and '아직 설계 원본이 없습니다' in h12['failed']['none'] and h12['failed']['retry'] is True and '버전을 먼저 만드십시오' not in h12['failed']['none'],
+                  h12['failed'])
+            check("설계 원본을 읽지 못한 프로젝트에서 [코멘트]를 누르면 '버전을 먼저 만드십시오' 대신 '설계 검토를 열 수 없어 코멘트를 달 수 없습니다'와 서버가 알려 준 까닭을 알림",
+                  any(t.startswith('설계 검토를 열 수 없어 코멘트를 달 수 없습니다. ') and '아직 설계 원본이 없습니다' in t for t in h12['comment'])
+                  and not any('버전을 먼저 만드십시오' in t for t in h12['comment']),
+                  h12['comment'])
+            check("원본을 놓은 뒤 [다시 시도]를 실제 마우스로 누르면 받아 오기를 기다리지 않고 처음 열 때와 같은 규칙으로 작업본을 열어 '작업본을 열었습니다'로 알리고, 인스펙터가 그 버전의 API 를 보임",
+                  h12['clicked'] is True and h12['retried']['version'] == 'work' and h12['retried']['tabs'] is True and h12['retried']['none'] is False
+                  and h12['retried']['stage'] is False and '작업본을 열었습니다' in h12['retried']['toasts'] and not any('생겨' in t for t in h12['retried']['toasts']),
+                  h12)
+            h_collect_errors()
+
+            # H12 끝) 검토 기록은 다시 읽었는데 볼 버전을 열지 못하면(원본은 생겼지만 원본 받기가 503): 가운데·인스펙터·알림이 같은 '설계 버전을 열지 못했습니다'와
+            #   까닭, 고를 곳을 말하고, 이미 풀린 읽기 실패 안내('아직 설계 원본이 없습니다')는 가운데·인스펙터·오른쪽 어디에도 남지 않는다.
+            #   받아 오기로 풀린 때와 [다시 시도]로 풀린 때가 같고, 까닭이 바뀌면(서버에 닿지 못함) 새 까닭을 같은 글로(브라우저의 영어 글 없이) 알린다.
+            #   [코멘트]도 세션 안내 대신 같은 까닭을 알린다. 원본을 받을 수 있게 되면 [다시 시도]로 연다
+            H12M_FETCH = '''
+                window.__polls = 0; window.__failModel = ''; window.__offlineModel = false;
+                const orig = window.fetch;
+                window.fetch = (url, opts) => {
+                  const u = String(url);
+                  if (u.includes('/api/state')) window.__polls++;
+                  if (u.includes('/api/versions/') && u.includes('/model?')) {
+                    if (window.__offlineModel) return Promise.reject(new TypeError('Failed to fetch'));
+                    if (window.__failModel) return Promise.resolve(new Response(JSON.stringify({ error: window.__failModel }), { status: 503, headers: { 'content-type': 'application/json' } }));
+                  }
+                  return orig(url, opts);
+                };
+            '''
+            H12M_STATE = '''
+                const card = insp().querySelector('[data-fk="bundle-none"]');
+                const btn = insp().querySelector('[data-fk="bundle-none-retry"]');
+                const stageShown = !$('empty-stage').hidden;
+                return { version: $('sel-version').value, options: $('sel-version').options.length,
+                         noneTitle: card?.querySelector('strong')?.textContent || '', noneLines: [...(card?.querySelectorAll('p') || [])].map((p) => p.textContent),
+                         stageTitle: stageShown ? ($('empty-stage').querySelector('h2')?.textContent || '') : '', stageLines: stageShown ? [...$('empty-stage').querySelectorAll('p')].map((p) => p.textContent) : [],
+                         bar: $('screen-title').textContent, composer: $('composer').textContent, text: [$('empty-stage').innerText, insp().innerText, $('composer').innerText].join('\\n'),
+                         retry: Boolean(btn), retryEnabled: Boolean(btn && !btn.disabled), tabs: Boolean(insp().querySelector('.bx-tabs')), toasts: window.__toasts.slice(), polls: window.__polls };
+            '''
+            H12M_PICK = '위의 [버전]에서 고르십시오'
+            H12M_AUTO = '문제가 풀리면 이 화면이 저절로 다시 엽니다.'
+
+            def h12m_same(st, reason):
+                """가운데·인스펙터·무대 제목·오른쪽 코멘트 칸이 같은 '설계 버전을 열지 못했습니다'와 까닭을 말하고, 알림도 같은 글이며, 이미 풀린 읽기 실패 안내가 남지 않음"""
+                title = '설계 버전을 열지 못했습니다'
+                return (st['version'] == '' and st['noneTitle'] == st['stageTitle'] == st['bar'] == st['composer'] == title
+                        and st['noneLines'] == st['stageLines'] == [reason, f'{H12M_PICK}.', H12M_AUTO]
+                        and [t for t in st['toasts'] if '열지 못했습니다' in t] == [f'{title}: {reason}. {H12M_PICK}']
+                        and '아직 설계 원본이 없습니다' not in st['text'] and '설계 검토를 열 수 없습니다' not in st['text'] and 'Failed to fetch' not in st['text']
+                        and st['retryEnabled'] is True and st['tabs'] is False)
+
+            hm_dir = os.path.join(WORK, 'nodesign-hm')
+            os.makedirs(hm_dir, exist_ok=True)
+            expect('설계 원본이 없는 두 번째 회귀 시험 프로젝트 생성(원본 받기 실패 시험)', 'admin', 'POST', '/api/projects', 201, {'slug': 'nodesign-hm', 'name': '원본 받기 실패 회귀 시험', 'rootPath': '', 'description': '설계 원본은 생기지만 원본 받기가 실패하는 프로젝트'})
+            open_as(cdp, 'admin', '/p/nodesign-hm/')
+            page_js(cdp, H_TOASTS + H12M_FETCH)
+            real_click(cdp, "document.getElementById('mode-backend')")
+            h12m = {'loadError': page_js(cdp, 'await wait(800);' + H12M_STATE)}
+            # 1) 받아 오기로 풀림: 원본을 놓되 원본 받기는 503 으로 둔다. 원본을 놓은 뒤의 첫 받아 오기가 검토 기록은 읽지만 버전을 열지 못한다
+            page_js(cdp, "window.__toasts = []; window.__failModel = '설계 원본을 잠시 읽지 못했습니다';")
+            expect('원본 받기 실패 회귀 시험 프로젝트에 설계 폴더 지정', 'admin', 'PATCH', '/api/projects/nodesign-hm', 200, {'rootPath': hm_dir})
+            expect('원본 받기 실패 회귀 시험 프로젝트에 템플릿 놓기', 'admin', 'POST', '/api/projects/nodesign-hm/design/init', 201, {})
+            h12m['polled'] = page_js(cdp, 'const p0 = window.__polls; await until(() => window.__polls > p0, 12000); await wait(1500);' + H12M_STATE)
+            # 2) 설계 폴더를 다시 떼고 [다시 시도]: 검토 기록을 읽지 못한 안내로 돌아간다(앞서 열지 못한 까닭과 옛 버전 목록을 남기지 않음).
+            #    받아 오기가 막 지난 때라 3) 까지 다음 받아 오기가 끼어들지 않는다
+            expect('원본 받기 실패 회귀 시험 프로젝트의 설계 폴더 떼기', 'admin', 'PATCH', '/api/projects/nodesign-hm', 200, {'rootPath': ''})
+            page_js(cdp, 'window.__toasts = [];')
+            h12m['clickedBack'] = real_click(cdp, H_FK('bundle-none-retry'))
+            h12m['back'] = page_js(cdp, '''await until(() => insp().querySelector('[data-fk="bundle-none"] strong')?.textContent === '설계 검토를 열 수 없습니다'
+                                                       && insp().querySelector('[data-fk="bundle-none-retry"]:not([disabled])'), 6000); await wait(300);''' + H12M_STATE)
+            # 3) 검토자가 재현한 장면: 원본이 다시 생겼지만(원본 받기는 여전히 503) 읽기 실패 안내가 떠 있는 채 [다시 시도]를 누른다
+            expect('원본 받기 실패 회귀 시험 프로젝트에 설계 폴더 다시 지정', 'admin', 'PATCH', '/api/projects/nodesign-hm', 200, {'rootPath': hm_dir})
+            page_js(cdp, 'window.__toasts = [];')
+            h12m['clickedRetry'] = real_click(cdp, H_FK('bundle-none-retry'))
+            h12m['retried'] = page_js(cdp, '''await until(() => window.__toasts.length > 0 && insp().querySelector('[data-fk="bundle-none-retry"]:not([disabled])'), 6000); await wait(300);''' + H12M_STATE)
+            # 4) 다음 받아 오기는 서버에 닿지 못해 원본을 받지 못한다(까닭이 바뀜)
+            page_js(cdp, 'window.__toasts = []; window.__offlineModel = true;')
+            h12m['offline'] = page_js(cdp, 'const p0 = window.__polls; await until(() => window.__polls > p0, 12000); await wait(1500);' + H12M_STATE)
+            # 5) [코멘트]를 누르면 세션을 고르라거나 버전을 만들라고 하지 않고 같은 까닭을 알린다(받아 오기가 막 지난 때라 6) 까지 끼어들지 않는다)
+            real_click(cdp, "document.getElementById('mode-comment')")
+            h12m['comment'] = page_js(cdp, "await until(() => window.__toasts.some((t) => t.includes('코멘트')), 4000); await wait(200); return window.__toasts.slice();")
+            real_click(cdp, "document.getElementById('mode-backend')")
+            # 6) 원본을 받을 수 있게 되면 [다시 시도]로 연다
+            page_js(cdp, "window.__toasts = []; window.__failModel = ''; window.__offlineModel = false; await wait(600);")
+            h12m['clickedOpen'] = real_click(cdp, H_FK('bundle-none-retry'))
+            h12m['opened'] = page_js(cdp, "await until(() => $('sel-version').value === 'work' && insp().querySelector('.bx-tabs'), 8000); await wait(300);" + H12M_STATE)
+            check("(앞 조건) 원본 받기 실패 회귀 시험 프로젝트는 처음에 가운데·인스펙터 모두 '설계 검토를 열 수 없습니다'와 '아직 설계 원본이 없습니다'를 보임",
+                  h12m['loadError']['noneTitle'] == h12m['loadError']['stageTitle'] == '설계 검토를 열 수 없습니다' and '아직 설계 원본이 없습니다' in h12m['loadError']['text'],
+                  h12m['loadError'])
+            check("읽기 실패 중 원본이 생겼지만 원본 받기가 503 이면, 받아 오기가 검토 기록을 읽은 뒤 가운데·인스펙터·무대 제목·오른쪽 칸이 같은 '설계 버전을 열지 못했습니다'와 까닭·고를 곳을 보이고 알림도 같은 글을 한 번 띄우며, 풀린 읽기 실패 안내를 남기지 않음",
+                  h12m_same(h12m['polled'], '설계 원본을 잠시 읽지 못했습니다'), h12m['polled'])
+            check("설계 폴더를 다시 뗀 뒤 [다시 시도]를 누르면 가운데·인스펙터가 함께 '설계 검토를 열 수 없습니다'와 서버의 까닭으로 돌아가고, 앞서 열지 못한 까닭과 옛 버전 목록(위의 [버전])을 남기지 않음",
+                  h12m['clickedBack'] is True and h12m['back']['noneTitle'] == h12m['back']['stageTitle'] == h12m['back']['bar'] == '설계 검토를 열 수 없습니다'
+                  and h12m['back']['noneLines'] == h12m['back']['stageLines'] and '아직 설계 원본이 없습니다' in h12m['back']['text']
+                  and '잠시 읽지 못했습니다' not in h12m['back']['text'] and h12m['back']['options'] == 0 and h12m['back']['retryEnabled'] is True,
+                  h12m['back'])
+            check("읽기 실패 안내가 떠 있는 채 원본이 생겼지만 원본 받기가 503 일 때 [다시 시도]를 실제 마우스로 누르면, 가운데와 인스펙터의 제목이 같은 '설계 버전을 열지 못했습니다'이고 까닭·고를 곳·알림이 모두 같은 글이며, 옛 읽기 실패 카드('아직 설계 원본이 없습니다')가 남지 않음",
+                  h12m['clickedRetry'] is True and h12m_same(h12m['retried'], '설계 원본을 잠시 읽지 못했습니다'), h12m['retried'])
+            check("다음 받아 오기가 다른 까닭(서버에 닿지 못함)으로 버전을 열지 못하면 가운데·인스펙터·알림이 새 까닭 '서버에 연결하지 못했습니다'를 같은 글로 알리고 브라우저의 영어 글('Failed to fetch')을 보이지 않음",
+                  h12m_same(h12m['offline'], '서버에 연결하지 못했습니다'), h12m['offline'])
+            check("버전을 열지 못한 동안 [코멘트]를 누르면 세션을 고르라거나 버전을 만들라고 하지 않고 '설계 버전을 열지 못해 코멘트를 달 수 없습니다'와 가운데와 같은 까닭을 알림",
+                  [t for t in h12m['comment'] if '코멘트' in t] == ['설계 버전을 열지 못해 코멘트를 달 수 없습니다. 서버에 연결하지 못했습니다'],
+                  h12m['comment'])
+            check("원본을 받을 수 있게 된 뒤 [다시 시도]를 누르면 작업본을 열어 '작업본을 열었습니다'로 알리고, 가운데·인스펙터의 열지 못한 안내가 사라지며 인스펙터가 그 버전의 API 를 보임",
+                  h12m['clickedOpen'] is True and h12m['opened']['version'] == 'work' and h12m['opened']['tabs'] is True and h12m['opened']['stageTitle'] == '' and h12m['opened']['noneTitle'] == ''
+                  and '작업본을 열었습니다' in h12m['opened']['toasts'] and not any('생겨' in t or '열지 못했습니다' in t for t in h12m['opened']['toasts']),
+                  h12m['opened'])
+            h_collect_errors()
+
+            # H13) 볼 버전이 있는데 처음 열기에 실패하면(원본을 잠시 받지 못함) 한 번만 알리고, 받아 오기(10초)가 같은 까닭으로 또 실패해도 다시 알리지 않는다.
+            #      받을 수 있게 되면 받아 오기가 그 버전을 다시 열며 '…을 다시 열었습니다'로 알린다(새 버전이 생긴 것이 아니므로 '생겨'라고 하지 않음).
+            #      원본 받기는 화면이 뜨기 전부터 실패해야 하므로, 문서가 만들어질 때 fetch 를 감싸는 글을 넣고 끝에 뺀다.
+            #      __holdModel 이면 다음 원본 요청 하나를 붙잡아 두었다가 시험이 __gate 로 놓는다(받아 오기와 [다시 시도]·[버전] 고르기의 겹침).
+            #      앱 안(끼워 넣기)에서 앱에 보낸 알림(ready·toast)은 window.ipc 를 대신해 __ipc 에 모은다. 주소에 e2e-empty-first 가 있으면
+            #      처음 받는 검토 기록의 버전 목록을 비운다(볼 버전이 없어 ready 를 이미 보낸 화면에 버전이 생긴 때)
+            H13_SCRIPT = r'''
+                if (window === window.top && location.pathname.startsWith('/p/notice-h/')) {
+                  window.__failModel = '설계 원본을 잠시 읽지 못했습니다';
+                  window.__polls = 0;
+                  window.__toasts = [];
+                  window.__modelReqs = 0;
+                  window.__holdModel = false;
+                  window.__gate = [];
+                  window.__ipc = [];
+                  window.ipc = { postMessage: (m) => { try { window.__ipc.push(JSON.parse(m)); } catch (e) {} } };
+                  let emptyFirst = new URLSearchParams(location.search).has('e2e-empty-first');
+                  const orig = window.fetch.bind(window);
+                  window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (u.includes('/api/state')) {
+                      window.__polls++;
+                      if (emptyFirst) {
+                        emptyFirst = false;
+                        const state = await (await orig(url, opts)).json();
+                        return new Response(JSON.stringify({ ...state, versions: [], sessions: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+                      }
+                    }
+                    if (/\/api\/versions\/[^/]+\/model\?/.test(u)) {
+                      window.__modelReqs++;
+                      if (window.__holdModel) {
+                        window.__holdModel = false;
+                        await new Promise((r) => window.__gate.push(r));
+                      }
+                      if (window.__failModel) return new Response(JSON.stringify({ error: window.__failModel }), { status: 503, headers: { 'content-type': 'application/json' } });
+                    }
+                    return orig(url, opts);
+                  };
+                  document.addEventListener('DOMContentLoaded', () => {
+                    const t = document.getElementById('toast');
+                    new MutationObserver(() => { if (!t.hidden && t.textContent) window.__toasts.push(t.textContent); }).observe(t, { childList: true, subtree: true, characterData: true, attributes: true });
+                  });
+                }
+            '''
+            # 가운데 안내(제목·줄)·무대 제목·오른쪽 코멘트 칸
+            H13_CENTER = '''
+                const stageShown = !$('empty-stage').hidden;
+                return { version: $('sel-version').value, toasts: window.__toasts.slice(), polls: window.__polls,
+                         stageTitle: stageShown ? ($('empty-stage').querySelector('h2')?.textContent || '') : '', stageLines: stageShown ? [...$('empty-stage').querySelectorAll('p')].map((p) => p.textContent) : [],
+                         bar: $('screen-title').textContent, composer: $('composer').textContent };
+            '''
+            H13_TOAST = '설계 버전을 열지 못했습니다: 설계 원본을 잠시 읽지 못했습니다. 위의 [버전]에서 고르십시오'
+            H13_LINES = ['설계 원본을 잠시 읽지 못했습니다', '위의 [버전]에서 고르십시오.', '문제가 풀리면 이 화면이 저절로 다시 엽니다.']
+            # 겹침 장면: 가운데(H13_CENTER)와 인스펙터의 빈 상태 안내·[다시 시도], 아직 붙잡혀 있는 원본 요청 수
+            H13_RACE = '''
+                const card = insp().querySelector('[data-fk="bundle-none"]');
+                const btn = insp().querySelector('[data-fk="bundle-none-retry"]');
+                const r = (() => {''' + H13_CENTER + '''})();
+                return Object.assign(r, { noneTitle: card?.querySelector('strong')?.textContent || '', noneLines: [...(card?.querySelectorAll('p') || [])].map((p) => p.textContent),
+                                          retryEnabled: Boolean(btn && !btn.disabled), held: window.__gate.length });
+            '''
+            # 앱 안(끼워 넣기): 가운데(H13_CENTER)와 가운데 [다시 시도], 앱에 보낸 ready(볼 버전 없음 여부), 띄운 화면
+            H13_EMBED = '''
+                const btn = document.querySelector('#empty-stage [data-fk="empty-retry"]');
+                const r = (() => {''' + H13_CENTER + '''})();
+                return Object.assign(r, { retry: Boolean(btn), retryEnabled: Boolean(btn && !btn.disabled), stageText: $('empty-stage').hidden ? '' : $('empty-stage').innerText,
+                                          ready: window.__ipc.filter((m) => m.type === 'ready').map((m) => m.empty), screen: $('screen').contentDocument?.body?.dataset.screen || '' });
+            '''
+            H13_EMBED_RETRY = '''document.querySelector('#empty-stage [data-fk="empty-retry"]')'''
+            h13_name = lambda v: '작업본' if v == 'work' else f'{v} 버전'
+            h13_script = cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': H13_SCRIPT})['identifier']
+            try:
+                open_as(cdp, 'admin', '/p/notice-h/')
+                h13 = {'first': page_js(cdp, "await until(() => window.__toasts.length > 0, 8000); await wait(200);" + H13_CENTER)}
+                # [새 세션]을 누르면 버전을 만들라고 하지 않고 가운데와 같은 까닭을 알린다
+                n0 = page_js(cdp, 'return window.__toasts.length;')
+                h13['newSessionClicked'] = real_click(cdp, "document.getElementById('btn-new-session')")
+                h13['newSession'] = page_js(cdp, f'await until(() => window.__toasts.length > {n0}, 4000); await wait(200); return window.__toasts.slice({n0});')
+                # 같은 까닭으로 또 실패하는 받아 오기를 한 번 지나 보낸다
+                h13['again'] = page_js(cdp, "await until(() => window.__polls >= 2, 14000); await wait(1500);" + H13_CENTER)
+                # 위의 [버전]에서 다른 버전(작업본)을 골라도 열지 못하면 가운데 안내와 같은 글로 알린다(고른 사람에게는 같은 까닭이어도 알린다)
+                h13['picked'] = page_js(cdp, '''
+                    const n0 = window.__toasts.length;
+                    const sel = $('sel-version');
+                    sel.value = 'work';
+                    sel.dispatchEvent(new Event('change'));
+                    await until(() => window.__toasts.length > n0, 6000);
+                    await wait(300);
+                    const r = (() => {''' + H13_CENTER + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                # 겹침) 버전을 열지 못한 동안 받아 오기의 원본 받기가 끝나기 전에 인스펙터 [다시 시도](실제 마우스)나 위의 [버전] 고르기로 다시 열다 503 이면,
+                #   앞지른 받아 오기의 버전 번호를 남기지 않고 가운데·인스펙터·알림이 같은 '설계 버전을 열지 못했습니다'로 남는다. 붙잡혔던 받기가 끝나도
+                #   '…을 다시 열었습니다'라고 하지 않고, 원본 받기가 풀리면 다음 받아 오기가 그 버전을 연다(reopened)
+                real_click(cdp, "document.getElementById('mode-backend')")
+                page_js(cdp, '''await until(() => insp().querySelector('[data-fk="bundle-none-retry"]:not([disabled])'), 6000); await wait(300);''')
+                h13['raceHeld'] = page_js(cdp, 'window.__holdModel = true; return Boolean(await until(() => window.__gate.length > 0, 14000));')
+                n0 = page_js(cdp, 'return window.__toasts.length;')
+                h13['raceClicked'] = real_click(cdp, H_FK('bundle-none-retry'))
+                h13['raceRetry'] = page_js(cdp, '''
+                    const n0 = ''' + str(n0) + ''';
+                    await until(() => window.__toasts.length > n0 && insp().querySelector('[data-fk="bundle-none-retry"]:not([disabled])'), 6000);
+                    await wait(300);
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {''' + H13_RACE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                h13['pickHeld'] = page_js(cdp, 'window.__holdModel = true; return Boolean(await until(() => window.__gate.length > 0, 14000));')
+                h13['racePick'] = page_js(cdp, '''
+                    const n0 = window.__toasts.length;
+                    const sel = $('sel-version');
+                    sel.value = 'work';
+                    sel.dispatchEvent(new Event('change'));
+                    await until(() => window.__toasts.length > n0, 6000);
+                    await wait(300);
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {''' + H13_RACE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                h13['reopened'] = page_js(cdp, '''
+                    window.__failModel = '';
+                    const p0 = window.__polls;
+                    await until(() => window.__polls > p0 && $('sel-version').value && $('screen').contentDocument?.body?.dataset.screen, 14000);
+                    await wait(500);
+                    const v = $('sel-version').value;
+                    return { version: v, name: v === 'work' ? '작업본' : `${v} 버전`, toasts: window.__toasts.slice(), polls: window.__polls, stageShown: !$('empty-stage').hidden };
+                ''')
+                # 앱 안(끼워 넣기): 처음 열기에 실패하면 앱에 ready 를 보내지 않았으므로 앱의 명령(왼쪽 [버전]·모드)이 이 화면에 닿지 않는다.
+                # 그동안 가운데 안내·알림은 왼쪽 [버전] 대신 가운데 [다시 시도]를 가리키고, [다시 시도]나 받아 오기로 열면 그때 ready 를 보낸다.
+                # 앱의 명령을 흉내 내는 확인(__feedev.cmd)은 ready 뒤에 한다(새 문서라 원본 받기는 다시 처음부터 실패한다)
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1')
+                h13['embed'] = page_js(cdp, "await until(() => window.__toasts.length > 0, 8000); await wait(200);" + H13_EMBED)
+                # 문제가 풀리기 전에 가운데 [다시 시도]를 실제 마우스로 누르면 같은 안내로 남고 ready 를 보내지 않는다
+                h13['embedRetryClicked'] = real_click(cdp, H13_EMBED_RETRY)
+                h13['embedRetried'] = page_js(cdp, '''await until(() => window.__toasts.length > 1 && document.querySelector('#empty-stage [data-fk="empty-retry"]:not([disabled])'), 6000); await wait(300);''' + H13_EMBED)
+                # 받아 오기가 막 지난 뒤(같은 까닭으로 또 실패해 알리지 않음) 원본 받기를 풀고 곧바로 가운데 [다시 시도]를 누른다(다음 받아 오기 전에 연다)
+                page_js(cdp, "const p0 = window.__polls, m0 = window.__modelReqs; await until(() => window.__polls > p0 && window.__modelReqs > m0, 12000); await wait(400); window.__failModel = '';")
+                h13['embedOpenClicked'] = real_click(cdp, H13_EMBED_RETRY)
+                h13['embedOpened'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && $('screen').contentDocument?.body?.dataset.screen, 8000); await wait(400);" + H13_EMBED)
+                # ready 뒤에는 앱의 명령이 닿는다: 앱이 왼쪽 [버전]에서 작업본을 고르면 연다
+                h13['embedCmd'] = page_js(cdp, '''
+                    const before = $('screen').contentDocument;
+                    window.__feedev.cmd({ type: 'version', id: 'work' });
+                    await untilVersion('work', before);
+                    await wait(300);
+                ''' + H13_EMBED)
+                # ready 전에는 받아 오기도 브라우저처럼 저절로 다시 열고 ready 를 보낸다(문제가 풀린 뒤 아무것도 누르지 않음)
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1')
+                h13['embedAuto0'] = page_js(cdp, "await until(() => window.__toasts.length > 0, 8000); await wait(200); window.__failModel = '';" + H13_EMBED)
+                h13['embedAuto'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && $('screen').contentDocument?.body?.dataset.screen, 14000); await wait(400);" + H13_EMBED)
+                # 볼 버전이 없어 ready 를 이미 보낸 화면(앱의 명령이 닿음)에 버전이 생긴 뒤 앱이 고른 버전을 열지 못하면, 가운데 안내·알림이 같은 글로
+                # 앱의 왼쪽 [버전]을 가리키고 가운데 [다시 시도]는 두지 않는다(ready 뒤로 옮긴 기존 확인)
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1&e2e-empty-first=1')
+                h13['embedNone'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready'), 8000); await wait(200);" + H13_EMBED)
+                h13['embedAppeared'] = page_js(cdp, 'const p0 = window.__polls; await until(() => window.__polls > p0, 12000); await wait(1200);' + H13_EMBED)
+                h13['embedPicked'] = page_js(cdp, '''
+                    const n0 = window.__toasts.length;
+                    window.__feedev.cmd({ type: 'version', id: 'work' });
+                    await until(() => window.__toasts.length > n0, 6000);
+                    await wait(300);
+                    const r = (() => {''' + H13_EMBED + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+            finally:
+                cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': h13_script})
+            h13_fails = lambda toasts: [t for t in toasts if '열지 못했습니다' in t]
+            # 겹침 장면(아래 두 확인)의 [다시 시도]·[버전] 고르기도 같은 글을 한 번씩 알리므로, 다시 연 받아 오기가 실패를 알리지 않았는지는 그 장면 끝과 견준다
+            check("볼 버전이 있는데 처음 열기에 실패하면 '설계 버전을 열지 못했습니다: …'를 한 번 알리고, 같은 까닭으로 또 실패한 받아 오기는 다시 알리지 않음(그 뒤 겹침 장면 전까지 늘어난 알림은 [버전]에서 직접 고른 한 번뿐이고 다시 연 받아 오기도 실패를 알리지 않음)",
+                  h13['first']['version'] == '' and h13['again']['version'] == '' and h13['again']['polls'] >= 2
+                  and h13_fails(h13['again']['toasts']) == [H13_TOAST] and h13_fails(h13['picked']['toasts']) == [H13_TOAST, H13_TOAST]
+                  and h13_fails(h13['reopened']['toasts']) == h13_fails(h13['racePick']['toasts']),
+                  h13)
+            h13_race_ok = lambda st: (st['version'] == '' and st['stageTitle'] == st['noneTitle'] == st['bar'] == '설계 버전을 열지 못했습니다'
+                                      and st['stageLines'] == st['noneLines'] == H13_LINES and st['newToasts'] == [H13_TOAST]
+                                      and st['retryEnabled'] is True and st['held'] == 0)
+            check("버전을 열지 못한 동안 받아 오기의 원본 받기가 끝나기 전에 인스펙터 [다시 시도]를 실제 마우스로 눌러 503 이면, 붙잡혔던 받기가 끝난 뒤에도 위의 [버전]이 빈 칸이고 가운데·인스펙터·알림이 같은 '설계 버전을 열지 못했습니다'이며 '…을 다시 열었습니다'를 알리지 않음",
+                  h13['raceHeld'] is True and h13['raceClicked'] is True and h13_race_ok(h13['raceRetry']), h13['raceRetry'])
+            check("같은 겹침을 위의 [버전] 고르기로 만들어도(받아 오기의 원본 받기를 붙잡은 사이 작업본을 골라 503) 위의 [버전]이 빈 칸이고 가운데·인스펙터·알림이 같은 '설계 버전을 열지 못했습니다'이며 '…을 다시 열었습니다'를 알리지 않음",
+                  h13['pickHeld'] is True and h13_race_ok(h13['racePick']), h13['racePick'])
+            check("처음 열기에 실패하면 가운데 안내·무대 제목·오른쪽 칸도 알림과 같은 '설계 버전을 열지 못했습니다'와 까닭·고를 곳을 보이고, 같은 까닭으로 실패한 받아 오기 뒤에도 그대로임",
+                  all(st['stageTitle'] == st['bar'] == st['composer'] == '설계 버전을 열지 못했습니다' and st['stageLines'] == H13_LINES
+                      and f"{st['stageTitle']}: {st['stageLines'][0]}. 위의 [버전]에서 고르십시오" == H13_TOAST for st in (h13['first'], h13['again'])),
+                  {'first': h13['first'], 'again': h13['again']})
+            check("버전을 열지 못한 동안 [새 세션]을 누르면 '버전을 먼저 만드십시오' 대신 '설계 버전을 열지 못해 세션을 시작할 수 없습니다'와 가운데와 같은 까닭을 알림",
+                  h13['newSessionClicked'] is True and h13['newSession'] == ['설계 버전을 열지 못해 세션을 시작할 수 없습니다. 설계 원본을 잠시 읽지 못했습니다'],
+                  h13['newSession'])
+            check("버전을 열지 못한 동안 위의 [버전]에서 작업본을 골라도 열지 못하면 까닭만 띄우지 않고 가운데 안내와 같은 '설계 버전을 열지 못했습니다: …' 알림을 띄우며 가운데 안내는 그대로임",
+                  h13['picked']['version'] == '' and h13['picked']['newToasts'] == [H13_TOAST]
+                  and h13['picked']['stageTitle'] == '설계 버전을 열지 못했습니다' and h13['picked']['stageLines'] == H13_LINES,
+                  h13['picked'])
+            check("원본을 받을 수 있게 되면(겹침 장면 뒤에도) 받아 오기가 그 버전을 다시 열며 '…을 다시 열었습니다'로 알리고 '설계 버전이 생겨'라고 하지 않으며, 가운데의 열지 못한 안내가 사라짐",
+                  h13['reopened']['version'] != '' and f"{h13['reopened']['name']}을 다시 열었습니다" in h13['reopened']['toasts']
+                  and not any('생겨' in t for t in h13['reopened']['toasts']) and h13['reopened']['stageShown'] is False,
+                  h13['reopened'])
+            H13_EMBED_TOAST = '설계 버전을 열지 못했습니다: 설계 원본을 잠시 읽지 못했습니다. [다시 시도]를 누르십시오'
+            H13_EMBED_LINES = ['설계 원본을 잠시 읽지 못했습니다', '[다시 시도]를 누르십시오.', '문제가 풀리면 이 화면이 저절로 다시 엽니다.']
+            check("앱 안(끼워 넣기)에서 처음 열기에 실패하면 앱에 ready 를 보내지 않은 동안 가운데 안내·알림이 명령이 닿지 않는 앱의 왼쪽 [버전] 대신 같은 글로 가운데 [다시 시도]를 가리키고, 문제가 풀리기 전에 실제 마우스로 누르면 같은 안내로 남으며 ready 를 보내지 않음",
+                  all(st['stageTitle'] == st['bar'] == '설계 버전을 열지 못했습니다' and st['stageLines'] == H13_EMBED_LINES and '왼쪽' not in st['stageText']
+                      and st['retryEnabled'] is True and st['ready'] == [] for st in (h13['embed'], h13['embedRetried']))
+                  and h13_fails(h13['embed']['toasts']) == [H13_EMBED_TOAST]
+                  and h13['embedRetryClicked'] is True and h13_fails(h13['embedRetried']['toasts']) == [H13_EMBED_TOAST, H13_EMBED_TOAST],
+                  {'embed': h13['embed'], 'embedRetried': h13['embedRetried']})
+            check("원본을 받을 수 있게 된 뒤 가운데 [다시 시도]를 실제 마우스로 누르면 그 버전을 열어 '…을 열었습니다'로 알리고 앱에 ready(볼 버전 있음)를 한 번 보내며, 그 뒤 앱의 버전 명령(작업본)이 이 화면에 닿아 작업본을 엶",
+                  h13['embedOpenClicked'] is True and h13['embedOpened']['version'] != '' and h13['embedOpened']['ready'] == [False]
+                  and h13['embedOpened']['stageTitle'] == '' and h13['embedOpened']['screen'] != ''
+                  and f"{h13_name(h13['embedOpened']['version'])}을 열었습니다" in h13['embedOpened']['toasts']
+                  and h13['embedCmd']['version'] == 'work' and h13['embedCmd']['ready'] == [False] and h13['embedCmd']['screen'] != '',
+                  {'embedOpened': h13['embedOpened'], 'embedCmd': h13['embedCmd']})
+            check("앱 안에서 ready 를 보내기 전에는 원본 받기가 풀리면 받아 오기가 브라우저처럼 저절로 다시 열어 '…을 다시 열었습니다'로 알리고, 그때 앱에 ready(볼 버전 있음)를 보냄",
+                  h13['embedAuto0']['ready'] == [] and h13['embedAuto0']['stageTitle'] == '설계 버전을 열지 못했습니다'
+                  and h13['embedAuto']['ready'] == [False] and h13['embedAuto']['version'] != '' and h13['embedAuto']['stageTitle'] == '' and h13['embedAuto']['screen'] != ''
+                  and f"{h13_name(h13['embedAuto']['version'])}을 다시 열었습니다" in h13['embedAuto']['toasts'] and not any('생겨' in t for t in h13['embedAuto']['toasts']),
+                  {'embedAuto0': h13['embedAuto0'], 'embedAuto': h13['embedAuto']})
+            H13_EMBED_PICK_TOAST = '설계 버전을 열지 못했습니다: 설계 원본을 잠시 읽지 못했습니다. 왼쪽 [버전]에서 고르십시오'
+            check("볼 버전이 없어 앱에 ready 를 이미 보낸 화면(앱의 명령이 닿음)은 '저절로' 줄과 가운데 [다시 시도] 없이 앱의 왼쪽 [버전]을 가리키고, 버전이 생긴 뒤 앱이 고른 버전을 열지 못하면 까닭만 띄우지 않고 가운데 안내와 같은 글로 알림",
+                  h13['embedNone']['ready'] == [True] and h13['embedNone']['stageTitle'] == '아직 설계 버전이 없습니다' and '저절로' not in h13['embedNone']['stageText']
+                  and h13['embedAppeared']['stageTitle'] == '볼 설계 버전을 고르십시오' and h13['embedAppeared']['stageLines'] == ['왼쪽 [버전]에서 볼 버전을 고르면 화면과 문서를 볼 수 있습니다.']
+                  and h13['embedAppeared']['ready'] == [True] and h13['embedAppeared']['retry'] is False
+                  and h13['embedPicked']['newToasts'] == [H13_EMBED_PICK_TOAST] and h13['embedPicked']['stageTitle'] == '설계 버전을 열지 못했습니다'
+                  and h13['embedPicked']['stageLines'] == ['설계 원본을 잠시 읽지 못했습니다', '왼쪽 [버전]에서 고르십시오.'] and h13['embedPicked']['retry'] is False
+                  and h13['embedPicked']['ready'] == [True],
+                  {'embedNone': h13['embedNone'], 'embedAppeared': h13['embedAppeared'], 'embedPicked': h13['embedPicked']})
+            h_collect_errors()
+
+            # H13b) 처음 열기의 원본 받기가 다른 받기에 앞질린 때와, 앱 안에서 주소의 세션을 고르지 못한 때.
+            #  브라우저: 처음 원본 요청을 붙잡은 사이 [내부용]을 실제 마우스로 눌러 보기 받기가 같은 버전을 먼저 그려도, 처음 열기는 이어서 저장해 둔 세션(rv-prefs)을
+            #  고르고 그사이 저장값의 세션을 지우지 않는다. 처음 받기가 먼저 끝나 버려지고 보기 받기가 아직 받는 중이어도 같다(보기 받기가 그린 뒤 고른다).
+            #  회의 세션이 있으면 그 세션을 고른다(구성원 화면과 같은 줄). 앞지른 받기가 다른 버전을 그렸으면(위의 [버전]에서 고름) 고른 버전을 그대로 두고 세션을 고르지 않는다.
+            #  앞지른 받기가 그린 화면에서 사람이 세션을 골랐으면 그 세션을 그대로 둔다(회의 세션으로 바꾸지 않음).
+            #  앱 안(끼워 넣기): 앱이 다른 버전(v0.1)의 세션을 넘겨 연 화면에서 그 버전 원본을 받지 못해 세션을 고르지 못해도, 연 버전(작업본)으로 ready(볼 버전 있음)를
+            #  보내 앱의 명령이 닿게 한다. 주소의 e2e-* 는 아래 글이 읽는다: e2e-prefs(저장값을 넣고 엶), e2e-hold(원본 요청 n개를 붙잡음),
+            #  e2e-fail(그 버전 원본만 503), e2e-no-meeting(검토 기록의 회의 세션을 비워 저장값의 세션으로 고르게 함)
+            H13B_SCRIPT = r'''
+                if (window === window.top && location.pathname.startsWith('/p/notice-h/')) {
+                  const q = new URLSearchParams(location.search);
+                  if (q.has('e2e-prefs')) { try { localStorage.setItem('rv-prefs', q.get('e2e-prefs')); } catch (e) {} }
+                  const noMeeting = q.has('e2e-no-meeting');
+                  window.__hold = Number(q.get('e2e-hold') || 0);
+                  window.__failFor = q.get('e2e-fail') || '';
+                  window.__gate = [];
+                  window.__modelReqs = [];
+                  window.__toasts = [];
+                  window.__ipc = [];
+                  window.ipc = { postMessage: (m) => { try { window.__ipc.push(JSON.parse(m)); } catch (e) {} } };
+                  const orig = window.fetch.bind(window);
+                  window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (noMeeting && u.includes('/api/state')) {
+                      const res = await orig(url, opts);
+                      if (!res.ok) return res;
+                      const state = await res.json();
+                      return new Response(JSON.stringify({ ...state, meetingSession: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    const m = u.match(/\/api\/versions\/([^/]+)\/model\?view=(\w+)/);
+                    if (m) {
+                      window.__modelReqs.push(`${m[1]}:${m[2]}`);
+                      if (window.__hold > 0) {
+                        window.__hold--;
+                        await new Promise((r) => window.__gate.push(r));
+                      }
+                      if (window.__failFor === m[1]) return new Response(JSON.stringify({ error: '설계 원본을 잠시 읽지 못했습니다' }), { status: 503, headers: { 'content-type': 'application/json' } });
+                    }
+                    return orig(url, opts);
+                  };
+                  document.addEventListener('DOMContentLoaded', () => {
+                    const t = document.getElementById('toast');
+                    new MutationObserver(() => { if (!t.hidden && t.textContent) window.__toasts.push(t.textContent); }).observe(t, { childList: true, subtree: true, characterData: true, attributes: true });
+                  });
+                }
+            '''
+            # 고른 버전·세션·보기, 띄운 화면, 저장값(rv-prefs), 붙잡힌 원본 요청 수, 원본 요청(버전:보기), 알림, 앱에 보낸 ready(볼 버전 없음 여부)
+            H13B_STATE = '''
+                return { version: $('sel-version').value, session: $('sel-session').value, internal: $('view-internal').getAttribute('aria-pressed') === 'true',
+                         screen: $('screen').contentDocument?.body?.dataset.screen || '', prefs: JSON.parse(localStorage.getItem('rv-prefs') || 'null'),
+                         held: window.__gate.length, modelReqs: window.__modelReqs.slice(), toasts: window.__toasts.slice(),
+                         ready: window.__ipc.filter((m) => m.type === 'ready').map((m) => m.empty) };
+            '''
+            H13B_VIEW = "document.getElementById('view-internal')"
+            h13b_prefs = lambda sid: urllib.parse.quote(json.dumps({'versionId': 'v0.1', 'sessionId': sid, 'owner': ''}), safe='')
+            h13b_meeting_sid = (c.call('admin', 'GET', '/p/notice-h/api/state')[1] or {}).get('meetingSession')
+            # 되돌릴 저장값(아직 이 서버의 화면을 열지 않은 탭이면 읽을 저장소가 없어 없는 것으로 둔다)
+            h13b_prefs_before = page_js(cdp, "try { return localStorage.getItem('rv-prefs'); } catch (e) { return null; }")
+            h13b = {}
+            h13b_script = cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': H13B_SCRIPT})['identifier']
+            try:
+                # 보기 받기가 처음 열기를 앞질러 같은 버전을 먼저 그린 뒤에 처음 받기를 놓는다(회의 세션 없이 저장값의 세션으로 고름)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-hold=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['held'] = page_js(cdp, 'return Boolean(await until(() => window.__gate.length === 1, 8000));')
+                h13b['viewClicked'] = real_click(cdp, H13B_VIEW)
+                h13b['viewDrawn'] = page_js(cdp, "await until(() => $('screen').contentDocument?.body?.dataset.screen && $('view-internal').getAttribute('aria-pressed') === 'true', 8000); await wait(500);" + H13B_STATE)
+                h13b['released'] = page_js(cdp, "window.__gate.splice(0).forEach((f) => f()); await until(() => $('sel-session').value, 6000); await wait(800);" + H13B_STATE)
+                # 저장값을 넣지 않고 다시 열어도 남아 있는 저장값의 세션을 고른다
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?e2e-no-meeting=1')
+                h13b['reopened'] = page_js(cdp, "await until(() => $('sel-session').value, 6000); await wait(300);" + H13B_STATE)
+                # 처음 받기가 먼저 끝나 버려지고(보기 받기는 아직 받는 중) 그 뒤 보기 받기가 그린다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-hold=2&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['held2'] = page_js(cdp, 'return Boolean(await until(() => window.__gate.length === 1, 8000));')
+                h13b['view2Clicked'] = real_click(cdp, H13B_VIEW)
+                h13b['firstReleased'] = page_js(cdp, 'await until(() => window.__gate.length === 2, 6000); window.__gate.shift()(); await wait(1000);' + H13B_STATE)
+                h13b['view2Released'] = page_js(cdp, "window.__gate.splice(0).forEach((f) => f()); await until(() => $('screen').contentDocument?.body?.dataset.screen && $('sel-session').value, 8000); await wait(800);" + H13B_STATE)
+                # 회의 세션이 있으면(구성원 화면도 같은 줄) 앞질린 처음 열기도 회의 세션을 고른다(저장값에는 세션이 없음)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-hold=1&e2e-prefs={h13b_prefs(None)}')
+                h13b['held3'] = page_js(cdp, 'return Boolean(await until(() => window.__gate.length === 1, 8000));')
+                h13b['view3Clicked'] = real_click(cdp, H13B_VIEW)
+                page_js(cdp, "await until(() => $('screen').contentDocument?.body?.dataset.screen && $('view-internal').getAttribute('aria-pressed') === 'true', 8000); await wait(300);")
+                h13b['meeting'] = page_js(cdp, "window.__gate.splice(0).forEach((f) => f()); await until(() => $('sel-session').value, 6000); await wait(800);" + H13B_STATE)
+                # 버전을 열지 못한 뒤 받아 오기의 처음 열기(v0.1)가 붙잡힌 사이 위의 [버전]에서 작업본을 골라 열면, 붙잡힌 받기가 끝나도 고른 작업본을 그대로 두고
+                # 회의 세션을 골라 그 세션의 버전(v0.1)으로 옮기지 않는다(앞지른 받기가 다른 버전을 그렸으면 처음 열기는 세션을 고르지 않음)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-fail=v0.1&e2e-prefs={h13b_prefs(None)}')
+                h13b['otherFailed'] = page_js(cdp, 'await until(() => window.__toasts.length > 0, 8000); await wait(300);' + H13B_STATE)
+                h13b['otherHeld'] = page_js(cdp, "window.__hold = 1; window.__failFor = ''; return Boolean(await until(() => window.__gate.length === 1, 14000));")
+                h13b['otherPicked'] = page_js(cdp, '''
+                    const before = $('screen').contentDocument;
+                    const sel = $('sel-version');
+                    sel.value = 'work';
+                    sel.dispatchEvent(new Event('change'));
+                    await untilVersion('work', before);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['otherReleased'] = page_js(cdp, 'window.__gate.splice(0).forEach((f) => f()); await wait(2500);' + H13B_STATE)
+                # 앞지른 보기 받기가 그린 화면에서 사람이 세션을 고른 뒤 처음 받기가 끝나면, 처음 열기는 회의 세션으로 바꾸지 않는다
+                # (v0.1 세션을 하나 더 열어 회의 세션이 되게 하고, 사람은 앞 세션을 고른다. 회의 세션은 이 장면 끝에 되돌린다)
+                try:
+                    expect('회귀 시험 v0.1 둘째 세션 열기(회의 세션이 됨)', 'admin', 'POST', '/p/notice-h/api/sessions', 201, {
+                        'versionId': 'v0.1', 'title': '회귀 시험 둘째 세션', 'date': '2026-12-08', 'owner': '시험 관리자',
+                    })
+                    h13b['pickMeeting'] = (c.call('admin', 'GET', '/p/notice-h/api/state')[1] or {}).get('meetingSession')
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?e2e-hold=1&e2e-prefs={h13b_prefs(None)}')
+                    h13b['held4'] = page_js(cdp, 'return Boolean(await until(() => window.__gate.length === 1, 8000));')
+                    h13b['view4Clicked'] = real_click(cdp, H13B_VIEW)
+                    page_js(cdp, "await until(() => $('screen').contentDocument?.body?.dataset.screen && $('view-internal').getAttribute('aria-pressed') === 'true', 8000); await wait(300);")
+                    h13b['picked'] = page_js(cdp, f'''
+                        const ss = $('sel-session');
+                        ss.value = {json.dumps(h_sid)};
+                        ss.dispatchEvent(new Event('change'));
+                        await until(() => JSON.parse(localStorage.getItem('rv-prefs') || 'null')?.sessionId === {json.dumps(h_sid)}, 6000);
+                        await wait(300);
+                    ''' + H13B_STATE)
+                    h13b['pickReleased'] = page_js(cdp, 'window.__gate.splice(0).forEach((f) => f()); await wait(2000);' + H13B_STATE)
+                finally:
+                    if h13b_meeting_sid:
+                        expect('회귀 시험 회의 세션 되돌리기', 'admin', 'POST', '/p/notice-h/api/meeting-session', 200, {'sessionId': h13b_meeting_sid})
+                # 앱 안: 앱이 다른 버전(v0.1)의 세션을 넘겨 작업본으로 열고, v0.1 원본만 받지 못한다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=work&s={urllib.parse.quote(h_sid)}&e2e-fail=v0.1')
+                h13b['embed'] = page_js(cdp, 'await until(() => window.__toasts.length > 0, 8000); await wait(600);' + H13B_STATE)
+                # ready 뒤에는 앱의 명령이 닿는다: v0.1 원본을 받을 수 있게 된 뒤 앱이 왼쪽 [버전]에서 v0.1 을 고르면 연다
+                h13b['embedCmd'] = page_js(cdp, '''
+                    window.__failFor = '';
+                    const before = $('screen').contentDocument;
+                    window.__feedev.cmd({ type: 'version', id: 'v0.1' });
+                    await untilVersion('v0.1', before);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h_collect_errors()
+            finally:
+                cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': h13b_script})
+                # 이 장면이 바꾼 브라우저 저장값(rv-prefs)을 되돌린다(뒤 시험이 여는 버전·세션이 달라지지 않게)
+                page_js(cdp, f"const v = {json.dumps(h13b_prefs_before)}; if (v === null) localStorage.removeItem('rv-prefs'); else localStorage.setItem('rv-prefs', v); return true;")
+            h13b_no_fail = lambda st: not any('열지 못했습니다' in t or '읽지 못했습니다' in t for t in st['toasts'])
+            check("브라우저에서 처음 열기의 원본 받기가 끝나기 전에 [내부용]을 실제 마우스로 눌러 보기 받기가 같은 버전을 먼저 그려도 그사이 저장값(rv-prefs)의 세션을 지우지 않고, "
+                  "처음 받기가 끝나면 저장해 둔 세션을 골라 저장값에 남기며 고른 내부용 보기를 그대로 둠",
+                  h13b['held'] is True and h13b['viewClicked'] is True
+                  and h13b['viewDrawn']['held'] == 1 and h13b['viewDrawn']['screen'] != '' and (h13b['viewDrawn']['prefs'] or {}).get('sessionId') == h_sid
+                  and h13b['released']['session'] == h_sid and h13b['released']['version'] == 'v0.1' and h13b['released']['internal'] is True
+                  and h13b['released']['held'] == 0 and (h13b['released']['prefs'] or {}).get('sessionId') == h_sid and (h13b['released']['prefs'] or {}).get('versionId') == 'v0.1'
+                  and h13b['released']['modelReqs'][:2] == ['v0.1:external', 'v0.1:internal'] and h13b_no_fail(h13b['released']),
+                  {'viewDrawn': h13b['viewDrawn'], 'released': h13b['released']})
+            check('그 뒤 저장값을 넣지 않고 다시 열어도 저장해 둔 세션을 고름',
+                  h13b['reopened']['session'] == h_sid and h13b['reopened']['version'] == 'v0.1' and (h13b['reopened']['prefs'] or {}).get('sessionId') == h_sid,
+                  h13b['reopened'])
+            check('처음 받기가 먼저 끝나 버려지고 보기 받기가 아직 받는 중이어도, 보기 받기가 같은 버전을 그린 뒤 저장해 둔 세션을 골라 저장값에 남김',
+                  h13b['held2'] is True and h13b['view2Clicked'] is True and h13b['firstReleased']['held'] == 1 and h13b['firstReleased']['screen'] == ''
+                  and h13b['view2Released']['session'] == h_sid and h13b['view2Released']['version'] == 'v0.1' and h13b['view2Released']['internal'] is True
+                  and h13b['view2Released']['held'] == 0 and (h13b['view2Released']['prefs'] or {}).get('sessionId') == h_sid and h13b_no_fail(h13b['view2Released']),
+                  {'firstReleased': h13b['firstReleased'], 'view2Released': h13b['view2Released']})
+            check('회의 세션이 있으면 보기 받기에 앞질린 처음 열기도 회의 세션을 고름(구성원 화면과 같은 줄)',
+                  h13b_meeting_sid is not None and h13b['held3'] is True and h13b['view3Clicked'] is True
+                  and h13b['meeting']['session'] == h13b_meeting_sid and h13b['meeting']['internal'] is True and h13b['meeting']['held'] == 0 and h13b_no_fail(h13b['meeting']),
+                  {'meetingSession': h13b_meeting_sid, 'meeting': h13b['meeting']})
+            check("버전을 열지 못한 뒤 받아 오기의 처음 열기가 원본 받기를 기다리는 사이 위의 [버전]에서 작업본을 열면, 그 받기가 끝나도 고른 작업본을 그대로 두고 회의 세션의 버전으로 옮기지 않으며 '다시 열었습니다'를 알리지 않음",
+                  h13b['otherFailed']['version'] == '' and any('설계 버전을 열지 못했습니다' in t for t in h13b['otherFailed']['toasts'])
+                  and h13b['otherHeld'] is True and h13b['otherPicked']['version'] == 'work' and h13b['otherPicked']['screen'] != ''
+                  and h13b['otherReleased']['version'] == 'work' and h13b['otherReleased']['session'] == '' and h13b['otherReleased']['held'] == 0
+                  and h13b['otherReleased']['modelReqs'][-1] == 'work:external' and h13b['otherReleased']['modelReqs'].count('work:external') == 1
+                  and not any('다시 열었습니다' in t for t in h13b['otherReleased']['toasts']),
+                  {'otherFailed': h13b['otherFailed'], 'otherPicked': h13b['otherPicked'], 'otherReleased': h13b['otherReleased']})
+            check('앞지른 보기 받기가 그린 화면에서 사람이 세션을 고른 뒤 처음 받기가 끝나도, 처음 열기가 회의 세션으로 바꾸지 않고 고른 세션과 저장값을 그대로 둠',
+                  h13b['pickMeeting'] not in (None, h_sid) and h13b['held4'] is True and h13b['view4Clicked'] is True and h13b['picked']['session'] == h_sid
+                  and h13b['pickReleased']['session'] == h_sid and h13b['pickReleased']['version'] == 'v0.1' and h13b['pickReleased']['internal'] is True
+                  and h13b['pickReleased']['held'] == 0 and (h13b['pickReleased']['prefs'] or {}).get('sessionId') == h_sid and h13b_no_fail(h13b['pickReleased']),
+                  {'meetingSession': h13b['pickMeeting'], 'picked': h13b['picked'], 'pickReleased': h13b['pickReleased']})
+            check("앱 안(끼워 넣기)에서 주소의 세션이 다른 버전(v0.1)의 세션이라 그 버전 원본을 받지 못해 세션을 고르지 못해도, 연 작업본으로 앱에 ready(볼 버전 있음)를 보내고 까닭을 알리며, "
+                  "그 뒤 앱의 버전 명령(v0.1)이 이 화면에 닿아 v0.1 을 엶",
+                  h13b['embed']['ready'] == [False] and h13b['embed']['version'] == 'work' and h13b['embed']['screen'] != ''
+                  and '설계 원본을 잠시 읽지 못했습니다' in h13b['embed']['toasts'] and not any('열지 못했습니다' in t for t in h13b['embed']['toasts'])
+                  and h13b['embedCmd']['version'] == 'v0.1' and h13b['embedCmd']['screen'] != '' and h13b['embedCmd']['ready'] == [False],
+                  {'embed': h13b['embed'], 'embedCmd': h13b['embedCmd']})
+
+            # H14) 실행(simulate) 응답을 기다리는 사이 다른 API 로 옮기면, 늦게 온 앞 API 의 응답은 결과뿐 아니라 호출 흐름도 다시 재생하지 않는다
+            #      (호출 흐름 카드·흐름 기록이 지금 고른 API 와 어긋나지 않게). 기다리지 않은 실행은 그 API 의 동작 흐름을 재생한다
+            h_open('work', 'IF-EX-02', '실행')
+            h14 = page_js(cdp, '''
+                window.__holdSim = false; window.__simGate = [];
+                const orig = window.fetch;
+                window.fetch = async (url, opts) => {
+                  const res = await orig(url, opts);
+                  if (String(url).includes('/api/backend/simulate') && window.__holdSim) await new Promise((r) => window.__simGate.push(r));
+                  return res;
+                };
+                const flowText = () => $('flow-current').textContent;
+                const idle = () => insp().querySelector('[data-fk="rn-run"]') && !insp().querySelector('[data-fk="rn-run"]').disabled;
+                insp().querySelector('[data-fk="rn-run"]').click();
+                await until(() => flowText().includes('새 공지 알림 메일 발송') && idle(), 8000);
+                const played = flowText();
+                // 공지 목록(IF-EX-01)을 실행하고, 응답을 잡아 둔 채 알림 구독 목록(IF-EX-02)으로 옮긴다
+                await pickApi('IF-EX-01');
+                tabBtn('실행').click();
+                await wait(200);
+                window.__holdSim = true;
+                insp().querySelector('[data-fk="rn-run"]').click();
+                const held = await until(() => window.__simGate.length > 0, 8000);
+                await pickApi('IF-EX-02');
+                const before = flowText();
+                let changed = 0;
+                const obs = new MutationObserver(() => changed++);
+                obs.observe($('flow-current'), { childList: true, subtree: true });
+                window.__holdSim = false;
+                window.__simGate.splice(0).forEach((r) => r());
+                await until(idle, 8000);
+                await wait(600);
+                obs.disconnect();
+                return { played, held: Boolean(held), before, after: flowText(), changed, shown: shownIf() };
+            ''')
+            check("실행 응답을 기다리는 사이 다른 API 로 옮기면 늦게 온 앞 API(공지 목록)의 응답은 호출 흐름을 다시 재생하지 않음(흐름 카드가 지금 고른 API 와 어긋나지 않음) · 기다리지 않은 실행은 그 API 의 흐름을 재생",
+                  '새 공지 알림 메일 발송' in h14.get('played', '') and h14.get('held') is True and h14.get('changed') == 0 and h14.get('after') == h14.get('before')
+                  and '공지 목록 조회' not in h14.get('after', '') and h14.get('shown') == 'IF-EX-02',
+                  h14)
+            h_collect_errors()
             check('인스펙터 회귀 시험(H) 동안 JS 오류 0건', h_js_errors == [], h_js_errors)
+
+            # P1) 브라우저 로그인 화면(포털): 상태마다 맞는 폼 하나만 보인다(숨긴 폼이 폼 배치(grid)에 밀려 보이지 않음).
+            #     처음 비밀번호를 바꾼 직후 내 정보를 받지 못하면(서버에 닿지 못함) 비밀번호 바꾸기 폼을 숨기고, 바뀌었다는 안내와 로그인 폼만 남긴다.
+            #     서버에 닿지 못한 오류는 브라우저의 영어 글 대신 알린다
+            P1_STATE = '''
+                const shown = (id) => Boolean($(id)) && getComputedStyle($(id)).display !== 'none';
+                return { login: shown('login'), first: shown('first-password'), home: shown('home'), error: shown('error') ? $('error').textContent : '',
+                         notice: shown('notice') ? $('notice').textContent : '', errors: window.__p1Errors || [] };
+            '''
+            P1_ERRORS = "window.__p1Errors = []; window.addEventListener('error', (e) => window.__p1Errors.push(String(e.message))); window.addEventListener('unhandledrejection', (e) => window.__p1Errors.push(String(e.reason)));"
+            p1_user = expect('포털 시험 계정 생성(처음 비밀번호)', 'admin', 'POST', '/api/users', 201, {'email': 'portal-first@test.example', 'name': '포털 시험', 'password': 'portal-first-pass-01'})
+            cdp.send('Network.clearBrowserCookies')
+            cdp.send('Page.navigate', {'url': f'{SERVER_URL}/'})
+            p1 = {'start': page_js(cdp, "await until(() => document.readyState === 'complete' && $('login') && !$('login').hidden, 8000); await wait(300);" + P1_ERRORS + P1_STATE)}
+            page_js(cdp, "$('email').value = 'portal-first@test.example'; $('password').value = 'portal-first-pass-01'; $('login').requestSubmit();")
+            p1['first'] = page_js(cdp, "await until(() => !$('first-password').hidden, 8000); await wait(300);" + P1_STATE)
+            # 비밀번호를 바꾸는 요청은 보내고, 바로 뒤의 내 정보 요청만 서버에 닿지 못한 것처럼 한다(서버를 다시 띄우는 중)
+            page_js(cdp, '''
+                window.__origFetch = window.fetch.bind(window);
+                window.fetch = (url, opts) => (String(url) === '/api/me' ? Promise.reject(new TypeError('Failed to fetch')) : window.__origFetch(url, opts));
+                $('new-password').value = 'portal-own-pass-0001'; $('new-password-again').value = 'portal-own-pass-0001';
+                $('first-password').requestSubmit();
+            ''')
+            p1['changed'] = page_js(cdp, "await until(() => !$('login').hidden, 8000); await wait(300);" + P1_STATE)
+            # 로그인 요청도 서버에 닿지 못하면 영어 글 대신 알린다
+            p1['offline'] = page_js(cdp, '''
+                window.fetch = () => Promise.reject(new TypeError('Failed to fetch'));
+                $('email').value = 'portal-first@test.example'; $('password').value = 'portal-own-pass-0001';
+                $('login').requestSubmit();
+                await until(() => !$('error').hidden, 6000);
+                await wait(200);
+            ''' + P1_STATE)
+            # 안내대로 새 비밀번호로 로그인하면 프로젝트 목록만 보인다
+            p1['home'] = page_js(cdp, '''
+                window.fetch = window.__origFetch;
+                $('email').value = 'portal-first@test.example'; $('password').value = 'portal-own-pass-0001';
+                $('login').requestSubmit();
+                await until(() => !$('home').hidden, 8000);
+                await wait(300);
+            ''' + P1_STATE)
+            expect('포털 시험 계정을 멈춤(뒤 시험에 남지 않게)', 'admin', 'PATCH', f'/api/users/{p1_user["id"]}', 200, {'active': False})
+            check('브라우저 로그인 화면을 처음 열면 로그인 폼만 보이고 처음 비밀번호 폼·프로젝트 목록은 숨겨짐',
+                  p1['start'].get('login') is True and p1['start'].get('first') is False and p1['start'].get('home') is False, p1['start'])
+            check('처음 비밀번호로 로그인하면 비밀번호 바꾸기 폼만 보이고 로그인 폼은 숨겨짐',
+                  p1['first'].get('first') is True and p1['first'].get('login') is False and p1['first'].get('home') is False, p1['first'])
+            check("처음 비밀번호를 바꾼 직후 내 정보를 받지 못하면 바꾸기 폼을 숨기고 '비밀번호를 바꿨습니다. 새 비밀번호로 다시 로그인하십시오.'와 로그인 폼만 남김(영어 오류 글 없음)",
+                  p1['changed'].get('login') is True and p1['changed'].get('first') is False and p1['changed'].get('home') is False
+                  and p1['changed'].get('notice') == '비밀번호를 바꿨습니다. 새 비밀번호로 다시 로그인하십시오.' and p1['changed'].get('error') == '',
+                  p1['changed'])
+            check("서버에 닿지 못한 로그인은 브라우저의 영어 글('Failed to fetch') 대신 '서버에 연결하지 못했습니다. 잠시 뒤 다시 시도하십시오'로 알림",
+                  p1['offline'].get('error') == '서버에 연결하지 못했습니다. 잠시 뒤 다시 시도하십시오' and p1['offline'].get('first') is False, p1['offline'])
+            check('새 비밀번호로 로그인하면 프로젝트 목록만 보이고 두 폼은 숨겨짐 · 로그인 화면 시험 동안 JS 오류 0건',
+                  p1['home'].get('home') is True and p1['home'].get('login') is False and p1['home'].get('first') is False and p1['home'].get('errors') == [],
+                  p1['home'])
 
             # F12) 고객: 회의용 보기의 인스펙터에는 코드 에이전트 지시문 탭과 작업 방식·도구 표기가 없음
             open_as(cdp, 'cust', '/p/conduit-ade/')

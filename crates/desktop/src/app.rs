@@ -1,6 +1,7 @@
 //! 로그인 → 프로젝트 고르기 → 프로젝트 안의 메뉴. 메뉴는 서버가 역할에 맞춰 내려 준 것을 그대로 그린다.
 
 use std::{
+    collections::HashSet,
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -8,7 +9,7 @@ use std::{
 
 use feedev_core::{
     AddProjectRepo, AnalysisReportRecord, AnalysisSource, CreateGitConnection, CreateProject, DesignStatus, GitHost, InfraReadiness, InfraSubmission, Me, MenuItem, ProjectDetail, ProjectRepo, SetupRequest,
-    review::ReviewState, sysperm,
+    TestRunRecord, review::ReviewState, sysperm,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName,
@@ -1266,6 +1267,61 @@ pub fn stage_is_next(step: u8, next_step: Option<u8>) -> bool {
     next_step == Some(step)
 }
 
+/// 개요의 자동 시험 현황. 시험 대상마다 가장 최근 기록만 본다(실패한 뒤 고쳐 통과했으면 실패로 세지 않는다).
+/// 4단계 카드의 '자동 시험 통과'와 '확인 필요'의 '시험 실패'가 이 한 값에서 나와 서로 어긋나지 않는다
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TestTally {
+    /// 시험한 대상 수
+    pub targets: usize,
+    /// 그 가운데 가장 최근 기록이 통과인 수
+    pub passing: usize,
+}
+
+impl TestTally {
+    /// 가장 최근 기록이 실패인 대상 수(지금도 실패 중인 것)
+    pub fn failing(&self) -> usize {
+        self.targets.saturating_sub(self.passing)
+    }
+
+    /// 4단계 카드의 칩
+    pub fn pass_chip(&self) -> String {
+        format!("자동 시험 통과 {}/{}", self.passing, self.targets)
+    }
+
+    /// '확인 필요'의 칩. 지금 실패 중인 것이 없으면 없다
+    pub fn failing_chip(&self) -> Option<String> {
+        let failed = self.failing();
+        (failed > 0).then(|| format!("시험 실패 {failed}건"))
+    }
+}
+
+/// 서버가 준 최근 시험 기록을 대상마다 가장 최근 것 하나로 줄여 센다. 목록 차례와 상관없이 기록 시각으로 고른다.
+/// 시험 대상은 태스크다. 태스크에 잇지 않은 기록([검증 명령만 실행])은 그때의 코드 폴더를 본 것이라, 뒤에 어느 기록이든 생기면
+/// (명령을 고쳐 다시 돌렸거나 태스크를 검증했으면) 그 기록이 대신한다. 그래서 가장 최근 기록일 때만 따로 세고, 그것도 실패이거나
+/// 태스크에 이은 기록이 하나도 없을 때만 센다(통과한 검증이 이름 없는 대상이 되어 카드의 대상 수만 늘렸다 줄였다 하지 않게)
+pub fn latest_test_tally(runs: &[TestRunRecord]) -> TestTally {
+    fn task_of(run: &TestRunRecord) -> Option<&str> {
+        run.task_id.as_deref().map(str::trim).filter(|t| !t.is_empty())
+    }
+    let has_task_runs = runs.iter().any(|r| task_of(r).is_some());
+    let mut newest_first: Vec<&TestRunRecord> = runs.iter().collect();
+    // 시각을 읽지 못한 기록은 가장 오래된 것으로 본다(같은 시각이면 받은 차례를 지킨다)
+    newest_first.sort_by_key(|r| std::cmp::Reverse(chrono::DateTime::parse_from_rfc3339(&r.created_at).ok()));
+    let mut seen_tasks: HashSet<&str> = HashSet::new();
+    let mut tally = TestTally::default();
+    for (ix, run) in newest_first.into_iter().enumerate() {
+        let latest_for_target = match task_of(run) {
+            Some(task) => seen_tasks.insert(task),
+            None => ix == 0 && (!run.passed || !has_task_runs),
+        };
+        if latest_for_target {
+            tally.targets += 1;
+            tally.passing += usize::from(run.passed);
+        }
+    }
+    tally
+}
+
 /// 개요를 열 때 서버에서 다시 받은 프로젝트 정보로 설계 원본 · 준비 상태만 맞춘다. [저장소]를 떠난 뒤에 설계 저장소 받아 오기가 끝났어도
 /// 개요의 안내와 칩이 새 상태를 쓰게 한다. 다른 프로젝트의 정보면 건드리지 않는다. 바뀌었으면 true
 pub fn refresh_design_fields(project: &mut ProjectDetail, fresh: &ProjectDetail) -> bool {
@@ -1329,8 +1385,8 @@ struct OverviewStats {
     tasks_total: usize,
     tasks_done: usize,
     tasks_review: usize,
-    test_runs_total: usize,
-    test_runs_passed: usize,
+    /// 시험 대상마다 가장 최근 기록으로 센 자동 시험 현황
+    tests: TestTally,
     asis_repos: usize,
     code_repos: usize,
     as_is_folder: Option<PathBuf>,
@@ -1555,8 +1611,8 @@ impl MainView {
                     tasks_total: tasks.len(),
                     tasks_done: tasks.iter().filter(|t| t.status == "done").count(),
                     tasks_review: tasks.iter().filter(|t| t.status == "review").count(),
-                    test_runs_total: test_runs.len(),
-                    test_runs_passed: test_runs.iter().filter(|r| r.passed).count(),
+                    // 고쳐 통과한 지난 실패는 세지 않는다(태스크마다 가장 최근 기록)
+                    tests: latest_test_tally(&test_runs),
                     asis_repos: git.as_ref().map(|g| g.repos.iter().filter(|r| r.role == "as-is").count()).unwrap_or(0),
                     code_repos: git.as_ref().map(|g| g.repos.iter().filter(|r| r.role == "code").count()).unwrap_or(0),
                     as_is_folder: cfg.as_is_workspace_for(&api.server, &slug),
@@ -3087,12 +3143,12 @@ impl MainView {
         };
 
         let s4 = match ov {
-            Some(o) if o.tasks_total > 0 || o.test_runs_total > 0 => (
+            Some(o) if o.tasks_total > 0 || o.tests.targets > 0 => (
                 "구현 현황".to_string(),
                 vec![
                     (format!("구현 태스크 완료 {}/{}", o.tasks_done, o.tasks_total), false),
                     (format!("리뷰 대기 {}건", o.tasks_review), false),
-                    (format!("자동 시험 통과 {}/{}", o.test_runs_passed, o.test_runs_total), false),
+                    (o.tests.pass_chip(), false),
                 ],
             ),
             _ => ("확정된 설계로 구현 태스크를 만들고, 기존 코드(AS-IS)와 같은 동작인지 확인하며 구현합니다.".into(), ov.filter(|o| o.code_repos > 0).map(|o| vec![(format!("코드 Git {}개", o.code_repos), false)]).unwrap_or_default()),
@@ -3164,10 +3220,8 @@ impl MainView {
                 if o.tasks_review > 0 {
                     attention.push(format!("리뷰 대기 {}건", o.tasks_review));
                 }
-                let failed = o.test_runs_total.saturating_sub(o.test_runs_passed);
-                if failed > 0 {
-                    attention.push(format!("시험 실패 {failed}건"));
-                }
+                // 지금도 실패 중인 것만 센다(4단계 카드의 '자동 시험 통과'와 같은 값)
+                attention.extend(o.tests.failing_chip());
             }
             // Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 보지 않는다(work_copy_changed)
             if has_menu("work") && o.design.as_ref().is_some_and(work_copy_changed) {
@@ -3754,6 +3808,92 @@ mod tests {
         assert!(folder_chips.iter().any(|(c, _)| c == "버전으로 남기지 않은 변경 있음"));
         let (same_text, same_chips) = work_stage_text(&status("folder", Some("v0.1")), &menu_label);
         assert!(same_text.starts_with("작업본이 최신 고정 버전과 같습니다") && same_chips.iter().any(|(c, _)| c == "작업본 = v0.1"));
+    }
+
+    /// 개요 '확인 필요'의 '시험 실패'는 지금도 실패 중인 것만 센다: 태스크마다 가장 최근 기록을 보고, 태스크에 잇지 않은 기록은 뒤에 새 기록이 생기면 그 기록이 대신한다.
+    /// 4단계 카드의 '자동 시험 통과 M/N'도 같은 값에서 나와 두 표시가 어긋나지 않는다. 태스크에 잇지 않은 가장 최근 기록은 실패이거나 태스크 검증이 없을 때만 대상이라
+    /// 통과한 [검증 명령만 실행] 한 번으로 N이 늘었다 줄었다 하지 않는다
+    #[test]
+    fn the_overview_counts_only_tests_that_still_fail() {
+        use super::{TestTally, latest_test_tally};
+        use feedev_core::TestRunRecord;
+        let run = |id: &str, task: Option<&str>, command: &str, passed: bool, at: &str| TestRunRecord {
+            id: id.into(),
+            task_id: task.map(str::to_string),
+            command: command.into(),
+            passed,
+            exit_code: Some(if passed { 0 } else { 1 }),
+            duration_ms: 1200,
+            summary: String::new(),
+            linked_refs: Vec::new(),
+            output_tail: String::new(),
+            user_name: "개발자".into(),
+            created_at: at.into(),
+        };
+        assert_eq!(latest_test_tally(&[]), TestTally::default());
+        assert_eq!(TestTally::default().failing_chip(), None);
+
+        // 태스크 T-1의 첫 검증이 실패하고, 따로 다시 돌린 검증이 통과했다(서버는 최근 것부터 준다). 태스크를 다 끝내 다음 할 일이 5단계여도 '시험 실패'를 띄우지 않는다
+        let fixed = vec![run("r2", Some("t1"), "mvn -q test", true, "2026-12-07T10:05:00.250+00:00"), run("r1", Some("t1"), "mvn -q test", false, "2026-12-07T10:00:00+00:00")];
+        let tally = latest_test_tally(&fixed);
+        assert_eq!(tally, TestTally { targets: 1, passing: 1 });
+        assert_eq!((tally.pass_chip(), tally.failing_chip()), ("자동 시험 통과 1/1".to_string(), None));
+        // 목록 차례와 상관없이 기록 시각으로 고른다(다른 시간대로 적힌 시각도 같은 순간으로 견준다)
+        let reversed: Vec<TestRunRecord> = fixed.iter().rev().cloned().collect();
+        assert_eq!(latest_test_tally(&reversed), tally);
+        let offset = vec![run("r1", Some("t1"), "mvn -q test", false, "2026-12-07T19:00:00+09:00"), run("r2", Some("t1"), "mvn -q test", true, "2026-12-07T10:05:00Z")];
+        assert_eq!(latest_test_tally(&offset), tally);
+
+        // 지금도 마지막 검증이 실패인 태스크는 센다. 카드와 '확인 필요'가 같은 값을 보인다
+        let mut still = vec![run("r3", Some("t2"), "mvn -q test", false, "2026-12-07T10:06:00+00:00")];
+        still.extend(fixed.iter().cloned());
+        let tally = latest_test_tally(&still);
+        assert_eq!(tally, TestTally { targets: 2, passing: 1 });
+        assert_eq!((tally.pass_chip(), tally.failing_chip()), ("자동 시험 통과 1/2".to_string(), Some("시험 실패 1건".to_string())));
+        // 그 태스크도 고쳐 통과하면 사라진다(검증 명령을 바꿔 돌렸어도 태스크의 가장 최근 기록을 본다)
+        let mut both_fixed = vec![run("r4", Some("t2"), "./mvnw -q test", true, "2026-12-07T10:30:00+00:00")];
+        both_fixed.extend(still.iter().cloned());
+        assert_eq!(latest_test_tally(&both_fixed), TestTally { targets: 2, passing: 2 });
+
+        // 처음 맡기기 전의 [검증 명령만 실행]이 실패했어도(코드가 없었거나 명령이 틀려 고쳤다) 뒤에 태스크 검증이 통과했으면 세지 않는다
+        let before_first = vec![run("r6", Some("t1"), "./mvnw -q test", true, "2026-12-07T11:00:00+00:00"), run("r5", None, "mvn test", false, "2026-12-07T09:00:00+00:00")];
+        assert_eq!(latest_test_tally(&before_first), TestTally { targets: 1, passing: 1 });
+        // 명령을 고쳐 다시 돌린 [검증 명령만 실행]이 통과해도 앞의 실패는 세지 않는다
+        let retried = vec![run("r8", None, "./mvnw -q test", true, "2026-12-07T09:10:00+00:00"), run("r7", None, "mvn test", false, "2026-12-07T09:00:00+00:00")];
+        assert_eq!(latest_test_tally(&retried).failing_chip(), None);
+        // 태스크 없이 [검증 명령만 실행]만 했으면 가장 최근 기록 하나를 대상으로 센다
+        assert_eq!(latest_test_tally(&retried), TestTally { targets: 1, passing: 1 });
+        let folder_only = latest_test_tally(&[run("r0", None, "./mvnw -q test", true, "2026-12-07T08:00:00+00:00")]);
+        assert_eq!((folder_only, folder_only.pass_chip(), folder_only.failing_chip()), (TestTally { targets: 1, passing: 1 }, "자동 시험 통과 1/1".to_string(), None));
+        // 가장 최근 기록이 태스크에 잇지 않은 실패면 센다(지금 코드 폴더의 검증이 실패)
+        let mut regressed = vec![run("r9", None, "./mvnw -q test", false, "2026-12-07T12:00:00+00:00")];
+        regressed.extend(before_first.iter().cloned());
+        let tally = latest_test_tally(&regressed);
+        assert_eq!(tally, TestTally { targets: 2, passing: 1 });
+        assert_eq!(tally.failing_chip().as_deref(), Some("시험 실패 1건"));
+        // 태스크에 잇지 않은 기록은 태스크의 결과를 덮지 않는다(그 태스크의 변경이 든 코드인지 모르므로)
+        let mut unlinked_pass = vec![run("r10", None, "mvn -q test", true, "2026-12-07T10:40:00+00:00")];
+        unlinked_pass.extend(still.iter().cloned());
+        assert_eq!(latest_test_tally(&unlinked_pass).failing(), 1);
+        // 통과한 [검증 명령만 실행]은 태스크 검증이 있으면 대상 수를 늘리지 않는다(이름 없는 대상이 생겼다 사라지지 않게)
+        assert_eq!(latest_test_tally(&unlinked_pass), TestTally { targets: 2, passing: 1 });
+
+        // 태스크 둘이 모두 통과한 뒤 [검증 명령만 실행]이 통과해도 카드는 2/2 그대로다
+        let mut checked_again = vec![run("r11", None, "./mvnw -q test", true, "2026-12-07T10:50:00+00:00")];
+        checked_again.extend(both_fixed.iter().cloned());
+        let tally = latest_test_tally(&checked_again);
+        assert_eq!(tally, TestTally { targets: 2, passing: 2 });
+        assert_eq!((tally.pass_chip(), tally.failing_chip()), ("자동 시험 통과 2/2".to_string(), None));
+        // 그 검증이 실패했으면 지금 코드 폴더의 실패로 센다: '자동 시험 통과 2/3'과 '시험 실패 1건'이 함께 보인다
+        let mut folder_broke = vec![run("r12", None, "./mvnw -q test", false, "2026-12-07T10:50:00+00:00")];
+        folder_broke.extend(both_fixed.iter().cloned());
+        let tally = latest_test_tally(&folder_broke);
+        assert_eq!(tally, TestTally { targets: 3, passing: 2 });
+        assert_eq!((tally.pass_chip(), tally.failing_chip()), ("자동 시험 통과 2/3".to_string(), Some("시험 실패 1건".to_string())));
+        // 고쳐 다시 돌린 검증이 통과하면 2/2로 돌아간다
+        let mut folder_fixed = vec![run("r13", None, "./mvnw -q test", true, "2026-12-07T11:00:00+00:00")];
+        folder_fixed.extend(folder_broke.iter().cloned());
+        assert_eq!(latest_test_tally(&folder_fixed), TestTally { targets: 2, passing: 2 });
     }
 
     /// desktop-shell-3: 개요를 열 때 다시 받은 프로젝트 정보로 설계 원본 · 준비 상태를 맞춘다([저장소]를 떠난 뒤 받아 오기가 끝나도 칩과 안내가 옛 상태로 남지 않게)

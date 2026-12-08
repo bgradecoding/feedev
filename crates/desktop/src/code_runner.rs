@@ -48,7 +48,8 @@ pub struct PipelineOutcome {
     /// 실제로 일한 가지(끝난 뒤 `HEAD` 의 가지)
     pub branch: String,
     pub attempts: usize,
-    /// 마지막으로 돌린 검증의 결과. 검증 명령이 없었거나 검증까지 가지 못했으면 없다. [멈추기]로 멈췄으면 마지막 코드를 검증하지 않았으므로 없다(앞선 시도의 결과는 로그에 있다)
+    /// 마지막 코드를 검증한 결과. 검증 명령이 없었거나 검증까지 가지 못했으면 없다. [멈추기]로 멈췄거나 뒤 시도의 에이전트가 실패했으면
+    /// 마지막 코드를 검증하지 않았으므로 없다(앞선 시도의 결과는 로그에 있다)
     pub verify: Option<VerifyOutcome>,
     pub agent_log: String,
     /// 리뷰에 올릴 수 있는지: 에이전트가 잘 끝났고, 검증을 통과했거나 검증 명령이 없다(`verify_skipped`)
@@ -339,8 +340,17 @@ pub fn verify_command_problem(command: &str, v: &VerifyOutcome) -> Option<String
     Some(format!("{why}. 코드 문제가 아니라서 에이전트에게 고치라고 넘기지 않았습니다. 검증 명령을 고친 뒤 [검증 명령만 실행]으로 먼저 확인하십시오"))
 }
 
+/// git 명령 하나. 메시지가 로케일에 따라 바뀌지 않게(LC_ALL=C) 돌리고, 터미널에 묻지 않는다
+fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(test)]
+    tests::apply_git_env(&mut cmd);
+    cmd
+}
+
 fn git_toplevel(code_root: &Path) -> Option<PathBuf> {
-    let out = Command::new("git").args(["rev-parse", "--show-toplevel"]).current_dir(code_root).output().ok()?;
+    let out = git_command(code_root).args(["rev-parse", "--show-toplevel"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -367,13 +377,7 @@ fn ensure_feedev_excluded_from_git(git_root: &Path) {
 /// git 을 돌려 표준 출력을 받는다. 실패하면 git 이 남긴 마지막 오류 줄을 돌려준다.
 /// 파일 이름은 그대로 읽는다(`core.quotePath=false`: 한글 등 비ASCII 이름이 '\354\204…' 꼴로 바뀌지 않게)
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(["-c", "core.quotePath=false"])
-        .args(args)
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|_| "git 을 실행하지 못했습니다(설치 확인)".to_string())?;
+    let out = git_command(root).args(["-c", "core.quotePath=false"]).args(args).output().map_err(|_| "git 을 실행하지 못했습니다(설치 확인)".to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     } else {
@@ -605,22 +609,37 @@ pub fn task_prompt_inline(task: &ImplTaskRecord) -> String {
     ) + &format!("\n\n태스크 맥락(task-context.json):\n```json\n{ctx}\n```")
 }
 
-/// 바뀐 파일을 작업 가지에 커밋한다. 커밋한 번호를 돌려준다. 이름·메일 설정이 없으면 FEEDEV 이름으로 남긴다.
+/// git 이 커밋할 이름·메일을 정하지 못할 때 채우는 FEEDEV 이름·메일. 빠진 쪽만 채우려고 이름만, 메일만, 둘 다의 차례로 해 본다
+const FEEDEV_IDENTITY: [&[&str]; 3] = [&["-c", "user.name=FEEDEV"], &["-c", "user.email=feedev@localhost"], &["-c", "user.name=FEEDEV", "-c", "user.email=feedev@localhost"]];
+
+/// git 이 (`extra` 설정을 더해) 작성자·커미터의 이름·메일을 정하는지. git commit 과 같은 기준(`git var`)이다:
+/// git 설정이나 GIT_AUTHOR_*·GIT_COMMITTER_* 환경 변수에 없으면 컴퓨터 사용자 이름·호스트 이름으로 짐작하고, user.useConfigOnly 이거나 짐작하지 못하면 거절한다
+fn commit_identity_ok(git_root: &Path, extra: &[&str]) -> bool {
+    ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].into_iter().all(|var| git(git_root, &[extra, &["var", var]].concat()).is_ok())
+}
+
+/// git 이 더 채우지 않아도 커밋할 이름·메일을 정한다(설정한 것이든 짐작한 것이든)
+fn commit_identity_given(git_root: &Path) -> bool {
+    commit_identity_ok(git_root, &[])
+}
+
+/// 커밋에 덧붙일 이름·메일 설정. git 이 스스로 정하면 없다(설정한 이름·메일이나 git 이 짐작한 것을 그대로 쓴다).
+/// git 이 커밋을 거절할 때만 빠진 쪽을 FEEDEV 이름·메일로 채운다(있는 쪽은 그대로 둔다). git 의 오류 글은 읽지 않는다(판과 컴퓨터에 따라 다르다)
+fn commit_identity(git_root: &Path) -> &'static [&'static str] {
+    if commit_identity_given(git_root) {
+        return &[];
+    }
+    FEEDEV_IDENTITY.into_iter().find(|extra| commit_identity_ok(git_root, extra)).unwrap_or(FEEDEV_IDENTITY[2])
+}
+
+/// 바뀐 파일을 작업 가지에 커밋한다. 커밋한 번호를 돌려준다. git 이 이름·메일을 정하지 못해 커밋을 거절하면 처음부터 빠진 쪽을 FEEDEV 이름·메일로 채운다(`commit_identity`).
 /// `folder` 는 저장소 맨 위에서 본 코드 폴더(`rebuild/` 꼴, 맨 위면 빈 글)다. 그 안의 변경만 담고, 밖의 변경은 이미 올려 둔(staged) 것까지 커밋하지 않는다
 fn commit_task(git_root: &Path, folder: &str, message: &str) -> Result<String, String> {
     // 폴더 이름의 `*`·`[` 같은 글자를 패턴으로 읽지 않는다
     let only: &[&str] = if folder.is_empty() { &[] } else { &["--", folder] };
     git(git_root, &[&["--literal-pathspecs", "add", "-A"][..], only].concat())?;
-    let commit = |identity: &[&str]| git(git_root, &[&["--literal-pathspecs"][..], identity, &["commit", "-q", "-m", message], only].concat());
-    let first = commit(&[]);
-    if let Err(err) = first {
-        let lower = err.to_lowercase();
-        if lower.contains("identity") || lower.contains("user.email") || lower.contains("user.name") || lower.contains("who you are") || lower.contains("empty ident") {
-            commit(&["-c", "user.name=FEEDEV", "-c", "user.email=feedev@localhost"])?;
-        } else {
-            return Err(err);
-        }
-    }
+    let identity = commit_identity(git_root);
+    git(git_root, &[identity, &["--literal-pathspecs", "commit", "-q", "-m", message], only].concat())?;
     git(git_root, &["rev-parse", "HEAD"])
 }
 
@@ -739,6 +758,10 @@ pub fn run_task_pipeline_with_policy(
                 break;
             }
         };
+        // 이 시도의 에이전트가 코드를 고치므로, 앞 시도의 검증과 마지막 답은 이제 지금 코드의 것이 아니다(이 시도가 검증까지 가야 다시 채운다).
+        // 그대로 두면 이 시도의 에이전트가 실패해도 앞 시도의 검증이 이 실행의 검증·시험 기록으로 남는다. 그 결과는 로그에 있다
+        outcome.verify = None;
+        outcome.final_answer.clear();
         watch.stage(format!("{} 일하는 중 · 시도 {attempt}/{total_tries}", def.label));
         note(&mut logs, watch, format!("=== 시도 {attempt}/{total_tries} ({}) ===", def.label));
         // 에이전트의 출력은 나오는 대로 화면에 흘리고, 사람이 읽는 줄로 로그에 남긴다.
@@ -879,6 +902,17 @@ pub fn commit_stat(code_root: &Path, rev: &str) -> Result<String, String> {
     git(&git_root, &["show", "--stat", "--date=format:%Y-%m-%d %H:%M", "--format=%h %s (%ad)", rev, "--"]).map_err(|e| format!("바뀐 내용을 읽지 못했습니다: {e}"))
 }
 
+/// 그 가지에만 있고 기준 가지(`base`)에는 없는 커밋 수. 이름이 맞지 않거나 읽지 못하면 없다.
+/// 가지에 제 커밋이 없으면 가지 끝은 기준 가지의 커밋이다([바뀐 내용 보기]가 그것을 이 태스크의 변경처럼 보이지 않게 쓴다)
+pub fn commits_since(code_root: &Path, base: &str, branch: &str) -> Option<usize> {
+    let (base, branch) = (base.trim(), branch.trim());
+    if [base, branch].iter().any(|name| name.is_empty() || name.starts_with('-') || name.contains("..")) {
+        return None;
+    }
+    let git_root = git_toplevel(code_root)?;
+    git(&git_root, &["rev-list", "--count", &format!("{base}..{branch}"), "--"]).ok()?.trim().parse().ok()
+}
+
 /// 지금 가지(HEAD)가 그 커밋·가지를 이미 담고 있는지. 모르는 이름이면 없다
 pub fn head_includes(code_root: &Path, rev: &str) -> Option<bool> {
     let rev = rev.trim();
@@ -887,7 +921,7 @@ pub fn head_includes(code_root: &Path, rev: &str) -> Option<bool> {
     }
     let git_root = git_toplevel(code_root)?;
     git(&git_root, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).ok()?;
-    let status = Command::new("git").args(["merge-base", "--is-ancestor", rev, "HEAD"]).current_dir(&git_root).env("GIT_TERMINAL_PROMPT", "0").status().ok()?;
+    let status = git_command(&git_root).args(["merge-base", "--is-ancestor", rev, "HEAD"]).status().ok()?;
     match status.code() {
         Some(0) => Some(true),
         Some(1) => Some(false),
@@ -1133,6 +1167,47 @@ mod tests {
     fn sh(dir: &Path, cmd: &str) {
         let ok = Command::new("/bin/sh").args(["-c", cmd]).current_dir(dir).status().unwrap().success();
         assert!(ok, "{cmd}");
+    }
+
+    thread_local! {
+        /// 이 줄기에서 돌리는 git 에 덧붙일 환경(값이 없으면 지운다). 사용자의 git 설정을 가린 시험이 쓴다
+        static GIT_ENV: std::cell::RefCell<Vec<(&'static str, Option<std::ffi::OsString>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// `git_command` 가 부른다: 이 줄기의 시험이 정한 환경을 git 에 준다(다른 줄기의 시험과 프로세스 환경은 건드리지 않는다)
+    pub(super) fn apply_git_env(cmd: &mut Command) {
+        GIT_ENV.with(|env| {
+            for (key, value) in env.borrow().iter() {
+                match value {
+                    Some(value) => cmd.env(key, value),
+                    None => cmd.env_remove(key),
+                };
+            }
+        });
+    }
+
+    /// 사용자의 git 설정을 가린 동안. 사라지면 되돌린다
+    struct HiddenGitConfig;
+
+    impl Drop for HiddenGitConfig {
+        fn drop(&mut self) {
+            GIT_ENV.with(|env| env.borrow_mut().clear());
+        }
+    }
+
+    /// 이 줄기의 git 이 사용자의 git 설정(전역·시스템)과 이름·메일 환경 변수를 보지 못하게 한다(git 을 처음 쓰는 컴퓨터처럼)
+    fn hide_user_git_config(dir: &Path) -> HiddenGitConfig {
+        let home = dir.join("empty-home");
+        fs::create_dir_all(&home).unwrap();
+        let global = dir.join("empty.gitconfig");
+        fs::write(&global, "").unwrap();
+        let mut env: Vec<(&'static str, Option<std::ffi::OsString>)> =
+            vec![("HOME", Some(home.clone().into())), ("XDG_CONFIG_HOME", Some(home.join(".config").into())), ("GIT_CONFIG_GLOBAL", Some(global.into())), ("GIT_CONFIG_NOSYSTEM", Some("1".into()))];
+        for key in ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "EMAIL", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT"] {
+            env.push((key, None));
+        }
+        GIT_ENV.with(|e| *e.borrow_mut() = env);
+        HiddenGitConfig
     }
 
     /// 깃 저장소 하나(main 가지, 첫 커밋)와, 받은 지시를 무시하고 파일 하나를 쓰는 가짜 에이전트
@@ -1712,6 +1787,125 @@ mod tests {
         assert!(out.verify.is_none() && out.verify_label() == STOPPED_LABEL && out.result_label().contains("검증하지 않았습니다"), "{}", out.result_label());
         assert!(out.agent_log.contains("--- 검증: 검증 실패") && out.agent_log.contains("사용자가 멈춤: 에이전트를 끊었습니다"), "{}", out.agent_log);
         assert!(out.commit.is_some() && out.changed_files == ["src/a.txt"]);
+        let _ = fs::remove_dir_all(code.parent().unwrap());
+    }
+
+    #[test]
+    fn a_retry_whose_agent_fails_does_not_report_the_earlier_check_as_this_runs_check() {
+        let (code, tool) = repo_with_agent("agentfail", "src/a.txt");
+        // 첫 시도는 끝나고 검증에 떨어진다. 다시 맡긴 둘째 시도는 파일을 조금 더 고치다 오류로 끝난다(시간 초과·API 오류 등)
+        fs::write(&tool, "#!/bin/sh\nmkdir -p src && echo more >> src/a.txt\nif [ -f .feedev/tried ]; then echo 'Error: rate limited' >&2; exit 1; fi\ntouch .feedev/tried\necho '한 일: 첫 시도'\n").unwrap();
+        let out = run_task_pipeline(&code, &task("TASK-001"), "claude", &tool, &AgentSettings::default(), None, "echo 'assert failed' >&2; exit 2", 1, claim(&code), &Watch::quiet()).unwrap();
+        assert!(!out.passed && !out.stopped && out.attempts == 2 && out.agent_exit_code == Some(1), "{}", out.agent_log);
+        // 마지막 코드는 검증하지 않았다: 앞 시도의 검증 실패와 마지막 답을 이 실행의 것으로 남기지 않는다(그 결과는 로그에 있다)
+        assert!(out.verify.is_none(), "{:?}", out.verify.as_ref().map(|v| v.summary.clone()));
+        assert_eq!((out.verify_label(), out.task_status()), ("에이전트 실패", "blocked"));
+        assert!(out.result_label().starts_with("에이전트가 끝까지 일하지 못했습니다 — 로그를 확인하십시오"), "{}", out.result_label());
+        assert!(out.final_answer.is_empty(), "{}", out.final_answer);
+        assert!(out.agent_log.contains("--- 검증: 검증 실패") && out.agent_log.contains("--- 에이전트 실패: rate limited ---"), "{}", out.agent_log);
+        // 고치다 만 둘째 시도의 변경까지 커밋하고, 커밋 메시지도 에이전트 실패라고 적는다
+        assert!(out.commit.is_some() && git(&code, &["log", "-1", "--format=%B"]).unwrap().contains("검증: 에이전트 실패 · 시도 2회"), "{:?}", out.commit_error);
+        assert_eq!(fs::read_to_string(code.join("src/a.txt")).unwrap().lines().count(), 2);
+        let _ = fs::remove_dir_all(code.parent().unwrap());
+    }
+
+    #[test]
+    fn a_task_branch_counts_only_the_commits_it_added() {
+        let (code, _) = repo_with_agent("since", "src/a.txt");
+        sh(&code, "git checkout -q -b feedev/task-t-1");
+        // 커밋하지 못한 실행의 작업 가지에는 제 커밋이 없다(가지 끝은 기준 가지의 커밋이다)
+        assert_eq!(commits_since(&code, "main", "feedev/task-t-1"), Some(0));
+        sh(&code, "echo x > a.txt && git add -A && git -c user.name=시험 -c user.email=t@example.com commit -q -m 'feedev: T-1'");
+        assert_eq!(commits_since(&code, "main", "feedev/task-t-1"), Some(1));
+        assert_eq!(commits_since(&code, "feedev/task-t-1", "main"), Some(0));
+        // 모르는 이름이나 옵션처럼 보이는 이름은 읽지 않는다
+        assert_eq!(commits_since(&code, "없는-가지", "feedev/task-t-1"), None);
+        assert_eq!(commits_since(&code, "--all", "feedev/task-t-1"), None);
+        assert_eq!(commits_since(&code, "main", " "), None);
+        let _ = fs::remove_dir_all(code.parent().unwrap());
+    }
+
+    #[test]
+    fn a_task_is_committed_under_feedev_when_no_name_or_email_is_set() {
+        let (code, tool) = repo_with_agent("noident", "src/a.txt");
+        // git 을 처음 쓰는 컴퓨터처럼 사용자의 git 설정을 가리고, 이 저장소에도 이름·메일이 없다.
+        // git 이 이름·메일을 짐작하지도 않는다(user.useConfigOnly: 호스트 이름에 도메인이 없어 짐작하지 못할 때와 같다)
+        sh(&code, "git config --unset user.name && git config --unset user.email && git config user.useConfigOnly true");
+        let _hidden = hide_user_git_config(code.parent().unwrap());
+        // 실제 git 의 오류: 'Author identity unknown'·'Please tell me who you are' 뒤 마지막 줄이 이것이라, 오류 글의 마지막 줄로는 알아보지 못한다
+        let err = git(&code, &["commit", "--allow-empty", "-q", "-m", "x"]).unwrap_err();
+        assert_eq!(err, "fatal: no email was given and auto-detection is disabled");
+        assert!(!commit_identity_given(&code));
+        assert_eq!(commit_identity(&code), FEEDEV_IDENTITY[2]);
+        let out = run_task_pipeline(&code, &task("TASK-001"), "claude", &tool, &AgentSettings::default(), None, "", 0, claim(&code), &Watch::quiet()).unwrap();
+        assert!(out.commit.is_some() && out.commit_error.is_none(), "{:?}", out.commit_error);
+        assert!(out.result_label().contains("에 커밋 ") && !out.result_label().contains("커밋하지 못함"), "{}", out.result_label());
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae> · %cn <%ce>"]).unwrap(), "FEEDEV <feedev@localhost> · FEEDEV <feedev@localhost>");
+        // 바뀐 파일은 작업 가지에 커밋되어 다음 [AI 구현+검증]이 시작 전 확인에서 멈추지 않는다
+        assert!(uncommitted(&code).is_empty() && preflight(&code).is_ok(), "{:?}", uncommitted(&code));
+        // 이름만 비어 있어도('empty ident name') FEEDEV 이름으로 커밋한다. 설정한 메일은 그대로 둔다(빠진 이름만 채운다)
+        sh(&code, "git config user.name '' && git config user.email t@example.com");
+        assert!(!commit_identity_given(&code));
+        assert_eq!(commit_identity(&code), FEEDEV_IDENTITY[0]);
+        let (_, tool2) = repo_with_agent("noident2", "src/b.txt");
+        let next = run_task_pipeline(&code, &task("TASK-002"), "claude", &tool2, &AgentSettings::default(), None, "", 0, claim(&code), &Watch::quiet()).unwrap();
+        assert!(next.commit.is_some(), "{:?}", next.commit_error);
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae>"]).unwrap(), "FEEDEV <t@example.com>");
+        // 이름·메일이 설정에 있으면 그 이름으로 커밋한다(FEEDEV 이름으로 바꾸지 않는다)
+        sh(&code, "git config user.name 시험");
+        assert!(commit_identity_given(&code));
+        assert!(commit_identity(&code).is_empty());
+        let (_, tool3) = repo_with_agent("noident3", "src/c.txt");
+        let third = run_task_pipeline(&code, &task("TASK-003"), "claude", &tool3, &AgentSettings::default(), None, "", 0, claim(&code), &Watch::quiet()).unwrap();
+        assert!(third.commit.is_some(), "{:?}", third.commit_error);
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae>"]).unwrap(), "시험 <t@example.com>");
+        let _ = fs::remove_dir_all(code.parent().unwrap());
+        let _ = fs::remove_dir_all(tool2.parent().unwrap());
+        let _ = fs::remove_dir_all(tool3.parent().unwrap());
+    }
+
+    /// git 이 커밋할 때와 같은 기준으로 본다: 메일만 설정하면 git 이 이름을 짐작해 그 메일로 커밋한다(FEEDEV 메일로 바꾸지 않는다)
+    #[test]
+    fn a_task_is_committed_with_the_configured_email_when_only_the_email_is_set() {
+        let (code, tool) = repo_with_agent("emailonly", "src/a.txt");
+        // 사용자의 git 설정을 가리고, 이 저장소에는 메일만 둔다(이름 설정도 user.useConfigOnly 도 없다)
+        sh(&code, "git config --unset user.name && git config user.email me@corp.example");
+        let _hidden = hide_user_git_config(code.parent().unwrap());
+        // 이름은 git 이 이 컴퓨터의 사용자 이름에서 짐작한 것이다. 짐작하지 못하는 컴퓨터에서만 이름을 FEEDEV 로 채운다
+        let guessed = git(&code, &["var", "GIT_AUTHOR_IDENT"]).ok().map(|ident| ident.split(" <").next().unwrap_or_default().to_string());
+        assert_eq!(commit_identity(&code), if guessed.is_some() { &[][..] } else { FEEDEV_IDENTITY[0] });
+        let name = guessed.unwrap_or_else(|| "FEEDEV".into());
+        let out = run_task_pipeline(&code, &task("TASK-001"), "claude", &tool, &AgentSettings::default(), None, "", 0, claim(&code), &Watch::quiet()).unwrap();
+        assert!(out.commit.is_some() && out.commit_error.is_none(), "{:?}", out.commit_error);
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae> · %cn <%ce>"]).unwrap(), format!("{name} <me@corp.example> · {name} <me@corp.example>"));
+        // 설정이 하나도 없어도 git 이 이름·메일을 짐작해 커밋하는 컴퓨터면 FEEDEV 것으로 바꾸지 않는다
+        sh(&code, "git config --unset user.email");
+        assert_eq!(commit_identity(&code).is_empty(), ["GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"].into_iter().all(|var| git(&code, &["var", var]).is_ok()));
+        // 메일 설정이 없어도 EMAIL 환경 변수가 있으면 git 처럼 그 메일로 커밋한다
+        GIT_ENV.with(|env| env.borrow_mut().push(("EMAIL", Some("env@corp.example".into()))));
+        fs::write(code.join("b.txt"), "b\n").unwrap();
+        commit_task(&code, "", "feedev: EMAIL").unwrap();
+        assert_eq!(git(&code, &["log", "-1", "--format=%ae · %ce"]).unwrap(), "env@corp.example · env@corp.example");
+        let _ = fs::remove_dir_all(code.parent().unwrap());
+    }
+
+    /// git 이 커밋을 거절하면 빠진 쪽만 FEEDEV 이름·메일로 채운다(설정한 이름이나 메일은 커밋에 그대로 남는다)
+    #[test]
+    fn only_the_missing_name_or_email_is_filled_in_when_git_refuses_to_commit() {
+        let (code, _) = repo_with_agent("fillmissing", "src/a.txt");
+        let _hidden = hide_user_git_config(code.parent().unwrap());
+        // git 이 짐작하지 않는 저장소(user.useConfigOnly)에 이름만 있다: 메일만 채운다
+        sh(&code, "git config --unset user.email && git config user.useConfigOnly true");
+        assert_eq!(commit_identity(&code), FEEDEV_IDENTITY[1]);
+        fs::write(code.join("a.txt"), "1\n").unwrap();
+        commit_task(&code, "", "feedev: 1").unwrap();
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae> · %cn <%ce>"]).unwrap(), "시험 <feedev@localhost> · 시험 <feedev@localhost>");
+        // 메일만 있으면 이름만 채운다
+        sh(&code, "git config --unset user.name && git config user.email me@corp.example");
+        assert_eq!(commit_identity(&code), FEEDEV_IDENTITY[0]);
+        fs::write(code.join("a.txt"), "2\n").unwrap();
+        commit_task(&code, "", "feedev: 2").unwrap();
+        assert_eq!(git(&code, &["log", "-1", "--format=%an <%ae> · %cn <%ce>"]).unwrap(), "FEEDEV <me@corp.example> · FEEDEV <me@corp.example>");
         let _ = fs::remove_dir_all(code.parent().unwrap());
     }
 

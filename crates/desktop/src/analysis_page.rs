@@ -13,6 +13,7 @@ use feedev_core::{
     AnalysisReportRecord, AnalysisSource, ApplyDraftRequest, DesignStatus, FileEntry, ProjectDetail, ProjectRepo, RunAnalysisRequest, UpdateProject,
     design::{
         analyze::{self, AccessRule, AsIsReport, CodeFinding, DiscoveredEndpoint, DiscoveredScreen, DraftFile, IdCarry, OpsDependency, RebuildRisk, ScheduledJob, SkippedGroup, StackItem, SynthesizedDraft},
+        checkpoint,
         diff::{self, SemanticDiff},
         spec::{SpecBundle, SpecFile},
         version::NewVersion,
@@ -588,6 +589,32 @@ pub fn access_rule_label(r: &AccessRule) -> String {
     format!("{method}{} {}{roles}", r.pattern, r.access)
 }
 
+/// 접근 규칙의 위치('파일:줄'). 병합에서 같은 상대 경로의 다른 원천 설정으로 가른 규칙이면 몇 번째 분석 대상인지 덧붙인다
+fn access_rule_location(r: &AccessRule) -> String {
+    let at = location_label(&r.file, Some(r.line));
+    if r.origin > 0 { format!("{at}, {}번째 분석 대상", r.origin) } else { at }
+}
+
+/// 분석 화면에 칩으로 보이는 접근 규칙의 수
+const ACCESS_RULE_CHIPS: usize = 6;
+
+/// 분석 화면의 접근 규칙 칩 글: 보이는 글이 같은 규칙(보안 설정 파일마다 따로 남은 같은 규칙)은 한 번만, 앞에서부터 6개까지와
+/// 남은 수('접근 규칙 +N건', 겹침을 뺀 수). 09 보안·권한 설계서와 같은 규칙이다. 위치를 함께 적는 분석 내보내기 글은 규칙마다 적는다
+pub fn access_rule_chips(rules: &[AccessRule]) -> Vec<String> {
+    let mut chips: Vec<String> = Vec::new();
+    for label in rules.iter().map(access_rule_label) {
+        if !chips.contains(&label) {
+            chips.push(label);
+        }
+    }
+    if chips.len() > ACCESS_RULE_CHIPS {
+        let rest = chips.len() - ACCESS_RULE_CHIPS;
+        chips.truncate(ACCESS_RULE_CHIPS);
+        chips.push(format!("접근 규칙 +{rest}건"));
+    }
+    chips
+}
+
 /// 시험 수를 센 분석인지. 예전 분석 기록에는 시험 수가 없다(시험 파일은 있는데 시험 0개 · 빈 시험 파일 없음으로 읽힌다)
 pub fn test_cases_known(a: &AsIsReport) -> bool {
     a.test_files.is_empty() || a.test_cases > 0 || !a.empty_test_files.is_empty()
@@ -943,9 +970,6 @@ pub fn write_question(folder: &Path, plan: &SpecWritePlan) -> String {
     format!("{}에 파일 {total}개를 씁니다(같은 이름 {}개 있음: {}{more}). 같은 이름 파일을 어떻게 할까요?", folder.display(), plan.existing.len(), shown.join(", "))
 }
 
-/// 덮어쓰기 전 체크포인트를 몇 개까지 남길지(서버가 초안을 쓸 때와 같다)
-const CHECKPOINTS_KEPT: usize = 5;
-
 fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
     std::fs::create_dir_all(to).map_err(|e| format!("체크포인트 폴더를 만들지 못했습니다: {e}"))?;
     let entries = std::fs::read_dir(from).map_err(|e| format!("{}를 읽지 못했습니다: {e}", from.display()))?;
@@ -995,16 +1019,8 @@ pub fn checkpoint_before_overwrite(folder: &Path, existing: &[String], draft: bo
     }
     let meta = json!({ "reason": if draft { "초안 내보내기로 design/ 을 덮어쓰기 전" } else { "내보내기로 파일을 덮어쓰기 전" }, "at": chrono::Utc::now().to_rfc3339(), "files": existing });
     let _ = std::fs::write(slot.join("checkpoint.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
-    // 같은 종류는 최근 것만 남긴다
-    if let Ok(entries) = std::fs::read_dir(&base) {
-        let mut names: Vec<String> = entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with(&format!("{prefix}-"))).collect();
-        names.sort();
-        if names.len() > CHECKPOINTS_KEPT {
-            for old in &names[..names.len() - CHECKPOINTS_KEPT] {
-                let _ = std::fs::remove_dir_all(base.join(old));
-            }
-        }
-    }
+    // 같은 종류는 최근 것만 남긴다. 서버가 초안을 쓸 때와 같은 규칙이다: 이름(지역 시각) 대신 만든 때(at)로 고르고, 방금 남긴 것은 지우지 않는다
+    checkpoint::prune(&base, prefix, checkpoint::KEPT, &slot);
     Ok(Some(format!(".feedev/checkpoint/{name}")))
 }
 
@@ -1114,8 +1130,10 @@ pub fn analysis_markdown(rep: &AnalysisReportRecord, source: Option<&AnalysisSou
     md.push_str(&format!("- 인증 신호: {}\n", joined_or(&a.auth_signals, none)));
     if !a.access_rules.is_empty() {
         md.push_str("- 접근 규칙(보안 설정에서 읽음):\n");
-        for r in a.access_rules.iter().take(CAP) {
-            md.push_str(&format!("  - {} — {}\n", access_rule_label(r), location_label(&r.file, Some(r.line))));
+        // 같은 규칙·위치·원천의 줄은 한 번만 적고, 상한은 거른 뒤의 줄로 센다
+        let mut seen = BTreeSet::new();
+        for row in a.access_rules.iter().map(|r| format!("  - {} — {}\n", access_rule_label(r), access_rule_location(r))).filter(|row| seen.insert(row.clone())).take(CAP) {
+            md.push_str(&row);
         }
     }
     md.push_str(&format!("- 외부 연계: {}\n", joined_or(&a.integrations, none)));
@@ -2070,10 +2088,7 @@ impl AnalysisView {
         }
         meta = if a.auth_signals.is_empty() { meta.child(chip(format!("인증 신호: {none}"), cx)) } else { meta.children(a.auth_signals.iter().map(|s| chip(format!("인증: {s}"), cx))) };
         // 보안 설정에서 읽은 접근 규칙은 인증 칩 옆에 둔다
-        meta = meta.children(a.access_rules.iter().take(6).map(|r| chip(access_rule_label(r), cx)));
-        if a.access_rules.len() > 6 {
-            meta = meta.child(chip(format!("접근 규칙 +{}건", a.access_rules.len() - 6), cx));
-        }
+        meta = meta.children(access_rule_chips(&a.access_rules).into_iter().map(|label| chip(label, cx)));
         meta = if a.integrations.is_empty() { meta.child(chip(format!("외부 연계: {none}"), cx)) } else { meta.children(a.integrations.iter().map(|s| chip(format!("연계: {s}"), cx))) };
         meta = meta.children(a.background_jobs.iter().map(|job| chip(format!("비동기: {job}"), cx)));
         if a.files_scanned > 0 {
@@ -2839,7 +2854,7 @@ mod tests {
 
     // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
     use super::{
-        DraftTab, FIRST_VERSION_NOTE, MAX_SEND_BYTES, access_rule_label, analysis_block_reason, analysis_json, analysis_markdown, carry_text, checkpoint_before_overwrite, compare_draft_files, decision_questions,
+        DraftTab, FIRST_VERSION_NOTE, MAX_SEND_BYTES, access_rule_chips, access_rule_label, analysis_block_reason, analysis_json, analysis_markdown, carry_text, checkpoint_before_overwrite, compare_draft_files, decision_questions,
         draft_model, draft_rows, draft_written_message, empty_report_reason, empty_signal_word, env_in_ops, explain_send_error, finding_label, folders_overlap, job_label, leftover_design_files, load_sources_from, location_label, missed_count,
         git_carry_note, missing_api, openable, ops_label, other_debt_notes, partial_line, read_source, remember_source_in, report_source, retired_chip_label, screen_label, severity_counts, skipped_label, sorted_risks,
         source_label, split_location, stack_label, still_selected, test_cases_known, test_chip_label, tests_missing, time_in, too_big_message, version_created_message, write_files, write_question,
@@ -3272,6 +3287,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 앞서 남긴 체크포인트의 이름이 지금보다 늦어도(시간대를 서쪽으로 옮김·서머타임 끝·시계 역보정) 방금 남긴 백업과
+    /// 서버가 방금 옮긴 최신 슬롯은 남는다. 오래된 것은 이름이 아니라 만든 때(checkpoint.json 의 at)로 고른다(서버와 같은 규칙)
+    #[test]
+    fn the_backup_just_made_and_the_servers_latest_slot_survive_pruning() {
+        let dir = temp_dir("checkpoint-order");
+        std::fs::create_dir_all(dir.join("design")).unwrap();
+        std::fs::write(dir.join("design/model.json"), "{\"before\":true}").unwrap();
+        let base = dir.join(".feedev/checkpoint");
+        let slot = |name: &str, at: &str| {
+            std::fs::create_dir_all(base.join(name).join("design")).unwrap();
+            std::fs::write(base.join(name).join("checkpoint.json"), json!({ "reason": "앞서 남긴 것", "at": at }).to_string()).unwrap();
+        };
+        // 동쪽 시간대에서 남긴 다섯: 이름은 지금보다 늦지만 만든 때는 이르다
+        for i in 0..5 {
+            slot(&format!("draft-29991231-23590{i}"), &format!("2001-01-01T00:00:0{i}Z"));
+        }
+        // 서버가 방금 옮긴 슬롯(서쪽으로 옮긴 뒤라 이름이 가장 이르다)
+        slot("draft-20000101-000000", &chrono::Utc::now().to_rfc3339());
+        let draft = vec![SpecFile { path: "design/model.json".into(), content: "{\"after\":true}".into() }];
+        let msg = write_files(&dir, &draft, WriteMode::Overwrite, true, "초안 파일").unwrap();
+        let kept = msg.split("덮어쓰기 전 내용은 ").nth(1).and_then(|t| t.split("에 남겼습니다").next()).unwrap_or_default().to_string();
+        assert!(kept.starts_with(".feedev/checkpoint/draft-"), "{msg}");
+        assert_eq!(std::fs::read_to_string(dir.join(&kept).join("design/model.json")).ok().as_deref(), Some("{\"before\":true}"), "방금 남긴 백업이 남아 있음: {msg}");
+        assert_eq!(std::fs::read_to_string(dir.join("design/model.json")).unwrap(), "{\"after\":true}");
+        let mut drafts: Vec<String> = std::fs::read_dir(&base).unwrap().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with("draft-")).collect();
+        drafts.sort();
+        assert!(base.join("draft-20000101-000000").is_dir(), "서버가 방금 옮긴 슬롯이 남아 있음: {drafts:?}");
+        // 방금 남긴 것 + 만든 때가 늦은 넷(서버 슬롯, 2001-01-01 의 02·03·04초). 이른 둘만 지움
+        assert_eq!(drafts.len(), 5, "{drafts:?}");
+        assert!(!base.join("draft-29991231-235900").exists() && !base.join("draft-29991231-235901").exists() && base.join("draft-29991231-235902").is_dir(), "{drafts:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn server_source_comes_before_the_local_cache() {
         let mut rep = report(Vec::new(), 0);
@@ -3298,6 +3346,24 @@ mod tests {
         assert_eq!(partial_line(&a).unwrap(), "부분 분석: 3개 파일·폴더를 읽지 못했습니다");
         assert_eq!(skipped_label(&a.skipped[0]), "크기 상한(512KB)을 넘어 읽지 않은 파일 2개 (예: src/Big.java)");
         assert_eq!(empty_signal_word(&a), "감지 못함");
+    }
+
+    /// 보안 설정 파일마다 따로 남은 같은 규칙은 칩 하나로 보이고, '접근 규칙 +N건'도 겹침을 뺀 수로 센다(09 보안·권한 설계서와 같은 규칙)
+    #[test]
+    fn access_rule_chips_show_each_rule_text_once() {
+        let rule = |method: &str, pattern: &str, access: &str, file: &str, line: usize| AccessRule { method: method.into(), pattern: pattern.into(), access: access.into(), file: file.into(), line, ..Default::default() };
+        let two_files = [rule("", "/api/**", "인증 필요", "ApiSecurity.java", 12), rule("", "/api/**", "인증 필요", "NoticeSecurity.java", 9), rule("GET", "/api/notices/**", "공개", "NoticeSecurity.java", 8)];
+        assert_eq!(access_rule_chips(&two_files), vec!["/api/** 인증 필요".to_string(), "GET /api/notices/** 공개".into()]);
+        // 규칙 글 8가지가 두 파일에 한 번씩(16건): 앞 6가지와 남은 2가지
+        let many: Vec<AccessRule> = ["A", "B"].into_iter().flat_map(|file| (1..=8).map(move |k| rule("", &format!("/p{k}/**"), "인증 필요", file, k))).collect();
+        let chips = access_rule_chips(&many);
+        assert_eq!(chips.len(), 7, "{chips:?}");
+        assert_eq!(chips[..6], (1..=6).map(|k| format!("/p{k}/** 인증 필요")).collect::<Vec<_>>()[..]);
+        assert_eq!(chips[6], "접근 규칙 +2건");
+        // 메서드·접근·역할이 다르면 다른 규칙이다
+        let roles = AccessRule { roles: vec!["ADMIN".into()], ..rule("", "/api/**", "역할 필요", "A", 3) };
+        assert_eq!(access_rule_chips(&[rule("", "/api/**", "인증 필요", "A", 1), rule("POST", "/api/**", "인증 필요", "A", 2), roles]).len(), 3);
+        assert!(access_rule_chips(&[]).is_empty());
     }
 
     #[test]
@@ -3388,6 +3454,55 @@ mod tests {
         }
         let unseen = md.find("## 이 분석이 보지 않은 것").unwrap();
         assert!(md.find("읽지 않음(결과에 빠짐)").unwrap() > unseen, "건너뛴 범위는 '이 분석이 보지 않은 것'에 든다");
+    }
+
+    /// 병합에서 같은 상대 경로의 두 원천 보안 설정을 가르면 두 원천에 공통인 규칙도 둘 다 남는다. 분석 글은 뒤 원천의 규칙에 몇 번째
+    /// 분석 대상인지 덧붙여 가르고, 같은 규칙·위치·원천의 줄은 한 번만 적는다(앞 200줄 상한도 거른 뒤로 센다). 원천 표시가 없는 분석의 글은 예전과 같다
+    #[test]
+    fn analysis_markdown_tells_apart_merged_sources_of_the_same_security_file() {
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let rule = |pattern: &str, access: &str, line: usize| AccessRule { pattern: pattern.into(), access: access.into(), file: cfg.into(), line, ..Default::default() };
+        let part = |rules: Vec<AccessRule>| AsIsReport { access_rules: rules, access_rules_ordered: true, ..Default::default() };
+        // 분석 글의 접근 규칙 줄만 꺼낸다
+        let rule_lines = |as_is: &AsIsReport| -> Vec<String> {
+            let mut rep = report(Vec::new(), 0);
+            rep.as_is = as_is.clone();
+            let md = analysis_markdown(&rep, None, None);
+            md.split_once("- 접근 규칙(보안 설정에서 읽음):\n").map(|(_, rest)| rest.lines().take_while(|l| l.starts_with("  - ")).map(str::to_string).collect()).unwrap_or_default()
+        };
+        let a = part(vec![rule("/login", "공개", 4), rule("/api/**", "인증 필요", 5)]);
+        let b = part(vec![rule("/login", "공개", 4), rule("/api/**", "공개", 5)]);
+        let merged = feedev_core::design::analyze::merge_as_is_reports(vec![a.clone(), b.clone()]);
+        assert_eq!(merged.access_rules.len(), 4, "두 원천에 공통인 규칙도 병합 결과에는 둘 다 남는다: {:?}", merged.access_rules);
+        assert_eq!(
+            rule_lines(&merged),
+            [
+                format!("  - /login 공개 — {cfg}:4"),
+                format!("  - /api/** 인증 필요 — {cfg}:5"),
+                format!("  - /login 공개 — {cfg}:4, 2번째 분석 대상"),
+                format!("  - /api/** 공개 — {cfg}:5, 2번째 분석 대상"),
+            ]
+        );
+        // 반대 차례도 줄마다 한 번씩이고, 뒤 원천의 규칙에만 원천 표시가 붙는다
+        let reversed = rule_lines(&feedev_core::design::analyze::merge_as_is_reports(vec![b.clone(), a.clone()]));
+        assert_eq!(reversed.iter().collect::<std::collections::BTreeSet<_>>().len(), 4, "{reversed:?}");
+        assert_eq!(reversed.iter().filter(|l| l.ends_with(", 2번째 분석 대상")).cloned().collect::<Vec<_>>(), [format!("  - /login 공개 — {cfg}:4, 2번째 분석 대상"), format!("  - /api/** 인증 필요 — {cfg}:5, 2번째 분석 대상")]);
+        // 같은 규칙·위치·원천의 줄은 한 번만
+        let mut twice = merged.clone();
+        twice.access_rules.extend(merged.access_rules.clone());
+        assert_eq!(rule_lines(&twice), rule_lines(&merged));
+        // 원천 표시가 없는 분석의 글은 예전과 같다(규칙마다 '규칙 — 파일:줄')
+        let plain = part(vec![
+            rule("/login", "공개", 4),
+            AccessRule { method: "POST".into(), roles: vec!["ADMIN".into()], ..rule("/api/admin/**", "역할 필요", 5) },
+            AccessRule { any_request: true, ..rule("/**", "인증 필요", 6) },
+        ]);
+        let before: Vec<String> = plain.access_rules.iter().map(|r| format!("  - {} — {}", access_rule_label(r), location_label(&r.file, Some(r.line)))).collect();
+        assert_eq!(rule_lines(&plain), before);
+        assert_eq!(rule_lines(&feedev_core::design::analyze::merge_as_is_reports(vec![plain.clone(), plain.clone()])), before, "같은 원천을 두 번 합쳐도 같다");
+        // 앞 200줄만 적는 상한은 겹침을 거른 뒤의 줄로 센다
+        let many = part((1..=250).flat_map(|k| [rule(&format!("/p{k}/**"), "인증 필요", k), rule(&format!("/p{k}/**"), "인증 필요", k)]).collect());
+        assert_eq!(rule_lines(&many), (1..=200).map(|k| format!("  - /p{k}/** 인증 필요 — {cfg}:{k}")).collect::<Vec<_>>());
     }
 
     #[test]

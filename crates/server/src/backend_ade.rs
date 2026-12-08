@@ -3044,6 +3044,9 @@ const COMPARE_MAX_IGNORED: usize = 50;
 const SECRET_NAME_PARTS: [&str; 10] = ["password", "passwd", "pwd", "secret", "token", "apikey", "credential", "privatekey", "jwt", "sessionid"];
 /// 가린 비밀값 자리에 두는 글
 const SECRET_HIDDEN: &str = "(비밀값 · 저장하지 않음)";
+/// 저장한 동작 비교 결과를 가린 규칙의 판(`equivalence_checks.secrets_rule`). 가리는 규칙을 넓히면 올린다.
+/// 서버가 시작할 때 이보다 낮은 판으로 저장한 결과를 다시 가려 써 둔다(`rehide_saved_secrets`)
+const SECRETS_RULE: i16 = 1;
 
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -3325,9 +3328,18 @@ fn hide_secrets(v: &mut Value, inside: bool) {
     }
 }
 
-/// 차이 목록에서 비밀값 칸 자리(`user.token`, `items[0].password`)의 두 값을 가린다
+/// 차이 목록에서 비밀값 칸 자리(`user.token`, `items[0].password`)의 두 값을 가린다.
+/// Location 차이는 두 주소의 쿼리·조각에서 비밀값 이름의 값을 가린다(`/cb?token=…` → `/cb?token=(비밀값 · 저장하지 않음)`)
 fn hide_secret_diffs(diffs: &mut [Value]) {
     for d in diffs.iter_mut() {
+        if s(d, "kind") == "header" && s(d, "path") == "location" {
+            for side in ["asIs", "toBe"] {
+                if let Some(text) = d[side].as_str() {
+                    d[side] = json!(hide_secret_text(text));
+                }
+            }
+            continue;
+        }
         if !matches!(s(d, "kind"), "value" | "missing" | "extra") {
             continue;
         }
@@ -3340,6 +3352,715 @@ fn hide_secret_diffs(diffs: &mut [Value]) {
             }
         }
     }
+}
+
+/// 칸 이름으로 보는 글자 수의 한도(그보다 긴 따옴표 글·낱말은 칸 이름으로 보지 않는다)
+const SECRET_KEY_MAX: usize = 128;
+
+/// 따옴표 글의 끝: (닫는 따옴표 다음 자리, 닫혔는지). 닫지 않았으면(한도에서 잘림) 글 끝이다. `\` 뒤 글자는 건너뛴다
+fn quoted_end(b: &[u8], start: usize) -> (usize, bool) {
+    let quote = b[start];
+    let mut i = start + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            c if c == quote => return (i + 1, true),
+            _ => i += 1,
+        }
+    }
+    (b.len(), false)
+}
+
+/// 그 자리 뒤(빈칸·줄바꿈 건너뜀)에 ':' 이 오는지. 따옴표 글이나 낱말이 칸 이름인지 볼 때 쓴다
+fn colon_follows(b: &[u8], mut i: usize) -> bool {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    b.get(i) == Some(&b':')
+}
+
+/// 칸 이름에 쓰는 글자(폼·쿼리의 `user[password]`, 퍼센트 부호로 적은 `access%5Ftoken` 도)
+fn secret_key_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'[' | b']' | b'%')
+}
+
+/// `sep`('=' 또는 ':') 바로 앞의 칸 이름(앞의 빈칸은 건너뜀): 따옴표로 묶은 이름(`"access_token"`)이나 이름 글자가 이어진 낱말.
+/// (칸 이름이 시작하는 자리(따옴표로 묶었으면 여는 따옴표), 칸 이름)
+fn key_before(text: &str, sep: usize) -> Option<(usize, &str)> {
+    let b = text.as_bytes();
+    let mut end = sep;
+    while end > 0 && matches!(b[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    let last = *b.get(end.checked_sub(1)?)?;
+    if last == b'"' || last == b'\'' {
+        let close = end - 1;
+        let floor = close.saturating_sub(SECRET_KEY_MAX);
+        let mut j = close;
+        while j > floor {
+            j -= 1;
+            if b[j] == last && (j == 0 || b[j - 1] != b'\\') {
+                return Some((j, &text[j + 1..close]));
+            }
+        }
+        return None;
+    }
+    let mut start = end;
+    while start > 0 && end - start < SECRET_KEY_MAX && secret_key_byte(b[start - 1]) {
+        start -= 1;
+    }
+    (start < end).then(|| (start, &text[start..end]))
+}
+
+/// 그 자리가 든 줄의 처음과 끝(줄바꿈 글자 자리. 마지막 줄이면 글 끝)
+fn line_bounds(b: &[u8], at: usize) -> (usize, usize) {
+    let start = b[..at].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
+    let end = b[at..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| at + p);
+    (start, end)
+}
+
+/// `from`..`end` 에서 끝의 빈칸(줄바꿈 글자 포함)을 뺀 끝
+fn trim_end_at(b: &[u8], from: usize, mut end: usize) -> usize {
+    while end > from && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    end
+}
+
+/// 빈칸을 뺀 자리를 가릴 자리에 더한다(비었거나 이미 가린 글은 그대로)
+fn push_trimmed(text: &str, from: usize, to: usize, spans: &mut Vec<(usize, usize)>) {
+    let b = text.as_bytes();
+    let mut start = from;
+    while start < to && b[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let end = trim_end_at(b, start, to);
+    if start < end && !text[start..end].starts_with(SECRET_HIDDEN) {
+        spans.push((start, end));
+    }
+}
+
+/// YAML 여러 줄 글의 머리(`|`, `>-`, `|2` 등. 뒤에 주석이 와도 된다)인지
+fn block_scalar_header(rest: &[u8]) -> bool {
+    let Some((&first, tail)) = rest.split_first() else { return false };
+    if !matches!(first, b'|' | b'>') {
+        return false;
+    }
+    let mut i = 0;
+    while i < tail.len() && matches!(tail[i], b'+' | b'-' | b'1'..=b'9') {
+        i += 1;
+    }
+    while i < tail.len() && matches!(tail[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i == tail.len() || tail[i] == b'#'
+}
+
+/// 비밀값 칸 이름 줄(끝 자리 `from`) 다음에 오는 그 값의 줄들(YAML)의 끝: 칸 이름 자리(`col`)보다 더 들여쓴 줄과 같은 자리의 `- ` 목록 줄.
+/// 빈 줄은 사이에 끼어도 된다. 값 줄이 없으면 `from` 이다
+fn yaml_block_end(b: &[u8], from: usize, col: usize) -> usize {
+    let n = b.len();
+    let mut end = from;
+    let mut at = from;
+    while at < n {
+        let start = at + 1;
+        let line_end = b[start..].iter().position(|&c| c == b'\n').map_or(n, |p| start + p);
+        let mut k = start;
+        while k < line_end && matches!(b[k], b' ' | b'\t') {
+            k += 1;
+        }
+        if k < trim_end_at(b, k, line_end) {
+            let item = b[k] == b'-' && (k + 1 >= line_end || b[k + 1].is_ascii_whitespace());
+            if k - start < col || (k - start == col && !item) {
+                break;
+            }
+            end = line_end;
+        }
+        at = line_end;
+    }
+    end
+}
+
+/// YAML 줄에서 칸 이름 뒤 ':' 자리(`user: kim`, `"user": kim`). 칸 이름이 없으면(값만 있는 줄) 없다
+fn yaml_key_colon(b: &[u8], k: usize, end: usize) -> Option<usize> {
+    let ends_key = |p: usize| b[p] == b':' && (p + 1 >= end || matches!(b[p + 1], b' ' | b'\t'));
+    if matches!(b.get(k), Some(b'"' | b'\'')) {
+        let (mut p, closed) = quoted_end(b, k);
+        if !closed || p > end {
+            return None;
+        }
+        while p < end && matches!(b[p], b' ' | b'\t') {
+            p += 1;
+        }
+        return (p < end && ends_key(p)).then_some(p);
+    }
+    for p in k..end {
+        if ends_key(p) {
+            return (p > k).then_some(p);
+        }
+        // 주석 뒤는 보지 않는다
+        if b[p] == b'#' && p > k && matches!(b[p - 1], b' ' | b'\t') {
+            return None;
+        }
+    }
+    None
+}
+
+/// 비밀값 칸의 YAML 값 줄들(`from` 뒤부터 `to` 까지)의 값을 가린다. 여러 줄 글(`scalar`)이면 줄마다 통째로,
+/// 아니면 목록 표시(`- `)와 칸 이름(`user:`)은 남기고 그 값만(JSON 묶음 안처럼 참거짓·null 은 남김)
+fn hide_yaml_block(text: &str, from: usize, to: usize, scalar: bool, spans: &mut Vec<(usize, usize)>) {
+    let b = text.as_bytes();
+    let mut at = from;
+    while at < to {
+        let start = at + 1;
+        let line_end = b[start..to].iter().position(|&c| c == b'\n').map_or(to, |p| start + p);
+        at = line_end;
+        let mut k = start;
+        while k < line_end && matches!(b[k], b' ' | b'\t') {
+            k += 1;
+        }
+        let end = trim_end_at(b, k, line_end);
+        if !scalar {
+            while k < end && b[k] == b'-' && (k + 1 >= end || matches!(b[k + 1], b' ' | b'\t')) {
+                k += 1;
+                while k < end && matches!(b[k], b' ' | b'\t') {
+                    k += 1;
+                }
+            }
+            if let Some(colon) = yaml_key_colon(b, k, end) {
+                k = colon + 1;
+                while k < end && matches!(b[k], b' ' | b'\t') {
+                    k += 1;
+                }
+            }
+            if matches!(&text[k..end], "true" | "false" | "null" | "~") {
+                continue;
+            }
+        }
+        push_trimmed(text, k, end, spans);
+    }
+}
+
+/// 꼬리표가 끝나는 '>' 다음 자리(속성 값의 따옴표 안은 건너뜀). 없으면 글 끝
+fn tag_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b'>' => return i + 1,
+            b'"' | b'\'' => i = quoted_end(b, i).0,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+/// 이름 뒤(`from`)가 '>' 까지 속성 꼴(이름, '=', 따옴표 값, '/')뿐인지. 글 속의 `a<tokenLimit && b>0` 같은 비교를 꼬리표로 보지 않는다
+fn tag_like(b: &[u8], mut i: usize) -> bool {
+    while i < b.len() {
+        match b[i] {
+            b'>' => return true,
+            b'"' | b'\'' => i = quoted_end(b, i).0,
+            c if c.is_ascii_whitespace() || c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':' | b'=' | b'/') => i += 1,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// XML 꼬리표 이름 글자
+fn tag_name_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':')
+}
+
+/// 꼬리표 차례가 없음(`XmlLinks`·`XmlCloses`)
+const XML_NONE: usize = usize::MAX;
+
+/// 꼬리표가 기다리는 것(`XmlWaits` 의 묶음 번호): 따옴표 밖의 '>', `"` 안의 닫는 `"`, 그 안에서 `\` 다음 글자, `'` 안의 닫는 `'`, 그 안에서 `\` 다음 글자,
+/// 주석 끝 `-->`, CDATA 끝 `]]>`, 다음 '<'
+const XML_TAG: usize = 0;
+const XML_DQ: usize = 1;
+const XML_DQ_ESC: usize = 2;
+const XML_SQ: usize = 3;
+const XML_SQ_ESC: usize = 4;
+const XML_COMMENT: usize = 5;
+const XML_CDATA: usize = 6;
+const XML_NEXT: usize = 7;
+
+/// 같은 것을 기다리는 꼬리표 묶음들(`XmlLinks::new`). 묶음마다 처음·끝 꼬리표를 두고 그 사이를 `link` 로 이어, 묶음째 옮기고 붙인다
+struct XmlWaits {
+    first: [usize; 8],
+    last: [usize; 8],
+    /// 꼬리표(차례)마다 같은 묶음의 다음 꼬리표
+    link: Vec<usize>,
+}
+
+impl XmlWaits {
+    /// 새 꼬리표 `k` 를 묶음 `to` 끝에 넣는다
+    fn push(&mut self, to: usize, k: usize) {
+        debug_assert_eq!(k, self.link.len());
+        self.link.push(XML_NONE);
+        if self.first[to] == XML_NONE {
+            self.first[to] = k;
+        } else {
+            self.link[self.last[to]] = k;
+        }
+        self.last[to] = k;
+    }
+
+    /// 묶음 `from` 을 묶음 `to` 끝에 붙인다(`from` 은 빈다)
+    fn join(&mut self, to: usize, from: usize) {
+        if self.first[from] == XML_NONE {
+            return;
+        }
+        if self.first[to] == XML_NONE {
+            self.first[to] = self.first[from];
+        } else {
+            self.link[self.last[to]] = self.first[from];
+        }
+        self.last[to] = self.last[from];
+        self.first[from] = XML_NONE;
+    }
+
+    /// 두 묶음을 맞바꾼다
+    fn swap(&mut self, a: usize, b: usize) {
+        self.first.swap(a, b);
+        self.last.swap(a, b);
+    }
+
+    /// 묶음 `g` 의 꼬리표마다
+    fn each(&self, g: usize, mut f: impl FnMut(usize)) {
+        let mut k = self.first[g];
+        while k != XML_NONE {
+            f(k);
+            k = self.link[k];
+        }
+    }
+}
+
+/// 글 속 '<' 마다, 닫는 꼬리표 찾기가 그 자리의 꼬리표(주석·CDATA·처리 지시 등도)를 읽은 뒤 다음에 닿는 '<' 와 그 꼬리표가 '/>' 로 끝나는지.
+/// 다음에 닿는 '<' 는 그 꼬리표 자리로만 정해진다(찾는 이름·깊이와 상관없다). 꼬리표마다 끝을 따로 찾지 않고 글을 한 번만 훑는다:
+/// 같은 것(따옴표 밖의 '>', 닫는 따옴표, `\` 다음 글자, 주석·CDATA 끝, 다음 '<')을 기다리는 꼬리표들을 묶어 두고 글자마다 묶음째 넘긴다.
+/// 읽는 규칙은 꼬리표 끝(`tag_end`)·따옴표 글 끝(`quoted_end`)과 같다
+struct XmlLinks {
+    /// '<' 자리(앞에서부터)
+    at: Vec<usize>,
+    /// 다음에 닿는 '<' 의 차례(`at` 의 번호). 글 끝까지 없거나 닫지 않은 주석·CDATA 면 `XML_NONE`
+    next: Vec<usize>,
+    /// 꼬리표가 '/>' 로 끝나는지('>' 를 못 만나고 글이 끝났으면 글이 '/>' 로 끝나는지)
+    empty: Vec<bool>,
+}
+
+impl XmlLinks {
+    fn new(text: &str) -> Self {
+        let b = text.as_bytes();
+        let mut links = XmlLinks { at: Vec::new(), next: Vec::new(), empty: Vec::new() };
+        let mut waits = XmlWaits { first: [XML_NONE; 8], last: [XML_NONE; 8], link: Vec::new() };
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'\\' {
+                // 따옴표 안의 `\` 는 다음 글자를 건너뛰게 한다(건너뛸 차례였으면 이 `\` 를 건너뛴다)
+                waits.swap(XML_DQ, XML_DQ_ESC);
+                waits.swap(XML_SQ, XML_SQ_ESC);
+            } else {
+                match c {
+                    // 따옴표 밖에서 '>' 를 기다리던 꼬리표는 여기서 끝나고 다음 '<' 를 기다린다
+                    b'>' => {
+                        let empty = i > 0 && b[i - 1] == b'/';
+                        waits.each(XML_TAG, |k| links.empty[k] = empty);
+                        waits.join(XML_NEXT, XML_TAG);
+                    }
+                    // 따옴표 밖이면 따옴표 글로 들어가고, 그 따옴표 글 안이면 나온다
+                    b'"' => waits.swap(XML_TAG, XML_DQ),
+                    b'\'' => waits.swap(XML_TAG, XML_SQ),
+                    _ => {}
+                }
+                // `\` 다음 글자를 건너뛴 따옴표 글은 다시 닫는 따옴표를 기다린다
+                waits.join(XML_DQ, XML_DQ_ESC);
+                waits.join(XML_SQ, XML_SQ_ESC);
+            }
+            // 주석·CDATA 끝을 기다리던 꼬리표는 그 끝 다음부터 다음 '<' 를 기다린다
+            if c == b'-' && b[i..].starts_with(b"-->") {
+                waits.join(XML_NEXT, XML_COMMENT);
+            }
+            if c == b']' && b[i..].starts_with(b"]]>") {
+                waits.join(XML_NEXT, XML_CDATA);
+            }
+            if c == b'<' {
+                // 다음 '<' 를 기다리던 꼬리표는 여기에 닿는다
+                let here = links.at.len();
+                waits.each(XML_NEXT, |k| links.next[k] = here);
+                waits.first[XML_NEXT] = XML_NONE;
+                // 이 꼬리표를 읽기 시작한다(이름 글자는 꼬리표 끝 찾기에 상관없다)
+                links.at.push(i);
+                links.next.push(XML_NONE);
+                links.empty.push(false);
+                let wait = if b[i..].starts_with(b"<!--") {
+                    XML_COMMENT
+                } else if b[i..].starts_with(b"<![CDATA[") {
+                    XML_CDATA
+                } else {
+                    XML_TAG
+                };
+                waits.push(wait, here);
+            }
+        }
+        // '>' 를 못 만나고 글이 끝난 꼬리표는 글 끝에서 끝난다
+        let empty = b.ends_with(b"/>");
+        for wait in [XML_TAG, XML_DQ, XML_DQ_ESC, XML_SQ, XML_SQ_ESC] {
+            waits.each(wait, |k| links.empty[k] = empty);
+        }
+        links
+    }
+
+    /// 꼬리표 `k` 가 닫는 꼬리표 찾기의 깊이를 바꾸면 그 이름과 변화(여는 +1, 닫는 -1). 주석·CDATA, 이름 없는 꼬리표, 스스로 닫는 여는 꼬리표는 바꾸지 않는다
+    fn change<'a>(&self, text: &'a str, k: usize) -> Option<(&'a str, isize)> {
+        let b = text.as_bytes();
+        let t = self.at[k];
+        if b[t..].starts_with(b"<!--") || b[t..].starts_with(b"<![CDATA[") {
+            return None;
+        }
+        let close = b.get(t + 1) == Some(&b'/');
+        let start = if close { t + 2 } else { t + 1 };
+        let mut end = start;
+        while end < b.len() && tag_name_byte(b[end]) {
+            end += 1;
+        }
+        let change = if close { -1 } else if self.empty[k] { 0 } else { 1 };
+        (end > start && change != 0).then_some((&text[start..end], change))
+    }
+}
+
+/// 글 하나를 가리는 동안 비밀값 이름 요소의 짝이 되는 닫는 꼬리표를 찾는다. 찾는 자리는 그 자리부터 꼬리표를 차례로 읽어 같은 이름의 깊이를 세다가
+/// 0 이 되는 첫 닫는 꼬리표다(같은 이름 요소가 안에 또 있으면 센다. 주석·CDATA 는 건너뛰고 속성 따옴표 안의 '>'·'<' 는 꼬리표로 보지 않는다).
+/// 처음 찾을 때 꼬리표마다 다음에 닿는 꼬리표를 만들고(`XmlLinks`), 찾는 자리에서 그것을 따라 처음 지나는 꼬리표들만 길로 남긴다(꼬리표마다 한 길에만).
+/// 길에는 이름마다 그 이름 꼬리표를 지난 뒤의 깊이 합(여는 +1, 닫는 -1)을 남기고, 닫는 꼬리표는 (이름, 깊이 합)으로 찾아 둔다.
+/// 그래서 닫는 꼬리표가 없는 꼬리표가 많은 글(`--password <password>` 도움말, `Bearer <token>` 자리표시)이나 서로 다른 비밀값 이름이 많은 글도
+/// 다시 훑지 않는다. 걸리는 시간은 글 길이에, 남기는 것은 꼬리표 수에 비례한다
+#[derive(Default)]
+struct XmlCloses<'a> {
+    /// 처음 찾을 때 만든다
+    links: Option<XmlLinks>,
+    /// 꼬리표(차례)마다 든 길. 아직 지나지 않았으면 `XML_NONE`
+    path: Vec<usize>,
+    /// 길마다 끝에서 이어지는 꼬리표(앞서 남긴 다른 길의). 글 끝이나 닫지 않은 주석·CDATA 에서 끝났으면 없다
+    joins: Vec<Option<usize>>,
+    /// (길, 이름) → 그 길에서 그 이름의 여는·닫는 꼬리표(차례)와 그 꼬리표를 지난 뒤의 깊이 합(길의 처음을 0 으로)
+    depths: HashMap<(usize, &'a str), Vec<(usize, isize)>>,
+    /// (길, 이름, 깊이 합) → 그 길에서 지난 뒤의 깊이 합이 그 값인 그 이름의 닫는 꼬리표(차례)
+    closes: HashMap<(usize, &'a str, isize), Vec<usize>>,
+}
+
+impl<'a> XmlCloses<'a> {
+    /// `from` 부터 이름이 `name` 인 요소의 짝이 되는 닫는 꼬리표 자리. 없으면(잘린 본문 등) 없다(같은 글을 두고 되풀이해 부른다)
+    fn find(&mut self, text: &'a str, from: usize, name: &'a str) -> Option<usize> {
+        let links = self.links.get_or_insert_with(|| XmlLinks::new(text));
+        if self.path.len() < links.at.len() {
+            self.path = vec![XML_NONE; links.at.len()];
+        }
+        // 그 자리부터 처음 닿는 '<'
+        let mut k = links.at.partition_point(|&t| t < from);
+        if k == links.at.len() {
+            return None;
+        }
+        // 처음 지나는 꼬리표들은 새 길로 남긴다(앞서 남긴 길의 꼬리표에 닿거나 끝날 때까지)
+        if self.path[k] == XML_NONE {
+            let id = self.joins.len();
+            let mut j = k;
+            let joined = loop {
+                if self.path[j] != XML_NONE {
+                    break Some(j);
+                }
+                self.path[j] = id;
+                if let Some((tag, change)) = links.change(text, j) {
+                    let steps = self.depths.entry((id, tag)).or_default();
+                    let sum = steps.last().map_or(0, |&(_, sum)| sum) + change;
+                    steps.push((j, sum));
+                    if change < 0 {
+                        self.closes.entry((id, tag, sum)).or_default().push(j);
+                    }
+                }
+                j = links.next[j];
+                if j == XML_NONE {
+                    break None;
+                }
+            };
+            self.joins.push(joined);
+        }
+        // 길을 따라 깊이가 0 이 되는 닫는 꼬리표를 찾는다. 들어선 자리의 깊이 합보다 깊이만큼 낮아지는 첫 닫는 꼬리표다(깊이 합은 꼬리표마다 하나씩만 바뀐다).
+        // 그 길에 없으면 길 끝의 깊이로 이어지는 길에서 찾는다
+        let mut depth = 1isize;
+        loop {
+            let p = self.path[k];
+            let (before, end) = self.depths.get(&(p, name)).map_or((0, 0), |steps| {
+                let j = steps.partition_point(|&(q, _)| q < k);
+                (if j == 0 { 0 } else { steps[j - 1].1 }, steps[steps.len() - 1].1)
+            });
+            if let Some(found) = self.closes.get(&(p, name, before - depth))
+                && let Some(&close) = found.get(found.partition_point(|&q| q < k))
+            {
+                return Some(links.at[close]);
+            }
+            depth += end - before;
+            k = self.joins[p]?;
+        }
+    }
+}
+
+/// 꼬리표 안(`from`..`to`)의 속성 값을 모두 가린다(속성 이름은 남김)
+fn hide_attr_values(text: &str, from: usize, to: usize, spans: &mut Vec<(usize, usize)>) {
+    let b = text.as_bytes();
+    let mut i = from;
+    while i < to {
+        if b[i] != b'=' {
+            i = if matches!(b[i], b'"' | b'\'') { quoted_end(b, i).0.min(to) } else { i + 1 };
+            continue;
+        }
+        let mut v = i + 1;
+        while v < to && b[v].is_ascii_whitespace() {
+            v += 1;
+        }
+        if text[v..to].starts_with(SECRET_HIDDEN) {
+            i = v + SECRET_HIDDEN.len();
+        } else if v < to && matches!(b[v], b'"' | b'\'') {
+            let (end, closed) = quoted_end(b, v);
+            let inner_end = (if closed { end - 1 } else { end }).min(to);
+            if v + 1 < inner_end {
+                spans.push((v + 1, inner_end));
+            }
+            i = end.min(to);
+        } else {
+            let mut end = v;
+            while end < to && !b[end].is_ascii_whitespace() && b[end] != b'>' {
+                end += 1;
+            }
+            // 스스로 닫는 꼬리표의 '/' 는 값이 아니다
+            if end > v && b[end - 1] == b'/' && b.get(end) == Some(&b'>') {
+                end -= 1;
+            }
+            if v < end {
+                spans.push((v, end));
+            }
+            i = end.max(v + 1);
+        }
+    }
+}
+
+/// 비밀값 이름 요소 안(`from`..`to`)의 글을 모두 가린다: 글 조각, 자식 요소의 속성 값, CDATA·주석의 글. 요소 이름은 남긴다(JSON 묶음 안처럼)
+fn hide_xml_inner(text: &str, from: usize, to: usize, spans: &mut Vec<(usize, usize)>) {
+    let b = text.as_bytes();
+    let mut p = from;
+    while p < to {
+        let lt = text[p..to].find('<').map_or(to, |at| p + at);
+        push_trimmed(text, p, lt, spans);
+        if lt >= to {
+            break;
+        }
+        let rest = &text[lt..to];
+        let wrapped = if rest.starts_with("<![CDATA[") {
+            Some(("<![CDATA[".len(), "]]>"))
+        } else if rest.starts_with("<!--") {
+            Some(("<!--".len(), "-->"))
+        } else {
+            None
+        };
+        if let Some((open, close)) = wrapped {
+            let start = lt + open;
+            let end = text[start..to].find(close).map_or(to, |at| start + at);
+            push_trimmed(text, start, end, spans);
+            p = if end >= to { to } else { end + close.len() };
+            continue;
+        }
+        let end = tag_end(b, lt + 1).min(to);
+        hide_attr_values(text, lt + 1, end, spans);
+        p = end.max(lt + 1);
+    }
+}
+
+/// 글 본문(JSON 으로 읽지 못했거나 한도에서 잘린 본문)과 Location 에서 비밀값 이름(`secret_name`)의 값을 가린다. JSON 본문의 `hide_secrets` 와 같은 규칙을 글 꼴에 쓴다:
+/// - `"access_token": "…"`·`password: …`(JSON·자바스크립트·YAML 꼴). 값이 묶음(`{…}`·`[…]`)이면 그 안의 글·숫자를 모두 가린다(칸 이름은 남김).
+///   묶음 밖의 ':' 값은 줄 끝까지 가린다(`password: abc,def`)
+/// - 구분자 뒤에서 줄이 바뀌면 다음 줄의 값까지 본다: 따옴표 글·묶음이면 그것을(`"password":` 뒤 줄바꿈), 아니면 칸 이름 자리보다 더 들여쓴 줄들과
+///   같은 자리의 `- ` 목록 줄을(YAML 목록·묶음) 가린다. `|`·`>` 로 여는 YAML 여러 줄 글은 그 줄들을 통째로 가린다
+/// - `access_token=…&…`(폼 본문, 주소의 쿼리·조각, 쿠키 꼴). '&' 가 없는 줄(설정 파일 꼴)의 '=' 값은 줄 끝까지 가린다(`db.password=my secret pass`)
+/// - `<token>…</token>`(XML). 이름이 비밀값인 요소는 짝이 되는 닫는 꼬리표까지 안의 글(자식 요소의 글·속성 값, CDATA)을 모두 가린다(요소 이름은 남김)
+///
+/// 참거짓·null·빈 값은 남긴다. 이미 가린 자리는 그대로 두어 여러 번 거쳐도 같다. 글자 수 자르기는 이것을 거친 뒤에 한다
+fn hide_secret_text(text: &str) -> String {
+    let mut closes = XmlCloses::default();
+    hide_secret_text_with(text, |from, name| closes.find(text, from, name))
+}
+
+/// `hide_secret_text` 의 본체. `close_of(from, 이름)` 은 그 자리부터 그 이름 요소의 짝이 되는 닫는 꼬리표 자리를 찾는다(`XmlCloses::find`)
+fn hide_secret_text_with<'a>(text: &'a str, mut close_of: impl FnMut(usize, &'a str) -> Option<usize>) -> String {
+    let b = text.as_bytes();
+    let n = b.len();
+    // 가릴 자리(앞에서부터 차례로, 겹치지 않음)
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    // 값을 모두 가리는 비밀값 묶음({…}·[…]) 안의 깊이(0 이면 묶음 밖)
+    let mut nest = 0usize;
+    // 비밀값 묶음 밖에서 연 묶음의 깊이(어림: 따옴표 안의 괄호도 센다). 0 이면 ':' 값을 줄 끝까지 본다
+    let mut depth = 0usize;
+    // 이름이 비밀값인 XML 여는 꼬리표 안이면 그 이름의 자리(닫는 '>' 뒤부터 짝이 되는 닫는 꼬리표까지 가린다)
+    let mut secret_tag: Option<(usize, usize)> = None;
+    // 꼬리표로 시작하는 글(XML·HTML)인지. 짝이 되는 닫는 꼬리표가 없으면(잘린 본문) 글 끝까지 그 요소 안으로 본다
+    let markup = text.trim_start().starts_with('<');
+    // 마지막으로 본 줄(처음, 끝, '&' 가 들었는지). 긴 한 줄에서 같은 줄을 다시 찾지 않게 기억한다
+    let mut line = (1usize, 0usize, false);
+    let mut i = 0;
+    while i < n {
+        if nest > 0 {
+            match b[i] {
+                b'{' | b'[' => {
+                    nest += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    nest -= 1;
+                    i += 1;
+                }
+                b'"' | b'\'' => {
+                    let (end, closed) = quoted_end(b, i);
+                    let inner = (i + 1, if closed { end - 1 } else { end });
+                    if inner.0 < inner.1 && !colon_follows(b, end) {
+                        spans.push(inner);
+                    }
+                    i = end;
+                }
+                c if c.is_ascii_whitespace() || matches!(c, b',' | b':') => i += 1,
+                _ if text[i..].starts_with(SECRET_HIDDEN) => i += SECRET_HIDDEN.len(),
+                _ => {
+                    let mut end = i;
+                    while end < n && !b[end].is_ascii_whitespace() && !matches!(b[end], b',' | b':' | b'{' | b'}' | b'[' | b']' | b'"' | b'\'') {
+                        end += 1;
+                    }
+                    if !matches!(&text[i..end], "true" | "false" | "null") && !colon_follows(b, end) {
+                        spans.push((i, end));
+                    }
+                    i = end;
+                }
+            }
+            continue;
+        }
+        match b[i] {
+            sep @ (b'=' | b':') if key_before(text, i).is_some_and(|(_, key)| secret_name(key)) => {
+                let mut v = i + 1;
+                while v < n && matches!(b[v], b' ' | b'\t') {
+                    v += 1;
+                }
+                if text[v..].starts_with(SECRET_HIDDEN) {
+                    i = v + SECRET_HIDDEN.len();
+                    continue;
+                }
+                if !(line.0 <= i && i < line.1) {
+                    let (start, end) = line_bounds(b, i);
+                    line = (start, end, b[start..end].contains(&b'&'));
+                }
+                let (line_start, line_end, amp) = line;
+                let rest_end = trim_end_at(b, v, line_end);
+                let scalar = sep == b':' && block_scalar_header(&b[v..rest_end]);
+                if v >= rest_end || scalar {
+                    // 값이 다음 줄에 있다. 다음 줄이 따옴표 글(칸 이름이 아닌)·묶음으로 시작하면 그것이 값이고,
+                    // 아니면 칸 이름 자리보다 더 들여쓴 줄들이 값이다(YAML 목록·묶음·여러 줄 글)
+                    let mut w = line_end;
+                    while w < n && b[w].is_ascii_whitespace() {
+                        w += 1;
+                    }
+                    let next_value = !scalar
+                        && match b.get(w) {
+                            Some(b'"' | b'\'') => !colon_follows(b, quoted_end(b, w).0),
+                            Some(b'{' | b'[') => true,
+                            _ => false,
+                        };
+                    if next_value {
+                        v = w;
+                    } else {
+                        let col = key_before(text, i).map_or(i, |(at, _)| at).saturating_sub(line_start);
+                        let end = yaml_block_end(b, line_end, col);
+                        hide_yaml_block(text, line_end, end, scalar, &mut spans);
+                        i = end.max(i + 1);
+                        continue;
+                    }
+                }
+                i = match b[v] {
+                    b'"' | b'\'' => {
+                        let (end, closed) = quoted_end(b, v);
+                        let inner_end = if closed { end - 1 } else { end };
+                        if v + 1 < inner_end {
+                            spans.push((v + 1, inner_end));
+                        }
+                        end
+                    }
+                    b'{' | b'[' => {
+                        nest = 1;
+                        v + 1
+                    }
+                    _ => {
+                        // 따옴표 없는 값의 끝. 폼·주소(`=`)는 값 안의 구분 글자를 퍼센트 부호로 적으므로 빈칸·`&`·`#`·`;` 에서 끝나고,
+                        // '&' 가 없는 줄(설정 파일 꼴)은 줄 끝까지 본다. JSON·YAML(`:`)은 묶음 안이면 `,`·`}`·`]` 에서, 묶음 밖이면 줄 끝에서 끝난다.
+                        // 따옴표·꼬리표 글자는 값을 담은 글이나 꼬리표의 끝으로 본다(모르면 넓게 가린다)
+                        let to_eol = if sep == b'=' { !amp } else { depth == 0 };
+                        let stop = |c: u8| match (sep, to_eol) {
+                            (b'=', false) => c.is_ascii_whitespace() || matches!(c, b'&' | b'#' | b';' | b'"' | b'\'' | b'<' | b'>'),
+                            (b'=', true) => matches!(c, b'\n' | b'\r' | b'"' | b'\'' | b'<' | b'>'),
+                            (_, false) => matches!(c, b'\n' | b'\r' | b',' | b'}' | b']' | b'"' | b'\'' | b'<'),
+                            (_, true) => matches!(c, b'\n' | b'\r' | b'<'),
+                        };
+                        let mut end = v;
+                        while end < n && !stop(b[end]) {
+                            end += 1;
+                        }
+                        let end = trim_end_at(b, v, end);
+                        if end > v && !matches!(&text[v..end], "true" | "false" | "null") {
+                            spans.push((v, end));
+                        }
+                        end.max(v)
+                    }
+                };
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'<' => {
+                // XML 여는 꼬리표의 이름(`<token>`, `<ns:accessToken a="1">`). 속성은 위의 '=' 규칙이 가린다
+                let mut end = i + 1;
+                while end < n && tag_name_byte(b[end]) {
+                    end += 1;
+                }
+                let name = &text[i + 1..end];
+                let secret = name.as_bytes().first().is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') && secret_name(name.rsplit(':').next().unwrap_or(name)) && tag_like(b, end);
+                secret_tag = secret.then_some((i + 1, end));
+                i = end;
+            }
+            b'>' if secret_tag.is_some() => {
+                let Some((name_start, name_end)) = secret_tag.take() else { continue };
+                i += 1;
+                // 스스로 닫는 꼬리표(`<token/>`)는 담은 글이 없다
+                if i >= 2 && b[i - 2] == b'/' {
+                    continue;
+                }
+                let end = match close_of(i, &text[name_start..name_end]) {
+                    Some(close) => close,
+                    None if markup => n,
+                    None => text[i..].find('<').map_or(n, |at| i + at),
+                };
+                hide_xml_inner(text, i, end, &mut spans);
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    let mut out = String::with_capacity(n + spans.len() * SECRET_HIDDEN.len());
+    let mut copied = 0;
+    for (from, to) in spans {
+        out.push_str(&text[copied..from]);
+        out.push_str(SECRET_HIDDEN);
+        copied = to;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// PostgreSQL 의 jsonb·text 는 NUL(U+0000) 글자를 받지 못한다(받으면 저장이 통째로 실패한다).
@@ -3565,7 +4286,8 @@ fn diff_line(diffs: &[Value], cut: bool) -> String {
 }
 
 /// 화면·저장에 둘 한쪽 응답: 상태, 걸린 시간, 머리글 일부(content-type·Location), 본문(JSON 은 64KiB 까지, 넘거나 글이면 앞 16K자,
-/// 이진 파일은 크기만). JSON 본문의 비밀값 칸(`SECRET_NAME_PARTS`)은 값을 가린다
+/// 이진 파일은 크기만). 비밀값(`SECRET_NAME_PARTS` 이름의 값)은 본문의 꼴(JSON·한도에서 잘린 본문·글)과 Location 의 쿼리·조각에서 모두 가린다.
+/// 글자 수 자르기는 가린 뒤에 한다
 fn side_json(outcome: &Result<LiveResponse, LiveFailure>, duration_ms: u64) -> Value {
     let live = match outcome {
         Ok(live) => live,
@@ -3574,14 +4296,15 @@ fn side_json(outcome: &Result<LiveResponse, LiveFailure>, duration_ms: u64) -> V
         }
     };
     let mut headers = Map::new();
-    for k in ["content-type", "location"] {
-        if let Some(v) = live.headers.get(k) {
-            headers.insert(k.into(), json!(v));
-        }
+    if let Some(v) = live.headers.get("content-type") {
+        headers.insert("content-type".into(), json!(v));
+    }
+    if let Some(v) = live.headers.get("location") {
+        headers.insert("location".into(), json!(hide_secret_text(v)));
     }
     let clip = |t: &str| t.chars().take(RESPONSE_TEXT_LIMIT).collect::<String>();
     let (body, text, cut) = if live.truncated {
-        let text = if looks_binary(&live.body) { binary_note(live.body.len()) } else { clip(&String::from_utf8_lossy(&live.body)) };
+        let text = if looks_binary(&live.body) { binary_note(live.body.len()) } else { clip(&hide_secret_text(&String::from_utf8_lossy(&live.body))) };
         (Value::Null, Some(text), true)
     } else {
         match BodyForm::read(&live.body) {
@@ -3591,11 +4314,42 @@ fn side_json(outcome: &Result<LiveResponse, LiveFailure>, duration_ms: u64) -> V
                 let size = serde_json::to_vec(&v).map(|b| b.len()).unwrap_or(usize::MAX);
                 if size <= COMPARE_BODY_KEEP { (v, None, false) } else { (Value::Null, Some(clip(&serde_json::to_string_pretty(&v).unwrap_or_default())), true) }
             }
-            BodyForm::Text(t) => (Value::Null, Some(clip(&t)), t.chars().nth(RESPONSE_TEXT_LIMIT).is_some()),
+            BodyForm::Text(t) => {
+                let t = hide_secret_text(&t);
+                (Value::Null, Some(clip(&t)), t.chars().nth(RESPONSE_TEXT_LIMIT).is_some())
+            }
             BodyForm::Binary(n) => (Value::Null, Some(binary_note(n)), false),
         }
     };
     json!({ "status": live.status, "durationMs": duration_ms, "headers": headers, "body": body, "text": text, "truncated": live.truncated, "bodyCut": cut, "error": "" })
+}
+
+/// 저장한 동작 비교 결과를 돌려주기 전에 비밀값을 다시 가린다(가리는 규칙이 넓어지기 전에 저장된 결과도 같은 규칙으로 보이게).
+/// 두 응답의 본문·글·Location, 차이 목록, 보낸 요청 본문. 이미 가린 결과는 그대로다
+fn hide_saved_secrets(detail: &mut Value) {
+    for side in ["asIs", "toBe"] {
+        let Some(saved) = detail.get_mut(side).and_then(Value::as_object_mut) else { continue };
+        if let Some(body) = saved.get_mut("body") {
+            hide_secrets(body, false);
+        }
+        if let Some(text) = saved.get("text").and_then(Value::as_str) {
+            let hidden = hide_secret_text(text);
+            saved.insert("text".into(), json!(hidden));
+        }
+        if let Some(location) = saved.get("headers").and_then(|h| h.get("location")).and_then(Value::as_str) {
+            let hidden = hide_secret_text(location);
+            saved["headers"]["location"] = json!(hidden);
+        }
+    }
+    if let Some(sent) = detail.get_mut("request").and_then(|r| r.get_mut("body")) {
+        match sent {
+            Value::String(text) => *text = hide_secret_text(text),
+            other => hide_secrets(other, false),
+        }
+    }
+    if let Some(diffs) = detail.get_mut("differences").and_then(Value::as_array_mut) {
+        hide_secret_diffs(diffs);
+    }
 }
 
 /// 견줄 API 하나와 보낼 요청
@@ -3880,8 +4634,8 @@ async fn save_comparisons(state: &AppState, project: Uuid, user: Uuid, version: 
         let at = s(r, "checkedAt").parse::<DateTime<Utc>>().unwrap_or_else(|_| Utc::now());
         let status = |side: &str| r[side]["status"].as_u64().and_then(|n| i32::try_from(n).ok());
         sqlx::query(
-            "insert into equivalence_checks (id, project_id, version, interface_id, method, path, verdict, as_is_status, to_be_status, diff_summary, detail, checked_by, checked_at) \
-             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "insert into equivalence_checks (id, project_id, version, interface_id, method, path, verdict, as_is_status, to_be_status, diff_summary, detail, checked_by, checked_at, secrets_rule) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(Uuid::new_v4())
         .bind(project)
@@ -3896,6 +4650,7 @@ async fn save_comparisons(state: &AppState, project: Uuid, user: Uuid, version: 
         .bind(r.clone())
         .bind(user)
         .bind(at)
+        .bind(SECRETS_RULE)
         .execute(&state.db)
         .await?;
         saved = true;
@@ -3914,6 +4669,30 @@ async fn save_comparisons(state: &AppState, project: Uuid, user: Uuid, version: 
         .await?;
     }
     Ok(())
+}
+
+/// 가리는 규칙이 넓어지기 전에 저장한 동작 비교 결과(`secrets_rule` 이 지금 판보다 낮은 것)를 지금 규칙으로 다시 가려 써 둔다.
+/// 읽을 때도 가리지만(`load_equivalence`), DB 에 원문이 남지 않게 서버가 시작할 때 한 번 한다. 몇 건씩 나눠 다 할 때까지 하고, 다시 쓴 건수를 돌려준다.
+/// 이미 가린 결과는 그대로이고 판을 보고 고르므로 여러 번(서버 여럿이 함께) 돌려도 같다
+pub async fn rehide_saved_secrets(db: &sqlx::PgPool) -> AppResult<u64> {
+    let mut rewritten = 0;
+    loop {
+        let rows = sqlx::query("select id, detail from equivalence_checks where secrets_rule < $1 order by id limit 50").bind(SECRETS_RULE).fetch_all(db).await?;
+        if rows.is_empty() {
+            return Ok(rewritten);
+        }
+        for row in rows {
+            let mut detail: Value = row.get("detail");
+            hide_saved_secrets(&mut detail);
+            rewritten += sqlx::query("update equivalence_checks set detail = $2, secrets_rule = $3 where id = $1 and secrets_rule < $3")
+                .bind(row.get::<Uuid, _>("id"))
+                .bind(without_nul(detail))
+                .bind(SECRETS_RULE)
+                .execute(db)
+                .await?
+                .rows_affected();
+        }
+    }
 }
 
 /// 그 버전 설계의 API 번호(설계 차례). 읽을 수 없으면 없다.
@@ -3973,6 +4752,7 @@ async fn load_equivalence(state: &Shared, ctx: &ProjectCtx, user: &AuthUser, ver
             // 같지만 성공(2xx)이 아닌 결과는 요약 줄이 '성공 경로 미확인'으로 시작한다(F-2. 이 규칙 전에 저장된 결과도)
             let diff_summary = stored_diff_summary(&verdict, as_is_status, r.get("diff_summary"));
             let mut detail: Value = r.get("detail");
+            hide_saved_secrets(&mut detail);
             if let Some(map) = detail.as_object_mut() {
                 map.insert("checkedAt".into(), json!(checked_at));
                 map.insert("checkedBy".into(), json!(r.get::<String, _>("user_name")));
@@ -6031,6 +6811,416 @@ mod tests {
         // '값 비교에서 뺄 칸'에 적으면 같다
         let rules = IgnoreRules::new(&clean_ignore_list(Some(&["token".into()])));
         assert_eq!(compare_responses(&a, &b, &rules).verdict, "same");
+    }
+
+    /// 가리는 규칙이 넓어지기 전에 저장한 결과(글 본문·보낸 요청 본문에 원문이 남은 것)도 지금 규칙으로 다시 가린다(읽을 때와 서버가 시작할 때). 여러 번 거쳐도 같다
+    #[test]
+    fn results_saved_before_the_wider_rule_are_hidden_again() {
+        let mut detail = json!({
+            "asIs": { "status": 200, "text": "{\"password\":\n  \"SEKRIT-1\"}", "headers": { "location": "/cb?token=SEKRIT-2" } },
+            "toBe": { "status": 200, "text": "db.password=my SEKRIT-3 pass\n<credentials><pass>SEKRIT-4</pass></credentials>", "body": null },
+            "request": { "body": "api_keys:\n  - SEKRIT-5\nname: kim" },
+            "differences": [],
+        });
+        hide_saved_secrets(&mut detail);
+        assert!(!detail.to_string().contains("SEKRIT") && detail["request"]["body"].as_str().unwrap().ends_with("name: kim"), "{detail}");
+        let once = detail.clone();
+        hide_saved_secrets(&mut detail);
+        assert_eq!(detail, once);
+    }
+
+    /// 고치기 전에 저장된 동작 비교 결과(규칙 판 0)는 서버가 시작할 때 한 번 다시 가려 DB 에 써 둔다. 다시 돌려도 바꿀 것이 없다.
+    /// 시험용 PostgreSQL 의 빈 DB 주소(`FEEDEV_TEST_DATABASE_URL`)를 줄 때만 돈다
+    #[tokio::test]
+    async fn results_saved_before_the_wider_rule_are_rewritten_once_in_the_db() {
+        let Ok(url) = std::env::var("FEEDEV_TEST_DATABASE_URL") else {
+            eprintln!("FEEDEV_TEST_DATABASE_URL 이 없어 DB 시험을 건너뜀");
+            return;
+        };
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&db).await.unwrap();
+        let project = Uuid::new_v4();
+        sqlx::query("insert into projects (id, slug, name) values ($1, $2, '다시 가리기 시험')").bind(project).bind(format!("rehide-{project}")).execute(&db).await.unwrap();
+        let old = json!({ "asIs": { "text": "{\"password\":\n  \"SEKRIT-OLD-1\"}" }, "toBe": { "text": "<credentials><pass>SEKRIT-OLD-2</pass></credentials>" } });
+        let (before, current) = (Uuid::new_v4(), Uuid::new_v4());
+        for (id, rule) in [(before, 0i16), (current, SECRETS_RULE)] {
+            sqlx::query("insert into equivalence_checks (id, project_id, version, interface_id, verdict, detail, secrets_rule) values ($1, $2, 'v0.1', $3, 'same', $4, $5)")
+                .bind(id)
+                .bind(project)
+                .bind(id.to_string())
+                .bind(&old)
+                .bind(rule)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        assert!(rehide_saved_secrets(&db).await.unwrap() >= 1);
+        let read = |id: Uuid| {
+            let db = db.clone();
+            async move { sqlx::query("select detail, secrets_rule from equivalence_checks where id = $1").bind(id).fetch_one(&db).await.map(|r| (r.get::<Value, _>("detail").to_string(), r.get::<i16, _>("secrets_rule"))).unwrap() }
+        };
+        let (detail, rule) = read(before).await;
+        assert!(!detail.contains("SEKRIT") && rule == SECRETS_RULE, "{detail}");
+        // 지금 판으로 저장한 결과는 고르지 않는다(이미 가려 저장했으므로)
+        assert_eq!(read(current).await.1, SECRETS_RULE);
+        assert_eq!(rehide_saved_secrets(&db).await.unwrap(), 0, "한 번만 한다");
+        sqlx::query("delete from projects where id = $1").bind(project).execute(&db).await.unwrap();
+    }
+
+    fn live_raw(status: u16, headers: &[(&str, &str)], body: &str, truncated: bool) -> Result<LiveResponse, LiveFailure> {
+        Ok(LiveResponse { status, headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: body.as_bytes().to_vec(), truncated })
+    }
+
+    /// JSON 으로 읽지 못한 본문(폼 꼴 토큰 응답·XML), 256KiB 에서 잘린 본문, Location(쿼리·조각)에서도 비밀값 이름의 값은 돌려주지도 저장하지도 않는다.
+    /// 칸 이름·참거짓·null·빈 값, 비밀값이 아닌 칸은 그대로 둔다
+    #[test]
+    fn secrets_in_text_or_cut_bodies_and_locations_are_never_kept() {
+        // 오래된 OAuth 토큰 엔드포인트의 폼 꼴 본문
+        let form = side_json(&live_raw(200, &[("content-type", "application/x-www-form-urlencoded")], "access_token=eyJ.SEKRIT-A&refresh_token=SEKRIT-B&expires_in=3600&scope=read", false), 1);
+        assert_eq!(form["text"], json!(format!("access_token={SECRET_HIDDEN}&refresh_token={SECRET_HIDDEN}&expires_in=3600&scope=read")));
+        // 페이지 나누기 없는 목록 API 가 256KiB 를 넘어 잘린 JSON: 앞부분 글자에도 비밀번호·토큰 칸의 값이 남지 않는다
+        let rows: Vec<String> = (0..4000)
+            .map(|i| format!("{{\"id\":{i},\"email\":\"u{i}@example.com\",\"password\":\"pw-SEKRIT-{i}\",\"credentials\":{{\"apiKey\":\"SEKRIT-{i}\",\"pin\":98765}},\"token\":null,\"active\":true}}"))
+            .collect();
+        let big = format!("[{}]", rows.join(","));
+        let side = side_json(&live_raw(200, &[("content-type", "application/json")], &big[..LIVE_BODY_LIMIT], true), 1);
+        let text = side["text"].as_str().unwrap();
+        assert!(side["truncated"] == json!(true) && side["bodyCut"] == json!(true) && text.chars().count() == RESPONSE_TEXT_LIMIT);
+        assert!(!text.contains("SEKRIT") && !text.contains("98765"), "{}", &text[..300]);
+        assert!(text.starts_with(&format!("[{{\"id\":0,\"email\":\"u0@example.com\",\"password\":\"{SECRET_HIDDEN}\",\"credentials\":{{\"apiKey\":\"{SECRET_HIDDEN}\",\"pin\":{SECRET_HIDDEN}}},\"token\":null,\"active\":true}}")), "{}", &text[..300]);
+        // 3xx 의 Location(OAuth 콜백의 쿼리·조각에 실린 토큰, 경로에 붙은 세션 번호)
+        let back = side_json(&live_raw(302, &[("location", "http://127.0.0.1:8080/cb?code=abc&token=SEKRIT-D#access_token=SEKRIT-E&state=xyz")], "", false), 1);
+        assert_eq!(back["headers"]["location"], json!(format!("http://127.0.0.1:8080/cb?code=abc&token={SECRET_HIDDEN}#access_token={SECRET_HIDDEN}&state=xyz")));
+        assert_eq!(hide_secret_text("/home;jsessionid=SEKRIT-C"), format!("/home;jsessionid={SECRET_HIDDEN}"));
+        // 차이 목록의 Location 차이도 가린다(견주기는 실제 값으로 한다)
+        let mut c = compare_responses(&live_raw(302, &[("location", "/cb?token=SEKRIT-F")], "", false), &live_raw(302, &[("location", "http://localhost:3000/cb2?token=SEKRIT-G")], "", false), &default_rules());
+        assert_eq!(kinds(&c), vec![("header".to_string(), "location".to_string())]);
+        hide_secret_diffs(&mut c.diffs);
+        assert_eq!((c.diffs[0]["asIs"].clone(), c.diffs[0]["toBe"].clone()), (json!(format!("/cb?token={SECRET_HIDDEN}")), json!(format!("/cb2?token={SECRET_HIDDEN}"))));
+        // XML(SOAP) 본문: 이름이 비밀값인 요소의 글과 속성 값
+        let xml = side_json(&live_raw(200, &[("content-type", "text/xml")], "<auth><user>kim</user><ns:accessToken kind=\"jwt\">SEKRIT-H</ns:accessToken><session sessionId=\"SEKRIT-I\"/><password/></auth>", false), 1);
+        assert_eq!(xml["text"], json!(format!("<auth><user>kim</user><ns:accessToken kind=\"jwt\">{SECRET_HIDDEN}</ns:accessToken><session sessionId=\"{SECRET_HIDDEN}\"/><password/></auth>")));
+        // 글 꼴의 JSON·자바스크립트·YAML: 참거짓·null·빈 값은 남긴다
+        let js = "callback({\"apiKey\": \"SEKRIT-J\", \"tokenExpired\": false, \"secret\": \"\", 'pwd': 'SEKRIT-K'}); password: SEKRIT-L";
+        assert_eq!(hide_secret_text(js), format!("callback({{\"apiKey\": \"{SECRET_HIDDEN}\", \"tokenExpired\": false, \"secret\": \"\", 'pwd': '{SECRET_HIDDEN}'}}); password: {SECRET_HIDDEN}"));
+        let h = SECRET_HIDDEN;
+        // 값이 다음 줄에 있는 꼴: JSON 의 줄바꿈 뒤 값, YAML 목록·묶음·여러 줄 글(칸 이름 자리보다 더 들여쓴 줄들, 같은 자리의 '- ' 목록 줄)
+        let next_line = hide_secret_text("{\"password\":\n  \"SEKRIT-M\"}");
+        assert_eq!(next_line, format!("{{\"password\":\n  \"{h}\"}}"));
+        let yaml = "api_keys:\n  - SEKRIT-N1\n  - SEKRIT-N2\ndb:\n  credentials:\n    user: admin\n    pass: SEKRIT-O\n    enabled: true\n  host: db.local\n\
+                    private_key: |\n  -----BEGIN KEY-----\n  SEKRIT-P\ntokens:\n- SEKRIT-Q\nname: kim\npassword:\nuser: lee";
+        let yaml_hidden = hide_secret_text(yaml);
+        assert_eq!(
+            yaml_hidden,
+            format!("api_keys:\n  - {h}\n  - {h}\ndb:\n  credentials:\n    user: {h}\n    pass: {h}\n    enabled: true\n  host: db.local\nprivate_key: |\n  {h}\n  {h}\ntokens:\n- {h}\nname: kim\npassword:\nuser: lee")
+        );
+        // '&' 가 없는 줄(설정 파일 꼴)의 '=' 값과 묶음 밖의 ':' 값은 줄 끝까지(빈칸·쉼표가 든 값). 묶음 안의 ':' 값은 예전처럼 ',' 에서 끝난다
+        let props = hide_secret_text("db.password=my secret pass\ndb.user=kim\npassword: abc,def\nsecret: two words, more\n{\"apiKey\": abc, \"user\": \"kim\"}");
+        assert_eq!(props, format!("db.password={h}\ndb.user=kim\npassword: {h}\nsecret: {h}\n{{\"apiKey\": {h}, \"user\": \"kim\"}}"));
+        // XML: 이름이 비밀값인 요소는 짝이 되는 닫는 꼬리표까지 안의 글(자식 요소의 글·속성 값, CDATA)을 모두 가린다(요소 이름은 남김)
+        let soap = hide_secret_text("<auth><credentials><user>u-1</user><pass>SEKRIT-R</pass></credentials><name>kim</name><secret><key id=\"SEKRIT-S\"/><![CDATA[SEKRIT-T]]></secret></auth>");
+        assert_eq!(soap, format!("<auth><credentials><user>{h}</user><pass>{h}</pass></credentials><name>kim</name><secret><key id=\"{h}\"/><![CDATA[{h}]]></secret></auth>"));
+        let pretty = hide_secret_text("<credentials>\n  <user>u-2</user>\n</credentials>\n<name>kim</name>");
+        assert_eq!(pretty, format!("<credentials>\n  <user>{h}</user>\n</credentials>\n<name>kim</name>"));
+        // 잘린 XML 본문: 닫는 꼬리표가 없으면 글 끝까지 그 요소 안으로 본다
+        let cut = hide_secret_text("<auth><credentials><user>u-3</user><pass>SEKRIT-U");
+        assert_eq!(cut, format!("<auth><credentials><user>{h}</user><pass>{h}"));
+        // 글 속의 비교(`a<tokenLimit && b>0`)는 꼬리표가 아니다
+        let code = "if (a<tokenLimit && b>0) { run(); } // 끝";
+        assert_eq!(hide_secret_text(code), code);
+        // 비밀값이 없는 글은 그대로이고, 가린 글은 여러 번 거쳐도 같다
+        let plain = "<html><p>비밀번호를 잊으셨나요? 12:30 주문</p><a href=\"/orders?page=2&sort=desc\">다음</a></html>";
+        assert_eq!(hide_secret_text(plain), plain);
+        for hidden in [form["text"].as_str().unwrap(), text, back["headers"]["location"].as_str().unwrap(), xml["text"].as_str().unwrap(), &next_line, &yaml_hidden, &props, &soap, &pretty, &cut] {
+            assert_eq!(hide_secret_text(hidden), hidden);
+        }
+        // 자르기는 가린 뒤에 한다: 가려서 길어진 글도 한도(글자 수)를 넘지 않는다
+        let many = "pwd=1&".repeat(RESPONSE_TEXT_LIMIT / 6);
+        let side = side_json(&live_raw(200, &[], &many, false), 1);
+        assert!(side["text"].as_str().unwrap().chars().count() == RESPONSE_TEXT_LIMIT && side["bodyCut"] == json!(true) && !side["text"].as_str().unwrap().contains("=1&"));
+    }
+
+    /// 닫는 꼬리표가 없는 비밀값 이름 꼬리표가 많은 글(짝 없는 꼬리표, 명령 줄 도움말, 문서 자리표시, 끝에 XML 예시가 붙은 문서,
+    /// 속성 따옴표가 닫히지 않은 글, 주석·CDATA 안의 꼬리표)도 꼬리표마다 글 끝까지 다시 훑지 않는다. 응답 한도(256KiB)의 글이 최적화 없는 시험 빌드에서도
+    /// 1초 안에 끝나고, 가린 결과는 그대로다
+    #[test]
+    fn unclosed_secret_tags_are_hidden_without_rescanning_the_text() {
+        let h = SECRET_HIDDEN;
+        // (머리, 되풀이할 조각, 꼬리) → (응답 한도를 채운 글, 되풀이 수)
+        let fill = |head: &str, unit: &str, tail: &str| {
+            let n = (LIVE_BODY_LIMIT - head.len() - tail.len()) / unit.len();
+            (format!("{head}{}{tail}", unit.repeat(n)), n)
+        };
+        let (cli, n_cli) = fill("사용법: tool [선택]\n", "  --password <password>   비밀번호\n", "");
+        let (doc, n_doc) = fill("요청 예시\n", "Authorization: Bearer <token>\n", "");
+        let (bare, _) = fill("x", "<token>", "");
+        let (example, n_example) = fill("x", "<token>", "<token>SEKRIT-X</token>");
+        // 닫는 꼬리표를 찾는 훑기가 시작 자리에 따라 따옴표 안팎을 바꿔 읽어 여러 갈래로 나뉜다(따옴표가 한 가지면 두 갈래, 두 가지면 세 갈래)
+        let (quotes, _) = fill("x", "<token><a x=\"", "</token>");
+        let (quotes3, _) = fill("x", "<token><a x=\"'", "</token>");
+        // 주석·CDATA 안의 꼬리표에서 시작한 훑기는 그 밖의 꼬리표에서 앞의 훑기가 지난 길에 닿는다
+        let (comments, n_comments) = fill("x", "<token><!--<token><token>-->", "</token>");
+        let (cdata, n_cdata) = fill("x", "<token><![CDATA[<token><token>]]>", "</token>");
+        let cases = [
+            (cli, format!("사용법: tool [선택]\n  --password <password>{}   {h}\n", format!("   {h} <password>").repeat(n_cli - 1))),
+            (doc, format!("요청 예시\nAuthorization: Bearer <token>{}\n", format!("\n{h} <token>").repeat(n_doc - 1))),
+            (bare.clone(), bare),
+            (example, format!("x{}<token>{h}</token>", "<token>".repeat(n_example))),
+            (quotes.clone(), quotes),
+            (quotes3.clone(), quotes3),
+            (comments, format!("x{}<token><!--{h}--></token>", format!("<token><!--<token><token>{h}").repeat(n_comments - 1))),
+            (cdata, format!("x{}<token><![CDATA[{h}]]></token>", format!("<token><![CDATA[<token><token>{h}").repeat(n_cdata - 1))),
+        ];
+        // 글자 at 둘레(실패 글에 큰 글을 통째로 싣지 않는다)
+        let around = |s: &str, at: usize| s.chars().skip(at.saturating_sub(30)).take(60).collect::<String>();
+        for (text, want) in &cases {
+            let head = around(text, 0);
+            let started = Instant::now();
+            let got = hide_secret_text(text);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{}KiB 글({head:?}…)을 가리는 데 {took:?}", text.len() / 1024);
+            let differ = got.chars().zip(want.chars()).position(|(a, b)| a != b).unwrap_or(got.chars().count().min(want.chars().count()));
+            assert!(got == *want, "{head:?}… 의 {differ}번째 글자부터 다름: {:?} ↔ {:?}", around(&got, differ), around(want, differ));
+        }
+    }
+
+    /// 그 자리부터 꼬리표를 차례로 끝까지 훑어 찾는 닫는 꼬리표 자리(앞의 훑기나 만들어 둔 표를 쓰지 않는다. 견줄 기준).
+    /// 꼬리표 끝(`tag_end`)·이름 글자(`tag_name_byte`)만 함께 쓰고 나머지는 처음 넣은 찾기 그대로다
+    fn xml_close(text: &str, from: usize, name: &str) -> Option<usize> {
+        let b = text.as_bytes();
+        let mut depth = 1usize;
+        let mut i = from;
+        while let Some(at) = text[i..].find('<') {
+            let t = i + at;
+            let rest = &text[t..];
+            if rest.starts_with("<!--") {
+                i = t + rest.find("-->")? + 3;
+                continue;
+            }
+            if rest.starts_with("<![CDATA[") {
+                i = t + rest.find("]]>")? + 3;
+                continue;
+            }
+            let close = b.get(t + 1) == Some(&b'/');
+            let start = if close { t + 2 } else { t + 1 };
+            let mut end = start;
+            while end < b.len() && tag_name_byte(b[end]) {
+                end += 1;
+            }
+            let after = tag_end(b, end);
+            if &text[start..end] == name {
+                if close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(t);
+                    }
+                } else if !(after >= 2 && b[after - 1] == b'>' && b[after - 2] == b'/') {
+                    depth += 1;
+                }
+            }
+            i = after.max(t + 1);
+        }
+        None
+    }
+
+    /// 닫는 꼬리표 찾기에서 앞의 훑기를 다시 써도 찾는 자리와 가린 결과는 꼬리표마다 끝까지 훑을 때와 같다
+    /// (같은 이름 요소의 겹침, 짝 없는 꼬리표 뒤의 요소, 주석·CDATA 속 꼬리표, 속성 값 속 '>'·'<', 닫지 않은 주석, 잘린 본문)
+    #[test]
+    fn reusing_earlier_close_tag_scans_finds_the_same_closes() {
+        let plain = |text: &str| hide_secret_text_with(text, |from, name| xml_close(text, from, name));
+        let h = SECRET_HIDDEN;
+        // 짝 없는 꼬리표는 다음 꼬리표까지, 그 뒤에 온 같은 이름 요소는 짝까지 가린다(뒤 요소의 짝은 앞 꼬리표의 훑기를 다시 써서 찾음)
+        assert_eq!(hide_secret_text("x<token>A<token>B</token>C"), format!("x<token>{h}<token>{h}</token>C"));
+        let small = |unit: &str| format!("x{}", unit.repeat(40));
+        let crafted = [
+            "x<token>A<token>B</token>C</token>D".to_string(),
+            "x<token><token><token>S</token>T</token>".into(),
+            "x<token>a<!-- <token> -->b</token>c<token>d".into(),
+            "x<!-- <token>a<token>b --></token>c</token>".into(),
+            "x<token a=\"x>y<token>\">S</token></token>u".into(),
+            "x<token>a<![CDATA[</token>]]>b</token>c".into(),
+            "x<token>a<!-- 닫지 않은 주석 <token> </token>".into(),
+            "x<token/>a<token>b</token><token>".into(),
+            "x<ns:token>a</ns:token><token>b<ns:token>c</token>".into(),
+            "<doc><token>a<token>b</doc>".into(),
+            small("  --password <password>   비밀번호\n"),
+            small("Authorization: Bearer <token>\n"),
+            format!("{}<token>SEKRIT</token>", small("<token>")),
+            format!("{}<pass>SEKRIT</pass>{}", small("<pass>a<token>"), small("</token>")),
+            format!("{}</token>", small("<token><a x=\"")),
+            format!("{}</token>", small("<token><a x=\"'")),
+            format!("{}</token>", small("<token><!--<token><token>-->")),
+            format!("{}</token>", small("<token><![CDATA[<token><token>]]>")),
+            "callback({\"apiKey\": \"S\", 'pwd': 'S'}); password: S".into(),
+            "api_keys:\n  - S\ndb:\n  credentials:\n    pass: S\nprivate_key: |\n  S\nname: kim".into(),
+            "<auth><credentials><user>u</user><pass>S</pass></credentials><secret><key id=\"S\"/><![CDATA[S]]></secret></auth>".into(),
+            "<auth><credentials><user>u-3</user><pass>S".into(),
+            "if (a<tokenLimit && b>0) { run(); }".into(),
+        ];
+        for text in &crafted {
+            assert_eq!(hide_secret_text(text), plain(text), "{text:?}");
+        }
+        // 조각을 아무렇게나 이은 글: 가린 결과가 같고, '>' 다음 자리마다 차례로(거꾸로·뒤섞어서도) 물은 닫는 꼬리표 자리가 같다
+        let parts = [
+            "<token>", "</token>", "<pass>", "</pass>", "<token/>", "<ns:token>", "</ns:token>", "<token a='>'>", "<a x=\"", "\">", "'", "<!--", "-->", "<![CDATA[", "]]>", "<b>", "</b>", "abc",
+            " ", "\n", "password: ", "pwd=", "&", "\"", ">", "<", "/>", "{", "}", ":",
+        ];
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..3000 {
+            let mut text = if round % 4 == 0 { String::new() } else { "x".to_string() };
+            for _ in 0..next() % 48 {
+                text.push_str(parts[(next() % parts.len() as u64) as usize]);
+            }
+            assert_eq!(hide_secret_text(&text), plain(&text), "{text:?}");
+            let ends: Vec<usize> = text.match_indices('>').map(|(at, _)| at + 1).collect();
+            let mut shuffled = ends.clone();
+            for k in (1..shuffled.len()).rev() {
+                shuffled.swap(k, (next() % (k as u64 + 1)) as usize);
+            }
+            for order in [ends.clone(), ends.into_iter().rev().collect(), shuffled] {
+                let mut closes = XmlCloses::default();
+                for &from in &order {
+                    for name in ["token", "pass", "ns:token"] {
+                        assert_eq!(closes.find(&text, from, name), xml_close(&text, from, name), "{text:?} {from} {name}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 닫는 꼬리표 찾기가 만든 표마다의 항목 수: (꼬리표마다 다음 꼬리표, 길에 남은 꼬리표, 이름별 깊이 합, 닫는 꼬리표)
+    fn close_search_sizes(closes: &XmlCloses) -> [usize; 4] {
+        [
+            closes.links.as_ref().map_or(0, |links| links.at.len()),
+            closes.path.iter().filter(|&&p| p != XML_NONE).count(),
+            closes.depths.values().map(Vec::len).sum(),
+            closes.closes.values().map(Vec::len).sum(),
+        ]
+    }
+
+    /// 서로 다른 비밀값 이름이 많은 글(이름마다 같은 이름 요소가 겹친 꼴, 닫는 꼬리표가 주석·CDATA 안에 있는 꼴)도 이름마다 글을 다시 훑지 않는다.
+    /// 16KiB 와 응답 한도(256KiB)의 글이 최적화 없는 시험 빌드에서도 1초 안에 끝나고, 닫는 꼬리표를 찾으려고 만든 표마다 항목 수가 글 속 꼬리표('<') 수를
+    /// 넘지 않는다. 닫는 꼬리표가 없는 꼬리표가 많은 꼴(`unclosed_secret_tags_are_hidden_without_rescanning_the_text`)도 같다. 가린 결과는 끝까지 훑는 찾기와 같다
+    #[test]
+    fn many_secret_names_are_hidden_without_rescanning_the_text_for_each_name() {
+        /// 이름을 바꿔 가며(`k`) 되풀이할 조각으로 `limit` 바이트까지 채운 글
+        fn named(limit: usize, unit: impl Fn(usize) -> String) -> String {
+            let mut text = String::from("x");
+            for k in 0.. {
+                let piece = unit(k);
+                if text.len() + piece.len() > limit {
+                    break;
+                }
+                text.push_str(&piece);
+            }
+            text
+        }
+        /// 머리, 되풀이할 조각, 꼬리로 `limit` 바이트를 채운 글
+        fn fill(limit: usize, head: &str, unit: &str, tail: &str) -> String {
+            format!("{head}{}{tail}", unit.repeat((limit - head.len() - tail.len()) / unit.len()))
+        }
+        /// (꼴 이름, 바이트 수를 주면 그만큼 채운 글)
+        type Form = (&'static str, fn(usize) -> String);
+        // 앞의 셋은 서로 다른 이름이 많은 꼴(가릴 글이 없어 가린 결과가 글 그대로다), 나머지는 3차 시험의 꼴
+        let forms: [Form; 11] = [
+            ("이름마다 같은 이름 요소가 겹친 글", |limit| named(limit, |k| format!("<token{k}><token{k}></token{k}>"))),
+            ("이름마다 닫는 꼬리표가 주석 안에 있는 글", |limit| named(limit, |k| format!("<token{k}><!--</token{k}>-->"))),
+            ("이름마다 닫는 꼬리표가 CDATA 안에 있는 글", |limit| named(limit, |k| format!("<token{k}><![CDATA[</token{k}>]]>"))),
+            ("명령 줄 도움말", |limit| fill(limit, "사용법: tool [선택]\n", "  --password <password>   비밀번호\n", "")),
+            ("문서 자리표시", |limit| fill(limit, "요청 예시\n", "Authorization: Bearer <token>\n", "")),
+            ("짝 없는 꼬리표", |limit| fill(limit, "x", "<token>", "")),
+            ("끝에 XML 예시가 붙은 글", |limit| fill(limit, "x", "<token>", "<token>SEKRIT-X</token>")),
+            ("속성 따옴표 두 갈래", |limit| fill(limit, "x", "<token><a x=\"", "</token>")),
+            ("속성 따옴표 세 갈래", |limit| fill(limit, "x", "<token><a x=\"'", "</token>")),
+            ("주석 안의 꼬리표", |limit| fill(limit, "x", "<token><!--<token><token>-->", "</token>")),
+            ("CDATA 안의 꼬리표", |limit| fill(limit, "x", "<token><![CDATA[<token><token>]]>", "</token>")),
+        ];
+        let plain = |text: &str| hide_secret_text_with(text, |from, name| xml_close(text, from, name));
+        for (i, (label, form)) in forms.iter().enumerate() {
+            let small = form(4 * 1024);
+            assert!(hide_secret_text(&small) == plain(&small), "{label}: 끝까지 훑는 찾기와 가린 결과가 다름");
+            for limit in [16 * 1024, LIVE_BODY_LIMIT] {
+                let text = form(limit);
+                let tags = text.matches('<').count();
+                let mut closes = XmlCloses::default();
+                let started = Instant::now();
+                let got = hide_secret_text_with(&text, |from, name| closes.find(&text, from, name));
+                let took = started.elapsed();
+                let sizes = close_search_sizes(&closes);
+                assert!(sizes.iter().all(|&n| n <= tags), "{label}({}KiB): 표의 항목 수 {sizes:?} 가 꼬리표 수 {tags} 를 넘음", limit / 1024);
+                assert!(took < Duration::from_secs(1), "{label}({}KiB)를 가리는 데 {took:?}", limit / 1024);
+                assert!(i >= 3 || got == text, "{label}({}KiB): 가릴 글이 없는데 바뀜", limit / 1024);
+            }
+        }
+    }
+
+    /// 닫는 꼬리표 자리는 어느 자리에서 어느 차례로 물어도(속성 따옴표·`\`·주석·CDATA 안, 처리 지시, 닫지 않은 꼬리표·주석, 이름 여럿)
+    /// 그 자리부터 끝까지 훑어 찾은 자리와 같고, 가린 결과도 같다. 물은 뒤 표마다 항목 수는 글 속 꼬리표 수를 넘지 않는다
+    #[test]
+    fn close_tags_asked_from_any_place_match_a_full_scan() {
+        let plain = |text: &str| hide_secret_text_with(text, |from, name| xml_close(text, from, name));
+        let parts = [
+            "<token>", "</token>", "<pass>", "</pass>", "<token/>", "<ns:token>", "</ns:token>", "<token a='>'>", "<a x=\"", "\">", "'", "<!--", "-->", "<![CDATA[", "]]>", "<b>",
+            "</b>", "abc", " ", "\n", "password: ", "pwd=", "&", "\"", ">", "<", "/>", "{", "}", ":", "<token1>", "</token1>", "<!-->", "</token >", "<token\n>", "</tok", "en>",
+            "<token x=\"</token>\">", "<?xml?>", "<!DOCTYPE x>", "=", "\\", "\\\"", "\\'", "<a x='", "<token2>", "</token2>", "<token2 a=\"x\"/>", "<![CDATA[<token>]]>",
+            "<!--</token>-->", "<-", "가",
+        ];
+        let names = ["token", "pass", "ns:token", "token1", "token2", "t"];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..1200 {
+            let mut text = ["", "x", "<"][round % 3].to_string();
+            for _ in 0..next() % 40 {
+                text.push_str(parts[(next() % parts.len() as u64) as usize]);
+            }
+            assert_eq!(hide_secret_text(&text), plain(&text), "{text:?}");
+            let tags = text.matches('<').count();
+            let froms: Vec<usize> = (0..=text.len()).filter(|&at| text.is_char_boundary(at)).collect();
+            let mut shuffled = froms.clone();
+            for k in (1..shuffled.len()).rev() {
+                shuffled.swap(k, (next() % (k as u64 + 1)) as usize);
+            }
+            for order in [froms.clone(), froms.iter().rev().copied().collect(), shuffled] {
+                let mut closes = XmlCloses::default();
+                for &from in &order {
+                    let name = names[(next() % names.len() as u64) as usize];
+                    assert_eq!(closes.find(&text, from, name), xml_close(&text, from, name), "{text:?} {from} {name}");
+                }
+                let sizes = close_search_sizes(&closes);
+                assert!(sizes.iter().all(|&n| n <= tags), "{text:?}: {sizes:?} > {tags}");
+            }
+        }
+    }
+
+    /// 가리는 규칙이 넓어지기 전에 저장된 결과도 돌려줄 때 같은 규칙으로 가린다(이미 가린 결과는 그대로)
+    #[test]
+    fn saved_results_are_hidden_again_when_read() {
+        let mut detail = json!({
+            "asIs": { "status": 302, "headers": { "location": "/cb?token=SEKRIT-1" }, "body": null, "text": "access_token=SEKRIT-2&expires_in=60" },
+            "toBe": { "status": 200, "headers": {}, "body": { "user": { "password": "SEKRIT-3", "name": "kim" } }, "text": null },
+            "request": { "method": "POST", "url": "/login", "body": { "password": "SEKRIT-4" } },
+            "differences": [{ "kind": "header", "path": "location", "asIs": "/cb?token=SEKRIT-5", "toBe": null }, { "kind": "value", "path": "user.token", "asIs": "SEKRIT-6", "toBe": "x" }],
+        });
+        hide_saved_secrets(&mut detail);
+        let shown = detail.to_string();
+        assert!(!shown.contains("SEKRIT") && shown.contains("expires_in=60") && shown.contains("kim"), "{shown}");
+        let again = {
+            let mut d = detail.clone();
+            hide_saved_secrets(&mut d);
+            d
+        };
+        assert_eq!(again, detail);
     }
 
     /// 시간 초과는 연결 실패와 다르게 알린다(서버는 떠 있다. 다시 견주거나 조회 범위를 줄인다)

@@ -1,7 +1,13 @@
 // 브라우저로 들어오는 사람의 첫 화면: 로그인하고 프로젝트를 고른다.
 const $ = (id) => document.getElementById(id);
 const api = async (method, url, body) => {
-  const res = await fetch(url, method === 'GET' ? undefined : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  let res;
+  try {
+    res = await fetch(url, method === 'GET' ? undefined : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  } catch {
+    // 서버에 닿지 못했다(서버를 다시 띄우는 중, 연결이 끊김 등). 브라우저의 영어 오류 글 대신 알린다
+    throw Object.assign(new Error('서버에 연결하지 못했습니다. 잠시 뒤 다시 시도하십시오'), { status: 0 });
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(data.error ?? '요청을 처리하지 못했습니다'), { status: res.status });
   return data;
@@ -55,7 +61,9 @@ const showFirstPassword = (me) => {
   (($('current-password').value ? $('new-password') : $('current-password'))).focus();
 };
 
-const start = async () => {
+// 내 정보를 받아 맞는 화면 하나만 보인다. 받지 못하면 로그인 폼만 남긴다(처음 비밀번호 폼은 숨긴다).
+// changed: 방금 비밀번호를 바꿨다. 받지 못해도 바뀌었다고 알리고 새 비밀번호로 로그인하게 한다(바뀌지 않은 줄 알고 옛 비밀번호로 다시 바꾸려 하지 않게)
+const start = async (changed = false) => {
   try {
     const me = await api('GET', '/api/me');
     if (me.mustChangePassword) return showFirstPassword(me);
@@ -63,8 +71,14 @@ const start = async () => {
     if (next) return location.replace(next);
     showHome(me);
   } catch (err) {
-    if (err.status !== 401) $('error').textContent = err.message;
-    $('error').hidden = err.status === 401;
+    $('first-password').hidden = true;
+    $('home').hidden = true;
+    $('notice').textContent = changed ? '비밀번호를 바꿨습니다. 새 비밀번호로 다시 로그인하십시오.' : '';
+    $('notice').hidden = !changed;
+    // 로그인하지 않은 것(401)은 오류로 알리지 않는다. 비밀번호를 바꾼 뒤에는 바뀌었다는 안내만 남긴다
+    const message = err.status === 401 || changed ? '' : err.message;
+    $('error').textContent = message;
+    $('error').hidden = !message;
     $('login').hidden = false;
     $('email').focus();
   }
@@ -95,16 +109,13 @@ $('first-password').addEventListener('submit', async (e) => {
   if (password === $('current-password').value) return fail('지금 비밀번호와 다른 새 비밀번호를 적으십시오');
   try {
     await api('PATCH', `/api/users/${encodeURIComponent(meId)}`, { password, currentPassword: $('current-password').value });
-    for (const id of ['current-password', 'new-password', 'new-password-again']) $(id).value = '';
-    await start();
   } catch (err) {
     // 그 사이 로그인이 끊겼으면(관리자가 비밀번호를 다시 정해 열린 로그인이 닫힘 등) 로그인부터 다시 한다
-    if (err.status === 401) {
-      $('first-password').hidden = true;
-      return start();
-    }
-    fail(err.message);
+    if (err.status === 401) return start();
+    return fail(err.message);
   }
+  for (const id of ['current-password', 'new-password', 'new-password-again']) $(id).value = '';
+  await start(true);
 });
 const logout = async () => {
   await api('POST', '/api/auth/logout').catch(() => {});

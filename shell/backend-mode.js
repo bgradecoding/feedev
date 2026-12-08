@@ -68,12 +68,14 @@ const today = () => {
 };
 
 export function createBackendController(ctx) {
-  const { $, h, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell } = ctx;
+  const { $, h, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
 
   const B = {
     bundle: null,
     loadedKey: '',
     loading: false,
+    // 검토 기록을 읽지 못한 빈 상태에서 [다시 시도]로 다시 받는 중
+    reopening: false,
     // 번들 요청 번호와 받는 중인 열쇠('버전|보기'). 늦게 온 앞 요청의 응답은 버린다
     bundleSeq: 0,
     loadingKey: '',
@@ -855,9 +857,10 @@ export function createBackendController(ctx) {
       if (B.selectedIf === iid && res.interfaceId === iid && bundleKey() === sentKey) {
         B.simResult = res;
         B.runKey = sentKey;
+        // 호출 흐름도 결과를 받아 둘 때만 재생한다(버린 늦은 응답이 지금 고른 API 와 다른 흐름을 띄우고 흐름 기록·앱에 남기지 않게)
+        const act = [...(S.ix?.actions.values() ?? [])].find((a) => a.interface === iid);
+        if (act) playAction(act.id, S.screenId);
       }
-      const act = [...(S.ix?.actions.values() ?? [])].find((a) => a.interface === iid);
-      if (act) playAction(act.id, S.screenId);
     } catch (err) {
       // 실패 글(로컬 백엔드 주소·요청 경로)은 보낼 때와 같은 버전·보기에서만 보인다(회의용 보기로 바꾼 뒤 뜨지 않게)
       failNotice(sentKey, err);
@@ -3367,6 +3370,39 @@ export function createBackendController(ctx) {
   }
   $('backend-inspector')?.addEventListener('focusout', () => setTimeout(flushPending, 0));
 
+  // 아직 연 버전이 없을 때의 안내. 가운데 안내와 같은 글(shell.js emptyNotice: 검토 기록을 읽지 못한 까닭, 볼 버전을 열지 못한 까닭과 고를 곳,
+  // 앱 안에서 아직 고르지 않은 버전, 버전을 만드는 곳, 고객에게는 담당자가 공유하면 볼 수 있다는 안내)을 보이고,
+  // 읽거나 열지 못했으면 [다시 시도]로 처음 열 때와 같이 다시 연다
+  const noVersionCard = () => {
+    const { title, lines, failed } = emptyNotice();
+    return h(
+      'div',
+      { class: 'card empty', 'data-fk': 'bundle-none', role: failed ? 'alert' : null },
+      h('strong', {}, title),
+      ...lines.map((t) => h('p', {}, t)),
+      failed
+        ? h(
+            'div',
+            { class: 'row' },
+            h('button', { type: 'button', class: 'tb mini primary', 'data-fk': 'bundle-none-retry', disabled: B.reopening, onclick: () => reopen() }, B.reopening ? '다시 받는 중…' : '다시 시도'),
+          )
+        : null,
+    );
+  };
+  // [다시 시도]: 처음 띄울 때와 같이 검토 기록을 다시 받아 볼 버전을 연다(shell.js retryOpen → openReview. 다시 여는 중이면 그 열기를 기다린다).
+  // 받는 동안 단추를 막고, 끝나면 지금 상태로 다시 그린다
+  const reopen = async () => {
+    if (B.reopening) return;
+    B.reopening = true;
+    renderInspector();
+    try {
+      await retryOpen();
+    } finally {
+      B.reopening = false;
+      renderInspector();
+    }
+  };
+
   const renderInspector = ({ keepToolbar = false } = {}) => {
     const host = $('backend-inspector');
     if (!host) return;
@@ -3377,15 +3413,13 @@ export function createBackendController(ctx) {
     $('stage-split')?.classList.toggle('is-expanded', B.expanded);
     syncInert();
 
-    // 설계 버전이 하나도 없는 프로젝트: 받을 번들이 없으므로 불러오는 중 대신 빈 상태를 보인다(ensureBundle 도 받지 않는다).
-    // 그 사이 버전이 생겼는데 아직 열지 않았으면(앱 안에서는 앱이 고르고, 브라우저에서는 받아 오기가 열다 못 연 때) 버전 칸에서 고르라고 알린다
+    // 아직 연 버전이 없다(설계 버전이 없거나, 검토 기록을 읽지 못했거나, 버전을 열지 못함): 받을 번들이 없으므로 불러오는 중 대신 빈 상태를 보인다(ensureBundle 도 받지 않는다)
     if (!S.versionId) {
       syncHint(false);
       host.dataset.shown = '';
-      const none = !S.versions?.length ? '설계 버전이 없습니다. 버전을 먼저 만드십시오' : '버전 칸에서 볼 버전을 고르십시오';
       return host.replaceChildren(
         h('div', { class: 'bx-head' }, h('span', { class: 'bx-pulse' }), h('span', { class: 'bx-title' }, '백엔드 API')),
-        h('div', { class: 'bx-body' }, h('div', { class: 'card empty', 'data-fk': 'bundle-none' }, none)),
+        h('div', { class: 'bx-body' }, noVersionCard()),
       );
     }
 
@@ -3748,6 +3782,11 @@ export function createBackendController(ctx) {
     forgetBundle() {
       if (S.mode !== 'backend') B.loadedKey = '';
     },
+    // 아직 연 버전이 없어 가운데 안내(shell.js renderEmpty)를 다시 그렸을 때 부른다. 인스펙터의 빈 상태 안내도 같은 글로 맞춘다
+    // (버전을 열지 못한 까닭이 바뀌거나 이미 풀린 읽기 실패 안내가 남지 않게)
+    onEmptyShown() {
+      if (!S.versionId && S.mode === 'backend') renderInspector();
+    },
     // 10초 받아 오기마다 부른다. 버전 목록이 바뀌었거나(작업본 보이기를 켜고 끔, 새 버전), 내부용 보기의 번들이 말하는 작업본 여부가
     // 버전 목록(작업본이 있는지)과 어긋나면 번들을 다시 받는다(작업본 여부·근거 단추·안내가 새 설정을 따르게).
     // 지금 열쇠로 다시 받다 못 받았으면(보던 작업본이 보이지 않게 되어 404 등) 어긋남만으로는 다시 받지 않는다(받아 오기마다
@@ -3755,8 +3794,8 @@ export function createBackendController(ctx) {
     onVersionsPolled(changed) {
       // 받아 온 세션 목록에서 반영할 확정 세션이 폐기·공유 취소되었으면 고르기를 풀고 다시 그린다(옛 사본으로 그린 지시문·근거가 남지 않게)
       if (checkRefSession() && S.mode === 'backend') redrawSoon();
-      // 아직 연 버전이 없으면(버전이 없던 프로젝트) 빈 상태 안내만 다시 그린다. 버전이 생기면 여는 것은 shell.js 받아 오기가 한다
-      // (처음 열 때와 같은 규칙과 세션 고르기로. 여기서 따로 고르면 두 번 고르게 된다). 앱 안(끼워 넣기)에서는 앱이 고른다
+      // 아직 연 버전이 없으면(버전이 없던 프로젝트, 읽거나 열지 못함) 빈 상태 안내만 다시 그린다. 버전이 생기면 여는 것은 shell.js 받아 오기가 한다
+      // (처음 열 때와 같은 규칙과 세션 고르기로. 여기서 따로 고르면 두 번 고르게 된다). 앱 안(끼워 넣기)에서는 ready 를 알린 뒤에는 앱이 고른다
       if (!S.versionId) {
         if (S.mode === 'backend') renderInspector();
         return;

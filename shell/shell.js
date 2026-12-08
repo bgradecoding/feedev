@@ -24,7 +24,13 @@ const h = (tag, props, ...children) => {
 // 이 화면이 놓인 주소. 프로젝트별 주소(/p/<프로젝트>/)로 띄운 서버에서는 그 앞부분이고, 한 프로젝트만 띄운 서버에서는 비어 있다.
 const BASE = location.pathname.replace(/\/+$/, '');
 const api = async (method, url, body) => {
-  const res = await fetch(BASE + url, method === 'GET' ? undefined : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  let res;
+  try {
+    res = await fetch(BASE + url, method === 'GET' ? undefined : { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+  } catch {
+    // 서버에 닿지 못했다(연결 끊김 등): 브라우저의 영어 글('Failed to fetch') 대신 한국어로 알린다(빈 상태 안내·알림에 그대로 보인다)
+    throw new Error('서버에 연결하지 못했습니다');
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error ?? '요청을 처리하지 못했습니다');
   return data;
@@ -43,6 +49,15 @@ const tell = (message) => {
     // 앱 밖에서 이 주소를 열었으면 알릴 곳이 없다.
   }
 };
+// 앱에 화면이 떴다고(ready) 알렸는지. 앱은 이 알림을 받기 전에는 버전·모드 같은 명령을 보내지 않고 버린다(데스크톱 review/mod.rs page)
+let readySent = false;
+const tellReady = (empty) => {
+  readySent = true;
+  tell({ type: 'ready', empty });
+};
+// 앱이 볼 버전을 고르는지(끼워 넣기에서 ready 를 알린 뒤). 알리기 전(처음 열기에 실패함 등)에는 앱의 왼쪽 [버전]이 이 화면에 닿지 않으므로
+// 브라우저처럼 받아 오기(10초)가 저절로 열고, 가운데 안내는 왼쪽 [버전] 대신 가운데 [다시 시도]를 가리킨다
+const appPicks = () => EMBED && readySent;
 const when = (iso) => new Date(iso).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const cls = (s) => String(s).replaceAll(' ', '-');
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -93,6 +108,10 @@ const S = {
   flow: { log: [], current: null, timer: null },
   // 접속한 사람: 이 PC의 담당자(owner) 또는 Tailscale로 들어온 구성원(member). 팀 모드가 아니면 늘 owner
   viewer: { role: 'owner', name: null, login: null },
+  // 검토 기록(버전·세션 목록)을 읽지 못한 까닭. 다시 읽거나 버전을 열면 지운다
+  loadError: null,
+  // 볼 버전은 있는데 열지 못한 까닭(아직 연 버전이 없을 때). 가운데·인스펙터 안내와 알림이 함께 쓰고, 버전을 열면 지운다
+  openError: null,
 };
 const isOwner = () => S.viewer.role === 'owner';
 // 구성원은 자기가 단 코멘트만 고치고 지운다(서버도 같은 규칙으로 막는다)
@@ -115,9 +134,18 @@ const ASK_OWNER = '담당자에게 세션을 열어 달라고 요청하십시오
 // 버전·세션 고르기 칸이 있는 곳: 브라우저에서는 위쪽 막대, 데스크톱 앱(끼워 넣기)에서는 위쪽 막대를 감추고 앱의 왼쪽 패널에서 고른다
 // (앱의 review/mod.rs PICKERS_AT 과 같은 낱말. 가운데 영역의 시스템 단계·알림에 보이는 안내가 앱 패널의 안내와 어긋나지 않게)
 const PICKERS_AT = EMBED ? '왼쪽' : '위의';
+// 볼 버전을 열지 못했을 때의 안내 [제목, 까닭, 할 일]. 가운데·인스펙터의 빈 상태 안내(emptyNotice)와 알림(openFailed)이 이 글을 함께 쓴다.
+// 앱 안에서 아직 ready 를 알리지 않았으면 앱의 왼쪽 [버전]이 닿지 않으므로 고를 곳 대신 가운데 [다시 시도]를 가리킨다
+const openFailNotice = (reason) => ['설계 버전을 열지 못했습니다', reason, EMBED && !readySent ? '[다시 시도]를 누르십시오' : `${PICKERS_AT} [버전]에서 고르십시오`];
+// 볼 버전은 있는데 아직 연 버전이 없어 할 수 없는 일(what: '코멘트를 달', '세션을 시작할')의 까닭. 버전을 만들라고 하지 않고 가운데 안내와 같은 까닭을 알린다
+const notOpenedHint = (what) => (S.openError ? `설계 버전을 열지 못해 ${what} 수 없습니다. ${S.openError}` : `${PICKERS_AT} [버전]에서 볼 버전을 먼저 고르십시오.`);
 const commentHint = () => {
+  // 검토 기록을 읽지 못했다(권한·버전을 아직 모름): 버전을 만들라고 하지 않고 가운데 안내와 같은 까닭을 알린다
+  if (S.loadError) return `설계 검토를 열 수 없어 코멘트를 달 수 없습니다. ${S.loadError}`;
   if (!canComment()) return '이 프로젝트에서는 코멘트를 달 권한이 없습니다. 필요하면 프로젝트 관리자에게 요청하십시오.';
   if (!S.versions.length) return canInternal() ? '설계 버전이 없어 코멘트를 달 수 없습니다. 버전을 먼저 만드십시오.' : '아직 공유된 설계가 없어 코멘트를 달 수 없습니다.';
+  // 볼 버전은 있는데 아직 열지 못했다(원본을 받지 못함 등): 세션을 고르라고 하지 않고 가운데 안내와 같은 까닭을 알린다
+  if (!S.versionId) return notOpenedHint('코멘트를 달');
   const status = S.session?.status;
   if (status === 'shared' || status === 'discarded') {
     const base = sessionElsewhere() ? `(기준 ${S.session.versionId})` : '';
@@ -153,10 +181,14 @@ const prefs = (() => {
     return {};
   }
 })();
+// 진행 중인 처음 열기(openInitial) 수. 처음 열기가 세션을 고르기 전에 다른 받기(보기 단추 등)가 같은 버전을 먼저 그려도
+// 저장해 둔 세션을 지우지 않는다(처음 열기가 이어서 그 세션을 고르고, 끝나면 고른 대로 저장한다)
+let initialOpens = 0;
 const savePrefs = () => {
   if (EMBED) return; // 앱이 고른 것을 따른다
   try {
-    localStorage.setItem('rv-prefs', JSON.stringify({ versionId: S.versionId, sessionId: S.session?.id ?? null, owner: prefs.owner ?? '' }));
+    const sessionId = S.session?.id ?? (initialOpens ? (prefs.sessionId ?? null) : null);
+    localStorage.setItem('rv-prefs', JSON.stringify({ versionId: S.versionId, sessionId, owner: prefs.owner ?? '' }));
   } catch {
     // 저장이 막혀도 동작에는 지장이 없다.
   }
@@ -1232,10 +1264,13 @@ const renderAll = () => {
 // 받는 원본의 차례 번호와 지금 그린 원본의 버전·보기. 버전·보기를 빨리 바꿔 받기가 겹치면 마지막에 시작한 것만 그린다
 let modelSeq = 0;
 const shownModel = { versionId: null, view: null };
+// 가장 새로 시작한 받기(약속). 앞질린 받기가 그 받기가 끝나기를 기다릴 때 쓴다(modelSettled)
+let modelLoading = null;
 // 원본과 글 문서를 다 받은 뒤에 바꾼다(하나라도 받지 못하면 보던 원본을 그대로 두어 selectVersion 이 보던 버전으로 되돌릴 수 있게).
 // 두 요청은 시작할 때의 버전·보기로 보내고, 그사이 더 새 받기가 시작되었으면 받은 것을 버리고 false 를 돌려준다
 // (늦게 온 내부용 원본·글 문서가 회의용 보기를 덮지 않게, 버전 A 의 원본이 버전 B 로 남지 않게). 그렸으면 true
-const loadModel = async () => {
+const loadModel = () => (modelLoading = fetchModel());
+const fetchModel = async () => {
   const seq = ++modelSeq;
   const versionId = S.versionId;
   const view = S.view;
@@ -1280,27 +1315,38 @@ const loadModel = async () => {
   });
   return true;
 };
+// 앞질린 받기가 끝난 뒤, 그보다 새 받기가 모두 끝나기를 기다린다(그 받기의 실패는 그 받기를 시작한 쪽이 알린다)
+const modelSettled = async () => {
+  for (let seen = null; seen !== modelLoading; ) {
+    seen = modelLoading;
+    await seen.catch(() => {});
+  }
+};
 const selectVersion = async (id, keepScreen = true) => {
   // 원본을 받지 못하면(없는 버전 등) 그린 원본의 버전으로 되돌리고 고르기 칸도 맞춘다. 그대로 두면 고르기 칸은 보던 버전인데
   // 버전 번호만 없는 버전에 남아, 인스펙터가 없는 버전의 번들을 기다리며 '불러오는 중'에 갇힌다
-  const prev = S.versionId;
   S.versionId = id;
   let fresh;
   try {
     fresh = await loadModel();
   } catch (err) {
-    backToShown(prev);
+    backToShown();
     throw err;
   }
-  // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다(버전을 바꾼 뒤 처리도 그쪽이 한다: setView)
-  if (!fresh) return;
+  // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다(버전을 바꾼 뒤 처리도 그쪽이 한다: setView).
+  // 그렸는지를 돌려준다(앞지른 받기 때문에 그리지 못했으면 '…을 열었습니다'를 알리지 않게)
+  if (!fresh) return false;
   afterVersionLoaded(keepScreen);
+  return true;
 };
 // 버전을 바꿔 원본을 받은 뒤의 처리: 화면을 그 버전 것으로 띄우고 모두 다시 그린다
 const afterVersionLoaded = (keepScreen) => {
   // 고른 세션은 닫지 않는다. 다른 버전의 세션이면 읽기 전용으로 남아(isOpen 이 거짓) 작업본을 보면서도 확정한 코멘트를 읽을 수 있다.
   // 코멘트를 달려면 세션을 다시 고르거나 [그 버전으로 돌아가기]를 누른다(selectSession 이 세션의 기준 버전으로 옮긴다)
   S.target = null;
+  // 버전을 열었으니 앞서 읽거나 열지 못한 까닭은 지운다(코멘트 안내·빈 상태 안내가 풀린 까닭을 말하지 않게)
+  S.loadError = null;
+  S.openError = null;
   // 화면을 아직 하나도 그리지 않은 원본이면 문서만 볼 수 있다
   const first = keepScreen && S.ix.screens.has(S.screenId) ? S.screenId : S.model.screens[0]?.id;
   if (first) go(first);
@@ -1312,10 +1358,38 @@ const afterVersionLoaded = (keepScreen) => {
   if ($('dlg-review').open) renderReview();
   savePrefs();
 };
-// 볼 설계 버전이 없을 때(또는 검토 기록을 읽지 못했을 때) 가운데에 두는 안내. 사라지는 알림 대신 그대로 남아
-// 무엇이 없는지와 누가 무엇을 하면 되는지 알린다. 고객에게는 '아직 공유된 설계가 없습니다'를 보인다
-const renderEmpty = (error) => {
-  const empty = Boolean(error) || !S.versions.length;
+// 아직 연 버전이 없을 때의 안내 { title, lines, failed }. 가운데 안내와 백엔드 API 인스펙터가 함께 쓴다(한 화면의 두 안내가 어긋나지 않게).
+// 검토 기록을 읽지 못했으면 서버가 알려 준 까닭을, 볼 버전은 있는데 열지 못했으면 알림(openFailed)과 같은 글로 그 까닭과 고를 곳을,
+// 버전이 없으면 내부용 보기 권한이 있는 사람에게는 버전을 만드는 곳을, 고객에게는 담당자가 공유하면 볼 수 있다고 알린다.
+// failed(읽거나 열지 못함)면 인스펙터가 [다시 시도]를 둔다(앱 안에서 ready 를 알리기 전에는 가운데 카드에도 둔다: renderEmpty).
+// 브라우저와 ready 를 알리기 전의 앱 안에서는 받아 오기(10초)가 저절로 다시 열고, 알린 뒤의 앱 안에서는 앱이 고른다
+const emptyNotice = () => {
+  const auto = (text) => (appPicks() ? [] : [text]);
+  if (S.loadError) return { title: '설계 검토를 열 수 없습니다', lines: [S.loadError, ...auto('문제가 풀리면 이 화면이 저절로 다시 엽니다.')], failed: true };
+  if (S.versions.length) {
+    if (!S.openError) return { title: '볼 설계 버전을 고르십시오', lines: [`${PICKERS_AT} [버전]에서 볼 버전을 고르면 화면과 문서를 볼 수 있습니다.`], failed: false };
+    const [title, reason, pick] = openFailNotice(S.openError);
+    return { title, lines: [reason, `${pick}.`, ...auto('문제가 풀리면 이 화면이 저절로 다시 엽니다.')], failed: true };
+  }
+  if (!canInternal())
+    return { title: '아직 공유된 설계가 없습니다', lines: ['담당자가 설계 버전을 공유하면 이 화면에서 화면과 문서를 보고 의견을 남길 수 있습니다.', ...auto('공유되면 이 화면이 저절로 엽니다.')], failed: false };
+  return {
+    title: '아직 설계 버전이 없습니다',
+    lines: [
+      `검토는 고정된 설계 버전으로 합니다. ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 작업본을 검사하고 버전을 만드십시오.`,
+      '기존 코드에서 시작하는 프로젝트라면 [분석 · 설계]에서 초안과 첫 버전(v0.1)을 만들 수 있습니다.',
+      ...auto('버전이 생기면 이 화면이 저절로 엽니다.'),
+    ],
+    failed: false,
+  };
+};
+// [다시 시도]로 다시 여는 중인 약속(retryOpen). 가운데 단추는 받는 동안 막는다
+let reopening = null;
+// 아직 연 버전이 없을 때(버전이 없음, 검토 기록을 읽지 못함, 버전을 열지 못함) 가운데에 두는 안내. 사라지는 알림 대신 그대로 남아
+// 무엇이 없는지와 누가 무엇을 하면 되는지 알린다. 고객에게는 '아직 공유된 설계가 없습니다'를 보인다.
+// 상태가 바뀔 때마다 다시 그려 앞서 보이던 안내(이미 풀린 읽기 실패 등)를 남기지 않고, 백엔드 API 인스펙터의 빈 상태도 같은 글로 맞춘다
+const renderEmpty = () => {
+  const empty = !S.versionId;
   $('empty-stage').hidden = !empty;
   $('body').classList.toggle('is-empty', empty);
   if (!empty) return;
@@ -1324,22 +1398,27 @@ const renderEmpty = (error) => {
   // 볼 화면이 없으니 화면 폭·상태 고르기도 감춘다(버전을 열면 showStage 가 되돌린다)
   $('width-seg').hidden = true;
   $('sel-state').parentElement.hidden = true;
-  const auto = EMBED ? [] : ['버전이 생기면 이 화면이 저절로 엽니다.'];
-  const [title, ...lines] = error
-    ? ['설계 검토를 열 수 없습니다', error, ...(EMBED ? [] : ['문제가 풀리면 이 화면이 저절로 다시 엽니다.'])]
-    : canInternal()
-      ? ['아직 설계 버전이 없습니다', `검토는 고정된 설계 버전으로 합니다. ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 작업본을 검사하고 버전을 만드십시오.`, '기존 코드에서 시작하는 프로젝트라면 [분석 · 설계]에서 초안과 첫 버전(v0.1)을 만들 수 있습니다.', ...auto]
-      : ['아직 공유된 설계가 없습니다', '담당자가 설계 버전을 공유하면 이 화면에서 화면과 문서를 보고 의견을 남길 수 있습니다.', ...(EMBED ? [] : ['공유되면 이 화면이 저절로 엽니다.'])];
-  $('empty-stage').replaceChildren(h('div', { class: 'empty-card', role: 'status' }, h('h2', {}, title), ...lines.map((t) => h('p', {}, t))));
+  const { title, lines, failed } = emptyNotice();
+  // 앱 안에서 아직 ready 를 알리지 않았으면 앱의 명령(왼쪽 [버전]·모드)이 닿지 않으므로 가운데에 [다시 시도]를 둔다(열면 ready 를 알린다)
+  const retry =
+    failed && EMBED && !readySent
+      ? h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb primary', 'data-fk': 'empty-retry', disabled: Boolean(reopening), onclick: () => retryOpen() }, reopening ? '다시 받는 중…' : '다시 시도'))
+      : null;
+  $('empty-stage').replaceChildren(h('div', { class: 'empty-card', role: 'status' }, h('h2', {}, title), ...lines.map((t) => h('p', {}, t)), retry));
   $('screen-id').textContent = '';
   setStageTitle(title);
   $('composer').replaceChildren(h('div', { class: 'card empty' }, title));
   $('comment-list').replaceChildren();
+  backend?.onEmptyShown();
 };
 const refreshState = async () => {
   const state = await api('GET', '/api/state');
+  // 검토 기록을 읽었으니 읽기 실패는 풀렸다(처음 띄울 때·[다시 시도]·받아 오기 모두 여기서 지운다)
+  S.loadError = null;
   S.versions = state.versions;
   S.sessions = state.sessions;
+  // 볼 버전이 없어졌으면 열지 못한 까닭도 지운다(다시 생긴 버전을 열지 못하면 처음 실패로 알리게)
+  if (!S.versions.length) S.openError = null;
   // 회의용으로 띄운 서버: 보기 전환을 숨기고 회의용 보기로 고정한다(서버도 내부용 내용을 내보내지 않는다).
   const wasMeeting = S.meeting;
   S.meeting = Boolean(state.meeting);
@@ -1358,27 +1437,52 @@ const refreshState = async () => {
 const signature = (s) => (s ? `${s.status}|${s.comments.map((c) => `${c.id}:${c.updatedAt ?? ''}`).join(',')}` : '');
 // 버전 목록이 바뀌었는지 보는 표시(작업본 보이기를 켜고 끄면 '작업본'이 생기거나 빠진다)
 const versionsSignature = () => JSON.stringify(S.versions.map((v) => [v.id, v.title, v.basedOn ?? null, Boolean(v.work)]));
+// 볼 버전을 열지 못했을 때(처음 열기·받아 오기·[다시 시도]·[버전] 고르기). 아직 연 버전이 없으면 그 까닭을 남겨(S.openError) 가운데·인스펙터의
+// 빈 상태 안내를 바꾸고(앞서 보이던 읽기 실패·버전 없음 안내를 남기지 않게) 같은 글로 알린다. quiet 는 받아 오기: 10초마다 다시 열므로
+// 같은 까닭으로 또 열지 못하면 다시 알리지 않는다. 버전은 열었는데 세션을 고르지 못했으면 버전을 열지 못했다고 하지 않고 그 까닭만 알린다
+const openFailed = (err, { quiet = false } = {}) => {
+  if (S.versionId) return toast(err.message, 6000);
+  const again = err.message === S.openError;
+  S.openError = err.message;
+  renderEmpty();
+  if (quiet && again) return;
+  const [title, reason, pick] = openFailNotice(err.message);
+  toast(`${title}: ${reason}. ${pick}`, 6000);
+};
+// 위의 [버전](앱 안에서는 앱의 왼쪽 [버전])에서 고른 버전을 연다. 아직 연 버전이 없을 때 열지 못하면 가운데·인스펙터 안내와 알림을 그 까닭으로 맞춘다.
+// 보던 버전이 있으면 selectVersion 이 그 버전으로 되돌리므로 까닭만 알린다(guard)
+const pickVersion = async (id) => {
+  try {
+    await selectVersion(id);
+  } catch (err) {
+    if (S.versionId) throw err;
+    openFailed(err);
+  }
+};
 setInterval(async () => {
   if (document.hidden) return;
   try {
     const before = S.meetingSession;
     const versionsBefore = versionsSignature();
+    // 볼 버전이 없다고 안내하던 중이었는지. 검토 기록을 읽지 못했거나 있던 버전을 열지 못한 때와 나눈다(버전이 새로 생겼을 때만 '생겨'라고 알린다)
+    const hadNone = !S.loadError && !S.versions.length;
     await refreshState();
     if (!S.versionId) {
-      // 아직 연 버전이 없다(버전이 없었거나 검토 기록을 읽지 못했다): 버전이 생겼으면 처음 열 때와 같은 규칙(마지막 고정 버전, 없으면 작업본)으로
-      // 연다. 버전을 여는 곳은 여기 하나다(백엔드 인스펙터는 따로 고르지 않고 빈 상태만 다시 그린다). 앱 안(끼워 넣기)에서는 앱이 고른다.
-      // 아직 없으면 빈 상태 안내를 지금 권한에 맞춰 다시 그린다
-      S.loadError = null;
-      if (S.versions.length && !EMBED) {
+      // 아직 연 버전이 없다(버전이 없었거나, 검토 기록을 읽지 못했거나, 버전을 열지 못했다): 볼 버전이 있으면 처음 열 때와 같은 규칙(마지막 고정 버전,
+      // 없으면 작업본)으로 연다. 열지 못하면 openFailed 가 가운데·인스펙터 안내를 그 까닭으로 바꾼다(같은 까닭이면 알리지는 않는다).
+      // 백엔드 인스펙터는 따로 고르지 않는다(인스펙터의 [다시 시도]도 openReview 로 같은 규칙을 따른다).
+      // 앱 안(끼워 넣기)에서는 ready 를 알린 뒤에는 앱이 고른다. 그 전(처음 열기에 실패함 등)에는 앱의 명령이 닿지 않으므로 브라우저처럼 연다(열면 openInitial 이 ready 를 알린다).
+      // 열지 않으면 빈 상태 안내를 지금 상태·권한에 맞춰 다시 그린다(이미 풀린 읽기 실패 안내를 남기지 않게)
+      if (S.versions.length && !appPicks()) {
         try {
-          if (await openInitial()) toast(`${canInternal() ? '설계 버전이' : '공유된 설계가'} 생겨 ${versionName(S.versionId)}을 엽니다`, 6000);
+          if (await openInitial()) toast(hadNone ? `${canInternal() ? '설계 버전이' : '공유된 설계가'} 생겨 ${versionName(S.versionId)}을 엽니다` : `${versionName(S.versionId)}을 다시 열었습니다`, 6000);
         } catch (err) {
-          toast(`새 버전을 열지 못했습니다: ${err.message}. 위의 [버전]에서 고르십시오`, 6000);
+          openFailed(err, { quiet: true });
         }
-      } else if (!S.versions.length) {
+      } else {
         renderSelectors();
         renderEmpty();
-      } else renderSelectors();
+      }
       // 아직 연 버전이 없으면 인스펙터의 빈 상태 안내를 맞춘다(열었으면 selectVersion 이 이미 번들을 받는다)
       if (!S.versionId) backend?.onVersionsPolled(true);
       return;
@@ -1448,11 +1552,13 @@ const syncViewButtons = () => {
   $('view-external').setAttribute('aria-pressed', String(S.view === 'external'));
   $('view-internal').setAttribute('aria-pressed', String(S.view === 'internal'));
 };
-// 가장 새 받기가 실패했을 때: 지금 그린 원본의 버전·보기로 되돌리고 고르기 칸·보기 단추를 맞춘다(아직 그린 원본이 없으면 prevVersion).
+// 가장 새 받기가 실패했을 때: 지금 그린 원본의 버전·보기로 되돌리고 고르기 칸·보기 단추를 맞춘다.
 // 버전을 바꾸던 받기를 앞지른 보기 받기(또는 그 반대)가 실패해도 버전 번호·보기만 바뀐 채 앞 원본이 남지 않게
-// (고르기 칸·앱에 알리는 버전과 그린 원본이 어긋나거나, 인스펙터가 그리지 않은 버전의 번들을 받지 않게)
-const backToShown = (prevVersion) => {
-  S.versionId = shownModel.versionId ?? prevVersion;
+// (고르기 칸·앱에 알리는 버전과 그린 원본이 어긋나거나, 인스펙터가 그리지 않은 버전의 번들을 받지 않게).
+// 아직 그린 원본이 없으면 연 버전이 없는 것으로 둔다. 앞지른 받기(받아 오기의 처음 열기 등)의 버전 번호를 남기면 열지 못한 안내 대신
+// 까닭만 알리고, 받아 오기가 열린 줄 알고 다시 열지 않는다
+const backToShown = () => {
+  S.versionId = shownModel.versionId;
   if (shownModel.view) S.view = shownModel.view;
   syncViewButtons();
   renderSelectors();
@@ -1469,7 +1575,7 @@ const setView = async (view) => {
     fresh = await loadModel();
   } catch (err) {
     // 받지 못했으면 그린 원본의 보기(와, 버전을 바꾸던 중이었으면 그 버전)로 되돌린다(보기 단추는 회의용인데 내부용 원본이 남아 그려지지 않게)
-    backToShown(S.versionId);
+    backToShown();
     throw err;
   }
   // 받는 사이 다른 버전·보기로 다시 받기 시작했으면 그쪽이 그린다
@@ -1482,7 +1588,8 @@ const setView = async (view) => {
 
 const openNewSession = () => {
   const v = S.versions.find((x) => x.id === S.versionId);
-  if (!v) return toast('세션을 열 설계 버전이 없습니다. 버전을 먼저 만드십시오');
+  // 볼 버전은 있는데 아직 열지 못했으면 버전을 만들라고 하지 않고 가운데 안내와 같은 까닭을 알린다
+  if (!v) return toast(S.versions.length ? notOpenedHint('세션을 시작할') : '세션을 열 설계 버전이 없습니다. 버전을 먼저 만드십시오', 6000);
   if (v.work) return toast('작업본으로는 세션을 시작할 수 없습니다. 버전을 고르십시오');
   $('ns-version').value = `${v.id} · ${v.title}`;
   const d = new Date();
@@ -1634,7 +1741,7 @@ $('rv-discard').addEventListener(
 
 // ---- 이벤트 연결, 시작 ------------------------------------------------------
 for (const dlg of document.querySelectorAll('dialog')) dlg.addEventListener('click', (e) => e.target.closest('[data-close]') && dlg.close());
-$('sel-version').addEventListener('change', guard((e) => selectVersion(e.target.value)));
+$('sel-version').addEventListener('change', guard((e) => pickVersion(e.target.value)));
 $('sel-session').addEventListener('change', guard((e) => selectSession(e.target.value)));
 $('btn-new-session').addEventListener('click', openNewSession);
 // 담당자: 고른 세션을 회의 세션으로(구성원 화면이 10초 안에 이 세션으로 바뀐다)
@@ -1679,6 +1786,19 @@ for (const b of document.querySelectorAll('[data-scope]')) b.addEventListener('c
 document.addEventListener('keydown', onKey);
 new ResizeObserver(fit).observe($('stage-area'));
 
+// [다시 시도](인스펙터, 앱 안의 가운데 카드): 처음 띄울 때와 같이 검토 기록을 다시 받아 볼 버전을 연다(openReview).
+// 다시 여는 동안 또 누르면 그 열기를 기다린다(두 단추나 두 번 누름이 겹쳐 두 번 열지 않게). 끝나면 가운데 안내를 지금 상태로 다시 그린다
+const retryOpen = () => {
+  if (!reopening) {
+    reopening = openReview(true).finally(() => {
+      reopening = null;
+      renderEmpty();
+    });
+    renderEmpty();
+  }
+  return reopening;
+};
+
 // ---- 데스크톱 앱이 시키는 일 --------------------------------------------------
 // 앱이 window.__feedev.cmd({ type, … }) 로 부른다. 받은 번호는 여기서 원본과 맞춰 본 뒤에 쓴다(없는 화면·문서·단계는 아무 일도 하지 않는다).
 backend = createBackendController({
@@ -1704,6 +1824,9 @@ backend = createBackendController({
   confirmBox,
   EMBED,
   tell,
+  emptyNotice,
+  // 읽거나 열지 못했을 때 인스펙터의 [다시 시도]: 처음 띄울 때와 같이 검토 기록을 다시 받아 볼 버전을 연다(가운데 [다시 시도]와 같은 열기를 쓴다)
+  retryOpen,
   reloadModelAndRender: async () => {
     await refreshState();
     const versionBefore = shownModel.versionId;
@@ -1713,7 +1836,7 @@ backend = createBackendController({
     try {
       fresh = await loadModel();
     } catch (err) {
-      backToShown(S.versionId);
+      backToShown();
       throw err;
     }
     if (!fresh) return;
@@ -1724,7 +1847,8 @@ backend = createBackendController({
 
 if (EMBED) {
   const commands = {
-    version: (c) => S.versions.some((v) => v.id === c.id) && selectVersion(c.id),
+    // 아직 연 버전이 없을 때 열지 못하면 가운데·인스펙터 안내와 알림을 그 까닭으로 맞춘다(위의 [버전]으로 고를 때와 같다)
+    version: (c) => S.versions.some((v) => v.id === c.id) && pickVersion(c.id),
     session: (c) => selectSession(c.id || null),
     view: (c) => ['external', 'internal'].includes(c.view) && !(S.meeting && c.view === 'internal') && setView(c.view),
     mode: (c) => ['demo', 'comment', 'backend'].includes(c.mode) && setMode(c.mode),
@@ -1770,12 +1894,15 @@ if (EMBED) {
   }, 200);
 }
 
-// 처음 열 버전과 세션을 고른다. 볼 버전이 없으면 빈 상태 안내를 두고 기다린다(10초마다 다시 본다)
+// 처음 열 버전과 세션을 고른다. 볼 버전이 없으면 빈 상태 안내를 두고 기다린다(10초마다 다시 본다).
+// 이 열기가 그 버전을 그렸을 때만 true(열었다는 알림에 쓴다). 브라우저에서 앞지른 받기(보기 단추 등)가 같은 버전을 그렸으면 그쪽이 열었으므로
+// 열었다고 알리지 않고 세션 고르기만 이어 간다. 아무것도 그리지 못했거나 다른 버전을 그렸으면 세션을 고르지 않는다
 const openInitial = async () => {
   if (!S.versions.length) {
     renderSelectors();
+    // 앱에 먼저 알린다(알린 뒤에는 앱이 고르므로 빈 상태 안내에 '저절로' 줄을 두지 않는다)
+    tellReady(true);
     renderEmpty();
-    tell({ type: 'ready', empty: true });
     return false;
   }
   const fixed = S.versions.filter((v) => !v.work);
@@ -1783,25 +1910,59 @@ const openInitial = async () => {
   const wanted = EMBED ? QUERY.get('v') : prefs.versionId;
   if (EMBED && QUERY.get('view') === 'internal' && !S.meeting) S.view = 'internal';
   const versionId = S.versions.some((v) => v.id === wanted) ? wanted : (fixed.at(-1) ?? S.versions.at(-1)).id;
-  await selectVersion(versionId, false);
-  if (EMBED) {
-    if (QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
-    tell({ type: 'ready', empty: false });
-    return true;
+  initialOpens += 1;
+  let drawn;
+  try {
+    drawn = await selectVersion(versionId, false);
+    if (!drawn) {
+      // 앱 안에서 앞지른 받기는 다른 처음 열기(받아 오기·[다시 시도])나 ready 뒤 앱의 명령이라 세션 고르기·ready 는 그쪽이 한다
+      if (EMBED) return false;
+      // 앞지른 받기가 아직 받는 중이면 끝나기를 기다린다. 같은 버전을 그렸고 그사이 고른 세션이 없을 때만 세션 고르기를 이어 간다
+      await modelSettled();
+      if (shownModel.versionId !== versionId || S.session) return false;
+    }
+    if (EMBED) {
+      try {
+        if (QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
+      } finally {
+        // 처음 열기에 실패한 뒤 [다시 시도]·받아 오기로 열었을 때도 여기서 알린다. 앱은 이 알림을 받고서야 명령을 보내며, 그사이 앱에서 바꾼 버전·세션·보기·모드를 맞춘다.
+        // 버전은 열었으므로 세션을 고르지 못해도(세션 받기 실패, 다른 버전의 세션이라 그 원본을 받지 못함) 알린다. 까닭은 예외로 올려 알린다
+        tellReady(false);
+      }
+      return true;
+    }
+    if (S.meetingSession) await selectSession(S.meetingSession);
+    else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
+  } finally {
+    initialOpens -= 1;
   }
-  if (S.meetingSession) await selectSession(S.meetingSession);
-  else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
-  return true;
+  // 열기 동안 덮지 않고 둔 세션 저장값을 고른 대로 맞춘다
+  savePrefs();
+  return drawn;
 };
-(async () => {
+// 검토 기록(버전·세션 목록)을 받아 처음 열 버전을 연다. 처음 띄울 때와 [다시 시도](retryOpen. retry: 연 버전을 알린다)가 쓴다
+const openReview = async (retry = false) => {
   try {
     await refreshState();
   } catch (err) {
-    // 검토 기록을 읽지 못했다(설계 원본을 아직 받지 못함 등): 서버가 알려 준 까닭과 할 일을 가운데에 남긴다
+    // 검토 기록을 읽지 못했다(설계 원본을 아직 받지 못함 등): 서버가 알려 준 까닭과 할 일을 가운데와 인스펙터에 남긴다.
+    // 앞서 받은 버전 목록과 열지 못한 까닭은 지운다(읽지 못한 동안 위의 [버전]에 옛 목록을 두지 않고, 다시 열지 못하면 처음 실패로 알리게)
     S.loadError = err.message;
+    S.openError = null;
+    S.versions = [];
+    S.sessions = [];
     renderSelectors();
-    renderEmpty(err.message);
-    return toast(err.message, 6000);
+    renderEmpty();
+    toast(err.message, 6000);
   }
-  await guard(openInitial)();
-})();
+  if (!S.loadError) {
+    try {
+      if ((await openInitial()) && retry) toast(`${versionName(S.versionId)}을 열었습니다`);
+    } catch (err) {
+      openFailed(err);
+    }
+  }
+  // 아직 연 버전이 없으면 인스펙터의 빈 상태 안내를 맞춘다(열었으면 selectVersion 이 이미 번들을 받는다)
+  if (!S.versionId) backend?.onVersionsPolled(true);
+};
+openReview();

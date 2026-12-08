@@ -5,6 +5,7 @@
 pub mod analyze;
 pub mod browser;
 pub mod check;
+pub mod checkpoint;
 pub mod devenv;
 pub mod diff;
 pub mod docs;

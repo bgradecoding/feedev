@@ -1,5 +1,7 @@
 :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 18%, transparent); --accent: #2456d6; }
 * { box-sizing: border-box; }
+/* 숨긴 폼·문단(hidden)이 아래 규칙의 display(form·label 의 grid)에 밀려 다시 보이지 않게 한다 */
+[hidden] { display: none !important; }
 body { margin: 0; font: 15px/1.6 -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", system-ui, sans-serif; }
 main { max-width: 440px; margin: 12vh auto 0; padding: 0 20px; }
 h1 { font-size: 22px; letter-spacing: 0.04em; margin: 0 0 20px; }
@@ -11,6 +13,7 @@ input { font: inherit; padding: 10px 12px; min-height: 44px; border: 1px solid v
 button { font: inherit; min-height: 44px; padding: 0 16px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; cursor: pointer; }
 button.plain { background: transparent; color: inherit; border: 1px solid var(--line); min-height: 32px; font-size: 13px; }
 .error { color: #c0262d; margin: 0; }
+.notice { margin: 0; font-weight: 600; }
 .who { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 13px; }
 ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 li a { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; color: inherit; text-decoration: none; }

@@ -5,7 +5,7 @@
   계정 admin@/dev@/cust@/other@test.example, 프로젝트 isos(개발자 dev, 고객 cust)와 second(관리자 cust)
 쓰는 법: python3 tests/smoke.py http://127.0.0.1:4321
 """
-import http.client, json, os, subprocess, sys, urllib.parse, urllib.request, urllib.error
+import http.client, json, os, re, subprocess, sys, urllib.parse, urllib.request, urllib.error
 
 from helpers import Client
 
@@ -267,6 +267,13 @@ status_js, portal_js = call(None, 'GET', '/portal.js')
 check('브라우저 로그인 화면도 처음 비밀번호면 먼저 바꾸게 함(바꾸는 칸과 그 안내, 다른 계정으로 로그인하는 길이 있음)',
       status == 200 and status_js == 200 and b'id="first-password"' in portal and '처음 비밀번호입니다'.encode() in portal and b'id="first-logout"' in portal
       and b'mustChangePassword' in portal_js and b"'first-logout'" in portal_js,
+      (status, status_js))
+status_css, portal_css = call(None, 'GET', '/portal.css')
+check('브라우저 로그인 화면의 숨긴 폼(hidden)은 폼 배치(grid)보다 숨김이 앞서 보이지 않음(로그인 폼과 처음 비밀번호 폼이 함께 보이지 않게)',
+      status_css == 200 and isinstance(portal_css, bytes) and re.search(rb'\[hidden\]\s*\{\s*display:\s*none\s*!important', portal_css) is not None,
+      (status_css, portal_css[:300] if isinstance(portal_css, bytes) else portal_css))
+check('처음 비밀번호를 바꾼 직후 내 정보를 받지 못하면 바뀌었다는 안내(로그인 폼 안)를 보이고, 서버에 닿지 못한 오류는 영어 글 대신 알림',
+      b'id="notice"' in portal and '비밀번호를 바꿨습니다. 새 비밀번호로 다시 로그인하십시오'.encode() in portal_js and '서버에 연결하지 못했습니다'.encode() in portal_js,
       (status, status_js))
 expect('관리자가 새 계정을 멈춤(뒤 시험에 남지 않게)', 'admin', 'PATCH', f'/api/users/{made["id"]}', 200, {'active': False})
 

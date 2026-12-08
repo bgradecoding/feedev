@@ -2279,10 +2279,15 @@ pub fn to_eventbridge_schedule(raw: &str) -> Result<String, String> {
         if !norm.starts_with("fixedrate") {
             return Err(format!("일정 설정({attr}={value})을 읽지 못했습니다"));
         }
-        let Ok(ms) = value.parse::<u64>() else { return Err(format!("주기 값({attr}={value})을 읽지 못했습니다")) };
+        // 함께 적힌 단위(timeUnit=MINUTES 등)는 숫자 값에 곱한다
+        let unit = s.split(',').filter_map(|p| p.split_once('=')).find(|(k, _)| k.trim().replace('-', "").eq_ignore_ascii_case("timeunit")).map(|(_, v)| v.trim().trim_matches('"'));
+        let Some(ms) = period_ms(value, unit) else {
+            return Err(format!("상수나 식으로 정한 주기({attr}={value})라 실제 값을 알 수 없습니다. 기존 코드에서 값을 확인해 일정을 정하십시오"));
+        };
         if ms < 60_000 || ms % 60_000 != 0 {
             let gap = if ms % 1000 == 0 { format!("{}초", ms / 1000) } else { format!("{ms}밀리초") };
-            return Err(format!("분 단위가 아닌 주기({gap})는 EventBridge 일정(1분 단위)으로 옮길 수 없습니다. 기존 주기의 단위(timeUnit)도 확인하십시오"));
+            let unit_hint = if unit.is_none() { ". 기존 주기의 단위(timeUnit)도 확인하십시오" } else { "" };
+            return Err(format!("분 단위가 아닌 주기({gap})는 EventBridge 일정(1분 단위)으로 옮길 수 없습니다{unit_hint}"));
         }
         return Ok(rate_of_minutes(ms / 60_000));
     }
@@ -2328,6 +2333,116 @@ pub fn to_eventbridge_schedule(raw: &str) -> Result<String, String> {
     };
     let (min, hour, dom_out, mon) = (step_from(min, 0), step_from(hour, 0), step_from(&dom_out, 1), step_from(&mon, 1));
     Ok(format!("cron({min} {hour} {dom_out} {mon} {dow_out} {year})"))
+}
+
+/// 기존 코드의 고정 주기 값을 밀리초로 계산한다: `60000` · `60_000` · `60000L` · 정수 곱셈식 `60 * 1000` ·
+/// ISO-8601 기간 `PT5M`(Spring 의 fixedRateString 등) · 단위가 붙은 짧은 꼴 `5m`·`500ms`.
+/// `time_unit`(`TimeUnit.MINUTES` 등)은 숫자 값에만 곱한다. 상수·메서드 호출·설정값처럼 계산할 수 없으면 None.
+/// 괄호 짝이 맞지 않는 값(중간에 잘린 `(2 * 60` 등)도 None 이다(틀린 숫자로 계산하지 않는다)
+pub(crate) fn period_ms(raw: &str, time_unit: Option<&str>) -> Option<u64> {
+    let v = raw.trim().trim_matches('"').trim();
+    if v.is_empty() {
+        return None;
+    }
+    let mut depth: i32 = 0;
+    for ch in v.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth == 0 => return None,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if v.starts_with(['P', 'p']) {
+        return iso_duration_ms(v);
+    }
+    if let Some(ms) = short_duration_ms(v) {
+        return Some(ms);
+    }
+    let mut n: u64 = 1;
+    for part in v.split('*') {
+        let t = part.trim().trim_matches(['(', ')']).trim().trim_end_matches(['L', 'l']).replace('_', "");
+        if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        n = n.checked_mul(t.parse().ok()?)?;
+    }
+    let unit = time_unit.map(|u| u.trim().trim_matches('"').rsplit('.').next().unwrap_or("").to_ascii_uppercase());
+    match unit.as_deref() {
+        None | Some("MILLISECONDS") => Some(n),
+        Some("SECONDS") => n.checked_mul(1000),
+        Some("MINUTES") => n.checked_mul(60_000),
+        Some("HOURS") => n.checked_mul(3_600_000),
+        Some("DAYS") => n.checked_mul(86_400_000),
+        Some("MICROSECONDS") => n.is_multiple_of(1000).then_some(n / 1000),
+        Some("NANOSECONDS") => n.is_multiple_of(1_000_000).then_some(n / 1_000_000),
+        _ => None,
+    }
+}
+
+/// ISO-8601 기간(`PT5M`, `PT1H30M`, `PT0.5S`, `P1D`)을 밀리초로. Java `Duration.parse` 처럼 날짜 쪽은 일(D)만 받는다
+fn iso_duration_ms(v: &str) -> Option<u64> {
+    let up = v.to_ascii_uppercase();
+    let body = up.strip_prefix('P')?;
+    let (date, time) = match body.split_once('T') {
+        Some((d, t)) => (d, Some(t)),
+        None => (body, None),
+    };
+    let mut ms: u64 = 0;
+    let mut any = false;
+    if !date.is_empty() {
+        let days: u64 = date.strip_suffix('D')?.parse().ok()?;
+        ms = ms.checked_add(days.checked_mul(86_400_000)?)?;
+        any = true;
+    }
+    let mut rest = time.unwrap_or("");
+    if time.is_some_and(str::is_empty) {
+        return None;
+    }
+    while !rest.is_empty() {
+        let end = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let unit = rest[end..].chars().next()?;
+        let num = &rest[..end];
+        let part = match unit {
+            'H' => num.parse::<u64>().ok()?.checked_mul(3_600_000)?,
+            'M' => num.parse::<u64>().ok()?.checked_mul(60_000)?,
+            'S' => {
+                let (whole, frac) = num.split_once('.').unwrap_or((num, ""));
+                if frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) || (whole.is_empty() && frac.is_empty()) {
+                    return None;
+                }
+                let whole: u64 = if whole.is_empty() { 0 } else { whole.parse().ok()? };
+                let frac: u64 = if frac.is_empty() { 0 } else { format!("{frac:0<3}").parse().ok()? };
+                whole.checked_mul(1000)?.checked_add(frac)?
+            }
+            _ => return None,
+        };
+        ms = ms.checked_add(part)?;
+        any = true;
+        rest = &rest[end + unit.len_utf8()..];
+    }
+    any.then_some(ms)
+}
+
+/// 단위가 붙은 짧은 꼴(`500ms`·`30s`·`5m`·`1h`·`1d`, Spring 6.1 의 단순 기간 꼴)을 밀리초로
+fn short_duration_ms(v: &str) -> Option<u64> {
+    let low = v.to_ascii_lowercase();
+    let end = low.find(|c: char| !c.is_ascii_digit())?;
+    if end == 0 {
+        return None;
+    }
+    let n: u64 = low[..end].parse().ok()?;
+    match &low[end..] {
+        "ms" => Some(n),
+        "s" => n.checked_mul(1000),
+        "m" => n.checked_mul(60_000),
+        "h" => n.checked_mul(3_600_000),
+        "d" => n.checked_mul(86_400_000),
+        _ => None,
+    }
 }
 
 /// `*/15`(Unix·Spring 의 '처음부터 15마다')를 EventBridge 설명서의 꼴(`0/15`, 일·월은 `1/15`)로 적는다. 뜻은 같다
@@ -3172,6 +3287,22 @@ pub fn ops_coverage(model: &Value, spec: &InfraSpec, local_aws: &LocalAwsBundle)
         }
         out.push(item);
     }
+    // 분석에서 찾았지만 너무 많아 설계 원본에 옮기지 못한 것(종류별 한도를 넘은 수)도 말없이 빠지지 않게 남긴다
+    let omitted: Vec<(String, u64)> = model
+        .pointer("/internal/opsOmitted")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_u64().filter(|n| *n > 0).map(|n| (k.clone(), n))).collect())
+        .unwrap_or_default();
+    for (kind, n) in omitted.iter().filter(|(k, _)| k != "환경 변수") {
+        out.push(OpsCoverage {
+            kind: kind.clone(),
+            name: format!("목록에 없는 {kind} {n}건"),
+            status: "빠짐".into(),
+            note: format!("분석에서 찾았지만 너무 많아 설계 원본에 옮기지 못한 {kind} {n}건입니다. 기존 코드에서 찾아 새 인프라에 더하십시오"),
+            ..Default::default()
+        });
+    }
+    let env_omitted = omitted.iter().find(|(k, _)| k == "환경 변수").map_or(0, |(_, n)| *n);
     if !env_names.is_empty() {
         let shown: Vec<String> = env_names.iter().take(12).cloned().collect();
         let more = if env_names.len() > shown.len() { format!(" 외 {}개", env_names.len() - shown.len()) } else { String::new() };
@@ -3179,6 +3310,7 @@ pub fn ops_coverage(model: &Value, spec: &InfraSpec, local_aws: &LocalAwsBundle)
         let secrets = local_aws.resources.iter().filter(|r| r.service == "secretsmanager" && r.config.contains_key("legacyEnv")).count();
         let left = env_names.len().saturating_sub(params + secrets);
         let left_note = if left > 0 { format!(" 이름 꼴이 맞지 않거나 너무 많아 {left}개는 만들지 않았습니다.") } else { String::new() };
+        let omitted_note = if env_omitted > 0 { format!(" 너무 많아 설계 원본에 옮기지 못한 환경 변수 {env_omitted}개가 더 있습니다(기존 코드에서 찾아 옮기십시오).") } else { String::new() };
         let slug = &local_aws.project_slug;
         let mut item = OpsCoverage { kind: "환경 변수".into(), name: format!("환경 변수 {}개", env_names.len()), location: env_loc, ..Default::default() };
         if params + secrets > 0 {
@@ -3192,11 +3324,11 @@ pub fn ops_coverage(model: &Value, spec: &InfraSpec, local_aws: &LocalAwsBundle)
             item.status = "대응".into();
             item.target = parts.join(" · ");
             let secret_note = if secrets > 0 { format!(" 비밀값 {secrets}개는 값 없이 이름만 만들었습니다(값은 운영에서 넣으십시오).") } else { String::new() };
-            item.note = format!("{}{more}.{secret_note}{left_note} 운영 리소스는 {OPS_TF_PATH}, 이름은 개발환경 .env.example 에도 옮겼습니다", shown.join(", "));
+            item.note = format!("{}{more}.{secret_note}{left_note}{omitted_note} 운영 리소스는 {OPS_TF_PATH}, 이름은 개발환경 .env.example 에도 옮겼습니다", shown.join(", "));
         } else {
             item.status = "확인 필요".into();
             item.target = ".env.example".into();
-            item.note = format!("{}{more}. 개발환경 .env.example 에 이름을 옮겼습니다. 운영 값과 비밀값은 Secrets Manager·SSM 으로 옮길지 정하십시오", shown.join(", "));
+            item.note = format!("{}{more}.{omitted_note} 개발환경 .env.example 에 이름을 옮겼습니다. 운영 값과 비밀값은 Secrets Manager·SSM 으로 옮길지 정하십시오", shown.join(", "));
         }
         out.push(item);
     }
@@ -3389,6 +3521,45 @@ mod tests {
         assert!(clean_local_aws_endpoint("https://s3.amazonaws.com").is_err());
         assert!(clean_local_aws_endpoint("http://10.0.0.5:4566").is_err());
         assert!(clean_local_aws_endpoint("http://127.0.0.1:80").is_err());
+    }
+
+    /// 고정 주기는 곱셈식·밑줄·L 접미사·ISO-8601·짧은 단위 꼴·timeUnit 까지 밀리초로 계산해 옮긴다.
+    /// 상수처럼 계산할 수 없으면 틀린 값(0초·밀리초)으로 읽지 않고 바른 까닭을 남긴다. Quartz 7칸 식의 요일은 1=일요일이다
+    #[test]
+    fn computes_fixed_periods_and_quartz_weekdays_before_moving_them_to_eventbridge() {
+        assert_eq!(period_ms("60 * 1000", None), Some(60_000));
+        assert_eq!(period_ms("(2 * 60) * 1000L", None), Some(120_000));
+        assert_eq!(period_ms("60_000L", None), Some(60_000));
+        assert_eq!(period_ms("\"300000\"", None), Some(300_000));
+        assert_eq!(period_ms("PT5M", None), Some(300_000));
+        assert_eq!(period_ms("pt1h30m", None), Some(5_400_000));
+        assert_eq!(period_ms("PT0.5S", None), Some(500));
+        assert_eq!(period_ms("P1D", None), Some(86_400_000));
+        assert_eq!(period_ms("30s", None), Some(30_000));
+        assert_eq!(period_ms("500ms", None), Some(500));
+        assert_eq!(period_ms("5", Some("TimeUnit.MINUTES")), Some(300_000));
+        assert_eq!(period_ms("2", Some("HOURS")), Some(7_200_000));
+        assert_eq!(period_ms("3000", Some("java.util.concurrent.TimeUnit.MILLISECONDS")), Some(3000));
+        for raw in ["ONE_MINUTE", "Duration.ofMinutes(5)", "${sync.rate}", "1.5", "PT", "60 * ONE_SECOND", ""] {
+            assert_eq!(period_ms(raw, None), None, "{raw}");
+        }
+        let ok = |raw: &str| to_eventbridge_schedule(raw).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        assert_eq!(ok("fixedRate=60 * 1000"), "rate(1 minute)");
+        assert_eq!(ok("fixedRate=60_000L"), "rate(1 minute)");
+        assert_eq!(ok("fixedRateString=PT10M"), "rate(10 minutes)");
+        assert_eq!(ok("fixedRate=5, timeUnit=TimeUnit.MINUTES"), "rate(5 minutes)");
+        assert_eq!(ok("0 0 2 ? * 1 *"), "cron(0 2 ? * SUN *)");
+        assert_eq!(ok("0 30 3 ? * 2-6 *"), "cron(30 3 ? * MON-FRI *)");
+        assert_eq!(ok("0 0 5 ? * 1,7 *"), "cron(0 5 ? * SUN,SAT *)");
+        assert_eq!(ok("0 0 2 * * 1"), "cron(0 2 ? * MON *)");
+        let err = |raw: &str| to_eventbridge_schedule(raw).err().unwrap_or_else(|| panic!("{raw} 는 옮기지 않아야 함"));
+        let why = err("fixedRate=ONE_MINUTE");
+        assert!(why.contains("상수나 식으로 정한 주기(fixedRate=ONE_MINUTE)") && !why.contains("밀리초") && !why.contains("0초"), "{why}");
+        assert!(err("fixedRate=ONE_MINUTE, timeUnit=TimeUnit.SECONDS").contains("상수나 식"));
+        assert!(err("fixedRate=500").contains("500밀리초"), "{}", err("fixedRate=500"));
+        let why = err("fixedRate=1500, timeUnit=MILLISECONDS");
+        assert!(why.contains("1500밀리초") && !why.contains("timeUnit"), "{why}");
+        assert!(err("fixedRate=90, timeUnit=SECONDS").contains("90초"));
     }
 
     #[test]

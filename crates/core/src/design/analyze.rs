@@ -146,6 +146,10 @@ pub struct AsIsReport {
     /// 보안 설정에서 읽은 경로별 접근 규칙(예: /api/** 인증 필요)
     #[serde(default)]
     pub access_rules: Vec<AccessRule>,
+    /// 접근 규칙을 Spring 이 견주는 차례(로그인 화면 → 경로 규칙의 선언 차례 → 나머지 요청 기본값 표시)로 적었는지.
+    /// 예전에 저장한 분석에는 없다(경로 규칙 → 나머지 요청 `/**` → 로그인 화면 차례였다). 그런 분석은 초안을 만들 때 차례를 바로잡는다
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub access_rules_ordered: bool,
     /// 분석에서 나온 결정 필요 질문(목표 스택, 예약 작업·메일·파일 폴더를 옮길 방법)
     #[serde(default)]
     pub open_questions: Vec<String>,
@@ -221,6 +225,18 @@ pub struct AccessRule {
     pub roles: Vec<String>,
     pub file: String,
     pub line: usize,
+    /// `anyRequest()` 로 정한 나머지 요청 규칙인지(맞는 경로 규칙이 하나도 없을 때만 쓰는 기본값)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub any_request: bool,
+    /// 병합에서 앞 원천에 같은 상대 경로의 다른 보안 설정이 있어 따로 가른 규칙이면 그 원천의 차례(2부터). 0 이면 가르지 않음.
+    /// 같은 파일·같은 표시의 규칙끼리만 한 보안 설정의 선언 차례로 본다
+    #[serde(skip_serializing_if = "is_zero")]
+    pub origin: usize,
+}
+
+/// 0 인 값은 저장할 때 적지 않는다(예전 분석과 같은 모양)
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// 분석하지 않고 건너뛴 파일 묶음
@@ -356,12 +372,17 @@ static RE_LOGIN_PAGE: LazyLock<Regex> = LazyLock::new(|| re(r#"\.loginPage\(\s*"
 static RE_QUOTED: LazyLock<Regex> = LazyLock::new(|| re(r#""([^"]*)""#));
 
 // 예약 작업
-static RE_SCHEDULED: LazyLock<Regex> = LazyLock::new(|| re(r#"@Scheduled\s*\(([^)]*)\)"#));
-static RE_SCHED_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r#"(cron|fixedRate|fixedDelay|fixedRateString|fixedDelayString)\s*=\s*("[^"]*"|[\w.]+)"#));
+/// `@Scheduled(` 의 여는 괄호까지. 인자는 `scheduled_annotations` 가 괄호 짝을 세어 닫는 괄호까지 읽는다
+static RE_SCHEDULED: LazyLock<Regex> = LazyLock::new(|| re(r#"@Scheduled\s*\("#));
 static RE_SCHED_ZONE: LazyLock<Regex> = LazyLock::new(|| re(r#"\bzone\s*=\s*"([^"]*)""#));
-static RE_CRON_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:cron\.schedule|@Cron|cronSchedule|new\s+CronJob)\(\s*['"]([^'"]+)['"]"#));
+/// 코드에서 cron 식을 넘기는 곳. `cronSchedule`(CronScheduleBuilder)·`setCronExpression`(CronTriggerFactoryBean 등)은 Quartz 식이다
+static RE_CRON_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(cron\.schedule|@Cron|cronSchedule|new\s+CronJob|setCronExpression)\(\s*['"]([^'"]+)['"]"#));
 static RE_XML_TASK: LazyLock<Regex> = LazyLock::new(|| re(r#"<task:scheduled\b[^>]*>"#));
 static RE_XML_ATTR: LazyLock<Regex> = LazyLock::new(|| re(r#"([\w:\-]+)\s*=\s*"([^"]*)""#));
+/// Quartz 설정의 cron 식: Spring XML 의 `<property name="cronExpression" value="…"/>`, Quartz 작업 XML 의 `<cron-expression>…</cron-expression>`
+static RE_XML_QUARTZ_CRON: LazyLock<Regex> = LazyLock::new(|| re(r#"<property\s+name\s*=\s*"cronExpression"\s+value\s*=\s*"([^"]+)"|<cron-expression>\s*([^<]+?)\s*</cron-expression>"#));
+static RE_XML_BEAN_ID: LazyLock<Regex> = LazyLock::new(|| re(r#"<bean\b[^>]*?\bid\s*=\s*"([^"]+)""#));
+static RE_XML_NAME_ELEM: LazyLock<Regex> = LazyLock::new(|| re(r#"<name>\s*([^<]+?)\s*</name>"#));
 
 // 메서드·함수 이름(동작 이름과 규칙 후보가 들어 있는 곳)
 static RE_JAVA_METHOD: LazyLock<Regex> = LazyLock::new(|| {
@@ -425,7 +446,7 @@ fn is_app_config_file(low_name: &str) -> bool {
     is_yaml && ["application", "bootstrap", "config", "settings", "database", "datasource", "mail"].iter().any(|p| low_name.starts_with(p))
 }
 
-/// Spring XML 설정(applicationContext.xml, context-*.xml, *-servlet.xml 등)과 MyBatis·iBatis 매퍼 XML
+/// Spring XML 설정(applicationContext.xml, context-*.xml, *-servlet.xml 등), Quartz 작업 XML(quartz_jobs.xml 등)과 MyBatis·iBatis 매퍼 XML
 fn is_scannable_xml(low_name: &str, low_rel: &str) -> bool {
     if !low_name.ends_with(".xml") {
         return false;
@@ -444,6 +465,7 @@ fn is_scannable_xml(low_name: &str, low_rel: &str) -> bool {
         || stem.ends_with("-servlet")
         || stem.starts_with("spring-")
         || stem.starts_with("dispatcher")
+        || stem.contains("quartz")
 }
 
 /// 화면 템플릿 확장자(JSP·Thymeleaf·FreeMarker 등)
@@ -945,12 +967,13 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
     let mut auth_set = BTreeSet::new();
     let mut int_set = BTreeSet::new();
     let mut job_set = BTreeSet::new();
+    let mut seen_jobs: BTreeSet<(String, String, String, usize)> = BTreeSet::new();
     let mut debt_set = BTreeSet::new();
     let mut seen_ent = BTreeSet::new();
     let mut seen_scr = BTreeSet::new();
     let mut seen_risk = BTreeSet::new();
     let mut all_eps = Vec::new();
-    for part in parts {
+    for (source_at, part) in parts.into_iter().enumerate() {
         merged.files_scanned += part.files_scanned;
         for (k, v) in part.languages {
             *merged.languages.entry(k).or_insert(0) += v;
@@ -1006,23 +1029,31 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
         merged.debt_items.extend(part.debt_items);
         merged.rule_candidates.extend(part.rule_candidates);
         merged.upgrade_items.extend(part.upgrade_items);
-        merged.scheduled_jobs.extend(part.scheduled_jobs);
+        // 같은 코드를 두 번 넣은 경우(같은 파일·같은 이름·같은 일정)만 하나로 본다. 원천마다 파일 경로는 저장소 안의 상대 경로라
+        // 다른 저장소가 같은 경로에 같은 이름의 작업을 두기도 한다(일정이 다르면 둘 다 남긴다). 한 원천 안의 똑같은 작업은 차례로 가른다
+        let mut nth: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for job in part.scheduled_jobs {
+            let k = nth.entry((job.file.clone(), job.name.clone(), job.schedule.clone())).or_default();
+            *k += 1;
+            if seen_jobs.insert((job.file.clone(), job.name.clone(), job.schedule.clone(), *k)) {
+                merged.scheduled_jobs.push(job);
+            }
+        }
         for op in part.ops_dependencies {
-            if !merged.ops_dependencies.iter().any(|m| m.kind == op.kind && m.name == op.name) {
+            // 예약 작업은 파일·일정(detail)까지 같아야 같은 작업이다(원천이 다르면 이름이 같아도 남기고, 아래에서 이름을 가른다)
+            let same = |m: &OpsDependency| m.kind == op.kind && m.name == op.name && (op.kind != "예약 작업" || (m.file == op.file && m.detail == op.detail));
+            if !merged.ops_dependencies.iter().any(same) {
                 merged.ops_dependencies.push(op);
             }
         }
-        for rule in part.access_rules {
-            if !merged.access_rules.iter().any(|m| m.pattern == rule.pattern && m.method == rule.method && m.access == rule.access) {
-                merged.access_rules.push(rule);
-            }
-        }
-        for q in part.open_questions {
-            if !merged.open_questions.contains(&q) {
-                merged.open_questions.push(q);
-            }
-        }
+        // 접근 규칙은 보안 설정 파일 안의 차례가 뜻을 정하므로, 같은 보안 설정을 두 번 넣은 것만 하나로 본다.
+        // 다른 파일·원천의 같은 규칙과 견주면 이 파일의 앞 규칙이 빠져, 그 규칙에 가려졌던 뒤 규칙이 쓰이는 규칙처럼 남는다.
+        // 같은 상대 경로에 다른 보안 설정을 둔 원천은 원천 표시로 가른다
+        let rules = if part.access_rules_ordered { part.access_rules } else { legacy_access_order(&part.access_rules) };
+        merge_access_rules(&mut merged.access_rules, rules, source_at);
     }
+    merged.access_rules_ordered = true;
+    split_same_named_jobs(&mut merged.ops_dependencies);
     merged.endpoints = dedup_endpoints(&all_eps);
     merged.frameworks = fw_set.into_iter().collect();
     merged.env_vars = env_set.into_iter().collect();
@@ -1030,7 +1061,38 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
     merged.integrations = int_set.into_iter().collect();
     merged.background_jobs = job_set.into_iter().collect();
     merged.domains = compute_domains(&merged.endpoints, &merged.entities, &merged.screens);
+    // 결정 질문은 합친 결과로 다시 만든다(원천마다 매긴 번호가 겹치지 않고, 예약 작업 규칙의 번호와 맞게)
+    merged.open_questions = decision_questions(&merged);
     merged
+}
+
+/// 원천이 다른데 이름이 같은 예약 작업(원천마다 하나뿐인 run, 이름 없는 cron 작업 등)의 이름을 한 원천 안에서와 같은 규칙으로 가른다:
+/// 파일 이름을 앞에 붙이고(이미 붙어 있으면 그대로), 그래도 겹치면 번호를 붙인다. 이름이 같으면 새 인프라의 일정과 대응표가 하나로 합쳐져 나머지가 말없이 빠진다
+fn split_same_named_jobs(ops: &mut [OpsDependency]) {
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for o in ops.iter().filter(|o| o.kind == "예약 작업") {
+        *count.entry(o.name.clone()).or_default() += 1;
+    }
+    let clashing = |name: &str| count.get(name).is_some_and(|n| *n > 1);
+    if !count.keys().any(|n| clashing(n)) {
+        return;
+    }
+    let mut taken: BTreeSet<String> = ops.iter().filter(|o| o.kind == "예약 작업" && !clashing(&o.name)).map(|o| o.name.clone()).collect();
+    for o in ops.iter_mut().filter(|o| o.kind == "예약 작업") {
+        if !clashing(&o.name) {
+            continue;
+        }
+        let stem = Path::new(&o.file).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let base = if stem.is_empty() || o.name.starts_with(&format!("{stem}.")) { o.name.clone() } else { format!("{stem}.{}", o.name) };
+        let mut name = base.clone();
+        let mut k = 2;
+        while taken.contains(&name) {
+            name = format!("{base} {k}");
+            k += 1;
+        }
+        taken.insert(name.clone());
+        o.name = name;
+    }
 }
 
 /// 단·복수를 같은 줄기로 본다(orders·order, categories·category)
@@ -2018,13 +2080,17 @@ fn rule_candidates(rep: &mut AsIsReport, rel: &str, ext: &str, text: &str) {
     }
 }
 
-/// Spring Security 경로 규칙을 읽는다
+/// Spring Security 경로 규칙을 읽는다. Spring 이 실제로 견주는 차례대로 둔다:
+/// 로그인 화면(formLogin().permitAll() 은 맨 앞에 더해진다) → 경로 규칙(선언 차례) → anyRequest()(나머지 요청 기본값)
 fn security_rules(rep: &mut AsIsReport, rel: &str, text: &str) {
-    let push = |rep: &mut AsIsReport, pattern: &str, method: &str, access: &str, roles: Vec<String>, line: usize| {
-        if pattern.is_empty() || rep.access_rules.iter().any(|r| r.pattern == pattern && r.method == method && r.access == access) {
+    let mut found: Vec<AccessRule> = Vec::new();
+    let mut push = |pattern: &str, method: &str, access: &str, roles: Vec<String>, line: usize, any_request: bool| {
+        let rule = AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), roles, file: rel.into(), line, any_request, origin: 0 };
+        // 겹침은 이 파일에서 읽은 규칙과만 견준다(다른 보안 설정 파일의 같은 규칙과 견주면 이 파일의 앞 규칙이 빠진다)
+        if pattern.is_empty() || found.iter().any(|r| same_access_rule(r, &rule)) {
             return;
         }
-        rep.access_rules.push(AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), roles, file: rel.into(), line });
+        found.push(rule);
     };
     let access_of = |verb: &str, args: &str| -> (&'static str, Vec<String>) {
         let roles: Vec<String> = RE_QUOTED.captures_iter(args).map(|q| q[1].to_string()).filter(|r| !r.is_empty()).collect();
@@ -2036,65 +2102,145 @@ fn security_rules(rep: &mut AsIsReport, rel: &str, text: &str) {
             _ => ("역할 필요", roles),
         }
     };
+    for m in RE_LOGIN_PAGE.captures_iter(text) {
+        push(&m[1], "", "공개", Vec::new(), line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), false);
+    }
     for m in RE_SEC_MATCHER.captures_iter(text) {
         let args = &m[1];
         let method: String = args.find("HttpMethod.").map(|i| args[i + 11..].chars().take_while(|ch| ch.is_ascii_uppercase()).collect()).unwrap_or_default();
         let (access, roles) = access_of(&m[2], &m[3]);
         let line = line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0));
         for q in RE_QUOTED.captures_iter(args) {
-            push(rep, &q[1], &method, access, roles.clone(), line);
+            push(&q[1], &method, access, roles.clone(), line, false);
         }
     }
     for m in RE_SEC_ANY.captures_iter(text) {
         let (access, roles) = access_of(&m[1], &m[2]);
-        push(rep, "/**", "", access, roles, line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)));
+        push("/**", "", access, roles, line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), true);
     }
-    for m in RE_LOGIN_PAGE.captures_iter(text) {
-        push(rep, &m[1], "", "공개", Vec::new(), line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)));
+    rep.access_rules.extend(found);
+}
+
+/// 같은 보안 설정 파일의 같은 접근 규칙인지(경로·메서드·접근·역할·나머지 요청 표시·원천 표시. 줄 번호는 보지 않는다)
+fn same_access_rule(a: &AccessRule, b: &AccessRule) -> bool {
+    a.file == b.file && a.origin == b.origin && a.pattern == b.pattern && a.method == b.method && a.access == b.access && a.roles == b.roles && a.any_request == b.any_request
+}
+
+/// 한 원천의 접근 규칙을 병합 결과에 더한다. 보안 설정(파일·원천 표시)마다 묶어 견준다.
+/// 앞 원천에 같은 상대 경로의 보안 설정이 있으면 규칙이 모두 같을 때(같은 코드를 두 번 넣음)는 더하지 않고, 다르면 원천 표시를 붙여
+/// 다른 보안 설정으로 더한다(한 파일의 선언 차례로 이어 붙이면 원천 차례에 따라 접근이 달라진다). 처음 나온 보안 설정은 그대로 더한다
+fn merge_access_rules(merged: &mut Vec<AccessRule>, rules: Vec<AccessRule>, source_at: usize) {
+    /// 규칙 차례와 내용(줄 번호·원천 표시는 보지 않는다)
+    fn content<'a>(rules: impl Iterator<Item = &'a AccessRule>) -> Vec<(&'a str, &'a str, &'a str, &'a [String], bool)> {
+        rules.map(|r| (r.pattern.as_str(), r.method.as_str(), r.access.as_str(), r.roles.as_slice(), r.any_request)).collect()
+    }
+    // 보안 설정(파일·원천 표시)마다 처음 나온 차례로 묶는다. 한 설정 안의 같은 규칙은 하나로 본다
+    let mut groups: Vec<Vec<AccessRule>> = Vec::new();
+    for r in rules {
+        match groups.iter_mut().find(|g| g[0].file == r.file && g[0].origin == r.origin) {
+            Some(g) if g.iter().any(|m| same_access_rule(m, &r)) => {}
+            Some(g) => g.push(r),
+            None => groups.push(vec![r]),
+        }
+    }
+    for group in groups {
+        let file = group[0].file.clone();
+        let origins: BTreeSet<usize> = merged.iter().filter(|m| m.file == file).map(|m| m.origin).collect();
+        if origins.is_empty() {
+            merged.extend(group);
+            continue;
+        }
+        let mine = content(group.iter());
+        if origins.iter().any(|&o| content(merged.iter().filter(|m| m.file == file && m.origin == o)) == mine) {
+            continue;
+        }
+        // 이 원천의 차례(2부터). 앞에서 쓴 표시와 겹치지 않게 한다
+        let mut origin = (source_at + 1).max(2);
+        while origins.contains(&origin) {
+            origin += 1;
+        }
+        merged.extend(group.into_iter().map(|r| AccessRule { origin, ..r }));
     }
 }
 
-fn dow_kr(raw: &str) -> &'static str {
-    match raw.to_ascii_uppercase().as_str() {
-        "MON-FRI" | "1-5" => "평일",
-        "SAT,SUN" | "SUN,SAT" | "0,6" | "6,0" => "주말",
-        "MON" | "1" => "월요일",
-        "TUE" | "2" => "화요일",
-        "WED" | "3" => "수요일",
-        "THU" | "4" => "목요일",
-        "FRI" | "5" => "금요일",
-        "SAT" | "6" => "토요일",
-        "SUN" | "0" | "7" => "일요일",
+/// 요일 칸을 요일 번호 모음(0=일요일 … 6=토요일)으로 푼다. 이름(MON 등)은 어디서나 같고, 숫자는
+/// Spring·Unix 가 0·7=일요일·1=월요일, Quartz 가 1=일요일 … 7=토요일이다. `L`·`#` 같은 특수 꼴은 풀지 않는다
+fn dow_days(raw: &str, quartz: bool) -> Option<BTreeSet<u8>> {
+    const NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    let day = |t: &str| -> Option<u8> {
+        if let Some(i) = NAMES.iter().position(|n| *n == t) {
+            return u8::try_from(i).ok();
+        }
+        let n: u8 = t.parse().ok()?;
+        if quartz { (1..=7).contains(&n).then(|| n - 1) } else { (n <= 7).then_some(n % 7) }
+    };
+    let mut days = BTreeSet::new();
+    for part in raw.trim().to_ascii_uppercase().split(',') {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (mut d, end) = (day(a)?, day(b)?);
+                // 일요일을 넘는 범위(예: Spring 5-0)도 하루씩 센다
+                loop {
+                    days.insert(d);
+                    if d == end {
+                        break;
+                    }
+                    d = (d + 1) % 7;
+                }
+            }
+            None => {
+                days.insert(day(part)?);
+            }
+        }
+    }
+    (!days.is_empty()).then_some(days)
+}
+
+fn dow_kr(raw: &str, quartz: bool) -> &'static str {
+    const KR: [&str; 7] = ["일요일", "월요일", "화요일", "수요일", "목요일", "금요일", "토요일"];
+    let Some(days) = dow_days(raw, quartz) else { return "" };
+    match days.into_iter().collect::<Vec<u8>>().as_slice() {
+        [1, 2, 3, 4, 5] => "평일",
+        [0, 6] => "주말",
+        [d] => KR[usize::from(*d)],
         _ => "",
     }
 }
 
-/// 자주 쓰는 cron 식을 사람이 읽는 말로 푼다(예: `0 0 2 * * *` → `매일 02:00`). 풀지 못하면 빈 값
+/// 자주 쓰는 cron 식을 사람이 읽는 말로 푼다(예: `0 0 2 * * *` → `매일 02:00`). 풀지 못하면 빈 값.
+/// 6칸은 Spring(초 포함, 요일 0·7=일요일·1=월요일), 5칸은 Unix, 7칸은 Quartz(연 포함, 요일 1=일요일). 연을 정한 7칸 식은 풀지 않는다
 pub fn describe_cron(expr: &str) -> String {
     let p: Vec<&str> = expr.split_whitespace().collect();
-    let (min, hour, dom, mon, dow) = match p.len() {
-        6 | 7 => (p[1], p[2], p[3], p[4], p[5]),
-        5 => (p[0], p[1], p[2], p[3], p[4]),
+    let (min, hour, dom, mon, dow, quartz) = match p.len() {
+        7 if matches!(p[6], "*" | "?") => (p[1], p[2], p[3], p[4], p[5], true),
+        6 => (p[1], p[2], p[3], p[4], p[5], false),
+        5 => (p[0], p[1], p[2], p[3], p[4], false),
         _ => return String::new(),
     };
+    // 7칸이 아닌 식에 '?'와 숫자 요일이 함께 있으면 Spring(1=월요일)인지 Quartz(1=일요일)인지 모호하다. 새 인프라 일정과 같은 기준으로 풀지 않는다(확인 필요)
+    if !quartz && expr.contains('?') && dow.split([',', '-']).any(|t| t.trim().parse::<u8>().is_ok()) {
+        return String::new();
+    }
     let any = |s: &str| s == "*" || s == "?";
     let num = |s: &str| s.parse::<u32>().ok();
+    let every_day = any(dow) || dow_days(dow, quartz).is_some_and(|d| d.len() == 7);
     if let (Some(h), Some(m)) = (num(hour), num(min)) {
         let hm = format!("{h:02}:{m:02}");
-        if any(dom) && any(mon) && any(dow) {
+        if any(dom) && any(mon) && every_day {
             return format!("매일 {hm}");
         }
-        if any(dom) && any(mon) && !dow_kr(dow).is_empty() {
-            return format!("매주 {} {hm}", dow_kr(dow));
+        let day = dow_kr(dow, quartz);
+        if any(dom) && any(mon) && !day.is_empty() {
+            return format!("매주 {day} {hm}");
         }
         if let Some(d) = num(dom)
             && any(mon)
-            && any(dow)
+            && every_day
         {
             return format!("매월 {d}일 {hm}");
         }
     }
-    if any(hour) && any(dom) && any(mon) && any(dow) {
+    if any(hour) && any(dom) && any(mon) && every_day {
         if let Some(m) = num(min) {
             return format!("매시 {m}분");
         }
@@ -2105,10 +2251,178 @@ pub fn describe_cron(expr: &str) -> String {
     String::new()
 }
 
-fn describe_fixed(attr: &str, value: &str) -> String {
-    let Ok(ms) = value.trim_matches('"').parse::<u64>() else { return String::new() };
-    let gap = if ms >= 60_000 && ms % 60_000 == 0 { format!("{}분", ms / 60_000) } else { format!("{}초", (ms / 1000).max(1)) };
-    if attr.starts_with("fixedDelay") { format!("끝난 뒤 {gap}마다") } else { format!("{gap}마다") }
+/// Quartz 식(요일 1=일요일)은 7칸으로 남긴다. 6칸이면 연 칸(`*`, 해마다)을 붙인다(Quartz 에서 뜻은 같다).
+/// 7칸 식은 설명(`describe_cron`)과 새 인프라 일정이 모두 Quartz 요일 번호로 풀어, 같은 요일을 가리킨다
+fn quartz_cron(expr: &str) -> String {
+    let p: Vec<&str> = expr.split_whitespace().collect();
+    if p.len() == 6 { format!("{} *", p.join(" ")) } else { expr.trim().to_string() }
+}
+
+/// 고정 주기(밀리초)를 사람이 읽는 말로 푼다. 1초보다 짧거나 초로 나눠지지 않으면 밀리초로 적는다(1초로 올려 쓰지 않는다)
+fn describe_fixed(attr: &str, ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let gap = if ms >= 60_000 && ms.is_multiple_of(60_000) {
+        format!("{}분", ms / 60_000)
+    } else if ms.is_multiple_of(1000) {
+        format!("{}초", ms / 1000)
+    } else {
+        format!("{ms}밀리초")
+    };
+    if attr.starts_with("fixedDelay") || attr.starts_with("fixed-delay") { format!("끝난 뒤 {gap}마다") } else { format!("{gap}마다") }
+}
+
+/// 코드에서 `@Scheduled( … )` 를 찾아 (시작 위치, 끝 위치, 인자)로 돌려준다. 인자는 괄호 짝을 세어 닫는 괄호까지 읽는다(`fixedRate = (2 * 60) * 1000`).
+/// 따옴표 글·주석 안의 괄호는 세지 않고, 주석은 인자에서 뺀다. 문장 끝(`;`·`{`·`}`)까지 닫히지 않으면(깨진 코드·주석 속 낱말) 예전처럼 첫 `)` 까지만 읽는다
+fn scheduled_annotations(text: &str) -> Vec<(usize, usize, String)> {
+    let mut out = Vec::new();
+    for m in RE_SCHEDULED.find_iter(text) {
+        let body = &text[m.end()..];
+        let mut args = String::new();
+        let mut depth = 1usize;
+        let mut close = None;
+        let mut chars = body.char_indices().peekable();
+        while let Some((i, ch)) = chars.next() {
+            match ch {
+                '"' | '\'' => {
+                    args.push(ch);
+                    let mut escaped = false;
+                    for (_, c) in chars.by_ref() {
+                        args.push(c);
+                        // 따옴표 글은 한 줄이다(닫는 따옴표가 없어도 줄 끝에서 끝낸다)
+                        if escaped {
+                            escaped = false;
+                        } else if c == '\\' {
+                            escaped = true;
+                        } else if c == ch || c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek().is_some_and(|(_, c)| *c == '/') => {
+                    for (_, c) in chars.by_ref() {
+                        if c == '\n' {
+                            args.push('\n');
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek().is_some_and(|(_, c)| *c == '*') => {
+                    chars.next();
+                    let mut prev = ' ';
+                    for (_, c) in chars.by_ref() {
+                        if prev == '*' && c == '/' {
+                            break;
+                        }
+                        prev = c;
+                    }
+                    args.push(' ');
+                }
+                ';' | '{' | '}' => break,
+                '(' => {
+                    depth += 1;
+                    args.push(ch);
+                }
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(m.end() + i + 1);
+                        break;
+                    }
+                    args.push(ch);
+                }
+                _ => args.push(ch),
+            }
+        }
+        match close {
+            Some(end) => out.push((m.start(), end, args)),
+            None => {
+                if let Some(c) = body.find(')') {
+                    out.push((m.start(), m.end() + c + 1, body[..c].to_string()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// @Scheduled 인자를 맨 바깥 `,` 로 나눠 아는 속성의 (이름, 값)을 읽는다. 값은 따옴표 글이면 그 안의 글,
+/// 아니면 괄호까지 포함한 식 전체(`(2 * 60) * 1000`, `60_000L`, `ONE_MINUTE`)
+fn scheduled_attrs(args: &str) -> Vec<(String, String)> {
+    const KEYS: [&str; 8] = ["cron", "fixedRateString", "fixedDelayString", "initialDelayString", "fixedRate", "fixedDelay", "initialDelay", "timeUnit"];
+    let mut parts: Vec<String> = vec![String::new()];
+    let (mut depth, mut quote, mut escaped) = (0i32, None::<char>, false);
+    for ch in args.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+        } else {
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    parts.push(String::new());
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(last) = parts.last_mut() {
+            last.push(ch);
+        }
+    }
+    parts
+        .iter()
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            let k = k.trim();
+            if !KEYS.contains(&k) {
+                return None;
+            }
+            let v = v.trim();
+            let v = match v.strip_prefix('"') {
+                Some(rest) => rest.split('"').next().unwrap_or(""),
+                None => v,
+            };
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// @Scheduled 의 고정 주기 속성(fixedRate·fixedDelay·initialDelay 와 그 String 꼴, timeUnit)을 (일정, 사람이 읽는 주기)로 푼다.
+/// 값은 곱셈식(`60 * 1000`)·밑줄(`60_000`)·L 접미사·ISO-8601(`PT5M`)까지 밀리초로 계산해 `fixedRate=60000` 꼴로 적는다.
+/// 상수처럼 계산할 수 없는 값은 원래 글 그대로 두고 주기는 비운다(틀린 값으로 읽지 않는다)
+fn fixed_schedule(attrs: &[(String, String)]) -> (String, String) {
+    let unit = attrs.iter().find(|(k, _)| k == "timeUnit").map(|(_, v)| v.as_str());
+    let Some((key, value)) = attrs.iter().find(|(k, _)| k.starts_with("fixedRate") || k.starts_with("fixedDelay")) else {
+        return (attrs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "), String::new());
+    };
+    let ms = crate::design::infra::period_ms(value, unit).filter(|ms| *ms > 0);
+    let base = key.trim_end_matches("String");
+    let mut parts = vec![match ms {
+        Some(ms) => format!("{base}={ms}"),
+        None => format!("{key}={value}"),
+    }];
+    if let Some((ik, iv)) = attrs.iter().find(|(k, _)| k.starts_with("initialDelay")) {
+        parts.push(match crate::design::infra::period_ms(iv, unit) {
+            Some(ms) => format!("initialDelay={ms}"),
+            None => format!("{ik}={iv}"),
+        });
+    }
+    // 계산하지 못한 값이 있으면 단위도 남긴다(계산한 값은 이미 밀리초)
+    if let Some(u) = unit
+        && parts.iter().any(|p| !p.split_once('=').is_some_and(|(_, v)| v.bytes().all(|b| b.is_ascii_digit())))
+    {
+        parts.push(format!("timeUnit={u}"));
+    }
+    (parts.join(", "), ms.map(|ms| describe_fixed(base, ms)).unwrap_or_default())
 }
 
 /// 예약 작업 신호 낱말 → 사람이 알아볼 이름(일정을 읽지 못한 예약 작업의 이름에 쓴다)
@@ -2197,20 +2511,18 @@ fn scheduled_jobs(rep: &mut AsIsReport, rel: &str, lines: &[&str]) {
     let text = lines.join("\n");
     let mut found: Vec<ScheduledJob> = Vec::new();
     let mut annotated_lines: BTreeSet<usize> = BTreeSet::new();
-    for m in RE_SCHEDULED.captures_iter(&text) {
-        let whole = m.get(0).expect("전체");
-        let (start, end) = (line_at(&text, whole.start()), line_at(&text, whole.end()));
+    // Quarkus 의 @Scheduled cron 은 Quartz 식이다(요일 1=일요일)
+    let quarkus = text.contains("io.quarkus.scheduler");
+    for (at, end_at, args) in scheduled_annotations(&text) {
+        let (start, end) = (line_at(&text, at), line_at(&text, end_at));
         annotated_lines.extend(start..=end);
-        let attrs: Vec<(String, String)> = RE_SCHED_ATTR.captures_iter(&m[1]).map(|a| (a[1].to_string(), a[2].trim_matches('"').to_string())).collect();
-        let cron = attrs.iter().find(|(k, _)| k == "cron").map(|(_, v)| v.clone());
+        let attrs = scheduled_attrs(&args);
+        let cron = attrs.iter().find(|(k, _)| k == "cron").map(|(_, v)| if quarkus { quartz_cron(v) } else { v.clone() });
         // cron 의 시간대(zone)를 정했으면 식 뒤에 붙여 둔다(새 인프라의 일정이 같은 시간대로 돈다)
-        let zone = RE_SCHED_ZONE.captures(&m[1]).map(|z| z[1].trim().to_string()).filter(|z| !z.is_empty());
+        let zone = RE_SCHED_ZONE.captures(&args).map(|z| z[1].trim().to_string()).filter(|z| !z.is_empty());
         let (schedule, when) = match &cron {
             Some(expr) => (zone.as_ref().map_or_else(|| expr.clone(), |z| format!("{expr}, zone={z}")), describe_cron(expr)),
-            None => {
-                let first = attrs.first().cloned().unwrap_or_default();
-                (attrs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", "), describe_fixed(&first.0, &first.1))
-            }
+            None => fixed_schedule(&attrs),
         };
         // 메서드 이름은 애너테이션이 끝난 줄부터 찾는다
         let name = method_name_near(lines, end - 1);
@@ -2221,7 +2533,8 @@ fn scheduled_jobs(rep: &mut AsIsReport, rel: &str, lines: &[&str]) {
             continue;
         }
         if let Some(m) = RE_CRON_CALL.captures(line) {
-            let expr = m[1].to_string();
+            // Quartz 로 넘기는 식은 요일 번호가 1=일요일이다(7칸으로 남겨 설명과 새 인프라가 같은 요일을 가리키게 한다)
+            let expr = if matches!(&m[1], "cronSchedule" | "setCronExpression") { quartz_cron(&m[2]) } else { m[2].to_string() };
             let name = method_name_near(lines, i);
             found.push(ScheduledJob { name: if name.is_empty() { "cron 작업".into() } else { name }, when: describe_cron(&expr), schedule: expr, file: rel.into(), line: i + 1 });
         }
@@ -2235,16 +2548,31 @@ fn xml_scheduled_jobs(rep: &mut AsIsReport, rel: &str, text: &str) {
     for m in RE_XML_TASK.find_iter(text) {
         let attrs: BTreeMap<String, String> = RE_XML_ATTR.captures_iter(m.as_str()).map(|a| (a[1].to_string(), a[2].to_string())).collect();
         let name = attrs.get("method").cloned().unwrap_or_else(|| attrs.get("ref").cloned().unwrap_or_else(|| "예약 작업".into()));
+        let fixed = |attr: &str, v: &str| crate::design::infra::period_ms(v, None).map(|ms| describe_fixed(attr, ms)).unwrap_or_default();
         let (schedule, when) = if let Some(expr) = attrs.get("cron") {
             (expr.clone(), describe_cron(expr))
         } else if let Some(v) = attrs.get("fixed-rate") {
-            (format!("fixed-rate={v}"), describe_fixed("fixedRate", v))
+            (format!("fixed-rate={v}"), fixed("fixedRate", v))
         } else if let Some(v) = attrs.get("fixed-delay") {
-            (format!("fixed-delay={v}"), describe_fixed("fixedDelay", v))
+            (format!("fixed-delay={v}"), fixed("fixedDelay", v))
         } else {
             (String::new(), String::new())
         };
         rep.scheduled_jobs.push(ScheduledJob { name, schedule, when, file: rel.into(), line: line_at(text, m.start()) });
+    }
+    // Quartz 설정(Spring XML 의 CronTriggerFactoryBean cronExpression, Quartz 작업 XML 의 cron-expression). 이름은 바로 앞의 bean id·name
+    for m in RE_XML_QUARTZ_CRON.captures_iter(text) {
+        let whole = m.get(0).expect("전체");
+        let raw = m.get(1).or_else(|| m.get(2)).map(|x| x.as_str()).unwrap_or("");
+        let mut from = whole.start().saturating_sub(4000);
+        while !text.is_char_boundary(from) {
+            from += 1;
+        }
+        let before = &text[from..whole.start()];
+        let near = if m.get(1).is_some() { &RE_XML_BEAN_ID } else { &RE_XML_NAME_ELEM };
+        let name = near.captures_iter(before).last().map(|c| c[1].trim().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "Quartz 작업".into());
+        let expr = quartz_cron(raw);
+        rep.scheduled_jobs.push(ScheduledJob { name, when: describe_cron(&expr), schedule: expr, file: rel.into(), line: line_at(text, whole.start()) });
     }
 }
 
@@ -2525,7 +2853,7 @@ pub fn analyze_codebase_with(root: &Path, limits: ScanLimits) -> AsIsReport {
     let mut walk = WalkState::default();
     walk_code(root, "", 0, &limits, &mut walk);
     let files = std::mem::take(&mut walk.files);
-    let mut rep = AsIsReport { files_scanned: files.len(), ..Default::default() };
+    let mut rep = AsIsReport { files_scanned: files.len(), access_rules_ordered: true, ..Default::default() };
     let mut c = Collect::default();
     for (rel, full) in &files {
         analyze_file(&mut rep, &mut c, rel, full);
@@ -3451,27 +3779,83 @@ fn finish_report(rep: &mut AsIsReport, c: Collect, walk: &WalkState, limits: &Sc
     }
 
     // 결정 필요 질문(초안의 01 설계 개요 결정 사항 표로 간다)
+    rep.open_questions = decision_questions(rep);
+}
+
+/// 예약 작업 신호는 있는데 일정을 하나도 읽지 못해 남긴 운영 의존성이면 그 신호 이름(`Quartz` 등).
+/// 여러 원천을 합치며 이름 앞에 파일 이름이 붙거나 뒤에 번호가 붙었어도 찾는다(`node-cron` 을 `cron` 보다 먼저 본다)
+fn unread_job_signal(op: &OpsDependency) -> Option<&'static str> {
+    if op.kind != "예약 작업" || !op.detail.is_empty() {
+        return None;
+    }
+    ["quartz", "@scheduled", "task:scheduled", "@cron(", "node-cron", "cron"].into_iter().map(cron_signal_label).find(|what| op.name.contains(&format!("{what} 예약 작업")))
+}
+
+/// 설계 원본의 옮길 운영 의존성 목록에 넣는 종류별 한도. 종류마다 따로 세므로 환경 변수가 많아도 예약 작업·메일·DB 가 밀려나지 않는다
+fn ops_kind_limit(kind: &str) -> usize {
+    match kind {
+        "예약 작업" => 40,
+        "파일 경로" => 20,
+        "환경 변수" => 80,
+        _ => 20,
+    }
+}
+
+/// 옮길 운영 의존성을 종류별 한도로 자른다(차례는 그대로). 둘째 값은 한도를 넘은 종류별 (전체 수, 넣은 수)
+fn limit_ops_dependencies(ops: &[OpsDependency]) -> (Vec<&OpsDependency>, BTreeMap<String, (usize, usize)>) {
+    let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut kept = Vec::new();
+    for op in ops {
+        let n = count.entry(op.kind.as_str()).or_default();
+        *n += 1;
+        if *n <= ops_kind_limit(&op.kind) {
+            kept.push(op);
+        }
+    }
+    let cut = count.into_iter().filter(|(kind, n)| *n > ops_kind_limit(kind)).map(|(kind, n)| (kind.to_string(), (n, ops_kind_limit(kind)))).collect();
+    (kept, cut)
+}
+
+/// 결정 사항 표에 쓰는 예약 작업 이름: 여럿이면 번호를 붙인다(동작 조건의 '기존 예약 작업 기준 N'과 같은 번호·차례)
+fn job_decision_label(k: usize, total: usize) -> String {
+    if total > 1 { format!("기존 예약 작업 {}", k + 1) } else { "기존 예약 작업".to_string() }
+}
+
+/// 결정 사항 표에 쓰는 서버 폴더 설정 이름: 여럿이면 번호를 붙인다
+fn folder_decision_label(k: usize, total: usize) -> String {
+    if total > 1 { format!("기존 서버 폴더 설정 {}", k + 1) } else { "기존 서버 폴더 설정".to_string() }
+}
+
+/// 분석에서 나온 결정 필요 질문. 초안의 01 설계 개요 '4.2 결정 사항' 표(고객이 보는 글)로 가므로 메서드 이름·설정 키·원래 일정 식·코드 위치를 적지 않는다:
+/// 예약 작업은 번호와 사람이 읽는 주기(모르면 '정해진 주기'), 서버 폴더 설정은 번호만 적는다. 번호와 이름·식·위치의 대응은 01 문서 4장의 내부 메모에 남긴다.
+/// 여러 원천을 합칠 때도 합친 결과로 다시 만든다(번호가 겹치지 않게)
+fn decision_questions(rep: &AsIsReport) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let summary = stack_summary(&rep.stack);
     if !summary.is_empty() {
-        rep.open_questions.push(format!("목표 스택(언어·프레임워크·데이터베이스)을 정해야 합니다. 기존: {summary}"));
+        out.push(format!("목표 스택(언어·프레임워크·데이터베이스)을 정해야 합니다. 기존: {summary}"));
     }
-    for job in rep.scheduled_jobs.iter().take(3) {
-        let when = if job.when.is_empty() { job.schedule.clone() } else { job.when.clone() };
-        rep.open_questions.push(format!("예약 작업 '{}'({when})의 새 시스템 실행 방법을 정해야 합니다", job.name));
+    for (k, job) in rep.scheduled_jobs.iter().take(3).enumerate() {
+        let when = if job.when.is_empty() { "정해진 주기" } else { job.when.as_str() };
+        out.push(format!("{}({when})의 새 시스템 실행 방법을 정해야 합니다", job_decision_label(k, rep.scheduled_jobs.len())));
     }
-    // 결정 질문은 초안 문서(고객이 보는 결정 사항 표)로 가므로 코드 위치를 적지 않는다(위치는 운영 의존성에 있다)
-    if let Some((_, _, what)) = &unread_jobs {
-        rep.open_questions.push(format!("예약 작업 신호({what})는 찾았지만 일정을 읽지 못했습니다. 기존 일정과 새 시스템 실행 방법을 정해야 합니다"));
+    for what in rep.ops_dependencies.iter().filter_map(unread_job_signal) {
+        let q = format!("예약 작업 신호({what})는 찾았지만 일정을 읽지 못했습니다. 기존 일정과 새 시스템 실행 방법을 정해야 합니다");
+        if !out.contains(&q) {
+            out.push(q);
+        }
     }
     if rep.ops_dependencies.iter().any(|o| o.kind == "메일") {
-        rep.open_questions.push("기존 메일 발송(SMTP 서버 설정)을 새 시스템에서 무엇으로 보낼지 정해야 합니다".into());
+        out.push("기존 메일 발송(SMTP 서버 설정)을 새 시스템에서 무엇으로 보낼지 정해야 합니다".into());
     }
-    for op in rep.ops_dependencies.iter().filter(|o| o.kind == "파일 경로").take(3) {
-        rep.open_questions.push(format!("서버 폴더 설정 '{}'의 새 위치(파일 저장소 등)를 정해야 합니다", op.name));
+    let folders = rep.ops_dependencies.iter().filter(|o| o.kind == "파일 경로").count();
+    for k in 0..folders.min(3) {
+        out.push(format!("{}의 새 위치(파일 저장소 등)를 정해야 합니다", folder_decision_label(k, folders)));
     }
     if rep.integrations.iter().any(|i| i == "결제/PG") {
-        rep.open_questions.push("외부 결제 연동의 계약·키를 새 시스템으로 어떻게 옮길지 정해야 합니다".into());
+        out.push("외부 결제 연동의 계약·키를 새 시스템으로 어떻게 옮길지 정해야 합니다".into());
     }
+    out
 }
 
 /// 테이블 이름에서 엔티티 이름을 짓는다(복수형을 단수로: `customers` → `Customer`, `order_items` → `OrderItem`)
@@ -4254,9 +4638,45 @@ fn ant_match(pattern: &str, path: &str) -> bool {
     go(&pp, &ss)
 }
 
-/// 패턴이 얼마나 구체적인지(와일드카드가 아닌 글자 수). 가장 구체적인 규칙을 쓴다(anyRequest 의 `/**` 는 마지막)
+/// 패턴이 얼마나 구체적인지(와일드카드가 아닌 글자 수). 앞 규칙에 가려진 뒤 규칙을 알아볼 때 쓴다
 fn pattern_weight(pattern: &str) -> usize {
     pattern.split('/').filter(|s| !s.is_empty() && *s != "**" && *s != "*").map(|s| s.chars().filter(|c| *c != '*' && *c != '?').count() + 1).sum()
+}
+
+/// 규칙 `a` 가 `b` 보다 좁은지(경로가 더 구체적이거나, 경로가 같은 정도인데 HTTP 메서드까지 정함)
+fn narrower_rule(a: &AccessRule, b: &AccessRule) -> bool {
+    let (wa, wb) = (pattern_weight(&a.pattern), pattern_weight(&b.pattern));
+    wa > wb || (wa == wb && !a.method.is_empty() && b.method.is_empty())
+}
+
+/// 이 요청에 규칙 `a` 를 `b` 보다 앞세우는지: 경로 규칙(나머지 요청 기본값보다) → 더 좁은 규칙 → 넓이가 같으면 더 엄한 접근
+/// (거부 → 역할 필요 → 조건부 → 인증 필요 → 공개), 그다음 역할·파일·원천 표시·줄 차례. 보안 설정이 읽힌 차례와 관계없이 같은 규칙을 고른다
+fn preferred_rule(a: &AccessRule, b: &AccessRule) -> bool {
+    let rank = |r: &AccessRule| match r.access.as_str() {
+        "공개" => 0,
+        "인증 필요" => 1,
+        "역할 필요" => 3,
+        "거부" => 4,
+        _ => 2,
+    };
+    match (a.any_request, b.any_request) {
+        (false, true) => true,
+        (true, false) => false,
+        _ if narrower_rule(a, b) => true,
+        _ if narrower_rule(b, a) => false,
+        _ => rank(a).cmp(&rank(b)).then_with(|| (&b.roles, &b.file, b.origin, b.line, &b.pattern, &b.method).cmp(&(&a.roles, &a.file, a.origin, a.line, &a.pattern, &a.method))).is_gt(),
+    }
+}
+
+/// 접근 기준 내부 메모의 표시: 보안 설정끼리 같은 요청에 처음 맞는 규칙의 접근이 어긋남(초안은 가려진 규칙과 따로 센다)
+const ACCESS_CONFLICT: &str = "보안 설정끼리 이 요청의 접근이 어긋남";
+
+/// 접근 기준 근거에 적는 규칙 한 줄(`GET /api/notices/** 공개 (파일:줄)`). 원천 표시가 있으면 몇 번째 분석 대상인지 덧붙인다
+fn access_rule_at(r: &AccessRule) -> String {
+    let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
+    let source = if r.origin > 0 { format!(", {}번째 분석 대상", r.origin) } else { String::new() };
+    let at = if r.file.is_empty() { String::new() } else { format!(" ({}:{}{source})", r.file, r.line) };
+    format!("{method}{} {}{at}", r.pattern, r.access)
 }
 
 /// 한 API 의 접근 기준
@@ -4276,15 +4696,97 @@ fn is_login_like(path: &str) -> bool {
     matches!(last.as_str(), "login" | "signin" | "register" | "signup" | "join" | "logout" | "token" | "refresh")
 }
 
-/// 분석한 보안 설정(경로별 접근 규칙)과 로그인·가입 같은 경로로만 공개 여부를 정한다. 모르면 인증 필요(`Unknown`)
-fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, String) {
-    let best = rules
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| (r.method.is_empty() || r.method.eq_ignore_ascii_case(method)) && ant_match(&r.pattern, path))
-        .max_by(|(ia, a), (ib, b)| pattern_weight(&a.pattern).cmp(&pattern_weight(&b.pattern)).then(b.method.len().cmp(&a.method.len()).reverse()).then(ib.cmp(ia)));
-    if let Some((_, r)) = best {
-        let at = format!("{} {}{}", r.pattern, r.access, if r.file.is_empty() { String::new() } else { format!(" ({}:{})", r.file, r.line) });
+/// 인증을 시작하는 경로인지(로그인·가입·토큰 발급처럼 인증 전에 닿아야 해서 다른 보안 설정의 나머지 요청 기본값이 맡을 리 없는 경로).
+/// 로그인 꼴 낱말로 끝나도 경로 변수 칸(`{id}`·`:id`·`<id>`)이 있으면 자원 하나에 딸린 업무 API(`/rooms/{id}/join`)라 아니다.
+/// join·register·token·refresh 는 업무 동작(`/rooms/join`, `/products/register`, `/push/token`, `/cache/refresh`)에도 쓰므로
+/// 앞 칸이 모두 api·버전이나 계정·인증 낱말일 때(`/api/members/join`, `/oauth/token`)만 인증 시작 경로로 본다
+fn auth_entry_path(path: &str) -> bool {
+    let segs: Vec<String> = path.split('/').filter(|s| !s.is_empty()).map(str::to_ascii_lowercase).collect();
+    let Some((last, before)) = segs.split_last() else { return false };
+    if !is_login_like(path) || segs.iter().any(|s| s.starts_with(['{', ':', '<'])) {
+        return false;
+    }
+    let account_word = |s: &str| {
+        matches!(s, "api" | "rest" | "auth" | "oauth" | "oauth2" | "sso" | "jwt" | "token" | "tokens" | "member" | "members" | "user" | "users" | "account" | "accounts" | "session" | "sessions")
+            || (s.len() > 1 && s.starts_with('v') && s[1..].bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(last.as_str(), "login" | "signin" | "signup" | "logout") || before.iter().all(|s| account_word(s))
+}
+
+/// 로그인 화면 주소 꼴인지(마지막 칸에 login·signin·logon 이 든다. 예: `/login`, `/member/loginForm`, `/auth/sign-in.do`)
+fn login_page_path(path: &str) -> bool {
+    let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_ascii_lowercase().replace(['-', '_'], "");
+    ["login", "signin", "logon"].iter().any(|w| last.contains(w))
+}
+
+/// 예전에 저장한 분석의 접근 규칙(파일마다 경로 규칙 → 나머지 요청 `/**`(표시 없음) → 로그인 화면 차례)을 Spring 이 견주는 차례로 바로잡는다.
+/// 파일마다 나머지 요청 표시가 없고, 메서드 없는 마지막 `/**` 뒤에 규칙이 없거나 로그인 화면 규칙 하나만 있을 때
+/// 그 `/**` 를 나머지 요청 기본값으로 보고 로그인 화면 규칙을 그 파일의 맨 앞으로 옮긴다(formLogin().permitAll() 은 맨 앞에 더해진다).
+/// 로그인 화면은 메서드·역할 없는 공개 규칙이고, 와일드카드 없는 로그인 주소다(loginPage 값). 직접 적은 `/**` 뒤의 죽은 공개 규칙
+/// (`/public/**`, `/health`)과 가를 수 없는 꼴은 옮기지 않는다(앞 규칙에 가려진 규칙으로 남아 공개로 열리지 않는다)
+fn legacy_access_order(rules: &[AccessRule]) -> Vec<AccessRule> {
+    let mut configs: Vec<(&str, usize)> = Vec::new();
+    for r in rules {
+        if !configs.contains(&(r.file.as_str(), r.origin)) {
+            configs.push((r.file.as_str(), r.origin));
+        }
+    }
+    let mut out = Vec::with_capacity(rules.len());
+    for (file, origin) in configs {
+        let mut group: Vec<AccessRule> = rules.iter().filter(|r| r.file == file && r.origin == origin).cloned().collect();
+        let login_page = |r: &AccessRule| r.method.is_empty() && r.access == "공개" && r.roles.is_empty() && !r.pattern.contains('*') && login_page_path(&r.pattern);
+        if !group.iter().any(|r| r.any_request)
+            && let Some(i) = group.iter().rposition(|r| r.pattern == "/**" && r.method.is_empty())
+            && group.len() - i <= 2
+            && group[i + 1..].iter().all(login_page)
+        {
+            group[i].any_request = true;
+            let login: Vec<AccessRule> = group.drain(i + 1..).collect();
+            group.splice(0..0, login);
+        }
+        out.extend(group);
+    }
+    out
+}
+
+/// 초안에 쓸 접근 규칙. 예전에 저장한 분석(차례 표시 없음)이면 Spring 이 견주는 차례로 바로잡은 사본을 쓴다
+fn access_rules_in_match_order(as_is: &AsIsReport) -> std::borrow::Cow<'_, [AccessRule]> {
+    if as_is.access_rules_ordered { std::borrow::Cow::Borrowed(&as_is.access_rules) } else { std::borrow::Cow::Owned(legacy_access_order(&as_is.access_rules)) }
+}
+
+/// 분석한 보안 설정(경로별 접근 규칙)과 로그인·가입 같은 경로로만 공개 여부를 정한다. 모르면 인증 필요(`Unknown`).
+/// 보안 설정 파일 하나 안에서는 Spring Security 처럼 선언 차례대로 처음 맞는 규칙을 쓴다(가장 구체적인 규칙이 아니다). anyRequest() 는 맞는 경로 규칙이 없을 때의 기본값이다.
+/// 설정 파일이 여럿이면(설정 묶음끼리는 선언 차례가 없다) 파일마다 고른 규칙 가운데 경로 규칙을, 그 가운데 더 좁은 규칙을, 넓이가 같으면 더 엄한 규칙을 쓴다.
+/// 병합에서 같은 상대 경로의 다른 원천 설정(원천 표시가 다름)은 다른 보안 설정으로 본다.
+/// 세 번째 값: 확인이 필요한지. 처음 맞는 규칙 뒤에 더 좁은데 접근이 다른 규칙이 있거나(기존 설정에서 가려져 닿지 않음),
+/// 보안 설정끼리 이 요청에 처음 맞는 규칙의 접근이 어긋날 때다(어느 설정이 이 요청을 맡는지 모른다). 그때는 공개로 두지 않는다.
+/// 공개 경로 규칙을 고르면 다른 설정의 비공개 나머지 요청 기본값(anyRequest)과도 어긋난 것으로 본다(인증 시작 경로만 뺀다).
+/// 고르지 않은 파일의 가려진 규칙·어긋난 규칙도 보므로 파일·원천 차례와 관계없이 같은 결과다
+fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, String, bool) {
+    let fits = |r: &AccessRule| (r.method.is_empty() || r.method.eq_ignore_ascii_case(method)) && ant_match(&r.pattern, path);
+    let differs = |a: &AccessRule, b: &AccessRule| a.access != b.access || a.roles != b.roles;
+    let mut configs: Vec<(&str, usize)> = Vec::new();
+    for r in rules {
+        if !configs.contains(&(r.file.as_str(), r.origin)) {
+            configs.push((r.file.as_str(), r.origin));
+        }
+    }
+    // 보안 설정마다 (처음 맞는 규칙, 그 뒤에 가려진 더 좁은 규칙)
+    let mut picks: Vec<(&AccessRule, Option<&AccessRule>)> = Vec::new();
+    // 이 요청을 맡을 수 있는 규칙: 보안 설정마다 처음 맞는 규칙과, 같은 설정에서 경로·메서드까지 같은데 접근이 다른 뒤 규칙
+    // (원천 표시가 없던 예전 병합은 같은 상대 경로의 두 원천 설정이 한 파일처럼 이어져 있다)
+    let mut cands: Vec<&AccessRule> = Vec::new();
+    for (file, origin) in configs {
+        let in_config = |r: &AccessRule| r.file == file && r.origin == origin;
+        let matched: Vec<&AccessRule> = rules.iter().filter(|r| in_config(r) && !r.any_request && fits(r)).collect();
+        let pool = if matched.is_empty() { rules.iter().filter(|r| in_config(r) && r.any_request && fits(r)).collect() } else { matched };
+        let Some(&first) = pool.first() else { continue };
+        let hidden = pool.iter().skip(1).copied().find(|s| differs(s, first) && narrower_rule(s, first));
+        picks.push((first, hidden));
+        cands.push(first);
+        cands.extend(pool.iter().skip(1).copied().filter(|s| differs(s, first) && s.pattern == first.pattern && s.method == first.method));
+    }
+    if let Some(r) = cands.iter().copied().reduce(|b, c| if preferred_rule(c, b) { c } else { b }) {
         let access = match r.access.as_str() {
             "공개" => ApiAccess::Public,
             "인증 필요" => ApiAccess::Auth,
@@ -4292,13 +4794,61 @@ fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, 
             "거부" => ApiAccess::Deny,
             _ => ApiAccess::Conditional,
         };
-        return (access, format!("접근 기준: 기존 보안 설정 {at}"));
+        // 어긋난 규칙: 같은 층(경로 규칙끼리, 나머지 요청 기본값끼리)에서 접근이나 역할이 다른 후보. 고른 규칙이 공개 경로 규칙이면
+        // 다른 설정이 이 요청에 처음 맞는 비공개 나머지 요청 기본값과도 견준다(그 설정이 이 요청을 맡으면 공개가 아니다).
+        // 인증 시작 경로(로그인·가입·토큰 발급)는 다른 설정의 기본값이 맡을 리 없으므로 견주지 않는다. 로그인 꼴 낱말로 끝나는 업무 API 는 견준다
+        let same_layer = cands.iter().copied().filter(|c| c.any_request == r.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b) { c } else { b });
+        let open_path = r.access == "공개" && !r.any_request && !auth_entry_path(path);
+        let other = same_layer.or_else(|| if open_path { cands.iter().copied().filter(|c| c.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b) { c } else { b }) } else { None });
+        // 가려진 규칙: 고른 규칙의 설정 것, 없으면 다른 보안 설정 것(그 설정이 이 요청을 맡으면 먼저 맞는 규칙이 쓰인다)
+        let shadow = picks.iter().find(|(first, _)| std::ptr::eq(*first, r)).and_then(|&(first, h)| h.map(|s| (first, s))).or_else(|| {
+            picks.iter().filter_map(|&(first, h)| h.map(|s| (first, s))).min_by(|a, b| (&a.1.file, a.1.origin, a.1.line, &a.1.pattern).cmp(&(&b.1.file, b.1.origin, b.1.line, &b.1.pattern)))
+        });
+        if other.is_none() && shadow.is_none() {
+            return (access, format!("접근 기준: 기존 보안 설정 {}", access_rule_at(r)), false);
+        }
+        let public = access == ApiAccess::Public;
+        let access = if public { ApiAccess::Conditional } else { access };
+        let mut why: Vec<String> = Vec::new();
+        if let Some(o) = other {
+            let fallback = if o.any_request && !r.any_request { "나머지 요청 기본값 " } else { "" };
+            why.push(format!("{ACCESS_CONFLICT}. 기존 보안 설정 {}을 기준으로 두되, 다른 보안 설정은 {fallback}{}을 씀", access_rule_at(r), access_rule_at(o)));
+        }
+        if let Some((first, s)) = shadow {
+            let lead = if std::ptr::eq(first, r) {
+                format!("기존 보안 설정은 먼저 맞는 규칙 {}을 쓰고", access_rule_at(r))
+            } else {
+                format!("기존 보안 설정 {}을 기준으로 두되, 다른 보안 설정은 먼저 맞는 규칙 {}을 쓰고", access_rule_at(r), access_rule_at(first))
+            };
+            why.push(format!("{lead}, 뒤의 더 좁은 규칙 {}은 가려져 쓰이지 않음", access_rule_at(s)));
+        }
+        let tail = match (public, other.is_some()) {
+            (false, _) => "",
+            (true, true) => ". 어느 보안 설정이 이 요청을 맡는지 몰라 공개로 두지 않음",
+            (true, false) => ". 가려진 규칙과 어긋나 공개로 두지 않음",
+        };
+        return (access, format!("접근 기준 확인 필요: {}{tail}", why.join(". ")), true);
     }
     if is_login_like(path) || (rules.is_empty() && method.eq_ignore_ascii_case("POST") && path.trim_end_matches('/') == "/api/users") {
-        return (ApiAccess::Public, "접근 기준: 로그인·가입 경로라 공개로 둠".into());
+        return (ApiAccess::Public, "접근 기준: 로그인·가입 경로라 공개로 둠".into(), false);
     }
     let why = if rules.is_empty() { "기존 코드에서 경로별 접근 규칙을 찾지 못함" } else { "기존 보안 설정에 이 경로에 맞는 규칙이 없음" };
-    (ApiAccess::Unknown, format!("접근 기준 확인 필요: {why}. 인증 필요로 둠"))
+    (ApiAccess::Unknown, format!("접근 기준 확인 필요: {why}. 인증 필요로 둠"), false)
+}
+
+/// 동작의 접근 문구. 앞 규칙에 가려진 규칙이 있으면(확인 필요) 그 표시를 붙인다
+fn access_label(access: &ApiAccess, actor: &str, hidden: bool) -> String {
+    let check = if hidden { "(접근 기준 확인 필요)" } else { "" };
+    match access {
+        ApiAccess::Public => "누구나 호출 가능(공개 경로)".to_string(),
+        ApiAccess::Auth => format!("인증된 {actor}{check}"),
+        ApiAccess::Role(roles) if !roles.is_empty() => format!("{} 역할이 있는 {actor}{check}", roles.join("·")),
+        ApiAccess::Role(_) => format!("역할이 있는 {actor}{check}"),
+        ApiAccess::Deny if hidden => "기존 시스템에서 막아 둔 경로(누구도 호출할 수 없음, 접근 기준 확인 필요)".to_string(),
+        ApiAccess::Deny => "기존 시스템에서 막아 둔 경로(누구도 호출할 수 없음)".to_string(),
+        ApiAccess::Conditional => format!("조건을 만족한 {actor}(기존 접근 조건 확인 필요)"),
+        ApiAccess::Unknown => format!("인증된 {actor}(접근 기준 확인 필요)"),
+    }
 }
 
 // ---- 요구사항과 기존 API 잇기 --------------------------------------------------
@@ -4485,6 +5035,8 @@ struct BuiltItem {
     access_note: String,
     /// 접근 기준을 몰라 인증 필요로 둔 API(확인 질문 대상)
     auth_unknown: bool,
+    /// 기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있거나, 보안 설정끼리 접근이 어긋나는 API(공개로 두지 않고 확인 질문에 넣는다)
+    auth_hidden: bool,
     /// 요구사항 잇기에 대한 내부 메모(`연결 확인 필요` 등)
     link_note: String,
     /// 경로 값의 타입(코드 선언에서 읽음)
@@ -4515,6 +5067,14 @@ struct BuiltItem {
     is_write: bool,
     is_public: bool,
     is_utility: bool,
+}
+
+impl BuiltItem {
+    /// 접근 기준 확인의 까닭: (앞 규칙에 가려진 규칙이 있음, 보안 설정끼리 접근이 어긋남). 둘 다일 수 있다
+    fn access_check_kinds(&self) -> (bool, bool) {
+        let conflict = self.auth_hidden && self.access_note.contains(ACCESS_CONFLICT);
+        (self.auth_hidden && (!conflict || self.access_note.contains("가려져")), conflict)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -5014,19 +5574,35 @@ fn plan_rules(as_is: &AsIsReport, items: &[BuiltItem], book: &mut IdBook) -> Vec
             items: (0..items.len()).filter(|&i| !items[i].is_utility).collect(),
         });
     }
-    // 접근 기준을 몰라 인증 필요로 둔 API 가 있으면, 공개로 둘 것이 있는지 묻는 동작 조건을 둔다
+    // 접근 기준을 몰라 인증 필요로 둔 API, 기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있는 API,
+    // 보안 설정끼리 접근이 어긋나는 API 가 있으면 확인을 묻는 동작 조건을 둔다
     let unknown: Vec<usize> = (0..items.len()).filter(|&i| items[i].auth_unknown && !items[i].is_utility).collect();
-    if !unknown.is_empty() {
-        let n = unknown.len();
-        out.push(RulePlan {
-            id: String::new(),
-            key: String::new(),
-            name: "API 접근 기준 확인".into(),
-            text: format!("기존 시스템에서 접근 기준을 찾지 못한 API {n}건은 로그인한 사용자만 호출할 수 있게 둠"),
-            ask: "로그인 없이 부를 수 있게(공개) 둘 API 가 있는지 확인 필요".into(),
-            note: format!("보안 설정(경로별 접근 규칙)에서 맞는 규칙을 찾지 못한 API {n}건: {}", unknown.iter().take(12).map(|&i| format!("{} {}", items[i].method, items[i].path)).collect::<Vec<_>>().join(", ")),
-            items: unknown,
-        });
+    let hidden: Vec<usize> = (0..items.len()).filter(|&i| items[i].access_check_kinds().0 && !items[i].is_utility).collect();
+    let conflict: Vec<usize> = (0..items.len()).filter(|&i| items[i].access_check_kinds().1 && !items[i].is_utility).collect();
+    if !unknown.is_empty() || !hidden.is_empty() || !conflict.is_empty() {
+        let (mut text, mut ask, mut note) = (Vec::new(), Vec::new(), Vec::new());
+        if !unknown.is_empty() {
+            let n = unknown.len();
+            text.push(format!("기존 시스템에서 접근 기준을 찾지 못한 API {n}건은 로그인한 사용자만 호출할 수 있게 둠"));
+            ask.push("로그인 없이 부를 수 있게(공개) 둘 API 가 있는지 확인 필요".to_string());
+            note.push(format!("보안 설정(경로별 접근 규칙)에서 맞는 규칙을 찾지 못한 API {n}건: {}", unknown.iter().take(12).map(|&i| format!("{} {}", items[i].method, items[i].path)).collect::<Vec<_>>().join(", ")));
+        }
+        if !hidden.is_empty() {
+            let n = hidden.len();
+            text.push(format!("기존 보안 설정에서 앞의 넓은 규칙에 가려져 쓰이지 않는 규칙이 있는 API {n}건은 먼저 맞는 규칙을 기준으로 두되 공개로는 두지 않음"));
+            ask.push("가려진 규칙의 뜻대로 접근 기준을 바꿀지 확인 필요".to_string());
+            note.push(format!("앞 규칙에 가려진 규칙이 있는 API {n}건: {}", hidden.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
+        }
+        if !conflict.is_empty() {
+            let n = conflict.len();
+            text.push(format!("기존 보안 설정끼리 접근 기준이 어긋나는 API {n}건은 어느 설정을 따를지 정할 때까지 공개로는 두지 않음"));
+            ask.push("어느 보안 설정의 접근 기준을 따를지 확인 필요".to_string());
+            note.push(format!("보안 설정끼리 접근이 어긋나는 API {n}건: {}", conflict.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
+        }
+        let mut all: Vec<usize> = unknown.iter().chain(hidden.iter()).chain(conflict.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        out.push(RulePlan { id: String::new(), key: String::new(), name: "API 접근 기준 확인".into(), text: text.join(". "), ask: ask.join(". "), note: note.join(" · "), items: all });
     }
     // 번호: 규칙 후보는 출처 열쇠(종류·파일·메서드)로 먼저 모두 찾고, 못 찾은 것만 이름 열쇠(이름·글, 횟수·상태 값 목록 뺌)로 찾는다.
     // 열쇠에 횟수·값 목록을 넣지 않아 같은 규칙이 한 곳 늘거나 값이 하나 늘어도 번호가 그대로다
@@ -5088,6 +5664,8 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
     let doc_project = sanitize_prose_cell(&clean_project);
     let mut book = previous.map(IdBook::from_model).unwrap_or_default();
     let mut warnings: Vec<String> = Vec::new();
+    // 접근 기준은 보안 설정의 규칙 차례로 정한다(예전에 저장한 분석은 차례를 바로잡아 쓴다)
+    let access_rules = access_rules_in_match_order(as_is);
 
     // 1. 엔드포인트 병합(중복 제거). 기존 API 는 모두 인터페이스로 옮긴다(요구사항 수에 묶지 않는다)
     let mut combined_eps = extracted.endpoints.clone();
@@ -5155,17 +5733,9 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
     let new_item = |key: String, rq_id: String, extra_rqs: Vec<String>, clean_text: String, short_name: String, actor: String, method: String, path: String, ep: Option<&DiscoveredEndpoint>, domain: String, link_note: String, book: &mut IdBook| -> BuiltItem {
         let is_admin = actor == "관리자" || infer_app_group(&path) == "admin";
         let is_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-        let (access, access_note) = decide_access(&as_is.access_rules, &method, &path);
+        let (access, access_note, hidden) = decide_access(&access_rules, &method, &path);
         let is_public = access == ApiAccess::Public;
-        let access_text = match &access {
-            ApiAccess::Public => "누구나 호출 가능(공개 경로)".to_string(),
-            ApiAccess::Auth => format!("인증된 {actor}"),
-            ApiAccess::Role(roles) if !roles.is_empty() => format!("{} 역할이 있는 {actor}", roles.join("·")),
-            ApiAccess::Role(_) => format!("역할이 있는 {actor}"),
-            ApiAccess::Deny => "기존 시스템에서 막아 둔 경로(누구도 호출할 수 없음)".to_string(),
-            ApiAccess::Conditional => format!("조건을 만족한 {actor}(기존 접근 조건 확인 필요)"),
-            ApiAccess::Unknown => format!("인증된 {actor}(접근 기준 확인 필요)"),
-        };
+        let access_text = access_label(&access, &actor, hidden);
         let ends_with_param = path.trim_end_matches('/').rsplit('/').next().is_some_and(|s| s.starts_with(':') || s.starts_with('{'));
         BuiltItem {
             fn_id: book.assign("FN-AN", &key),
@@ -5177,6 +5747,7 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
             access: access_text,
             access_note,
             auth_unknown: access == ApiAccess::Unknown,
+            auth_hidden: hidden,
             link_note,
             param_types: ep.map(|e| e.param_types.clone()).unwrap_or_default(),
             rq_id,
@@ -5249,12 +5820,13 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         let mut it = new_item(key, doc_rq_ids[ri].clone(), Vec::new(), clean_text.clone(), trim_label(&clean_text, 28), actor, method.into(), "/api/new/0".into(), None, domain, "연결 확인 필요: 기존 API 와 잇지 못한 요구사항".into(), &mut book);
         let n = split_id(&it.if_id).map(|(_, n)| n).unwrap_or(items.len() + 1);
         it.path = format!("/api/new/{n}");
-        let (access, access_note) = decide_access(&as_is.access_rules, &it.method, &it.path);
+        let (access, access_note, hidden) = decide_access(&access_rules, &it.method, &it.path);
         it.auth_unknown = access == ApiAccess::Unknown;
+        it.auth_hidden = hidden;
         it.is_public = access == ApiAccess::Public;
         it.access_note = access_note;
-        if access == ApiAccess::Auth {
-            it.access = format!("인증된 {}", it.actor);
+        if access == ApiAccess::Auth || hidden {
+            it.access = access_label(&access, &it.actor, hidden);
         }
         items.push(it);
     }
@@ -5278,6 +5850,18 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
     let unknown_auth = items.iter().filter(|it| it.auth_unknown && !it.is_utility).count();
     if unknown_auth > 0 {
         warnings.push(format!("접근 기준을 찾지 못한 API {unknown_auth}건은 로그인한 사용자만 부를 수 있게(인증 필요) 두었습니다. 공개로 둘 API 가 있는지 'API 접근 기준 확인' 조건에서 정하십시오"));
+    }
+    let hidden_auth = items.iter().filter(|it| it.access_check_kinds().0 && !it.is_utility).count();
+    if hidden_auth > 0 {
+        warnings.push(format!("기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있는 API {hidden_auth}건은 먼저 맞는 규칙(기존 동작)을 기준으로 두되 공개로는 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
+    }
+    let conflict_auth = items.iter().filter(|it| it.access_check_kinds().1 && !it.is_utility).count();
+    if conflict_auth > 0 {
+        warnings.push(format!("기존 보안 설정끼리 접근 기준이 어긋나는 API {conflict_auth}건은 어느 설정을 따를지 알 수 없어 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
+    }
+    // 예전에 저장한 분석(규칙 차례 표시 없음)은 차례를 바로잡아 쓰지만, 가를 수 없는 꼴은 공개로 열지 않았으므로 다시 분석하도록 알린다
+    if !as_is.access_rules_ordered && !as_is.access_rules.is_empty() {
+        warnings.push("예전에 저장한 분석이라 API 접근 기준이 정확하지 않을 수 있습니다. 기존 코드를 다시 분석하십시오".to_string());
     }
 
     // 3. 화면 계획(분석한 화면마다 하나, 잇지 못한 화면은 보류)
@@ -5999,7 +6583,14 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         if_json.len(),
         ent_json.len()
     );
-    let model = json!({
+    // 옮길 운영 의존성은 종류별 한도로 자른다(환경 변수가 많아도 예약 작업·메일·DB 가 밀려나지 않게). 잘린 수는 경고와 인프라의 옮길 운영 의존성에 남긴다
+    let (ops_kept, ops_cut) = limit_ops_dependencies(&as_is.ops_dependencies);
+    for (kind, (total, kept)) in &ops_cut {
+        let rest = total - kept;
+        let then = if kind == "환경 변수" { "기존 코드에서 찾아 새 인프라와 개발환경에 옮기십시오" } else { "인프라 화면의 옮길 운영 의존성에 '빠짐'으로 남으니, 기존 코드에서 찾아 새 인프라에 더하십시오" };
+        warnings.push(format!("기존 {kind} {total}건 가운데 앞의 {kept}건만 초안의 옮길 운영 의존성에 넣었습니다. 나머지 {rest}건은 {then}"));
+    }
+    let mut model = json!({
         "meta": {
             "project": clean_project,
             "scope": scope_desc,
@@ -6032,16 +6623,19 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         // 분석에서 찾은 레거시 스택·운영 의존성(인프라·개발환경 점검이 빠진 것을 알릴 때 쓴다). 회의용 보기에는 나가지 않는다
         "internal": {
             "legacyStack": as_is.stack,
-            "opsDependencies": as_is.ops_dependencies.iter().take(80).collect::<Vec<_>>(),
+            "opsDependencies": ops_kept,
             // 'AS-IS 동작 고정' 태스크의 맥락(기존 시험·업무 규칙 후보)
             "legacyTests": { "files": as_is.test_files.iter().take(40).collect::<Vec<_>>(), "cases": as_is.test_cases, "emptyFiles": as_is.empty_test_files.iter().take(20).collect::<Vec<_>>() },
             "ruleCandidates": as_is.rule_candidates.iter().take(40).collect::<Vec<_>>(),
-            "openQuestions": as_is.open_questions,
+            "openQuestions": decision_questions(as_is),
             "partialAnalysis": as_is.partial,
             "retiredIds": retired_ids,
             "retiredKeys": retired_keys
         }
     });
+    if !ops_cut.is_empty() {
+        model["internal"]["opsOmitted"] = ops_cut.iter().map(|(kind, (total, kept))| (kind.clone(), json!(total - kept))).collect::<serde_json::Map<String, Value>>().into();
+    }
 
     // 11. SVG 구성도 4종 생성 (`screens.svg`, `flow-*.svg`, `system.svg`, `data.svg`)
     let mut leaks: Vec<String> = ["PR ?#", "(?-u:\\b)ADR-[0-9]", "스파이크", "선투입", "(?-u:\\b)AI(?-u:\\b)", "Claude", "GPT", "Codex", "LLM", "에이전트"].iter().map(|s| s.to_string()).collect();
@@ -6396,7 +6990,8 @@ fn build_all_rebuild_docs(
     let legacy = stack_summary(&as_is.stack);
     let stack_default = if legacy.is_empty() { "Node.js 24 · PostgreSQL 16 제안, 확인 필요".to_string() } else { format!("Node.js 24 · PostgreSQL 16 제안, 확인 필요(기존 {legacy})") };
     rows.push(("목표 스택(실행 환경·데이터베이스)".into(), sanitize_prose_cell(&stack_default)));
-    for q in as_is.open_questions.iter().filter(|q| !q.starts_with("목표 스택")).take(6) {
+    // 결정 질문은 분석 결과로 다시 만든다(예전에 저장한 분석의 질문에 코드 이름이 남아 있어도 표에 나오지 않게)
+    for q in decision_questions(as_is).iter().filter(|q| !q.starts_with("목표 스택")).take(6) {
         rows.push((sanitize_prose_cell(q), "검토 필요".into()));
     }
     for (i, (q, default)) in rows.iter().take(16).enumerate() {
@@ -6420,6 +7015,15 @@ fn build_all_rebuild_docs(
     }
     for g in as_is.skipped.iter().filter(|g| g.affects_result) {
         debt_internal.push_str(&format!("- 분석하지 못함: {} {}개 (예: {})\n", g.reason, g.count, g.examples.join(", ")));
+    }
+    // 결정 사항 표는 번호와 주기만 적는다. 그 번호가 가리키는 코드의 이름·원래 일정 식·위치는 여기(회의용 보기에는 나가지 않는 메모)에 둔다
+    for (k, job) in as_is.scheduled_jobs.iter().take(3).enumerate() {
+        let schedule = if job.schedule.is_empty() { String::new() } else { format!(" · 일정 {}", job.schedule) };
+        debt_internal.push_str(&format!("- 결정 사항의 {}: {} · {}:{}{schedule}\n", job_decision_label(k, as_is.scheduled_jobs.len()), job.name, job.file, job.line));
+    }
+    let folders: Vec<&OpsDependency> = as_is.ops_dependencies.iter().filter(|o| o.kind == "파일 경로").collect();
+    for (k, op) in folders.iter().take(3).enumerate() {
+        debt_internal.push_str(&format!("- 결정 사항의 {}: {} · {}:{}\n", folder_decision_label(k, folders.len()), op.name, op.file, op.line));
     }
     let stack_lines = {
         let legacy = sanitize_prose_cell(&stack_summary(&as_is.stack));
@@ -6687,16 +7291,19 @@ fn build_all_rebuild_docs(
     let access_line = if as_is.access_rules.is_empty() {
         String::new()
     } else {
-        let parts: Vec<String> = as_is
-            .access_rules
-            .iter()
-            .take(8)
-            .map(|r| {
-                let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
-                let roles = if r.roles.is_empty() { String::new() } else { format!("({})", r.roles.join(", ")) };
-                format!("{method}{} {}{roles}", r.pattern, r.access)
-            })
-            .collect();
+        // 보안 설정 파일마다 규칙을 따로 두므로 같은 글의 규칙은 한 번만 적는다
+        let mut parts: Vec<String> = Vec::new();
+        for r in access_rules_in_match_order(as_is).iter() {
+            let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
+            let roles = if r.roles.is_empty() { String::new() } else { format!("({})", r.roles.join(", ")) };
+            let label = format!("{method}{} {}{roles}", r.pattern, r.access);
+            if !parts.contains(&label) {
+                parts.push(label);
+            }
+            if parts.len() == 8 {
+                break;
+            }
+        }
         format!("- 기존 보안 설정의 경로 규칙: {}\n", sanitize_prose_cell(&parts.join(", ")))
     };
     let doc_09 = format!(
@@ -7083,8 +7690,10 @@ type ArticleModel struct {
         assert_eq!((rep.scheduled_jobs[0].name.as_str(), rep.scheduled_jobs[0].when.as_str(), rep.scheduled_jobs[0].schedule.as_str()), ("exportDailyOrders", "매일 02:00", "0 0 2 * * *"));
         assert_eq!(rep.rebuild_risks.iter().filter(|r| r.category == "운영 의존성" && r.severity == "P1").count(), 3, "{:?}", rep.rebuild_risks);
         assert!(rep.open_questions.iter().any(|q| q.starts_with("목표 스택") && q.contains("MariaDB")), "{:?}", rep.open_questions);
-        assert!(rep.open_questions.iter().any(|q| q.contains("exportDailyOrders") && q.contains("매일 02:00")));
-        assert!(rep.open_questions.iter().any(|q| q.contains("메일")) && rep.open_questions.iter().any(|q| q.contains("order.export.dir")));
+        // 결정 질문은 고객이 보는 결정 사항 표로 간다: 메서드 이름·설정 키·원래 식 없이 번호(하나면 번호 없이)와 사람이 읽는 주기만
+        assert!(rep.open_questions.contains(&"기존 예약 작업(매일 02:00)의 새 시스템 실행 방법을 정해야 합니다".to_string()), "{:?}", rep.open_questions);
+        assert!(rep.open_questions.iter().any(|q| q.contains("메일")) && rep.open_questions.contains(&"기존 서버 폴더 설정의 새 위치(파일 저장소 등)를 정해야 합니다".to_string()), "{:?}", rep.open_questions);
+        assert!(!rep.open_questions.iter().any(|q| q.contains("exportDailyOrders") || q.contains("order.export.dir") || q.contains("0 0 2")), "{:?}", rep.open_questions);
         // 레거시 스택과 지원 종료
         let boot = rep.stack.iter().find(|s| s.name == "Spring Boot").unwrap();
         assert_eq!((boot.version.as_str(), boot.support.as_str(), boot.file.as_str()), ("2.3.12.RELEASE", "지원 종료", "pom.xml"));
@@ -7326,7 +7935,15 @@ type ArticleModel struct {
         let doc07 = fs::read_to_string(proj.join("design/docs/07-데이터-설계서.md")).unwrap();
         assert!(doc07.contains("| ENT-AN-01 |") && !doc07.contains("| 관련 항목 |"), "{doc07}");
         let doc01 = fs::read_to_string(proj.join("design/docs/01-설계-개요.md")).unwrap();
-        assert!(doc01.contains("목표 스택(실행 환경·데이터베이스)") && doc01.contains("exportDailyOrders") && doc01.contains("기존 기술 스택: Java 1.8"), "{doc01}");
+        assert!(doc01.contains("목표 스택(실행 환경·데이터베이스)") && doc01.contains("기존 기술 스택: Java 1.8"), "{doc01}");
+        // 결정 사항 표(회의용 보기에 나감)에는 번호와 사람이 읽는 주기만 적고, 메서드 이름·설정 키·원래 식·위치는 4장의 내부 메모에만 둔다
+        let meeting01 = crate::design::prose::strip_internal_blocks(&doc01, false);
+        assert!(meeting01.contains("기존 예약 작업(매일 02:00)의 새 시스템 실행 방법을 정해야 합니다") && meeting01.contains("기존 서버 폴더 설정의 새 위치(파일 저장소 등)를 정해야 합니다"), "{meeting01}");
+        for code in ["exportDailyOrders", "order.export.dir", "0 0 2 * * *", "OrderService"] {
+            assert!(!meeting01.contains(code), "회의용 01 문서에 '{code}': {meeting01}");
+        }
+        assert!(doc01.contains("- 결정 사항의 기존 예약 작업: exportDailyOrders · src/main/java/com/acme/order/service/OrderService.java:"), "{doc01}");
+        assert!(doc01.contains("- 결정 사항의 기존 서버 폴더 설정: order.export.dir · src/main/resources/application.properties:5"), "{doc01}");
         let doc02 = fs::read_to_string(proj.join("design/docs/02-요구사항-정의서.md")).unwrap();
         assert!(!doc02.contains("역공학"));
         // 시연 화면에는 API 경로를 넣지 않는다
@@ -7473,9 +8090,9 @@ type ArticleModel struct {
         let list_act = model["actions"].as_array().unwrap().iter().find(|a| a["label"].as_str().unwrap().contains("목록")).unwrap();
         assert!(list_act["access"].as_str().unwrap().contains("접근 기준 확인 필요"), "{list_act}");
         assert!(draft.warnings.iter().any(|w| w.contains("접근 기준을 찾지 못한 API 2건")), "{:?}", draft.warnings);
-        // 규칙에 맞추는 식: 가장 구체적인 규칙이 이긴다
+        // 규칙에 맞추는 식: 맞는 경로 규칙을 쓰고, anyRequest() 의 나머지 요청 규칙(/**)은 맞는 경로 규칙이 없을 때만 쓴다
         let rules = vec![
-            AccessRule { pattern: "/**".into(), access: "인증 필요".into(), ..Default::default() },
+            AccessRule { pattern: "/**".into(), access: "인증 필요".into(), any_request: true, ..Default::default() },
             AccessRule { pattern: "/api/public/**".into(), access: "공개".into(), ..Default::default() },
             AccessRule { pattern: "/api/admin/*".into(), method: "DELETE".into(), access: "역할 필요".into(), roles: vec!["ADMIN".into()], ..Default::default() },
         ];
@@ -7484,6 +8101,92 @@ type ArticleModel struct {
         assert_eq!(decide_access(&rules, "DELETE", "/api/admin/{id}").0, ApiAccess::Role(vec!["ADMIN".into()]));
         assert_eq!(decide_access(&rules, "GET", "/api/admin/{id}").0, ApiAccess::Auth);
         assert!(ant_match("/api/**", "/api") && ant_match("/api/orders/*", "/api/orders/{id}") && !ant_match("/api/orders/*", "/api/orders/{id}/status"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Spring Security 는 선언 차례대로 처음 맞는 규칙을 쓴다(가장 구체적인 규칙이 아니다). 앞의 넓은 규칙에 가려진 뒤 규칙 때문에
+    /// 기존에 막혀 있던 API 가 공개로 설계되지 않고, 가려진 규칙이 있는 API 는 'API 접근 기준 확인' 조건에 들어간다
+    #[test]
+    fn access_follows_the_first_matching_security_rule_in_declaration_order() {
+        let rule = |pattern: &str, method: &str, access: &str, roles: &[&str]| AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), roles: roles.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+        // 앞의 /api/** 인증 필요가 뒤의 GET /api/notices/** 공개를 가린다: 기존 시스템에서 이 API 는 인증이 필요하다
+        let rules = vec![rule("/api/**", "", "인증 필요", &[]), rule("/api/notices/**", "GET", "공개", &[])];
+        let (access, note, hidden) = decide_access(&rules, "GET", "/api/notices/{id}");
+        assert_eq!((&access, hidden), (&ApiAccess::Auth, true), "{note}");
+        assert!(note.contains("/api/** 인증 필요") && note.contains("GET /api/notices/** 공개"), "{note}");
+        // 가려진 규칙이 닿지 않는 메서드는 그대로
+        assert_eq!(decide_access(&rules, "POST", "/api/notices/{id}"), (ApiAccess::Auth, "접근 기준: 기존 보안 설정 /api/** 인증 필요".to_string(), false));
+        // 반대: 앞의 GET /api/** 공개가 뒤의 /api/orders/** 역할 필요를 가린다. 어긋난 설정이라 공개로 두지 않는다
+        let rules = vec![rule("/api/**", "GET", "공개", &[]), rule("/api/orders/**", "", "역할 필요", &["USER"])];
+        let (access, note, hidden) = decide_access(&rules, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains("공개로 두지 않음"), "{access:?} {note}");
+        assert_eq!(decide_access(&rules, "GET", "/api/products").0, ApiAccess::Public);
+        assert_eq!(decide_access(&rules, "DELETE", "/api/orders/{id}").0, ApiAccess::Role(vec!["USER".into()]));
+        // 좁은 규칙을 먼저 적은 바른 설정에는 가려진 규칙이 없다
+        let rules = vec![rule("/api/public/**", "", "공개", &[]), rule("/api/**", "", "인증 필요", &[])];
+        assert_eq!((decide_access(&rules, "GET", "/api/public/notices/{id}").0, decide_access(&rules, "GET", "/api/public/notices/{id}").2), (ApiAccess::Public, false));
+        assert_eq!(decide_access(&rules, "GET", "/api/orders").0, ApiAccess::Auth);
+        // 직접 적은 /** 는 anyRequest() 와 달리 선언 차례의 규칙이라 뒤 규칙을 가린다
+        let rules = vec![rule("/**", "", "공개", &[]), rule("/api/admin/**", "", "역할 필요", &["ADMIN"])];
+        assert_eq!(decide_access(&rules, "GET", "/api/admin/{id}").0, ApiAccess::Conditional);
+        // 먼저 맞는 규칙이 막아 둔 경로는 뒤 규칙이 열어 두어도 그대로 막는다(덜 막히게 설계하지 않는다)
+        let rules = vec![rule("/api/admin/**", "", "거부", &[]), rule("/api/admin/health", "", "공개", &[])];
+        assert_eq!(decide_access(&rules, "GET", "/api/admin/health").0, ApiAccess::Deny);
+        assert_eq!(access_label(&ApiAccess::Deny, "사용자", true), "기존 시스템에서 막아 둔 경로(누구도 호출할 수 없음, 접근 기준 확인 필요)");
+        // anyRequest() 는 선언 차례와 관계없이 맞는 경로 규칙이 없을 때만 쓴다
+        let mut any = rule("/**", "", "거부", &[]);
+        any.any_request = true;
+        let rules = vec![any, rule("/api/**", "", "인증 필요", &[])];
+        assert_eq!(decide_access(&rules, "GET", "/api/orders").0, ApiAccess::Auth);
+        assert_eq!(decide_access(&rules, "GET", "/health").0, ApiAccess::Deny);
+        // 선언 차례는 보안 설정 파일 하나 안에서만 뜻이 있다. 파일이 다르면 파일마다 고른 규칙 가운데 더 좁은 규칙을 기준으로 둔다.
+        // 다만 다른 보안 설정의 처음 맞는 규칙이 접근을 달리 정하면 어느 설정이 이 요청을 맡는지 모르므로(설정 묶음이 맡는 경로는 읽지 않는다),
+        // 더 좁은 공개 규칙이라도 공개로 두지 않고 확인 대상으로 둔다(예전 기대값은 공개·확인 없음이었다)
+        let in_file = |mut r: AccessRule, file: &str| {
+            r.file = file.into();
+            r
+        };
+        let rules = vec![in_file(rule("/api/**", "", "인증 필요", &[]), "ApiSecurity.java"), in_file(rule("/api/notices/**", "GET", "공개", &[]), "NoticeSecurity.java")];
+        let (access, note, hidden) = decide_access(&rules, "GET", "/api/notices/{id}");
+        assert_eq!((&access, hidden), (&ApiAccess::Conditional, true), "{note}");
+        assert!(note.contains("보안 설정끼리 이 요청의 접근이 어긋남") && note.contains("GET /api/notices/** 공개 (NoticeSecurity.java:0)을 기준으로") && note.contains("공개로 두지 않음"), "{note}");
+        // 다른 설정의 규칙이 닿지 않는 메서드는 확인 없이 그대로
+        assert_eq!(decide_access(&rules, "POST", "/api/notices/{id}"), (ApiAccess::Auth, "접근 기준: 기존 보안 설정 /api/** 인증 필요 (ApiSecurity.java:0)".to_string(), false));
+        let rules = vec![in_file(rule("/api/**", "", "인증 필요", &[]), "ApiSecurity.java"), in_file(rule("/api/notices/**", "GET", "공개", &[]), "ApiSecurity.java")];
+        assert!(decide_access(&rules, "GET", "/api/notices/{id}").2, "같은 파일 안에서는 앞 규칙이 가린다");
+
+        // 분석 → 초안: 보안 설정의 차례를 그대로 읽고, 기존에 막혀 있던 공지 API 를 공개로 설계하지 않는다
+        let dir = temp_dir("sec-first-match");
+        write_tree(
+            &dir.join("asis"),
+            &[
+                (
+                    "src/main/java/com/acme/config/SecurityConfig.java",
+                    "public class SecurityConfig extends WebSecurityConfigurerAdapter {\n  @Override protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/api/**\").authenticated()\n      .antMatchers(HttpMethod.GET, \"/api/notices/**\").permitAll()\n      .anyRequest().permitAll()\n      .and().formLogin().loginPage(\"/login\").permitAll();\n  }\n}\n".into(),
+                ),
+                (
+                    "src/main/java/com/acme/web/NoticeController.java",
+                    "@RestController\n@RequestMapping(\"/api/notices\")\npublic class NoticeController {\n  @GetMapping(\"/{id}\")\n  public Notice get(@PathVariable Long id) { return repo.findById(id).orElseThrow(); }\n  @PostMapping\n  public Notice create(@RequestBody Notice body) { return repo.save(body); }\n}\n".into(),
+                ),
+            ],
+        );
+        let rep = analyze_codebase(&dir.join("asis"));
+        // 규칙은 Spring 이 견주는 차례(로그인 화면 → 경로 규칙의 선언 차례 → anyRequest 기본값)로 남는다
+        let order: Vec<(&str, &str, &str, bool)> = rep.access_rules.iter().map(|r| (r.method.as_str(), r.pattern.as_str(), r.access.as_str(), r.any_request)).collect();
+        assert_eq!(order, [("", "/login", "공개", false), ("", "/api/**", "인증 필요", false), ("GET", "/api/notices/**", "공개", false), ("", "/**", "공개", true)]);
+        let draft = synthesize_rebuild_design("공지 관리", &rep, &DocExtractResult::default());
+        let model = write_checked(&dir.join("proj"), &draft);
+        let iface = |m: &str, p: &str| model["interfaces"].as_array().unwrap().iter().find(|i| i["method"] == m && i["path"] == p).cloned().unwrap_or_else(|| panic!("{m} {p}: {}", model["interfaces"]));
+        let get = iface("GET", "/api/notices/{id}");
+        assert_eq!(get["contract"]["auth"], "bearer", "기존에 인증이 필요하던 API 를 공개로 설계하면 안 됨");
+        assert!(get["internal"]["note"].as_str().unwrap().contains("가려져"), "{}", get["internal"]);
+        let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == get["id"]).unwrap();
+        assert_eq!(act["access"], "인증된 사용자(접근 기준 확인 필요)");
+        assert_eq!(iface("POST", "/api/notices")["contract"]["auth"], "bearer");
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").expect("접근 기준 확인 조건");
+        assert!(rule["text"].as_str().unwrap().contains("가려져") && rule["ask"].as_str().unwrap().contains("가려진 규칙"), "{rule}");
+        assert!(act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.iter().any(|r| *r == rule["id"]))), "{act}");
+        assert!(draft.warnings.iter().any(|w| w.contains("앞 규칙에 가려진") && w.contains("1건")), "{:?}", draft.warnings);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7614,6 +8317,1057 @@ type ArticleModel struct {
         assert!(m.partial);
         assert_eq!((m.skipped.len(), m.skipped[0].count, m.skipped[0].examples.len()), (1, 3, 2));
         assert_eq!((m.stack.len(), m.ops_dependencies.len(), m.test_cases), (1, 1, 3));
+    }
+
+    /// 여러 원천을 합칠 때 원천마다 하나뿐인 같은 이름의 예약 작업(run, 이름 없는 cron 작업)을 하나로 합치지 않는다.
+    /// 한 원천 안에서와 같은 규칙(파일 이름 붙이기, 그래도 겹치면 번호)으로 이름을 갈라 새 인프라 일정과 대응표에 모두 남긴다. 같은 코드를 두 번 넣으면 하나다
+    #[test]
+    fn same_named_jobs_from_different_sources_all_reach_the_new_infra() {
+        let dir = temp_dir("merge-same-job");
+        write_tree(
+            &dir.join("order"),
+            &[
+                ("src/main/java/com/acme/order/OrderExportJob.java", "public class OrderExportJob {\n  @Scheduled(cron = \"0 0 2 * * *\")\n  public void run() { }\n}\n".into()),
+                ("jobs/cleanup.js", "const cron = require('node-cron');\ncron.schedule('*/5 * * * *', () => purge());\n".into()),
+            ],
+        );
+        write_tree(
+            &dir.join("settle"),
+            &[
+                ("src/main/java/com/acme/settle/SettlementJob.java", "public class SettlementJob {\n  @Scheduled(cron = \"0 30 3 * * *\")\n  public void run() { }\n}\n".into()),
+                ("batch/jobs/cleanup.js", "const cron = require('node-cron');\ncron.schedule('0 4 * * *', () => vacuum());\n".into()),
+            ],
+        );
+        let (order, settle) = (analyze_codebase(&dir.join("order")), analyze_codebase(&dir.join("settle")));
+        // 원천마다 run·cron 작업이 하나뿐이라 한 원천 안에서는 이름을 가르지 않는다
+        let names = |r: &AsIsReport| -> BTreeSet<String> { r.ops_dependencies.iter().filter(|o| o.kind == "예약 작업").map(|o| o.name.clone()).collect() };
+        assert_eq!((names(&order), names(&settle)), (BTreeSet::from(["run".to_string(), "cron 작업".to_string()]), BTreeSet::from(["run".to_string(), "cron 작업".to_string()])));
+        let merged = merge_as_is_reports(vec![order.clone(), settle.clone()]);
+        let jobs: BTreeMap<&str, &str> = merged.ops_dependencies.iter().filter(|o| o.kind == "예약 작업").map(|o| (o.name.as_str(), o.detail.as_str())).collect();
+        assert_eq!(
+            jobs,
+            BTreeMap::from([
+                ("OrderExportJob.run", "매일 02:00 (0 0 2 * * *)"),
+                ("SettlementJob.run", "매일 03:30 (0 30 3 * * *)"),
+                ("cleanup.cron 작업", "5분마다 (*/5 * * * *)"),
+                ("cleanup.cron 작업 2", "매일 04:00 (0 4 * * *)"),
+            ]),
+            "{:?}",
+            merged.ops_dependencies
+        );
+        assert_eq!(merged.scheduled_jobs.len(), 4);
+        // 새 인프라: 작업마다 일정 하나, 대응표에 모두 '대응'
+        let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": merged.ops_dependencies } });
+        let b = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
+        let schedules: BTreeMap<String, String> = b.local_aws.resources.iter().filter(|r| r.service == "scheduler").map(|r| (r.config["job"].clone(), r.config["scheduleExpression"].clone())).collect();
+        assert_eq!(schedules.get("OrderExportJob.run").map(String::as_str), Some("cron(0 2 * * ? *)"), "{schedules:?}");
+        assert_eq!(schedules.get("SettlementJob.run").map(String::as_str), Some("cron(30 3 * * ? *)"), "{schedules:?}");
+        assert_eq!(schedules.len(), 4, "{schedules:?}");
+        let ops_tf = b.files.iter().find(|f| f.path == "infra/terraform/ops.tf").unwrap();
+        assert!(ops_tf.content.contains("cron(0 2 * * ? *)") && ops_tf.content.contains("cron(30 3 * * ? *)"), "{}", ops_tf.content);
+        let cov: Vec<(&str, &str)> = b.ops_coverage.iter().filter(|c| c.kind == "예약 작업").map(|c| (c.name.as_str(), c.status.as_str())).collect();
+        assert!(cov.len() == 4 && cov.iter().all(|(_, s)| *s == "대응"), "{cov:?}");
+        // 결정 질문은 합친 결과로 다시 번호를 매긴다(번호가 겹치지 않고 코드 이름이 없다)
+        let job_questions: Vec<&str> = merged.open_questions.iter().filter(|q| q.contains("예약 작업")).map(String::as_str).collect();
+        assert_eq!(job_questions.len(), 3, "{job_questions:?}");
+        for (k, q) in job_questions.iter().enumerate() {
+            assert!(q.starts_with(&format!("기존 예약 작업 {}(", k + 1)) && !q.contains("run") && !q.contains("cron"), "{q}");
+        }
+        // 같은 코드를 두 번 넣으면(같은 파일·같은 이름) 하나다. 원천 하나만 합치면 그 원천 그대로다(서버는 원천이 하나여도 합친다)
+        for parts in [vec![order.clone(), order.clone()], vec![order.clone()]] {
+            let m = merge_as_is_reports(parts);
+            assert_eq!((&m.ops_dependencies, &m.scheduled_jobs, &m.open_questions), (&order.ops_dependencies, &order.scheduled_jobs, &order.open_questions));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 설계 원본에 옮길 운영 의존성은 종류별 한도로 자른다: 앞 원천에 환경 변수가 많아도 뒤 원천의 예약 작업·메일이 밀려나지 않는다.
+    /// 잘린 수는 초안 경고와 인프라의 옮길 운영 의존성(예약 작업은 '빠짐', 환경 변수는 메모)에 남는다
+    #[test]
+    fn ops_dependencies_are_limited_per_kind_and_the_cut_is_reported() {
+        let env: Vec<OpsDependency> = (0..100).map(|i| OpsDependency { kind: "환경 변수".into(), name: format!("APP_VAR_{i:03}"), detail: "기본값 없음".into(), file: "config/application.properties".into(), line: i + 1 }).collect();
+        let mut later: Vec<OpsDependency> = (0..45).map(|i| OpsDependency { kind: "예약 작업".into(), name: format!("job{i:02}"), detail: format!("매일 {:02}:00 (0 0 {} * * *)", i % 24, i % 24), file: format!("src/jobs/Job{i:02}.java"), line: 3 }).collect();
+        later.push(OpsDependency { kind: "메일".into(), name: "메일 발송".into(), detail: "spring.mail.host=smtp.example.com".into(), file: "src/main/resources/application.properties".into(), line: 1 });
+        let merged = merge_as_is_reports(vec![AsIsReport { ops_dependencies: env, ..Default::default() }, AsIsReport { ops_dependencies: later, ..Default::default() }]);
+        assert_eq!(merged.ops_dependencies.len(), 146);
+        let draft = synthesize_rebuild_design("운영 점검", &merged, &DocExtractResult::default());
+        let dir = temp_dir("ops-limit");
+        let model = write_checked(&dir.join("proj"), &draft);
+        let deps = model["internal"]["opsDependencies"].as_array().unwrap();
+        let count = |kind: &str| deps.iter().filter(|d| d["kind"] == kind).count();
+        assert_eq!((count("예약 작업"), count("메일"), count("환경 변수")), (40, 1, 80));
+        assert_eq!(model["internal"]["opsOmitted"], json!({ "예약 작업": 5, "환경 변수": 20 }));
+        assert!(draft.warnings.iter().any(|w| w.contains("기존 예약 작업 45건 가운데 앞의 40건만") && w.contains("나머지 5건") && w.contains("빠짐")), "{:?}", draft.warnings);
+        assert!(draft.warnings.iter().any(|w| w.contains("기존 환경 변수 100건 가운데 앞의 80건만") && w.contains("나머지 20건")), "{:?}", draft.warnings);
+        let bundle = crate::design::infra::generate_bundle_from_model_for(&model, Some("ops"));
+        let cut = bundle.ops_coverage.iter().find(|c| c.kind == "예약 작업" && c.name == "목록에 없는 예약 작업 5건").unwrap_or_else(|| panic!("{:?}", bundle.ops_coverage));
+        assert_eq!(cut.status, "빠짐");
+        assert!(bundle.audit.findings.iter().any(|f| f.rule == "IAC-OPS-01" && f.target == "목록에 없는 예약 작업 5건"), "{:?}", bundle.audit.findings);
+        assert!(bundle.ops_coverage.iter().any(|c| c.kind == "환경 변수" && c.note.contains("옮기지 못한 환경 변수 20개")), "{:?}", bundle.ops_coverage);
+        assert!(bundle.ops_coverage.iter().any(|c| c.kind == "메일" && c.status == "대응"), "{:?}", bundle.ops_coverage);
+        // 한도 안이면 잘린 수를 남기지 않는다
+        let small = draft_model(&synthesize_rebuild_design("운영 점검", &merge_as_is_reports(vec![AsIsReport { ops_dependencies: deps.iter().take(3).map(|d| serde_json::from_value(d.clone()).unwrap()).collect(), ..Default::default() }]), &DocExtractResult::default()));
+        assert!(small["internal"].get("opsOmitted").is_none(), "{}", small["internal"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 01 설계 개요의 결정 사항 표(회의용 보기에 나감)에는 메서드 이름·설정 키·원래 일정 식이 나오지 않는다.
+    /// 번호와 사람이 읽는 주기(모르면 '정해진 주기')만 적고, 번호가 가리키는 코드는 4장의 내부 메모에 둔다
+    #[test]
+    fn decision_questions_show_numbers_and_periods_not_code_names() {
+        let dir = temp_dir("decision-names");
+        write_tree(
+            &dir.join("asis"),
+            &[
+                (
+                    "src/main/java/com/acme/order/OrderBatch.java",
+                    "public class OrderBatch {\n  private static final long ONE_MINUTE = 60_000L;\n  @Scheduled(fixedRate = ONE_MINUTE)\n  public void syncOrderStatus() { }\n  @Scheduled(cron = \"${batch.export.cron}\")\n  public void exportDailyOrders() { }\n  @Scheduled(cron = \"0 0 2 * * *\")\n  public void purgeOldCarts() { }\n}\n".into(),
+                ),
+                ("src/main/resources/application.properties", "order.export.dir=/data/export/orders\nreport.upload.dir=/data/upload/reports\n".into()),
+            ],
+        );
+        let rep = analyze_codebase(&dir.join("asis"));
+        let jobs: Vec<&str> = rep.open_questions.iter().filter(|q| q.contains("예약 작업")).map(String::as_str).collect();
+        assert_eq!(
+            jobs,
+            ["기존 예약 작업 1(정해진 주기)의 새 시스템 실행 방법을 정해야 합니다", "기존 예약 작업 2(정해진 주기)의 새 시스템 실행 방법을 정해야 합니다", "기존 예약 작업 3(매일 02:00)의 새 시스템 실행 방법을 정해야 합니다"],
+            "{:?}",
+            rep.open_questions
+        );
+        let folders: Vec<&str> = rep.open_questions.iter().filter(|q| q.contains("서버 폴더")).map(String::as_str).collect();
+        assert_eq!(folders, ["기존 서버 폴더 설정 1의 새 위치(파일 저장소 등)를 정해야 합니다", "기존 서버 폴더 설정 2의 새 위치(파일 저장소 등)를 정해야 합니다"]);
+        let code = ["syncOrderStatus", "ONE_MINUTE", "fixedRate", "exportDailyOrders", "batch.export", "${", "purgeOldCarts", "0 0 2", "order.export.dir", "report.upload.dir"];
+        for q in &rep.open_questions {
+            assert!(!code.iter().any(|c| q.contains(c)), "{q}");
+        }
+        let draft = synthesize_rebuild_design("주문", &rep, &DocExtractResult::default());
+        let model = write_checked(&dir.join("proj"), &draft);
+        let doc01 = fs::read_to_string(dir.join("proj/design/docs/01-설계-개요.md")).unwrap();
+        let meeting = crate::design::prose::strip_internal_blocks(&doc01, false);
+        assert!(meeting.contains("기존 예약 작업 1(정해진 주기)의 새 시스템 실행 방법을 정해야 합니다") && meeting.contains("기존 서버 폴더 설정 2의 새 위치"), "{meeting}");
+        for c in code {
+            assert!(!meeting.contains(c), "회의용 01 문서에 '{c}': {meeting}");
+        }
+        // 번호가 가리키는 코드(이름·위치·원래 식)는 내부 메모에 있다. 번호는 동작 조건 '기존 예약 작업 기준 N'과 같다
+        assert!(doc01.contains("- 결정 사항의 기존 예약 작업 1: syncOrderStatus · src/main/java/com/acme/order/OrderBatch.java:3 · 일정 fixedRate=ONE_MINUTE"), "{doc01}");
+        assert!(doc01.contains("- 결정 사항의 기존 예약 작업 2: exportDailyOrders · src/main/java/com/acme/order/OrderBatch.java:5 · 일정 ${batch.export.cron}"), "{doc01}");
+        assert!(doc01.contains("- 결정 사항의 기존 서버 폴더 설정 2: report.upload.dir · src/main/resources/application.properties:2"), "{doc01}");
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "기존 예약 작업 기준 1").unwrap_or_else(|| panic!("{}", model["rules"]));
+        assert!(rule["internal"]["note"].as_str().unwrap().starts_with("syncOrderStatus"), "{rule}");
+        // 예전에 저장한 분석(질문에 코드 이름이 든 것)으로 초안을 만들어도 결정 사항 표는 분석 결과로 다시 만든 질문을 쓴다
+        let mut stored = rep.clone();
+        stored.open_questions = vec!["예약 작업 'syncOrderStatus'(fixedRate=ONE_MINUTE)의 새 시스템 실행 방법을 정해야 합니다".into(), "서버 폴더 설정 'order.export.dir'의 새 위치(파일 저장소 등)를 정해야 합니다".into()];
+        write_checked(&dir.join("proj"), &synthesize_rebuild_design("주문", &stored, &DocExtractResult::default()));
+        let meeting = crate::design::prose::strip_internal_blocks(&fs::read_to_string(dir.join("proj/design/docs/01-설계-개요.md")).unwrap(), false);
+        assert!(meeting.contains("기존 예약 작업 1(정해진 주기)") && !meeting.contains("syncOrderStatus") && !meeting.contains("order.export.dir"), "{meeting}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 고정 주기(fixedRate·fixedDelay)는 곱셈식·밑줄·L 접미사·문자열 꼴(숫자·ISO-8601)·timeUnit 까지 밀리초로 계산한다.
+    /// 상수처럼 계산할 수 없는 값은 틀린 값으로 읽지 않고 주기를 비워 두며(새 인프라는 '확인 필요'와 바른 까닭), 1초보다 짧은 주기는 밀리초로 적는다
+    #[test]
+    fn fixed_periods_are_computed_and_constants_stay_unknown() {
+        let dir = temp_dir("sched-fixed");
+        let body = [
+            "public class SyncJobs {",
+            "  @Scheduled(fixedRate = 60 * 1000)",
+            "  public void everyMinute() {}",
+            "  @Scheduled(fixedDelay = 60_000L)",
+            "  public void afterMinute() {}",
+            "  @Scheduled(fixedRateString = \"PT5M\")",
+            "  public void isoFive() {}",
+            "  @Scheduled(fixedDelayString = \"30000\")",
+            "  public void stringDelay() {}",
+            "  @Scheduled(fixedRate = 5, timeUnit = TimeUnit.MINUTES)",
+            "  public void unitFive() {}",
+            "  @Scheduled(initialDelay = 10 * 1000, fixedRate = 2 * 60 * 1000)",
+            "  public void twoMinutes() {}",
+            "  @Scheduled(fixedRate = 500)",
+            "  public void halfSecond() {}",
+            "  @Scheduled(fixedRate = ONE_MINUTE)",
+            "  public void constant() {}",
+            "  @Scheduled(fixedRateString = \"${sync.rate}\")",
+            "  public void configured() {}",
+            "}",
+        ]
+        .join("\n");
+        write_tree(&dir, &[("src/main/java/com/acme/jobs/SyncJobs.java", body)]);
+        let rep = analyze_codebase(&dir);
+        let jobs: Vec<(&str, &str, &str)> = rep.scheduled_jobs.iter().map(|j| (j.name.as_str(), j.schedule.as_str(), j.when.as_str())).collect();
+        assert_eq!(
+            jobs,
+            [
+                ("everyMinute", "fixedRate=60000", "1분마다"),
+                ("afterMinute", "fixedDelay=60000", "끝난 뒤 1분마다"),
+                ("isoFive", "fixedRate=300000", "5분마다"),
+                ("stringDelay", "fixedDelay=30000", "끝난 뒤 30초마다"),
+                ("unitFive", "fixedRate=300000", "5분마다"),
+                ("twoMinutes", "fixedRate=120000, initialDelay=10000", "2분마다"),
+                ("halfSecond", "fixedRate=500", "500밀리초마다"),
+                ("constant", "fixedRate=ONE_MINUTE", ""),
+                ("configured", "fixedRateString=${sync.rate}", ""),
+            ]
+        );
+        // 동작 조건·결정 질문은 모르는 주기를 '정해진 주기'로 적는다(상수 이름을 주기로 쓰지 않는다)
+        assert!(!rep.open_questions.iter().any(|q| q.contains("ONE_MINUTE")), "{:?}", rep.open_questions);
+        let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": rep.ops_dependencies } });
+        let b = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
+        let schedule = |job: &str| -> (String, String, String) {
+            let r = b.local_aws.resources.iter().find(|r| r.service == "scheduler" && r.config["job"] == job).unwrap_or_else(|| panic!("{job}: {:?}", b.local_aws.resources));
+            let cfg = |k: &str| r.config.get(k).cloned().unwrap_or_default();
+            (cfg("state"), cfg("scheduleExpression"), cfg("why"))
+        };
+        for (job, rate) in [("everyMinute", "rate(1 minute)"), ("isoFive", "rate(5 minutes)"), ("unitFive", "rate(5 minutes)"), ("twoMinutes", "rate(2 minutes)")] {
+            assert_eq!(schedule(job).0, "ENABLED", "{job}: {:?}", schedule(job));
+            assert_eq!(schedule(job).1, rate, "{job}");
+        }
+        let (state, _, why) = schedule("constant");
+        assert!(state == "DISABLED" && why.contains("상수나 식으로 정한 주기(fixedRate=ONE_MINUTE)") && !why.contains("밀리초") && !why.contains("0초"), "{why}");
+        let (state, _, why) = schedule("halfSecond");
+        assert!(state == "DISABLED" && why.contains("500밀리초"), "{why}");
+        assert!(schedule("configured").2.contains("설정값"), "{:?}", schedule("configured"));
+        assert!(schedule("afterMinute").2.contains("끝난 뒤"), "{:?}", schedule("afterMinute"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Quartz 식의 요일 번호는 1=일요일 … 7=토요일이고, Spring·Unix 는 0·7=일요일, 1=월요일이다. Quartz 로 넘기는 식(CronScheduleBuilder·
+    /// Quartz XML 설정·Quarkus)은 Quartz 번호로 읽어 설계의 주기 글과 새 인프라 일정이 같은 요일을 가리킨다. 요일 이름(MON 등)은 어디서나 같다
+    #[test]
+    fn quartz_weekdays_count_from_sunday_and_reach_the_same_day_in_new_infra() {
+        assert_eq!(describe_cron("0 0 2 ? * 1 *"), "매주 일요일 02:00");
+        assert_eq!(describe_cron("0 0 2 * * 1"), "매주 월요일 02:00");
+        assert_eq!(describe_cron("0 0 2 * * 0"), "매주 일요일 02:00");
+        assert_eq!(describe_cron("0 0 2 * * 7"), "매주 일요일 02:00");
+        assert_eq!(describe_cron("0 0 9 ? * 2-6 *"), "매주 평일 09:00");
+        assert_eq!(describe_cron("0 0 9 * * 1-5"), "매주 평일 09:00");
+        assert_eq!(describe_cron("0 0 9 ? * 1,7 *"), "매주 주말 09:00");
+        assert_eq!(describe_cron("0 0 9 * * SAT,SUN"), "매주 주말 09:00");
+        assert_eq!(describe_cron("0 0 2 ? * MON *"), "매주 월요일 02:00");
+        assert_eq!(describe_cron("0 30 6 ? * * *"), "매일 06:30");
+        assert_eq!(describe_cron("0 0 2 ? * 1 2027"), "", "연을 정한 식은 풀지 않는다");
+        // 6칸에 '?'와 숫자 요일이 함께 있으면 번호 체계가 모호해 풀지 않는다(새 인프라도 '확인 필요'). 요일 이름은 모호하지 않다
+        assert_eq!(describe_cron("0 0 9 ? * 1-5"), "");
+        assert!(crate::design::infra::to_eventbridge_schedule("0 0 9 ? * 1-5").is_err());
+        assert_eq!(describe_cron("0 0 9 ? * MON-FRI"), "매주 평일 09:00");
+        assert_eq!(describe_cron("0 0 2 1 * ?"), "매월 1일 02:00");
+        let dir = temp_dir("sched-quartz-dow");
+        write_tree(
+            &dir,
+            &[
+                (
+                    "src/main/java/com/acme/jobs/QuartzConfig.java",
+                    "public class QuartzConfig {\n  public Trigger weekly() { return TriggerBuilder.newTrigger().withSchedule(CronScheduleBuilder.cronSchedule(\"0 0 2 ? * 1\")).build(); }\n}\n".into(),
+                ),
+                ("src/main/java/com/acme/jobs/SpringJobs.java", "public class SpringJobs {\n  @Scheduled(cron = \"0 0 2 * * 1\")\n  public void mondayReport() {}\n}\n".into()),
+                ("src/main/java/com/acme/jobs/QuarkusJobs.java", "import io.quarkus.scheduler.Scheduled;\npublic class QuarkusJobs {\n  @Scheduled(cron = \"0 0 4 ? * 7\")\n  public void saturdayCleanup() {}\n}\n".into()),
+                (
+                    "src/main/resources/quartz-context.xml",
+                    "<beans>\n  <bean id=\"settleTrigger\" class=\"org.springframework.scheduling.quartz.CronTriggerFactoryBean\">\n    <property name=\"jobDetail\" ref=\"settleJob\"/>\n    <property name=\"cronExpression\" value=\"0 30 3 ? * 2-6\"/>\n  </bean>\n</beans>\n".into(),
+                ),
+                (
+                    "src/main/resources/quartz_jobs.xml",
+                    "<job-scheduling-data>\n  <schedule>\n    <trigger>\n      <cron>\n        <name>archiveTrigger</name>\n        <job-name>archiveJob</job-name>\n        <cron-expression>0 0 5 ? * 1,7</cron-expression>\n      </cron>\n    </trigger>\n  </schedule>\n</job-scheduling-data>\n".into(),
+                ),
+            ],
+        );
+        let rep = analyze_codebase(&dir);
+        let jobs: BTreeMap<&str, (&str, &str)> = rep.scheduled_jobs.iter().map(|j| (j.name.as_str(), (j.schedule.as_str(), j.when.as_str()))).collect();
+        assert_eq!(jobs.get("weekly"), Some(&("0 0 2 ? * 1 *", "매주 일요일 02:00")), "{jobs:?}");
+        assert_eq!(jobs.get("mondayReport"), Some(&("0 0 2 * * 1", "매주 월요일 02:00")), "{jobs:?}");
+        assert_eq!(jobs.get("saturdayCleanup"), Some(&("0 0 4 ? * 7 *", "매주 토요일 04:00")), "{jobs:?}");
+        assert_eq!(jobs.get("settleTrigger"), Some(&("0 30 3 ? * 2-6 *", "매주 평일 03:30")), "{jobs:?}");
+        assert_eq!(jobs.get("archiveTrigger"), Some(&("0 0 5 ? * 1,7 *", "매주 주말 05:00")), "{jobs:?}");
+        // 새 인프라(EventBridge 의 요일 이름)도 같은 요일을 가리킨다
+        let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": rep.ops_dependencies } });
+        let b = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
+        let schedules: BTreeMap<String, String> = b.local_aws.resources.iter().filter(|r| r.service == "scheduler").map(|r| (r.config["job"].clone(), r.config["scheduleExpression"].clone())).collect();
+        assert_eq!(schedules.get("weekly").map(String::as_str), Some("cron(0 2 ? * SUN *)"), "{schedules:?}");
+        assert_eq!(schedules.get("mondayReport").map(String::as_str), Some("cron(0 2 ? * MON *)"), "{schedules:?}");
+        assert_eq!(schedules.get("saturdayCleanup").map(String::as_str), Some("cron(0 4 ? * SAT *)"), "{schedules:?}");
+        assert_eq!(schedules.get("settleTrigger").map(String::as_str), Some("cron(30 3 ? * MON-FRI *)"), "{schedules:?}");
+        assert_eq!(schedules.get("archiveTrigger").map(String::as_str), Some("cron(0 5 ? * SUN,SAT *)"), "{schedules:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 접근 규칙의 겹침은 보안 설정 파일 하나 안에서만 거른다. 다른 파일·원천에 같은 '/api/** 인증 필요'가 먼저 있어도
+    /// 이 파일의 앞 규칙이 빠지지 않아, 그 규칙에 가려진 공개 규칙이 공개로 설계되지 않는다(파일 차례와 관계없이 'API 접근 기준 확인'에 들어간다)
+    #[test]
+    fn access_rules_are_deduplicated_only_within_one_security_file() {
+        const API_SEC: &str = "public class ApiSecurity extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/api/**\").authenticated();\n  }\n}\n";
+        const NOTICE_SEC: &str = "public class NoticeSecurity extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/api/**\").authenticated()\n      .antMatchers(HttpMethod.GET, \"/api/notices/**\").permitAll();\n  }\n}\n";
+        const NOTICE_CTRL: &str = "@RestController\n@RequestMapping(\"/api/notices\")\npublic class NoticeController {\n  @GetMapping(\"/{id}\")\n  public Notice get(@PathVariable Long id) { return repo.findById(id).orElseThrow(); }\n  @PostMapping\n  public Notice create(@RequestBody Notice body) { return repo.save(body); }\n}\n";
+        let dir = temp_dir("sec-per-file");
+        // 저장소 하나에 보안 설정 파일 둘
+        write_tree(&dir.join("one"), &[("src/main/java/com/acme/a/ApiSecurity.java", API_SEC.into()), ("src/main/java/com/acme/b/NoticeSecurity.java", NOTICE_SEC.into()), ("src/main/java/com/acme/web/NoticeController.java", NOTICE_CTRL.into())]);
+        // 원천 둘: 주문 저장소의 보안 설정 + 공지 저장소
+        write_tree(&dir.join("order"), &[("src/main/java/com/acme/order/OrderSecurity.java", API_SEC.into())]);
+        write_tree(&dir.join("notice"), &[("src/main/java/com/acme/notice/NoticeSecurity.java", NOTICE_SEC.into()), ("src/main/java/com/acme/notice/NoticeController.java", NOTICE_CTRL.into())]);
+        let one = analyze_codebase(&dir.join("one"));
+        let merged = merge_as_is_reports(vec![analyze_codebase(&dir.join("order")), analyze_codebase(&dir.join("notice"))]);
+        let rules_in = |rep: &AsIsReport, file: &str| -> Vec<(String, String, String)> { rep.access_rules.iter().filter(|r| r.file.ends_with(file)).map(|r| (r.method.clone(), r.pattern.clone(), r.access.clone())).collect() };
+        let notice_rules = vec![(String::new(), "/api/**".to_string(), "인증 필요".to_string()), ("GET".to_string(), "/api/notices/**".to_string(), "공개".to_string())];
+        assert_eq!(rules_in(&one, "NoticeSecurity.java"), notice_rules, "{:?}", one.access_rules);
+        assert_eq!(rules_in(&merged, "NoticeSecurity.java"), notice_rules, "{:?}", merged.access_rules);
+        for (what, rep) in [("보안 설정 파일 둘", &one), ("원천 둘", &merged)] {
+            let (access, note, hidden) = decide_access(&rep.access_rules, "GET", "/api/notices/{id}");
+            assert!(access == ApiAccess::Auth && hidden && note.contains("가려져"), "{what}: {access:?} {note}");
+            let draft = synthesize_rebuild_design("공지 관리", rep, &DocExtractResult::default());
+            let model = write_checked(&dir.join("proj"), &draft);
+            let iface = |m: &str, p: &str| model["interfaces"].as_array().unwrap().iter().find(|i| i["method"] == m && i["path"] == p).cloned().unwrap_or_else(|| panic!("{what} {m} {p}: {}", model["interfaces"]));
+            let get = iface("GET", "/api/notices/{id}");
+            assert_eq!(get["contract"]["auth"], "bearer", "{what}: 기존에 인증이 필요하던 API 를 공개로 설계하면 안 됨");
+            let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == get["id"]).unwrap();
+            assert_eq!(act["access"], "인증된 사용자(접근 기준 확인 필요)", "{what}");
+            let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").unwrap_or_else(|| panic!("{what}: {}", model["rules"]));
+            assert!(act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(&rule["id"]))), "{what}: {act}");
+            assert!(draft.warnings.iter().any(|w| w.contains("앞 규칙에 가려진") && w.contains("1건")), "{what}: {:?}", draft.warnings);
+            // 가려진 규칙이 닿지 않는 메서드는 확인 없이 인증 필요
+            assert_eq!(iface("POST", "/api/notices")["contract"]["auth"], "bearer", "{what}");
+            // 보안 설계서에는 파일마다 같은 규칙이 있어도 한 번만 적는다
+            let doc09 = fs::read_to_string(dir.join("proj/design/docs/09-보안-권한-설계서.md")).unwrap();
+            assert_eq!(doc09.matches("/api/** 인증 필요").count(), 1, "{what}: {doc09}");
+        }
+        // 파일 차례가 바뀌어도 같다(가려진 규칙이 고르지 않은 파일에 있어도 확인한다)
+        let mut reversed = one.access_rules.clone();
+        reversed.sort_by_key(|r| !r.file.ends_with("NoticeSecurity.java"));
+        let (access, note, hidden) = decide_access(&reversed, "GET", "/api/notices/{id}");
+        assert!(access == ApiAccess::Auth && hidden && note.contains("가려져"), "{access:?} {note}");
+        // 같은 코드를 두 번 넣으면 규칙은 하나씩이고, 같은 파일의 같은 경로라도 역할이 다르면 따로 남는다
+        assert_eq!(merge_as_is_reports(vec![one.clone(), one.clone()]).access_rules, one.access_rules);
+        let admin = |role: &str| AsIsReport {
+            access_rules: vec![AccessRule { pattern: "/api/admin/**".into(), access: "역할 필요".into(), roles: vec![role.into()], file: "src/main/java/com/acme/config/SecurityConfig.java".into(), line: 7, ..Default::default() }],
+            ..Default::default()
+        };
+        let roles: Vec<String> = merge_as_is_reports(vec![admin("ADMIN"), admin("OPS"), admin("ADMIN")]).access_rules.iter().map(|r| r.roles.join(",")).collect();
+        assert_eq!(roles, ["ADMIN", "OPS"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// @Scheduled 인자는 괄호 짝을 세어 닫는 괄호까지 읽는다. 괄호로 묶은 곱셈식 주기(`(2 * 60) * 1000`)를 중간에서 잘라
+    /// 틀린 주기(120밀리초)로 읽지 않는다. 괄호 짝이 맞지 않는 값(잘린 값)은 계산하지 않는다(모르는 주기)
+    #[test]
+    fn parenthesized_fixed_periods_are_read_to_the_closing_parenthesis() {
+        let dir = temp_dir("sched-paren");
+        let body = [
+            "public class Jobs {",
+            "  @Scheduled(fixedRate = (2 * 60) * 1000)",
+            "  public void twoMinutes() {}",
+            "  @Scheduled(fixedDelay = (5 * 60) * 1000L)",
+            "  public void fiveMinutesAfter() {}",
+            "  @Scheduled(initialDelay = (10 * 1000), fixedRate = ((3 * 60) * 1000))",
+            "  public void threeMinutes() {}",
+            "  @Scheduled(",
+            "      fixedRate = 60 * 1000 /* 1분 (60초 */,",
+            "      timeUnit = TimeUnit.MILLISECONDS)",
+            "  public void commented() {}",
+            "  @Scheduled(cron = \"0 0 2,14 * * *\", zone = \"Asia/Seoul\")",
+            "  public void twiceDaily() {}",
+            "}",
+        ]
+        .join("\n");
+        write_tree(&dir, &[("src/main/java/com/acme/jobs/Jobs.java", body)]);
+        let rep = analyze_codebase(&dir);
+        let jobs: Vec<(&str, &str, &str, usize)> = rep.scheduled_jobs.iter().map(|j| (j.name.as_str(), j.schedule.as_str(), j.when.as_str(), j.line)).collect();
+        assert_eq!(
+            jobs,
+            [
+                ("twoMinutes", "fixedRate=120000", "2분마다", 2),
+                ("fiveMinutesAfter", "fixedDelay=300000", "끝난 뒤 5분마다", 4),
+                ("threeMinutes", "fixedRate=180000, initialDelay=10000", "3분마다", 6),
+                ("commented", "fixedRate=60000", "1분마다", 8),
+                ("twiceDaily", "0 0 2,14 * * *, zone=Asia/Seoul", "", 12),
+            ]
+        );
+        assert!(rep.open_questions.iter().any(|q| q == "기존 예약 작업 1(2분마다)의 새 시스템 실행 방법을 정해야 합니다"), "{:?}", rep.open_questions);
+        assert!(!rep.open_questions.iter().any(|q| q.contains("밀리초")), "{:?}", rep.open_questions);
+        let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": rep.ops_dependencies } });
+        let b = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
+        let schedule = |job: &str| -> (String, String, String) {
+            let r = b.local_aws.resources.iter().find(|r| r.service == "scheduler" && r.config["job"] == job).unwrap_or_else(|| panic!("{job}: {:?}", b.local_aws.resources));
+            let cfg = |k: &str| r.config.get(k).cloned().unwrap_or_default();
+            (cfg("state"), cfg("scheduleExpression"), cfg("why"))
+        };
+        for (job, rate) in [("twoMinutes", "rate(2 minutes)"), ("threeMinutes", "rate(3 minutes)"), ("commented", "rate(1 minute)")] {
+            assert_eq!((schedule(job).0.as_str(), schedule(job).1.as_str()), ("ENABLED", rate), "{job}: {:?}", schedule(job));
+        }
+        assert!(schedule("fiveMinutesAfter").2.contains("끝난 뒤") && !schedule("fiveMinutesAfter").2.contains("밀리초"), "{:?}", schedule("fiveMinutesAfter"));
+        // 잘린 값(괄호 짝이 맞지 않음)은 계산하지 않는다
+        use crate::design::infra::period_ms;
+        assert_eq!(period_ms("(2 * 60) * 1000", None), Some(120_000));
+        assert_eq!(period_ms("((2 * 60)) * (1000)", None), Some(120_000));
+        for cut in ["(2 * 60", "2 * 60)", ")2 * 60(", "(5 * 60) * (1000", "((2 * 60) * 1000"] {
+            assert_eq!(period_ms(cut, None), None, "{cut}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 병합할 때 같은 상대 경로·같은 이름의 예약 작업이라도 일정이 다르면 다른 작업이다(다른 저장소가 같은 경로에 같은 이름의 작업을 둠).
+    /// 둘 다 남기고 이름을 갈라 새 인프라 일정과 대응표에 모두 넣는다. 같은 코드를 두 번 넣으면(일정까지 같음) 지금처럼 하나다
+    #[test]
+    fn same_path_jobs_with_different_schedules_from_two_sources_are_both_kept() {
+        let dir = temp_dir("merge-same-path-job");
+        let job = |cron: &str| format!("public class CleanupJob {{\n  @Scheduled(cron = \"{cron}\")\n  public void run() {{ }}\n}}\n");
+        let node = |cron: &str| format!("const cron = require('node-cron');\ncron.schedule('{cron}', () => purge());\n");
+        write_tree(&dir.join("a"), &[("jobs/cleanup.js", node("*/5 * * * *")), ("src/main/java/com/acme/batch/CleanupJob.java", job("0 0 1 * * *"))]);
+        write_tree(&dir.join("b"), &[("jobs/cleanup.js", node("0 4 * * *")), ("src/main/java/com/acme/batch/CleanupJob.java", job("0 0 4 * * *"))]);
+        let (a, b) = (analyze_codebase(&dir.join("a")), analyze_codebase(&dir.join("b")));
+        let merged = merge_as_is_reports(vec![a.clone(), b.clone()]);
+        let jobs: BTreeSet<(&str, &str, &str)> = merged.scheduled_jobs.iter().map(|j| (j.file.as_str(), j.name.as_str(), j.schedule.as_str())).collect();
+        assert_eq!(
+            jobs,
+            BTreeSet::from([
+                ("jobs/cleanup.js", "cron 작업", "*/5 * * * *"),
+                ("jobs/cleanup.js", "cron 작업", "0 4 * * *"),
+                ("src/main/java/com/acme/batch/CleanupJob.java", "run", "0 0 1 * * *"),
+                ("src/main/java/com/acme/batch/CleanupJob.java", "run", "0 0 4 * * *"),
+            ])
+        );
+        let ops: BTreeMap<&str, &str> = merged.ops_dependencies.iter().filter(|o| o.kind == "예약 작업").map(|o| (o.name.as_str(), o.detail.as_str())).collect();
+        assert_eq!(
+            ops,
+            BTreeMap::from([
+                ("cleanup.cron 작업", "5분마다 (*/5 * * * *)"),
+                ("cleanup.cron 작업 2", "매일 04:00 (0 4 * * *)"),
+                ("CleanupJob.run", "매일 01:00 (0 0 1 * * *)"),
+                ("CleanupJob.run 2", "매일 04:00 (0 0 4 * * *)"),
+            ]),
+            "{:?}",
+            merged.ops_dependencies
+        );
+        // 새 인프라: 작업마다 일정 하나, 대응표에 모두 '대응'
+        let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": merged.ops_dependencies } });
+        let bundle = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
+        let schedules: BTreeMap<String, String> = bundle.local_aws.resources.iter().filter(|r| r.service == "scheduler").map(|r| (r.config["job"].clone(), r.config["scheduleExpression"].clone())).collect();
+        assert_eq!(
+            schedules,
+            BTreeMap::from([
+                ("cleanup.cron 작업".to_string(), "cron(0/5 * * * ? *)".to_string()),
+                ("cleanup.cron 작업 2".to_string(), "cron(0 4 * * ? *)".to_string()),
+                ("CleanupJob.run".to_string(), "cron(0 1 * * ? *)".to_string()),
+                ("CleanupJob.run 2".to_string(), "cron(0 4 * * ? *)".to_string()),
+            ])
+        );
+        let ops_tf = bundle.files.iter().find(|f| f.path == "infra/terraform/ops.tf").unwrap();
+        assert!(["cron(0/5 * * * ? *)", "cron(0 4 * * ? *)", "cron(0 1 * * ? *)"].iter().all(|e| ops_tf.content.contains(e)), "{}", ops_tf.content);
+        let cov: Vec<(&str, &str)> = bundle.ops_coverage.iter().filter(|c| c.kind == "예약 작업").map(|c| (c.name.as_str(), c.status.as_str())).collect();
+        assert!(cov.len() == 4 && cov.iter().all(|(_, s)| *s == "대응"), "{cov:?}");
+        // 같은 코드를 두 번 넣으면(같은 경로·이름·일정) 하나다
+        let twice = merge_as_is_reports(vec![a.clone(), a.clone()]);
+        assert_eq!((&twice.scheduled_jobs, &twice.ops_dependencies), (&a.scheduled_jobs, &a.ops_dependencies));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 고치기 전에 저장한 분석은 접근 규칙을 경로 규칙 → 나머지 요청 '/**'(표시 없음) → 로그인 화면 차례로 남겼다.
+    /// 그런 분석으로 초안을 만들어도 차례를 바로잡아 로그인 화면을 공개로 두고, 엉뚱한 '가려진 규칙' 확인을 내지 않는다(다시 분석한 것과 같다).
+    /// 새 분석은 바로잡지 않는다: 직접 적은 '/**' 뒤에 가려진 공개 규칙을 로그인 화면으로 잘못 보고 열지 않는다
+    #[test]
+    fn analysis_saved_in_the_old_rule_order_keeps_the_login_page_public() {
+        let dir = temp_dir("sec-old-order");
+        let security = "public class SecurityConfig extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/api/**\").authenticated()\n      .anyRequest().authenticated()\n      .and().formLogin().loginPage(\"/login\").permitAll();\n  }\n}\n";
+        write_tree(
+            &dir.join("asis"),
+            &[
+                ("src/main/java/com/acme/config/SecurityConfig.java", security.into()),
+                ("src/main/java/com/acme/web/LoginController.java", "@RestController\npublic class LoginController {\n  @PostMapping(\"/login\")\n  public Token login(@RequestBody Login body) { return auth.login(body); }\n}\n".into()),
+                ("src/main/java/com/acme/web/OrderController.java", "@RestController\n@RequestMapping(\"/api/orders\")\npublic class OrderController {\n  @GetMapping\n  public List<Order> list() { return repo.findAll(); }\n}\n".into()),
+            ],
+        );
+        let fresh = analyze_codebase(&dir.join("asis"));
+        // 고치기 전의 저장 꼴: 차례 표시가 없고, 나머지 요청은 표시 없는 '/**', 로그인 화면은 맨 뒤
+        let file = "src/main/java/com/acme/config/SecurityConfig.java";
+        let mut stored = serde_json::to_value(&fresh).unwrap();
+        let obj = stored.as_object_mut().unwrap();
+        obj.remove("accessRulesOrdered");
+        obj.insert(
+            "accessRules".into(),
+            json!([
+                { "pattern": "/api/**", "method": "", "access": "인증 필요", "roles": [], "file": file, "line": 4 },
+                { "pattern": "/**", "method": "", "access": "인증 필요", "roles": [], "file": file, "line": 5 },
+                { "pattern": "/login", "method": "", "access": "공개", "roles": [], "file": file, "line": 6 }
+            ]),
+        );
+        let old: AsIsReport = serde_json::from_value(stored).unwrap();
+        let design = |rep: &AsIsReport| -> (BTreeMap<String, String>, Vec<String>) {
+            let draft = synthesize_rebuild_design("주문", rep, &DocExtractResult::default());
+            let model = write_checked(&dir.join("proj"), &draft);
+            let auth = model["interfaces"].as_array().unwrap().iter().map(|i| (format!("{} {}", i["method"].as_str().unwrap(), i["path"].as_str().unwrap()), i["contract"]["auth"].as_str().unwrap().to_string())).collect();
+            (auth, draft.warnings)
+        };
+        let (auth, warnings) = design(&old);
+        assert_eq!(auth.get("POST /login").map(String::as_str), Some("public"), "{auth:?}");
+        assert_eq!(auth.get("GET /api/orders").map(String::as_str), Some("bearer"), "{auth:?}");
+        assert!(!warnings.iter().any(|w| w.contains("가려진")), "{warnings:?}");
+        // 다시 분석한 것과 같은 설계가 나온다
+        assert_eq!(auth, design(&fresh).0);
+        // 병합(서버는 원천이 하나여도 합친다)도 차례를 바로잡아 남긴다
+        let order: Vec<(&str, &str, bool)> = fresh.access_rules.iter().map(|r| (r.pattern.as_str(), r.access.as_str(), r.any_request)).collect();
+        assert_eq!(order, [("/login", "공개", false), ("/api/**", "인증 필요", false), ("/**", "인증 필요", true)]);
+        let merged = merge_as_is_reports(vec![old.clone()]);
+        assert_eq!(merged.access_rules.iter().map(|r| (r.pattern.as_str(), r.access.as_str(), r.any_request)).collect::<Vec<_>>(), order);
+        // 새 분석의 직접 적은 '/**' 뒤 공개 규칙은 가려진 규칙 그대로다(공개로 열지 않는다)
+        write_tree(
+            &dir.join("dead"),
+            &[
+                ("src/main/java/com/acme/config/SecurityConfig.java", "public class SecurityConfig extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/**\").authenticated()\n      .antMatchers(\"/api/public/**\").permitAll();\n  }\n}\n".into()),
+                ("src/main/java/com/acme/web/NoticeController.java", "@RestController\n@RequestMapping(\"/api/public/notices\")\npublic class NoticeController {\n  @GetMapping\n  public List<Notice> list() { return repo.findAll(); }\n}\n".into()),
+            ],
+        );
+        let (auth, warnings) = design(&analyze_codebase(&dir.join("dead")));
+        assert_eq!(auth.get("GET /api/public/notices").map(String::as_str), Some("bearer"), "{auth:?}");
+        assert!(warnings.iter().any(|w| w.contains("앞 규칙에 가려진")), "{warnings:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 예전에 저장한 분석(차례 표시 없음)의 규칙 차례를 바로잡을 때, 직접 적은 '/**' 뒤의 죽은 공개 규칙(`/public/**`, `/health`)을 로그인 화면으로 보고
+    /// 맨 앞으로 옮기지 않는다(공개로 열지 않는다). 로그인 화면 꼴 주소 하나만 뒤에 있을 때 옮기고, 예전 분석으로 만든 초안은 다시 분석하라고 알린다
+    #[test]
+    fn an_old_analysis_does_not_open_dead_public_rules_after_a_written_catch_all() {
+        let file = "src/main/java/com/acme/config/SecurityConfig.java";
+        let r = |pattern: &str, access: &str, line: usize| AccessRule { pattern: pattern.into(), access: access.into(), file: file.into(), line, ..Default::default() };
+        let order_of = |rules: &[AccessRule]| -> Vec<String> { legacy_access_order(rules).into_iter().map(|x| format!("{}{}", x.pattern, if x.any_request { "(나머지)" } else { "" })).collect() };
+        let dead = [
+            vec![r("/**", "인증 필요", 4), r("/public/**", "공개", 5)],
+            vec![r("/**", "인증 필요", 4), r("/public/**", "공개", 5), r("/login", "공개", 7)],
+            vec![r("/**", "인증 필요", 4), r("/health", "공개", 5)],
+        ];
+        // 가를 수 없는 꼴은 바꾸지 않는다(죽은 공개 규칙은 앞 규칙에 가려진 규칙으로 남는다)
+        for old in &dead {
+            assert_eq!(order_of(old), old.iter().map(|x| x.pattern.clone()).collect::<Vec<_>>());
+        }
+        // 로그인 화면 꼴 주소 하나만 뒤에 있는 꼴은 바로잡는다
+        assert_eq!(order_of(&[r("/api/**", "인증 필요", 4), r("/**", "인증 필요", 5), r("/login", "공개", 6)]), ["/login", "/api/**", "/**(나머지)"]);
+        assert_eq!(order_of(&[r("/**", "인증 필요", 5), r("/member/loginForm", "공개", 6)]), ["/member/loginForm", "/**(나머지)"]);
+
+        // 초안: 예전 꼴로 저장한 분석으로 만들어도 공개로 열리지 않고, 다시 분석하라는 경고가 나온다
+        let dir = temp_dir("sec-old-dead");
+        write_tree(
+            &dir.join("asis"),
+            &[
+                (file, "public class SecurityConfig extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests()\n      .antMatchers(\"/**\").authenticated()\n      .antMatchers(\"/public/**\", \"/health\").permitAll()\n      .and().formLogin().loginPage(\"/login\");\n  }\n}\n".into()),
+                ("src/main/java/com/acme/web/NoticeController.java", "@RestController\n@RequestMapping(\"/public/notices\")\npublic class NoticeController {\n  @GetMapping\n  public List<Notice> list() { return repo.findAll(); }\n}\n".into()),
+                ("src/main/java/com/acme/web/HealthController.java", "@RestController\npublic class HealthController {\n  @GetMapping(\"/health\")\n  public String health() { return \"ok\"; }\n}\n".into()),
+                ("src/main/java/com/acme/web/LoginController.java", "@RestController\npublic class LoginController {\n  @PostMapping(\"/login\")\n  public Token login(@RequestBody Login body) { return auth.login(body); }\n}\n".into()),
+            ],
+        );
+        let fresh = analyze_codebase(&dir.join("asis"));
+        let design = |rep: &AsIsReport| -> (BTreeMap<String, String>, Vec<String>) {
+            let draft = synthesize_rebuild_design("공지", rep, &DocExtractResult::default());
+            let model = write_checked(&dir.join("proj"), &draft);
+            let auth = model["interfaces"].as_array().unwrap().iter().map(|i| (format!("{} {}", i["method"].as_str().unwrap(), i["path"].as_str().unwrap()), i["contract"]["auth"].as_str().unwrap().to_string())).collect();
+            (auth, draft.warnings)
+        };
+        let again = "예전에 저장한 분석이라 API 접근 기준이 정확하지 않을 수 있습니다. 기존 코드를 다시 분석하십시오";
+        for old in &dead {
+            let mut stored = serde_json::to_value(&fresh).unwrap();
+            let obj = stored.as_object_mut().unwrap();
+            obj.remove("accessRulesOrdered");
+            obj.insert("accessRules".into(), serde_json::to_value(old).unwrap());
+            let (auth, warnings) = design(&serde_json::from_value(stored).unwrap());
+            for api in ["GET /public/notices", "GET /health", "POST /login"] {
+                assert_eq!(auth.get(api).map(String::as_str), Some("bearer"), "{old:?}: {auth:?}");
+            }
+            assert!(warnings.iter().any(|w| w == again), "{warnings:?}");
+        }
+        // 새 분석(차례 표시 있음)은 경고가 없고, 직접 적은 '/**' 뒤의 공개 규칙은 그대로 가려진 규칙이다
+        let (auth, warnings) = design(&fresh);
+        assert_eq!((auth.get("GET /public/notices").map(String::as_str), auth.get("POST /login").map(String::as_str)), (Some("bearer"), Some("public")), "{auth:?}");
+        assert!(!warnings.iter().any(|w| w.contains("예전에 저장한 분석")), "{warnings:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 보안 설정끼리(한 저장소의 여러 설정이든 여러 원천의 병합이든) 같은 요청에 처음 맞는 규칙이 접근을 달리 정하면, 어느 설정이 이 요청을 맡는지 모르므로
+    /// 공개로 설계하지 않고 'API 접근 기준 확인'에 넣는다. 넓이가 같으면 더 엄한 규칙을 기준으로 두어 결과가 파일·원천 차례와 관계없다
+    #[test]
+    fn security_configs_that_disagree_on_a_request_never_open_it_to_the_public() {
+        let rule = |file: &str, method: &str, pattern: &str, access: &str| AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), file: file.into(), line: 4, ..Default::default() };
+        let any = |file: &str, access: &str| AccessRule { any_request: true, ..rule(file, "", "/**", access) };
+        // 두 차례로 이어 붙여도 결과(접근·내부 메모·확인 표시)가 같다
+        let both = |a: &[AccessRule], b: &[AccessRule], method: &str, path: &str| -> (ApiAccess, String, bool) {
+            let ab = decide_access(&[a, b].concat(), method, path);
+            assert_eq!(ab, decide_access(&[b, a].concat(), method, path), "차례에 따라 달라짐: {method} {path}");
+            ab
+        };
+        let order_rules = [rule("order/OrderSecurity.java", "", "/api/**", "인증 필요")];
+        // 넓이가 같은 '/api/** 공개'와 '/api/** 인증 필요': 더 엄한 규칙을 기준으로 두고 확인한다
+        let (access, note, hidden) = both(&[rule("notice/NoticeSecurity.java", "", "/api/**", "공개")], &order_rules, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Auth && hidden && note.contains("보안 설정끼리 이 요청의 접근이 어긋남") && note.contains("/api/** 공개 (notice/NoticeSecurity.java:4)"), "{access:?} {note}");
+        // 메서드만 더 좁은 'GET /api/** 공개'는 그 규칙을 기준으로 두되 공개로 두지 않는다. 그 규칙이 닿지 않는 메서드는 그대로
+        let catalog_rules = [rule("catalog/CatalogSecurity.java", "GET", "/api/**", "공개")];
+        let (access, note, hidden) = both(&catalog_rules, &order_rules, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains("공개로 두지 않음"), "{access:?} {note}");
+        assert_eq!(both(&catalog_rules, &order_rules, "POST", "/api/orders"), (ApiAccess::Auth, "접근 기준: 기존 보안 설정 /api/** 인증 필요 (order/OrderSecurity.java:4)".to_string(), false));
+        // 두 원천의 보안 설정이 같은 상대 경로면 한 파일처럼 이어진다. 경로·메서드까지 같은 규칙이 접근을 달리 정하면 어긋난 것으로 본다
+        let same = "src/main/java/com/acme/config/SecurityConfig.java";
+        let (access, _, hidden) = both(&[rule(same, "", "/api/**", "공개")], &[rule(same, "", "/api/**", "인증 필요")], "GET", "/api/orders/{id}");
+        assert_eq!((access, hidden), (ApiAccess::Auth, true));
+        // 나머지 요청 기본값끼리 어긋나도 같다
+        let (access, _, hidden) = both(&[any("web/WebSecurity.java", "공개")], &[any("api/ApiSecurity.java", "인증 필요")], "GET", "/reports");
+        assert_eq!((access, hidden), (ApiAccess::Auth, true));
+        // 공개 경로 규칙과 다른 설정의 비공개 나머지 요청 기본값(anyRequest)도 어긋난 것으로 본다(그 설정이 이 요청을 맡으면 인증이 필요하다).
+        // 예전에는 다른 설정의 기본값을 견주지 않아 공개였다. 로그인·가입·토큰 경로만 공개 그대로다(다른 설정의 기본값이 맡을 리 없다)
+        let (auth_rules, order_any) = ([rule("auth/AuthSecurity.java", "", "/api/auth/**", "공개")], [any("order/OrderSecurity.java", "인증 필요")]);
+        assert_eq!(both(&auth_rules, &order_any, "POST", "/api/auth/login").0, ApiAccess::Public);
+        let (access, note, hidden) = both(&auth_rules, &order_any, "GET", "/api/auth/me");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains("나머지 요청 기본값 /** 인증 필요 (order/OrderSecurity.java:4)"), "{access:?} {note}");
+        // 접근이 같으면 어긋나지 않는다
+        assert!(!both(&order_rules, &[rule("pay/PaySecurity.java", "", "/api/**", "인증 필요")], "GET", "/api/orders/{id}").2);
+
+        // 분석 → 병합 → 초안: 다른 저장소의 공개 규칙 때문에 주문 저장소의 인증 API 를 공개로 설계하지 않는다(두 차례 모두 같다)
+        let dir = temp_dir("sec-conflict");
+        let sec = |class: &str, chain: &str| format!("public class {class} extends WebSecurityConfigurerAdapter {{\n  protected void configure(HttpSecurity http) throws Exception {{\n    http.authorizeRequests()\n      {chain};\n  }}\n}}\n");
+        let ctrl = |class: &str, base: &str| format!("@RestController\n@RequestMapping(\"{base}\")\npublic class {class} {{\n  @GetMapping(\"/{{id}}\")\n  public Object get(@PathVariable Long id) {{ return repo.findById(id).orElseThrow(); }}\n}}\n");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let order = repo("order", &[("src/main/java/com/acme/order/OrderSecurity.java", sec("OrderSecurity", ".antMatchers(\"/api/**\").authenticated()")), ("src/main/java/com/acme/order/OrderController.java", ctrl("OrderController", "/api/orders"))]);
+        let notice = repo("notice", &[("src/main/java/com/acme/notice/NoticeSecurity.java", sec("NoticeSecurity", ".antMatchers(\"/api/**\").permitAll()")), ("src/main/java/com/acme/notice/NoticeController.java", ctrl("NoticeController", "/api/notices"))]);
+        let catalog = repo("catalog", &[("src/main/java/com/acme/catalog/CatalogSecurity.java", sec("CatalogSecurity", ".antMatchers(HttpMethod.GET, \"/api/**\").permitAll()"))]);
+        let order_same = repo("order-same", &[(cfg, sec("SecurityConfig", ".antMatchers(\"/api/**\").authenticated()")), ("src/main/java/com/acme/order/OrderController.java", ctrl("OrderController", "/api/orders"))]);
+        let notice_same = repo("notice-same", &[(cfg, sec("SecurityConfig", ".antMatchers(\"/api/**\").permitAll()"))]);
+        // 저장소 하나에 보안 설정 둘: 공지 전용 설정의 더 좁은 공개 규칙도 다른 설정의 인증 규칙과 어긋나면 공개로 두지 않는다
+        let one = repo(
+            "one",
+            &[
+                ("src/main/java/com/acme/a/ApiSecurity.java", sec("ApiSecurity", ".antMatchers(\"/api/**\").authenticated()")),
+                ("src/main/java/com/acme/b/NoticeSecurity.java", sec("NoticeSecurity", ".antMatchers(HttpMethod.GET, \"/api/notices/**\").permitAll()")),
+                ("src/main/java/com/acme/web/NoticeController.java", ctrl("NoticeController", "/api/notices")),
+            ],
+        );
+        // (GET 한 건의 인증 방식, 동작 접근, 'API 접근 기준 확인'에 이어졌는지, 경고)
+        let design_get = |parts: Vec<AsIsReport>, path: &str| -> (String, String, bool, Vec<String>) {
+            let draft = synthesize_rebuild_design("주문", &merge_as_is_reports(parts), &DocExtractResult::default());
+            let model = write_checked(&dir.join("proj"), &draft);
+            let get = model["interfaces"].as_array().unwrap().iter().find(|i| i["method"] == "GET" && i["path"] == path).cloned().unwrap_or_else(|| panic!("{}", model["interfaces"]));
+            let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == get["id"]).cloned().unwrap();
+            let checked = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").is_some_and(|rule| act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(&rule["id"]))));
+            (get["contract"]["auth"].as_str().unwrap().to_string(), act["access"].as_str().unwrap().to_string(), checked, draft.warnings)
+        };
+        // 주문 저장소만 분석하면 확인 없이 인증 필요
+        let (auth, access, checked, _) = design_get(vec![order.clone()], "/api/orders/{id}");
+        assert_eq!((auth.as_str(), access.as_str(), checked), ("bearer", "인증된 사용자", false));
+        for (what, other, base, label) in [
+            ("공지 저장소의 /api/** 공개", &notice, &order, "인증된 사용자(접근 기준 확인 필요)"),
+            ("카탈로그 저장소의 GET /api/** 공개", &catalog, &order, "조건을 만족한 사용자(기존 접근 조건 확인 필요)"),
+            ("같은 상대 경로의 보안 설정", &notice_same, &order_same, "인증된 사용자(접근 기준 확인 필요)"),
+        ] {
+            let ab = design_get(vec![other.clone(), base.clone()], "/api/orders/{id}");
+            let ba = design_get(vec![base.clone(), other.clone()], "/api/orders/{id}");
+            assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", label, true), "{what}: 기존에 인증이 필요하던 API 를 공개로 설계하면 안 됨");
+            assert_eq!((&ab.0, &ab.1, ab.2), (&ba.0, &ba.1, ba.2), "{what}: 원천 차례에 따라 달라짐");
+            assert!(ab.3.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API")) && !ab.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{what}: {:?}", ab.3);
+        }
+        // 저장소 하나의 두 설정: 파일 차례를 뒤집어도 같다
+        let mut reversed = one.clone();
+        reversed.access_rules.reverse();
+        for rep in [&one, &reversed] {
+            let (auth, access, checked, warnings) = design_get(vec![rep.clone()], "/api/notices/{id}");
+            assert_eq!((auth.as_str(), access.as_str(), checked), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{:?}", rep.access_rules);
+            assert!(warnings.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")), "{warnings:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 보안 설정 한 벌(체인 `chain` 은 4번째 줄)
+    fn security_java(class: &str, chain: &str) -> String {
+        format!("public class {class} extends WebSecurityConfigurerAdapter {{\n  protected void configure(HttpSecurity http) throws Exception {{\n    http.authorizeRequests()\n      {chain};\n  }}\n}}\n")
+    }
+
+    /// `{base}/{id}` GET 하나가 있는 컨트롤러
+    fn get_by_id_java(class: &str, base: &str) -> String {
+        format!("@RestController\n@RequestMapping(\"{base}\")\npublic class {class} {{\n  @GetMapping(\"/{{id}}\")\n  public Object get(@PathVariable Long id) {{ return repo.findById(id).orElseThrow(); }}\n}}\n")
+    }
+
+    /// 분석 결과로 만든 초안에서 API 한 건의 (인증 방식, 동작 접근, 'API 접근 기준 확인'에 이어졌는지, 경고, 내부 메모)
+    fn drafted_api_access(proj: &Path, rep: &AsIsReport, method: &str, path: &str) -> (String, String, bool, Vec<String>, String) {
+        let draft = synthesize_rebuild_design("주문", rep, &DocExtractResult::default());
+        let model = write_checked(proj, &draft);
+        let api = model["interfaces"].as_array().unwrap().iter().find(|i| i["method"] == method && i["path"] == path).cloned().unwrap_or_else(|| panic!("{method} {path}: {}", model["interfaces"]));
+        let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == api["id"]).cloned().unwrap();
+        let checked = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").is_some_and(|rule| act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(&rule["id"]))));
+        (api["contract"]["auth"].as_str().unwrap().to_string(), act["access"].as_str().unwrap().to_string(), checked, draft.warnings, api["internal"]["note"].as_str().unwrap_or("").to_string())
+    }
+
+    /// 분석 결과로 만든 초안의 회의용 글(내부 메모를 뺀 원본과 문서)
+    fn meeting_text_of(proj: &Path, rep: &AsIsReport) -> String {
+        let draft = synthesize_rebuild_design("주문", rep, &DocExtractResult::default());
+        let model = write_checked(proj, &draft);
+        let docs: Vec<String> = draft.files.iter().filter(|f| f.path.ends_with(".md")).map(|f| crate::design::prose::strip_internal_blocks(&f.content, false)).collect();
+        format!("{}\n{}", serde_json::to_string(&check::strip_internal(&model)).unwrap(), docs.join("\n"))
+    }
+
+    /// 고른 규칙이 공개 경로 규칙인데 다른 보안 설정이 이 요청에 처음 맞는 규칙이 비공개 나머지 요청 기본값(anyRequest 인증·역할)이면,
+    /// 어느 설정이 이 요청을 맡는지 모르므로 공개로 설계하지 않고 'API 접근 기준 확인'에 넣는다(파일·원천 차례와 관계없다).
+    /// 로그인·가입·토큰 경로는 다른 설정의 기본값이 맡을 리 없으므로 공개 그대로다. 보안 설정이 하나뿐인 저장소는 지금과 같다
+    #[test]
+    fn a_public_path_rule_does_not_open_a_request_another_security_config_closes_by_default() {
+        let rule = |file: &str, pattern: &str, access: &str| AccessRule { pattern: pattern.into(), access: access.into(), file: file.into(), line: 4, ..Default::default() };
+        let any = |file: &str, access: &str, roles: &[&str]| AccessRule { any_request: true, line: 5, roles: roles.iter().map(|r| r.to_string()).collect(), ..rule(file, "/**", access) };
+        // 두 차례로 이어 붙여도 결과(접근·내부 메모·확인 표시)가 같다
+        let both = |a: &[AccessRule], b: &[AccessRule], method: &str, path: &str| -> (ApiAccess, String, bool) {
+            let ab = decide_access(&[a, b].concat(), method, path);
+            assert_eq!(ab, decide_access(&[b, a].concat(), method, path), "차례에 따라 달라짐: {method} {path}");
+            ab
+        };
+        let notice = [rule("notice/NoticeSecurity.java", "/api/**", "공개")];
+        let order = "order/OrderSecurity.java";
+        for closed in [vec![any(order, "인증 필요", &[])], vec![rule(order, "/login", "공개"), any(order, "인증 필요", &[])], vec![any(order, "역할 필요", &["USER"])]] {
+            let (access, note, hidden) = both(&notice, &closed, "GET", "/api/orders/{id}");
+            assert!(access == ApiAccess::Conditional && hidden, "{closed:?}: {access:?} {note}");
+            assert!(note.contains("보안 설정끼리 이 요청의 접근이 어긋남") && note.contains("다른 보안 설정은 나머지 요청 기본값 /** ") && note.contains("공개로 두지 않음"), "{note}");
+            // 로그인·가입·토큰 경로는 공개 그대로
+            for (method, path) in [("POST", "/api/auth/login"), ("POST", "/api/members/signup"), ("POST", "/api/token")] {
+                assert_eq!(both(&notice, &closed, method, path), (ApiAccess::Public, "접근 기준: 기존 보안 설정 /api/** 공개 (notice/NoticeSecurity.java:4)".to_string(), false), "{method} {path}");
+            }
+        }
+        // 다른 설정의 기본값도 공개면 어긋나지 않는다
+        assert_eq!(both(&notice, &[any(order, "공개", &[])], "GET", "/api/orders/{id}").0, ApiAccess::Public);
+        // 고른 경로 규칙이 공개가 아니면 지금처럼 그 규칙을 기준으로 두고 확인하지 않는다
+        let admin = [AccessRule { roles: vec!["ADMIN".into()], ..rule("admin/AdminSecurity.java", "/api/admin/**", "역할 필요") }];
+        assert_eq!(both(&admin, &[any(order, "인증 필요", &[])], "GET", "/api/admin/{id}"), (ApiAccess::Role(vec!["ADMIN".into()]), "접근 기준: 기존 보안 설정 /api/admin/** 역할 필요 (admin/AdminSecurity.java:4)".to_string(), false));
+        // 보안 설정 하나 안의 경로 공개 규칙과 그 설정의 기본값은 어긋남이 아니다(Spring 이 견주는 차례 그대로)
+        let web = [rule("web/WebSecurity.java", "/api/public/**", "공개"), any("web/WebSecurity.java", "인증 필요", &[])];
+        assert_eq!(decide_access(&web, "GET", "/api/public/notices/{id}"), (ApiAccess::Public, "접근 기준: 기존 보안 설정 /api/public/** 공개 (web/WebSecurity.java:4)".to_string(), false));
+
+        // 분석 → 병합 → 초안: 공지 저장소의 '/api/** 공개' 때문에 주문 저장소(나머지 요청 인증·역할)의 API 를 공개로 설계하지 않는다
+        let dir = temp_dir("sec-any-request");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let notice = repo("notice", &[("src/main/java/com/acme/notice/NoticeSecurity.java", security_java("NoticeSecurity", ".antMatchers(\"/api/**\").permitAll()")), ("src/main/java/com/acme/notice/NoticeController.java", get_by_id_java("NoticeController", "/api/notices"))]);
+        let chains = [(".antMatchers(\"/login\").permitAll()\n      .anyRequest().authenticated()", "인증된 사용자"), (".anyRequest().authenticated()", "인증된 사용자"), (".anyRequest().hasRole(\"USER\")", "USER 역할이 있는 사용자")];
+        let mut orders = Vec::new();
+        for (i, (chain, alone)) in chains.into_iter().enumerate() {
+            let order = repo(&format!("order{i}"), &[("src/main/java/com/acme/order/OrderSecurity.java", security_java("OrderSecurity", chain)), ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"))]);
+            // 주문 저장소만 분석하면 확인 없이 인증·역할 필요
+            let only = drafted_api_access(&proj, &merge_as_is_reports(vec![order.clone()]), "GET", "/api/orders/{id}");
+            assert_eq!((only.0.as_str(), only.1.as_str(), only.2), ("bearer", alone, false), "{chain}");
+            let ab = drafted_api_access(&proj, &merge_as_is_reports(vec![notice.clone(), order.clone()]), "GET", "/api/orders/{id}");
+            let ba = drafted_api_access(&proj, &merge_as_is_reports(vec![order.clone(), notice.clone()]), "GET", "/api/orders/{id}");
+            assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{chain}: 기존에 인증이 필요하던 API 를 공개로 설계하면 안 됨");
+            assert_eq!((&ab.0, &ab.1, ab.2), (&ba.0, &ba.1, ba.2), "{chain}: 원천 차례에 따라 달라짐");
+            assert!(ab.3.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API")) && !ab.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{chain}: {:?}", ab.3);
+            orders.push(order);
+        }
+        // 회의용 원본·문서에는 내부 메모(설정 파일·나머지 요청 기본값)가 나가지 않는다
+        let meeting = meeting_text_of(&proj, &merge_as_is_reports(vec![notice.clone(), orders[1].clone()]));
+        for bad in ["나머지 요청 기본값", "보안 설정끼리 이 요청의 접근이 어긋남", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        // 로그인 경로는 다른 저장소의 나머지 요청 인증과 합쳐도 공개이고, 같은 공개 규칙 아래의 다른 API 는 확인 대상이다
+        let auth_ctrl = "@RestController\n@RequestMapping(\"/api/auth\")\npublic class AuthController {\n  @PostMapping(\"/login\")\n  public Token login(@RequestBody Login body) { return auth.login(body); }\n  @GetMapping(\"/me\")\n  public Object me() { return auth.me(); }\n}\n";
+        let auth = repo("auth", &[("src/main/java/com/acme/auth/AuthSecurity.java", security_java("AuthSecurity", ".antMatchers(\"/api/auth/**\").permitAll()")), ("src/main/java/com/acme/auth/AuthController.java", auth_ctrl.into())]);
+        for parts in [vec![auth.clone(), orders[1].clone()], vec![orders[1].clone(), auth.clone()]] {
+            let merged = merge_as_is_reports(parts);
+            let login = drafted_api_access(&proj, &merged, "POST", "/api/auth/login");
+            assert_eq!((login.0.as_str(), login.1.as_str(), login.2), ("public", "누구나 호출 가능(공개 경로)", false), "{:?}", merged.access_rules);
+            let me = drafted_api_access(&proj, &merged, "GET", "/api/auth/me");
+            assert_eq!((me.0.as_str(), me.2), ("bearer", true), "{:?}", merged.access_rules);
+            assert_eq!(drafted_api_access(&proj, &merged, "GET", "/api/orders/{id}").1, "인증된 사용자", "공개 규칙이 닿지 않는 API 는 그대로");
+        }
+        // 저장소 하나의 두 설정: 공지 전용 'GET /api/notices/** 공개'와 다른 설정의 나머지 요청 인증도 확인 대상이다(파일 차례와 관계없다)
+        let one = repo(
+            "one",
+            &[
+                ("src/main/java/com/acme/a/ApiSecurity.java", security_java("ApiSecurity", ".anyRequest().authenticated()")),
+                ("src/main/java/com/acme/b/NoticeSecurity.java", security_java("NoticeSecurity", ".antMatchers(HttpMethod.GET, \"/api/notices/**\").permitAll()")),
+                ("src/main/java/com/acme/web/NoticeController.java", get_by_id_java("NoticeController", "/api/notices")),
+            ],
+        );
+        let mut reversed = one.clone();
+        reversed.access_rules.reverse();
+        for rep in [&one, &reversed] {
+            let (auth, access, checked, warnings, _) = drafted_api_access(&proj, rep, "GET", "/api/notices/{id}");
+            assert_eq!((auth.as_str(), access.as_str(), checked), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{:?}", rep.access_rules);
+            assert!(warnings.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")), "{warnings:?}");
+        }
+        // 보안 설정이 하나뿐인 저장소는 지금과 같다: 그 설정의 경로 공개 규칙은 공개, 나머지는 기본값(확인 없음)
+        let single = repo(
+            "single",
+            &[
+                ("src/main/java/com/acme/config/SecurityConfig.java", security_java("SecurityConfig", ".antMatchers(\"/api/public/**\").permitAll()\n      .anyRequest().authenticated()")),
+                ("src/main/java/com/acme/web/NoticeController.java", get_by_id_java("NoticeController", "/api/public/notices")),
+                ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders")),
+            ],
+        );
+        for rep in [single.clone(), merge_as_is_reports(vec![single.clone()])] {
+            let (auth, access, checked, warnings, _) = drafted_api_access(&proj, &rep, "GET", "/api/public/notices/{id}");
+            assert_eq!((auth.as_str(), access.as_str(), checked), ("public", "누구나 호출 가능(공개 경로)", false));
+            assert!(!warnings.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{warnings:?}");
+            assert_eq!(drafted_api_access(&proj, &rep, "GET", "/api/orders/{id}").1, "인증된 사용자");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 다른 보안 설정의 나머지 요청 기본값과 견주지 않는 예외는 인증 시작 경로(로그인·가입·토큰 발급)에만 둔다.
+    /// 로그인 꼴 낱말로 끝나도 자원 하나에 딸린 업무 API(`/rooms/{id}/join`)나, 업무 동작에도 쓰는 낱말(join·register·token·refresh)이
+    /// 계정·인증 경로가 아닌 곳에 붙은 API(`/rooms/join`)는 확인 대상이다. 파일·원천 차례와 관계없고, 보안 설정이 하나뿐인 저장소는 지금과 같다
+    #[test]
+    fn only_auth_entry_paths_skip_the_other_security_configs_default() {
+        let rule = |file: &str, pattern: &str| AccessRule { pattern: pattern.into(), access: "공개".into(), file: file.into(), line: 4, ..Default::default() };
+        let any = |file: &str| AccessRule { pattern: "/**".into(), access: "인증 필요".into(), file: file.into(), line: 5, any_request: true, ..Default::default() };
+        // 두 차례로 이어 붙여도 결과(접근·내부 메모·확인 표시)가 같다
+        let both = |a: &[AccessRule], b: &[AccessRule], path: &str| -> (ApiAccess, String, bool) {
+            let ab = decide_access(&[a, b].concat(), "POST", path);
+            assert_eq!(ab, decide_access(&[b, a].concat(), "POST", path), "차례에 따라 달라짐: {path}");
+            ab
+        };
+        let notice = [rule("notice/NoticeSecurity.java", "/api/**"), rule("notice/NoticeSecurity.java", "/login")];
+        let order = [any("order/OrderSecurity.java")];
+        // 업무 API: 공개로 두지 않고 다른 설정의 나머지 요청 기본값과 어긋난 것으로 확인한다(같은 꼴의 leave 와 같다)
+        let business = ["/api/rooms/{id}/join", "/api/events/{id}/register", "/api/payments/{id}/token", "/api/rooms/{id}/leave", "/api/rooms/join"];
+        for path in business.iter().chain(&["/api/rooms/:id/join", "/api/lectures/register", "/api/push/token", "/api/cache/refresh", "/api/admin/members/register"]) {
+            let (access, note, hidden) = both(&notice, &order, path);
+            assert!(access == ApiAccess::Conditional && hidden, "{path}: {access:?} {note}");
+            assert!(note.contains("다른 보안 설정은 나머지 요청 기본값 /** 인증 필요 (order/OrderSecurity.java:5)") && note.contains("공개로 두지 않음"), "{path}: {note}");
+        }
+        // 인증 시작 경로: 공개 그대로
+        let entry = ["/api/auth/login", "/api/members/signup", "/api/token", "/login", "/api/members/join"];
+        for path in entry.iter().chain(&["/api/oauth2/token", "/api/v1/auth/token/refresh", "/api/users/register", "/api/admin/login", "/api/auth/logout"]) {
+            let (access, note, hidden) = both(&notice, &order, path);
+            assert_eq!((&access, hidden), (&ApiAccess::Public, false), "{path}: {note}");
+            assert!(note.starts_with("접근 기준: 기존 보안 설정 ") && note.contains("(notice/NoticeSecurity.java:4)"), "{path}: {note}");
+        }
+        // 경로 변수 꼴(`{id}`·`:id`·`<id>`)이 있거나, 업무 동작에도 쓰는 낱말이 계정·인증 경로 밖에 붙으면 인증 시작 경로가 아니다
+        for (path, want) in [("/api/rooms/<int:id>/join", false), ("/api/auth/{provider}/login", false), ("/api/rooms/join", false), ("/api/orders/{id}", false), ("/member/join", true), ("/register", true), ("/api/v2/token", true), ("/rest/auth/refresh", true)] {
+            assert_eq!(auth_entry_path(path), want, "{path}");
+        }
+
+        // 분석 → 병합 → 초안: 공지 저장소의 경로 공개 규칙('/api/**', '/login')과 모임 저장소의 나머지 요청 인증을 두 차례로 합친다
+        let dir = temp_dir("sec-auth-entry");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let notice = repo("notice", &[("src/main/java/com/acme/notice/NoticeSecurity.java", security_java("NoticeSecurity", ".antMatchers(\"/api/**\", \"/login\").permitAll()"))]);
+        let mappings: String = business.iter().chain(&entry).enumerate().map(|(i, p)| format!("  @PostMapping(\"{p}\")\n  public Object call{i}(@RequestBody Map<String, Object> body) {{ return service.call(body); }}\n")).collect();
+        let club = repo(
+            "club",
+            &[
+                ("src/main/java/com/acme/club/ClubSecurity.java", security_java("ClubSecurity", ".anyRequest().authenticated()")),
+                ("src/main/java/com/acme/club/ClubController.java", format!("@RestController\npublic class ClubController {{\n{mappings}}}\n")),
+            ],
+        );
+        // 초안의 POST API 마다 (인증 방식, 동작 접근, 'API 접근 기준 확인'에 이어졌는지)와 경고
+        type Drafted = (BTreeMap<String, (String, String, bool)>, Vec<String>);
+        let drafted = |rep: &AsIsReport| -> Drafted {
+            let draft = synthesize_rebuild_design("모임", rep, &DocExtractResult::default());
+            let model = write_checked(&proj, &draft);
+            let check_rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").map(|r| r["id"].clone());
+            let apis = model["interfaces"].as_array().unwrap().iter().filter(|i| i["method"] == "POST").map(|api| {
+                let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == api["id"]).unwrap();
+                let checked = check_rule.as_ref().is_some_and(|id| act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(id))));
+                (api["path"].as_str().unwrap().to_string(), (api["contract"]["auth"].as_str().unwrap().to_string(), act["access"].as_str().unwrap().to_string(), checked))
+            });
+            (apis.collect(), draft.warnings)
+        };
+        // 모임 저장소만 분석하면 모두 확인 없이 인증 필요
+        let (only, _) = drafted(&merge_as_is_reports(vec![club.clone()]));
+        assert_eq!(only.len(), business.len() + entry.len(), "{only:?}");
+        assert!(only.values().all(|got| (got.0.as_str(), got.1.as_str(), got.2) == ("bearer", "인증된 사용자", false)), "{only:?}");
+        let (ab, ab_warnings) = drafted(&merge_as_is_reports(vec![notice.clone(), club.clone()]));
+        let (ba, ba_warnings) = drafted(&merge_as_is_reports(vec![club.clone(), notice.clone()]));
+        assert_eq!(ab, ba, "원천 차례에 따라 달라짐");
+        for path in business {
+            let got = &ab[path];
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{path}: 기존에 인증이 필요하던 업무 API 를 공개로 설계하면 안 됨");
+        }
+        for path in entry {
+            let got = &ab[path];
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("public", "누구나 호출 가능(공개 경로)", false), "{path}");
+        }
+        for warnings in [&ab_warnings, &ba_warnings] {
+            assert!(warnings.iter().any(|w| w.contains(&format!("보안 설정끼리 접근 기준이 어긋나는 API {}건", business.len()))), "{warnings:?}");
+        }
+        // 보안 설정이 하나뿐인 저장소는 지금과 같다: 그 설정의 경로 공개 규칙 아래 업무 API 도 공개, 확인 없음
+        let single = repo(
+            "single",
+            &[
+                ("src/main/java/com/acme/config/SecurityConfig.java", security_java("SecurityConfig", ".antMatchers(\"/api/**\").permitAll()\n      .anyRequest().authenticated()")),
+                ("src/main/java/com/acme/club/ClubController.java", format!("@RestController\npublic class ClubController {{\n{mappings}}}\n")),
+            ],
+        );
+        for rep in [single.clone(), merge_as_is_reports(vec![single.clone()])] {
+            let (apis, warnings) = drafted(&rep);
+            for path in business.iter().chain(&entry).filter(|p| p.starts_with("/api/")) {
+                let got = &apis[*path];
+                assert_eq!((got.0.as_str(), got.2), ("public", false), "{path}");
+            }
+            assert!(!warnings.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{warnings:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 두 원천의 보안 설정이 같은 상대 경로에 있고 규칙이 다르면, 병합에서 한 파일의 선언 차례로 이어 붙이지 않고 다른 보안 설정으로 가른다.
+    /// 넓이가 다른 규칙('GET /api/** 공개'와 '/api/** 인증 필요')이라도 원천 차례와 관계없이 같은 결과이고 공개로 두지 않는다.
+    /// 가른 표시는 저장했다 다시 읽어도 남는다. 겹치지 않는 병합과 같은 원천을 두 번 넣은 병합은 지금과 같다
+    #[test]
+    fn same_path_security_configs_from_two_sources_stay_separate_when_merged() {
+        let dir = temp_dir("sec-same-path");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let catalog_same = repo("catalog-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(HttpMethod.GET, \"/api/**\").permitAll()"))]);
+        let order_same = repo("order-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/api/**\").authenticated()")), ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"))]);
+        let only = drafted_api_access(&proj, &merge_as_is_reports(vec![order_same.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((only.0.as_str(), only.1.as_str(), only.2), ("bearer", "인증된 사용자", false));
+        let ab_rep = merge_as_is_reports(vec![catalog_same.clone(), order_same.clone()]);
+        let ab = drafted_api_access(&proj, &ab_rep, "GET", "/api/orders/{id}");
+        let ba = drafted_api_access(&proj, &merge_as_is_reports(vec![order_same.clone(), catalog_same.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "기존에 인증이 필요하던 API 를 공개로 설계하면 안 됨: {:?}", ab_rep.access_rules);
+        assert_eq!((&ab.0, &ab.1, ab.2), (&ba.0, &ba.1, ba.2), "원천 차례에 따라 달라짐");
+        for got in [&ab, &ba] {
+            assert!(got.3.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")) && !got.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{:?}", got.3);
+            // 내부 메모에 어느 원천의 설정인지 남긴다
+            assert!(got.4.contains("보안 설정끼리 이 요청의 접근이 어긋남") && got.4.contains(&format!("({cfg}:4, 2번째 분석 대상)")), "{}", got.4);
+        }
+        // 회의용 원본·문서에는 원천 표시·설정 파일이 나가지 않는다
+        let meeting = meeting_text_of(&proj, &ab_rep);
+        for bad in ["분석 대상", "보안 설정끼리 이 요청의 접근이 어긋남", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        // 저장했다 다시 읽어도(JSON) 가른 표시가 남아 같은 설계가 나온다. 표시는 뒤 원천의 규칙에만 붙는다
+        let stored_json = serde_json::to_value(&ab_rep).unwrap();
+        let marked: Vec<(&str, &str)> = stored_json["accessRules"].as_array().unwrap().iter().filter(|r| r.get("origin").is_some()).map(|r| (r["pattern"].as_str().unwrap(), r["access"].as_str().unwrap())).collect();
+        assert_eq!(marked, [("/api/**", "인증 필요")], "{}", stored_json["accessRules"]);
+        let stored: AsIsReport = serde_json::from_value(stored_json).unwrap();
+        assert_eq!(stored, ab_rep);
+        let again = drafted_api_access(&proj, &stored, "GET", "/api/orders/{id}");
+        assert_eq!((&again.0, &again.1, again.2, &again.4), (&ab.0, &ab.1, ab.2, &ab.4));
+        // 반대쪽: 'A /api/public/** 공개, /api/** 인증'과 'B /api/** 공개'는 두 설정 모두 /api/public 을 공개로 두므로 원천 차례와 관계없이 공개다
+        let a = repo("a-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/api/public/**\").permitAll()\n      .antMatchers(\"/api/**\").authenticated()")), ("src/main/java/com/acme/web/NoticeController.java", get_by_id_java("NoticeController", "/api/public/notices"))]);
+        let b = repo("b-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/api/**\").permitAll()"))]);
+        for parts in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+            let merged = merge_as_is_reports(parts);
+            let got = drafted_api_access(&proj, &merged, "GET", "/api/public/notices/{id}");
+            assert_eq!((got.0.as_str(), got.2), ("public", false), "{:?}", merged.access_rules);
+        }
+        // 겹치지 않는 병합(다른 경로의 보안 설정)은 지금처럼 규칙을 그대로 잇고, 같은 원천을 두 번 넣으면 규칙은 그대로다
+        let catalog = repo("catalog", &[("src/main/java/com/acme/catalog/CatalogSecurity.java", security_java("CatalogSecurity", ".antMatchers(HttpMethod.GET, \"/api/**\").permitAll()"))]);
+        assert_eq!(merge_as_is_reports(vec![catalog.clone(), order_same.clone()]).access_rules, [catalog.access_rules.clone(), order_same.access_rules.clone()].concat());
+        assert_eq!(merge_as_is_reports(vec![order_same.clone(), order_same.clone()]).access_rules, order_same.access_rules);
+        // 세 번째 원천이 첫 원천과 같은 코드면 더하지 않는다
+        assert_eq!(merge_as_is_reports(vec![order_same.clone(), catalog_same.clone(), order_same.clone()]).access_rules, merge_as_is_reports(vec![order_same.clone(), catalog_same.clone()]).access_rules);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 시험용 의사 난수(선형 합동). 같은 씨앗이면 같은 차례
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) as usize % n
+        }
+    }
+
+    /// 무작위 보안 설정 한 벌: 경로 규칙 0~3개(선언 차례)와, 반쯤은 나머지 요청 기본값
+    fn random_security_config(rng: &mut Rng, file: &str) -> Vec<AccessRule> {
+        const PATTERNS: [&str; 8] = ["/api/**", "/api/orders/**", "/api/orders/*", "/api/notices/**", "/api/auth/**", "/login", "/**", "/api/public/**"];
+        const METHODS: [&str; 4] = ["", "", "GET", "POST"];
+        let access = |rng: &mut Rng| -> (String, Vec<String>) {
+            match rng.below(6) {
+                0 | 1 => ("공개".into(), Vec::new()),
+                2 => ("인증 필요".into(), Vec::new()),
+                3 => ("역할 필요".into(), vec![["USER", "ADMIN"][rng.below(2)].to_string()]),
+                4 => ("거부".into(), Vec::new()),
+                _ => ("조건부".into(), Vec::new()),
+            }
+        };
+        let mut rules = Vec::new();
+        for line in 1..=rng.below(4) {
+            let (access, roles) = access(rng);
+            rules.push(AccessRule { pattern: PATTERNS[rng.below(PATTERNS.len())].into(), method: METHODS[rng.below(METHODS.len())].into(), access, roles, file: file.into(), line, ..Default::default() });
+        }
+        if rng.below(2) == 0 {
+            let (access, roles) = access(rng);
+            rules.push(AccessRule { pattern: "/**".into(), access, roles, file: file.into(), line: 9, any_request: true, ..Default::default() });
+        }
+        rules
+    }
+
+    /// 보안 설정 한 벌에서 이 요청에 처음 맞는 규칙(경로 규칙의 선언 차례, 없으면 나머지 요청 기본값)
+    fn first_rule_for<'a>(config: &'a [AccessRule], method: &str, path: &str) -> Option<&'a AccessRule> {
+        let fits = |r: &&AccessRule| (r.method.is_empty() || r.method == method) && ant_match(&r.pattern, path);
+        config.iter().filter(|r| !r.any_request).find(fits).or_else(|| config.iter().filter(|r| r.any_request).find(fits))
+    }
+
+    /// 무작위 보안 설정 묶음에서: 설정(파일)의 차례를 바꾸거나 설정 사이에 규칙을 섞어 이어도, 같은 상대 경로에 설정을 둔 원천을 어느 차례로 합쳐도
+    /// 접근 기준이 같다. 공개로 둔 요청은 어느 설정이 처음 맞는 규칙도 비공개가 아니다(인증 시작 경로의 다른 설정 기본값만 뺀다.
+    /// 로그인 꼴 낱말로 끝나는 업무 API 는 빼지 않는다)
+    #[test]
+    fn access_decisions_do_not_depend_on_config_or_source_order() {
+        const REQUESTS: [(&str, &str); 11] = [
+            ("GET", "/api/orders/{id}"),
+            ("POST", "/api/orders"),
+            ("GET", "/api/notices/{id}"),
+            ("POST", "/api/auth/login"),
+            ("GET", "/api/auth/me"),
+            ("GET", "/api/public/x"),
+            ("GET", "/health"),
+            ("POST", "/login"),
+            ("POST", "/api/auth/token"),
+            ("POST", "/api/orders/{id}/join"),
+            ("POST", "/api/orders/join"),
+        ];
+        let orders_of = |n: usize| -> Vec<Vec<usize>> {
+            match n {
+                1 => vec![vec![0]],
+                2 => vec![vec![0, 1], vec![1, 0]],
+                _ => vec![vec![0, 1, 2], vec![0, 2, 1], vec![1, 0, 2], vec![1, 2, 0], vec![2, 0, 1], vec![2, 1, 0]],
+            }
+        };
+        let closed_somewhere = |configs: &[Vec<AccessRule>], method: &str, path: &str| configs.iter().filter_map(|c| first_rule_for(c, method, path)).any(|f| f.access != "공개" && !(f.any_request && auth_entry_path(path)));
+        let mut rng = Rng(0x5ec_2026_1208);
+        // 보안 설정 파일 1~3개(저장소 하나 또는 경로가 다른 원천)
+        let files = ["a/ASecurity.java", "b/BSecurity.java", "c/CSecurity.java"];
+        for _ in 0..1500 {
+            let n = 1 + rng.below(3);
+            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f)).collect();
+            let mut orders: Vec<Vec<AccessRule>> = orders_of(n).iter().map(|o| o.iter().flat_map(|&i| configs[i].clone()).collect()).collect();
+            let (mut mixed, mut at) = (Vec::new(), vec![0; n]);
+            loop {
+                let left: Vec<usize> = (0..n).filter(|&i| at[i] < configs[i].len()).collect();
+                if left.is_empty() {
+                    break;
+                }
+                let i = left[rng.below(left.len())];
+                mixed.push(configs[i][at[i]].clone());
+                at[i] += 1;
+            }
+            orders.push(mixed);
+            for (method, path) in REQUESTS {
+                let want = decide_access(&orders[0], method, path);
+                for rules in &orders[1..] {
+                    assert_eq!(decide_access(rules, method, path), want, "차례에 따라 달라짐: {method} {path} {configs:?}");
+                }
+                assert!(want.0 != ApiAccess::Public || !closed_somewhere(&configs, method, path), "다른 설정이 막는 요청을 공개로 둠: {method} {path} {configs:?}");
+            }
+        }
+        // 원천 2~3개를 합침: 보안 설정이 대개 같은 상대 경로에 있다
+        for _ in 0..600 {
+            let n = 2 + rng.below(2);
+            let parts: Vec<AsIsReport> = (0..n)
+                .map(|_| {
+                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { "src/main/java/com/acme/config/SecurityConfig.java" };
+                    AsIsReport { access_rules: random_security_config(&mut rng, file), access_rules_ordered: true, ..Default::default() }
+                })
+                .collect();
+            let configs: Vec<Vec<AccessRule>> = parts.iter().map(|p| p.access_rules.clone()).collect();
+            let merged: Vec<AsIsReport> = orders_of(n).iter().map(|o| merge_as_is_reports(o.iter().map(|&i| parts[i].clone()).collect())).collect();
+            for (method, path) in REQUESTS {
+                let got: Vec<(ApiAccess, bool)> = merged.iter().map(|m| decide_access(&m.access_rules, method, path)).map(|(access, _, hidden)| (access, hidden)).collect();
+                assert!(got.iter().all(|g| *g == got[0]), "원천 차례에 따라 달라짐: {method} {path} {got:?} {configs:?}");
+                assert!(got[0].0 != ApiAccess::Public || !closed_somewhere(&configs, method, path), "다른 원천이 막는 요청을 공개로 둠: {method} {path} {configs:?}");
+            }
+        }
     }
 
     fn draft_model(draft: &SynthesizedDraft) -> Value {
@@ -7873,6 +9627,9 @@ type ArticleModel struct {
         let folders: Vec<&str> = rep.ops_dependencies.iter().filter(|o| o.kind == "파일 경로").map(|o| o.name.as_str()).collect();
         assert_eq!(folders, ["order.export.dir", "catalog.export.dir"], "{:?}", rep.ops_dependencies);
         assert!(!rep.open_questions.iter().any(|q| q.contains("logging") || q.contains("log.dir") || q.contains("accesslog")), "{:?}", rep.open_questions);
+        // 결정 질문도 서버 폴더 둘만(로그 폴더 없이) 번호로 묻는다
+        let folder_questions: Vec<&str> = rep.open_questions.iter().filter(|q| q.contains("서버 폴더")).map(String::as_str).collect();
+        assert_eq!(folder_questions, ["기존 서버 폴더 설정 1의 새 위치(파일 저장소 등)를 정해야 합니다", "기존 서버 폴더 설정 2의 새 위치(파일 저장소 등)를 정해야 합니다"]);
         let model = json!({ "meta": { "project": "x" }, "internal": { "opsDependencies": rep.ops_dependencies } });
         let b = crate::design::infra::generate_bundle_from_model_for(&model, Some("acme"));
         assert!(!b.files.iter().chain(&b.local_aws.files).any(|f| f.content.contains("logging") || f.content.contains("log-dir")), "로그 폴더로 버킷을 만들지 않는다");

@@ -169,6 +169,22 @@ pub fn running_in(folder: &Path) -> Option<RunningPipeline> {
     RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.folder == key).cloned()
 }
 
+/// 그 태스크를 돌리는 파이프라인(코드 폴더와 상관없이 이 앱 안에서)
+pub fn running_for_task(task_id: &str) -> Option<RunningPipeline> {
+    RUNNING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|r| r.task_id == task_id).cloned()
+}
+
+/// 도는 태스크의 상태를 바꾸려 했을 때의 글
+fn running_status_message(task_key: &str) -> String {
+    format!("{task_key} 구현·검증이 돌고 있어 태스크 상태를 바꾸지 않았습니다. 끝나면 결과에 따라 '리뷰 대기'나 '막힘'이 됩니다. 지금 바꾸려면 먼저 [멈추기]를 누르십시오.")
+}
+
+/// 태스크 줄에 [완료 표시]를 둘지. 이 컴퓨터에서 도는 중이거나 '진행 중'이면 두지 않는다:
+/// 도는 동안 누른 '완료'는 끝난 파이프라인이 결과('리뷰 대기'·'막힘')로 말없이 덮어쓴다. 다른 곳에서 멈춘 '진행 중'은 [대기 복원]으로 되돌린 뒤 정한다
+pub fn can_mark_done(status: &str, running_here: bool) -> bool {
+    !running_here && status != "running"
+}
+
 /// 파이프라인이 도는 동안 쥐고 있다. 끝나면(오류로 끝나도) 놓는다
 struct RunningGuard {
     folder: PathBuf,
@@ -470,6 +486,18 @@ pub fn equivalence_error_text(err: &str) -> String {
     }
 }
 
+/// 동작 비교 칸(AS-IS·TO-BE 주소 칸과 [나란히 비교]·[이 버전의 모든 API 비교])까지 가는 길.
+/// 그 칸은 [백엔드 API]에서 API를 열고 실행 탭에서 실호출을 골라야 나온다(설계 검토를 열면 처음에는 계약 Mock 실행이다)
+pub fn compare_path() -> String {
+    format!("[{}] → 위쪽 [내부용] 보기와 [백엔드 API] → API 하나 고르기 → [실행 · Drift 검증] 탭 → [⚡ 로컬 백엔드 실호출]", menu_label("review"))
+}
+
+/// [설계 검토에서 나란히 비교 열기] 옆에 둘 길 안내. 다음 할 일(`equivalence_next_step`)이 이미 길을 알리면(아직 견준 적이 없을 때) 없다
+pub fn compare_path_note(s: Option<&EquivalenceSummary>) -> Option<String> {
+    let told = s.is_some_and(|s| equivalence_checked(s) == 0 && s.total > 0);
+    (!told).then(|| format!("동작 비교 칸 가는 길: {}", compare_path()))
+}
+
 /// 동작 비교 카드의 다음 할 일. `local_server` 는 이 컴퓨터의 FEEDEV 서버에 붙어 있는지다.
 /// 나란히 비교는 FEEDEV 서버가 두 주소로 요청을 보내므로, 팀 서버(원격)면 서버 컴퓨터의 두 서버를 견주고 서버 관리자가 허용해야 한다
 pub fn equivalence_next_step(s: &EquivalenceSummary, local_server: bool) -> String {
@@ -485,7 +513,8 @@ pub fn equivalence_next_step(s: &EquivalenceSummary, local_server: bool) -> Stri
     }
     if checked == 0 {
         return format!(
-            "아직 동작 비교 결과가 없습니다. [{review}]의 내부용 보기에서 [백엔드 API]를 열고, 실행 칸에 기존 시스템(AS-IS) 주소와 새 시스템(TO-BE) 주소를 적은 뒤 [이 버전의 모든 API 비교]를 누르십시오({place})."
+            "아직 동작 비교 결과가 없습니다. {}을 차례로 고르면 'AS-IS 주소(기존 시스템)'·'TO-BE 주소(새 시스템)' 칸이 나옵니다. 두 칸에 기존 시스템과 새 시스템의 주소를 적은 뒤 [이 버전의 모든 API 비교]를 누르십시오({place}).",
+            compare_path()
         );
     }
     if s.different > 0 {
@@ -555,6 +584,22 @@ pub fn pipeline_note(attempts: usize, check: &str, branch: &str, changed_files: 
     let base = if base_branch.is_empty() || base_branch == branch { String::new() } else { format!(" · 기준 가지 {base_branch}") };
     let isolation = if branch.is_empty() { " · 가지 격리 실패: 작업 가지를 만들지 못해 지금 가지에서 실행함" } else { "" };
     format!("시도 {attempts}회 · {check} · 바뀐 파일 {changed_files}개{commit}{base}{isolation}")
+}
+
+/// 작업 가지에 이 태스크의 커밋이 없을 때 [바뀐 내용 보기]에 보이는 글
+pub const NO_TASK_COMMIT: &str = "이 태스크가 작업 가지에 남긴 커밋이 없습니다(바뀐 것이 없었거나 커밋하지 못한 실행). 가지 끝은 기준 가지의 커밋이라 보이지 않습니다. 커밋하지 않은 변경은 코드 폴더에서 직접 확인하십시오.";
+
+/// [바뀐 내용 보기]에 보일 것(`git show --stat`). 태스크 메모에 커밋이 있으면 그 커밋을, 없으면 작업 가지의 마지막 커밋을 본다.
+/// 다만 작업 가지에 기준 가지(`base`)에 없는 커밋이 하나도 없으면(바뀐 것이 없었거나 커밋하지 못한 실행) 가지 끝은 기준 가지의 커밋이므로
+/// 이 태스크의 변경처럼 보이지 않고 그렇다고 알린다. 기준 가지를 모르면 가지 끝을 본다
+pub fn change_stat_of(code_root: &Path, commit: Option<&str>, branch: &str, base: Option<&str>) -> Result<String, String> {
+    if let Some(commit) = commit {
+        return code_runner::commit_stat(code_root, commit);
+    }
+    if base.and_then(|base| code_runner::commits_since(code_root, base, branch)) == Some(0) {
+        return Ok(NO_TASK_COMMIT.into());
+    }
+    code_runner::commit_stat(code_root, branch)
 }
 
 /// 태스크 메모에서 읽은 마지막 구현 결과
@@ -1410,6 +1455,11 @@ impl DevelopView {
     }
 
     fn set_task_status(&mut self, id: String, status: &'static str, cx: &mut Context<Self>) {
+        // 이 앱에서 그 태스크의 구현이 도는 중이면 바꾸지 않는다(끝나면 파이프라인이 결과로 상태를 덮어쓴다)
+        if let Some(running) = running_for_task(&id) {
+            self.error = Some(running_status_message(&running.task_key));
+            return cx.notify();
+        }
         let (api, slug) = (self.api.clone(), self.slug.clone());
         ui::run(cx, move || api.update_task(&slug, &id, &UpdateImplTask { status: Some(status.into()), ..Default::default() }), |this, res, cx| match res {
             Ok(_) => this.load(cx),
@@ -1765,7 +1815,7 @@ impl DevelopView {
         );
     }
 
-    /// [바뀐 내용 보기]: 태스크가 남긴 커밋(없으면 작업 가지의 마지막 커밋)의 `git show --stat`
+    /// [바뀐 내용 보기]: 태스크가 남긴 커밋(없으면 작업 가지의 마지막 커밋)의 `git show --stat`(`change_stat_of`)
     fn toggle_change(&mut self, task: &ImplTaskRecord, cx: &mut Context<Self>) {
         if self.expanded_change.as_deref() == Some(task.id.as_str()) {
             self.expanded_change = None;
@@ -1776,11 +1826,12 @@ impl DevelopView {
             self.error = Some("로컬 코드 폴더를 먼저 고르십시오".into());
             return cx.notify();
         };
-        let rev = task_result(split_stale(&task.note).1).commit.unwrap_or_else(|| task.branch.clone());
+        let result = task_result(split_stale(&task.note).1);
+        let branch = task.branch.clone();
         let id = task.id.clone();
         self.expanded_change = Some(id.clone());
         self.change_stat = None;
-        ui::run(cx, move || Ok(code_runner::commit_stat(&code_root, &rev)), move |this, res, _| {
+        ui::run(cx, move || Ok(change_stat_of(&code_root, result.commit.as_deref(), &branch, result.base.as_deref())), move |this, res, _| {
             if this.expanded_change.as_deref() == Some(id.as_str()) {
                 this.change_stat = Some(res.and_then(|r| r));
             }
@@ -2176,7 +2227,10 @@ impl Render for DevelopView {
                                     this.expanded_ctx = if ctx_open { None } else { Some(id_ctx.clone()) };
                                     cx.notify();
                                 })))
-                                .child(Button::new(("done-task", ix)).xsmall().ghost().label("완료 표시").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_done.clone(), "done", cx))))
+                                // 도는 동안 누른 '완료'는 끝난 파이프라인이 결과로 덮어쓰므로 [완료 표시]를 두지 않는다
+                                .children(can_mark_done(&t.status, is_running_here).then(|| {
+                                    Button::new(("done-task", ix)).xsmall().ghost().label("완료 표시").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_done.clone(), "done", cx)))
+                                }))
                                 .children((t.status != "todo" && !is_running_here).then(|| Button::new(("reset-task", ix)).xsmall().ghost().label("대기 복원").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_reset.clone(), "todo", cx))))),
                         )
                         .children((!t.description.is_empty()).then(|| div().text_xs().child(t.description.clone())))
@@ -2439,7 +2493,17 @@ impl DevelopView {
                 c4 = c4.child(note(equivalence_next_step(s, self.api.is_local()), cx));
             }
         }
-        c4.child(ui::row().child(Button::new("dev-open-compare").small().label(format!("{}에서 나란히 비교 열기", menu_label("review"))).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review"))))))
+        // 단추는 [설계 검토]를 열기만 한다. 비교 칸까지 가는 길을 옆에 둔다(다음 할 일이 이미 알렸으면 두지 않는다)
+        let path = compare_path_note(match &self.equivalence {
+            Some(Ok(s)) => Some(s),
+            _ => None,
+        });
+        c4.child(
+            ui::row()
+                .flex_wrap()
+                .child(Button::new("dev-open-compare").small().label(format!("{}에서 나란히 비교 열기", menu_label("review"))).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review")))))
+                .children(path.map(|p| note(p, cx))),
+        )
     }
 
     /// 외부 모델로 보내기 전 확인 창. [설계 작업]의 확인 창과 같은 말을 쓴다
@@ -2537,7 +2601,8 @@ mod tests {
 
     // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
     use super::{
-        EQUIVALENCE_BASIS, Heartbeat, LEAVE_ANSWERS, LEAVE_DETAIL, LIVE_LINES, Live, RunInputs, RunningGuard, STOP_HINT, TaskResult, drift_kind_label, equivalence_counts, equivalence_error_text, equivalence_lines, equivalence_next_step,
+        EQUIVALENCE_BASIS, Heartbeat, LEAVE_ANSWERS, LEAVE_DETAIL, LIVE_LINES, Live, NO_TASK_COMMIT, RunInputs, RunningGuard, STOP_HINT, TaskResult, can_mark_done, change_stat_of, compare_path, compare_path_note, drift_kind_label,
+        equivalence_counts, equivalence_error_text, equivalence_lines, equivalence_next_step, running_for_task,
         equivalence_pass_label, error_note, failed_run_update, finish_body_of, git_state, group_by_pair, latest_load, layer_label, leave_message, no_code_repo_error, no_code_repo_hint, not_included_message,
         pair_label, parity_basis, parity_label, pipeline_note, run_context_lines, running_band, running_in, same_folder, scan_blocked_message, scan_line, skipped_notice, split_stale, status_label,
         TaskJob, run_task_job, still_as_confirmed, stopped_notice, task_result, trace_status_label, unmet_deps, verify_suggestion,
@@ -2619,6 +2684,45 @@ mod tests {
         drop(other_guard);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn a_running_task_cannot_be_marked_done_while_the_pipeline_would_overwrite_it() {
+        // 이 컴퓨터에서 도는 태스크를 따라 그리는 화면에는 [완료 표시]를 두지 않는다(끝난 파이프라인이 결과로 덮어쓴다)
+        assert!(!can_mark_done("running", true) && !can_mark_done("review", true) && !can_mark_done("todo", true));
+        // 다른 곳에서 멈춘 '진행 중'도 [대기 복원]으로 되돌린 뒤 정한다
+        assert!(!can_mark_done("running", false));
+        assert!(can_mark_done("todo", false) && can_mark_done("review", false) && can_mark_done("blocked", false));
+        // 상태를 바꾸기 전에 그 태스크가 이 앱에서 도는지 본다(코드 폴더를 바꿔 따라 그리지 않는 화면에서 눌러도)
+        let dir = temp_dir("running-task");
+        assert!(running_for_task("t-done-guard").is_none());
+        let guard = RunningGuard::claim(&dir, "T-BE-9", "t-done-guard").unwrap();
+        assert_eq!(running_for_task("t-done-guard").map(|r| r.task_key).as_deref(), Some("T-BE-9"));
+        assert!(running_for_task("t-done-guard-other").is_none());
+        let told = super::running_status_message("T-BE-9");
+        assert!(told.starts_with("T-BE-9 구현·검증이 돌고 있어 태스크 상태를 바꾸지 않았습니다") && told.contains("[멈추기]"), "{told}");
+        drop(guard);
+        assert!(running_for_task("t-done-guard").is_none(), "끝나면 다시 바꿀 수 있다");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_change_view_does_not_show_the_base_commit_as_the_tasks_change() {
+        let dir = temp_dir("change-view");
+        let sh = |cmd: &str| assert!(std::process::Command::new("/bin/sh").args(["-c", cmd]).current_dir(&dir).status().unwrap().success(), "{cmd}");
+        sh("git init -q -b main && git config user.name 시험 && git config user.email t@example.com && echo base > README.md && git add -A && git commit -q -m '남의 커밋'");
+        // 커밋하지 못한 실행: 작업 가지는 만들었지만 그 가지에 이 태스크의 커밋이 없다(가지 끝은 기준 가지의 커밋)
+        sh("git checkout -q -b feedev/task-t-1");
+        assert_eq!(change_stat_of(&dir, None, "feedev/task-t-1", Some("main")).unwrap(), NO_TASK_COMMIT);
+        // 사람이 뒤에 그 가지에 커밋했으면 그 커밋을 보인다
+        sh("echo x > a.txt && git add -A && git commit -q -m 'feedev: T-1 손으로 커밋'");
+        let shown = change_stat_of(&dir, None, "feedev/task-t-1", Some("main")).unwrap();
+        assert!(shown.contains("feedev: T-1 손으로 커밋") && shown.contains("a.txt"), "{shown}");
+        // 메모에 커밋이 있으면 그 커밋을, 기준 가지를 모르면(예전 메모) 가지 끝을 보인다
+        let base = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "--short", "main"]).current_dir(&dir).output().unwrap().stdout).unwrap();
+        assert!(change_stat_of(&dir, Some(base.trim()), "feedev/task-t-1", Some("main")).unwrap().contains("남의 커밋"));
+        assert!(change_stat_of(&dir, None, "feedev/task-t-1", None).unwrap().contains("feedev: T-1 손으로 커밋"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3042,10 +3146,17 @@ mod tests {
         let empty = EquivalenceSummary { total: 7, ..Default::default() };
         assert_eq!(equivalence_counts(&empty), "같음 0 · 다름 0 · 오류 0 / 전체 API 7");
         let first = equivalence_next_step(&empty, true);
-        assert!(
-            first.contains(&format!("[{}]의 내부용 보기에서 [백엔드 API]", crate::app::menu_label("review"))) && first.contains("[이 버전의 모든 API 비교]") && first.contains("기존 시스템(AS-IS) 주소") && first.contains("이 컴퓨터에서 떠 있어야"),
-            "{first}"
-        );
+        assert!(first.contains("[이 버전의 모든 API 비교]") && first.contains("'AS-IS 주소(기존 시스템)'·'TO-BE 주소(새 시스템)' 칸") && first.contains("이 컴퓨터에서 떠 있어야"), "{first}");
+        // 비교 칸까지 가는 길을 빠짐없이 알린다: 설계 검토를 열면 처음에는 계약 Mock 실행이라, API를 골라 실행 탭에서 실호출을 골라야 주소 칸이 나온다
+        assert!(first.contains(&compare_path()) && !first.contains("실행 칸"), "{first}");
+        let path = compare_path();
+        let steps = [format!("[{}]", crate::app::menu_label("review")), "[내부용] 보기".into(), "[백엔드 API]".into(), "API 하나 고르기".into(), "[실행 · Drift 검증] 탭".into(), "[⚡ 로컬 백엔드 실호출]".into()];
+        let at: Vec<usize> = steps.iter().map(|s| path.find(s.as_str()).unwrap_or_else(|| panic!("'{s}' 없음: {path}"))).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "차례대로: {path}");
+        // [설계 검토에서 나란히 비교 열기]는 설계 검토를 열기만 하므로 옆에 같은 길을 둔다. 다음 할 일이 이미 길을 알리면(처음) 두지 않는다
+        assert_eq!(compare_path_note(Some(&empty)), None);
+        assert_eq!(compare_path_note(Some(&s)).as_deref(), Some(format!("동작 비교 칸 가는 길: {path}").as_str()));
+        assert!(compare_path_note(None).is_some() && compare_path_note(Some(&EquivalenceSummary::default())).is_some());
         // 팀 서버(원격)면 비교 요청이 서버 컴퓨터에서 나간다는 것과 막혔을 때 어디서 까닭을 보는지 알린다
         let remote = equivalence_next_step(&empty, false);
         assert!(remote.contains("서버 컴퓨터") && remote.contains("서버 관리자가 실호출을 허용") && !remote.contains("이 컴퓨터에서 떠 있어야"), "{remote}");
@@ -3189,6 +3300,68 @@ mod tests {
         assert_eq!(finish.len(), 1, "{sent:?}");
         assert!(finish[0].contains("\"status\":\"stopped\"") && finish[0].contains("\"checkSummary\":\"사용자가 멈춤") && finish[0].contains("src/a.txt"), "{}", finish[0]);
         assert!(!sent.iter().any(|l| l.starts_with("POST /api/projects/p/test-runs")), "{sent:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_retry_whose_agent_failed_leaves_no_test_record_of_the_earlier_try() {
+        use std::time::Duration;
+        let (server, seen) = recording_server();
+        let (api, _) = crate::client::login(&server, "dev@int.example", "pw").unwrap();
+        let dir = temp_dir("job-agentfail");
+        let code = dir.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let ok = std::process::Command::new("/bin/sh")
+            .args(["-c", "git init -q -b main && git config user.name 시험 && git config user.email t@example.com && echo base > README.md && git add -A && git commit -q -m init"])
+            .current_dir(&code)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        // 가짜 Claude Code: 첫 시도는 끝나고 검증에 떨어진다. 다시 맡긴 둘째 시도는 파일을 더 고치다 오류로 끝난다
+        let tool = dir.join("fake-claude");
+        std::fs::write(&tool, "#!/bin/sh\nmkdir -p src && echo more >> src/a.txt\nif [ -f .feedev/tried ]; then echo 'Error: rate limited' >&2; exit 1; fi\ntouch .feedev/tried\necho '한 일: 첫 시도'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut t = task("T-BE-5", "v0.1", "v0.2", "todo", &[]);
+        t.id = "t5".into();
+        t.refs = vec!["IF-AN-05".into()];
+        let guard = RunningGuard::claim(&code, &t.task_key, &t.id).unwrap();
+        let claim = crate::agents::claim_folder(&code, "Claude Code 구현(T-BE-5)").unwrap();
+        let job = TaskJob {
+            api,
+            slug: "p".into(),
+            task: t,
+            agent_id: "claude",
+            program: tool,
+            agent_cfg: Default::default(),
+            conn: None,
+            key: String::new(),
+            model_hint: String::new(),
+            approval: None,
+            code_root: code.clone(),
+            verify_cmd: "echo 'assert failed' >&2; exit 2".into(),
+            retries: 1,
+            analysis: None,
+            as_is: None,
+            prev_base: None,
+            claim,
+            tool_policy: CodeToolPolicy::WorkspaceWrite,
+            agent_timeout: Duration::from_secs(60),
+            live: guard.live.clone(),
+        };
+        let (_, out, _, recorded) = run_task_job(job).unwrap();
+        drop(guard);
+        assert!(recorded && out.attempts == 2 && !out.stopped && out.verify.is_none(), "{}", out.agent_log);
+        let sent: Vec<String> = seen.try_iter().collect();
+        // 마지막 코드는 검증하지 않았다: 앞 시도의 검증 결과로 시험 기록을 남기지 않는다
+        assert!(!sent.iter().any(|l| l.starts_with("POST /api/projects/p/test-runs")), "{sent:?}");
+        // 태스크 메모와 실행 기록은 마지막에 막힌 까닭(에이전트 실패)을 남기고, 검증 칸은 비운다
+        let tasks: Vec<&String> = sent.iter().filter(|l| l.starts_with("PATCH /api/projects/p/tasks/t5 ")).collect();
+        let last = tasks.last().expect("태스크 결과를 남긴다");
+        assert!(last.contains("\"status\":\"blocked\"") && last.contains("시도 2회 · 에이전트 실패 · 바뀐 파일 1개 · 커밋 "), "{last}");
+        let finish = sent.iter().find(|l| l.starts_with("PATCH /api/projects/p/runs/r1 ") && l.contains("\"status\":\"failed\"")).unwrap_or_else(|| panic!("{sent:?}"));
+        assert!(finish.contains("\"checkPassed\":null") && finish.contains("\"checkSummary\":\"에이전트가 끝까지 일하지 못했습니다") && finish.contains("\"summary\":\"\""), "{finish}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

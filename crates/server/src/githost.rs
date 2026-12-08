@@ -1,6 +1,6 @@
 //! Git 호스트(GitHub, GitLab, Bitbucket)의 REST API.
 //! 저장소를 받고 올리는 일은 git 이 한다(`gitcmd.rs`). 여기서는 git 이 못 하는 것만 한다:
-//! 토큰의 계정 확인, 볼 수 있는 저장소 목록, 병합 요청(풀 리퀘스트) 만들기.
+//! 토큰의 계정 확인, 볼 수 있는 저장소 목록, 병합 요청(풀 리퀘스트) 만들기와 가지의 열린 병합 요청 찾기.
 
 use std::time::Duration;
 
@@ -65,6 +65,8 @@ pub struct Cred {
 pub struct ChangeRequest {
     pub number: String,
     pub url: String,
+    /// 새로 만들지 않고, 그 가지에 이미 열려 있던 요청(호스트에서 직접 만든 것 등)을 찾은 것
+    pub existing: bool,
 }
 
 /// 만들 병합 요청: `source` 가지를 `target` 가지에 합치자는 것
@@ -141,6 +143,71 @@ fn enc(value: &str) -> String {
 
 fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     path.iter().try_fold(v, |v, key| v.get(key)).and_then(Value::as_str).unwrap_or("")
+}
+
+/// 호스트가 돌려준 병합 요청 하나의 번호와 주소. 주소는 이 호스트의 것일 때만 쓴다(앱이 이 주소를 브라우저로 연다). 둘 다 없으면 `None`
+fn change_of(host: &Host, v: &Value) -> Option<ChangeRequest> {
+    let (number_key, url_path): (&str, &[&str]) = match host.provider {
+        Provider::GitHub => ("number", &["html_url"]),
+        Provider::GitLab => ("iid", &["web_url"]),
+        Provider::Bitbucket => ("id", &["links", "html", "href"]),
+    };
+    let url = text(v, url_path);
+    let url = if url.starts_with(&format!("{}/", host.base_url)) { url.to_string() } else { String::new() };
+    let number = match v.get(number_key) {
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::String(n)) => n.trim().to_string(),
+        _ => String::new(),
+    };
+    (!url.is_empty() || !number.is_empty()).then_some(ChangeRequest { number, url, existing: false })
+}
+
+/// 그 저장소의 `source` 가지에서 `target` 가지로 가는 열린 병합 요청을 묻는 주소(각 호스트의 공개 문서를 따른다)
+fn open_change_path(provider: Provider, repo: &str, source: &str, target: &str) -> String {
+    match provider {
+        // head 는 '소유자:가지' 꼴이다(같은 저장소의 가지만 본다)
+        Provider::GitHub => {
+            let owner = repo.split('/').next().unwrap_or(repo);
+            format!("/repos/{repo}/pulls?state=open&head={}&base={}", enc(&format!("{owner}:{source}")), enc(target))
+        }
+        Provider::GitLab => format!("/projects/{}/merge_requests?state=opened&source_branch={}&target_branch={}", enc(repo), enc(source), enc(target)),
+        Provider::Bitbucket => format!("/repositories/{repo}/pullrequests?state=OPEN&q={}", enc(&format!("source.branch.name=\"{source}\" AND destination.branch.name=\"{target}\""))),
+    }
+}
+
+/// 병합 요청 목록에서 `source` → `target` 의 열린 요청을 고른다. 호스트가 거르지 않고 돌려준 것이 섞여도 가지·상태·저장소(다른 사람의 갈래 저장소가 아닌지)를
+/// 다시 맞춰 본다
+fn open_change_in(host: &Host, list: &Value, repo: &str, source: &str, target: &str) -> Option<ChangeRequest> {
+    let items = match host.provider {
+        Provider::Bitbucket => list.get("values")?,
+        _ => list,
+    };
+    let owner = repo.split('/').next().unwrap_or(repo);
+    let ours = |item: &Value| match host.provider {
+        Provider::GitHub => {
+            // head.label 은 '소유자:가지' 꼴이고 소유자는 호스트에 등록된 글자다. 소유자 이름은 대소문자를 가리지 않으므로(저장소를 'Acme/design' 으로 넣어도
+            // 'acme:가지') 소유자만 그렇게 견주고 가지 이름은 그대로 견준다
+            let label = text(item, &["head", "label"]);
+            let same_head = label.is_empty() || label.split_once(':').is_some_and(|(who, branch)| who.eq_ignore_ascii_case(owner) && branch == source);
+            text(item, &["head", "ref"]) == source && text(item, &["base", "ref"]) == target && matches!(text(item, &["state"]), "" | "open") && same_head
+        }
+        Provider::GitLab => {
+            let same_project = match (item.get("source_project_id"), item.get("target_project_id")) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            text(item, &["source_branch"]) == source && text(item, &["target_branch"]) == target && matches!(text(item, &["state"]), "" | "opened") && same_project
+        }
+        Provider::Bitbucket => {
+            let from = text(item, &["source", "repository", "full_name"]);
+            text(item, &["source", "branch", "name"]) == source
+                && text(item, &["destination", "branch", "name"]) == target
+                && matches!(text(item, &["state"]), "" | "OPEN")
+                && (from.is_empty() || from.eq_ignore_ascii_case(repo))
+        }
+    };
+    // 주소가 이 호스트의 것인 요청만 고른다(앱이 그 주소를 연다)
+    items.as_array()?.iter().filter(|item| ours(item)).filter_map(|item| change_of(host, item)).find(|found| !found.url.is_empty()).map(|found| ChangeRequest { existing: true, ..found })
 }
 
 #[derive(Clone)]
@@ -231,28 +298,38 @@ impl HostClient {
         Ok(list.map(|items| items.iter().filter_map(|r| Some(RemoteRepoSummary { path: r.get(name_key)?.as_str()?.to_string(), private: private(r) })).collect()).unwrap_or_default())
     }
 
-    /// 병합 요청(풀 리퀘스트)을 만든다.
+    /// 병합 요청(풀 리퀘스트)을 만든다. 호스트가 받지 않았거나 만들었는지 답으로 알 수 없으면, 그 가지에서 기준 가지로 가는 열린 요청을 찾아
+    /// 그것을 돌려준다(`existing`). 같은 가지에 열린 요청이 이미 있으면(호스트에서 직접 만든 것 등) 호스트가 새로 만들기를 거절하기 때문이다
+    /// (GitHub 422, GitLab 409). 찾지 못하면 처음 까닭을 돌려준다. 호스트에 붙지 못했으면 다시 묻지 않는다
     pub async fn create_change(&self, host: &Host, cred: &Cred, change: &NewChange<'_>) -> AppResult<ChangeRequest> {
         let NewChange { repo, source, target, title, body } = *change;
-        let (path, payload, number_key, url_path): (String, Value, &str, &[&str]) = match host.provider {
-            Provider::GitHub => (format!("/repos/{repo}/pulls"), json!({ "title": title, "head": source, "base": target, "body": body }), "number", &["html_url"]),
-            Provider::GitLab => (format!("/projects/{}/merge_requests", enc(repo)), json!({ "source_branch": source, "target_branch": target, "title": title, "description": body, "remove_source_branch": true }), "iid", &["web_url"]),
+        let (path, payload): (String, Value) = match host.provider {
+            Provider::GitHub => (format!("/repos/{repo}/pulls"), json!({ "title": title, "head": source, "base": target, "body": body })),
+            Provider::GitLab => (format!("/projects/{}/merge_requests", enc(repo)), json!({ "source_branch": source, "target_branch": target, "title": title, "description": body, "remove_source_branch": true })),
             Provider::Bitbucket => (
                 format!("/repositories/{repo}/pullrequests"),
                 json!({ "title": title, "description": body, "source": { "branch": { "name": source } }, "destination": { "branch": { "name": target } }, "close_source_branch": true }),
-                "id",
-                &["links", "html", "href"],
             ),
         };
-        let v = self.call(host, cred, Method::POST, &path, Some(payload)).await?;
-        let url = text(&v, url_path);
-        // 받은 주소가 이 호스트의 것일 때만 쓴다(앱이 이 주소를 브라우저로 연다)
-        let url = if url.starts_with(&format!("{}/", host.base_url)) { url.to_string() } else { String::new() };
-        let number = v.get(number_key).map(|n| n.to_string().trim_matches('"').to_string()).unwrap_or_default();
-        if url.is_empty() && number.is_empty() {
-            return Err(AppError::new(StatusCode::BAD_GATEWAY, unconfirmed_change(host.provider)));
+        // 받았다는 답에 번호도 주소도 없으면 만들었을 수 있다(그때 찾은 요청은 이번에 만든 것으로 본다)
+        let (failure, maybe_made) = match self.call(host, cred, Method::POST, &path, Some(payload)).await {
+            Ok(v) => match change_of(host, &v) {
+                Some(made) => return Ok(made),
+                None => (AppError::new(StatusCode::BAD_GATEWAY, unconfirmed_change(host.provider)), true),
+            },
+            Err(failure) if failure.status == 0 => return Err(failure.error),
+            Err(failure) => (failure.error, false),
+        };
+        match self.find_open_change(host, cred, repo, source, target).await {
+            Ok(Some(found)) => Ok(ChangeRequest { existing: !maybe_made, ..found }),
+            _ => Err(failure),
         }
-        Ok(ChangeRequest { number, url })
+    }
+
+    /// 그 저장소의 `source` 가지에서 `target` 가지로 가는 열린 병합 요청(호스트에서 직접 만든 것도). 없으면 `None`
+    pub async fn find_open_change(&self, host: &Host, cred: &Cred, repo: &str, source: &str, target: &str) -> AppResult<Option<ChangeRequest>> {
+        let v = self.call(host, cred, Method::GET, &open_change_path(host.provider, repo, source, target), None).await?;
+        Ok(open_change_in(host, &v, repo, source, target))
     }
 }
 
@@ -302,6 +379,80 @@ mod tests {
         assert_eq!(unconfirmed_change(Provider::GitHub), "풀 리퀘스트를 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
         assert_eq!(unconfirmed_change(Provider::Bitbucket), "풀 리퀘스트를 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
         assert_eq!(unconfirmed_change(Provider::GitLab), "병합 요청을 만들었는지 확인하지 못했습니다. 호스트에서 확인하십시오");
+    }
+
+    /// 가지의 열린 병합 요청은 호스트마다 문서의 거르기(가지·기준 가지·열림)로 묻는다
+    #[test]
+    fn open_change_lookup_asks_each_host_with_its_documented_filters() {
+        assert_eq!(open_change_path(Provider::GitHub, "acme/design", "feedev/work-1", "main"), "/repos/acme/design/pulls?state=open&head=acme%3Afeedev%2Fwork-1&base=main");
+        assert_eq!(
+            open_change_path(Provider::GitLab, "acme/sub/design", "feedev/work-1", "main"),
+            "/projects/acme%2Fsub%2Fdesign/merge_requests?state=opened&source_branch=feedev%2Fwork-1&target_branch=main"
+        );
+        assert_eq!(
+            open_change_path(Provider::Bitbucket, "acme/mono", "feedev/work-1", "main"),
+            "/repositories/acme/mono/pullrequests?state=OPEN&q=source.branch.name%3D%22feedev%2Fwork-1%22%20AND%20destination.branch.name%3D%22main%22"
+        );
+    }
+
+    /// 목록에서 그 가지 → 기준 가지의 열린 요청만 고른다(닫힌 것, 다른 기준 가지, 다른 사람의 갈래 저장소, 이 호스트가 아닌 주소는 고르지 않음)
+    #[test]
+    fn the_open_change_of_the_branch_is_picked_from_the_list() {
+        let github = host(Provider::GitHub, "https://github.com");
+        let pr = |n: u32, state: &str, url: &str, label: &str, base: &str| {
+            serde_json::json!({ "number": n, "state": state, "html_url": url, "head": { "ref": "feedev/w", "label": label }, "base": { "ref": base } })
+        };
+        let pulls = serde_json::json!([
+            pr(3, "closed", "https://github.com/acme/design/pull/3", "acme:feedev/w", "main"),
+            pr(4, "open", "https://github.com/acme/design/pull/4", "acme:feedev/w", "develop"),
+            pr(5, "open", "https://github.com/acme/design/pull/5", "fork:feedev/w", "main"),
+            pr(6, "open", "https://evil.example/acme/design/pull/6", "acme:feedev/w", "main"),
+            pr(7, "open", "https://github.com/acme/design/pull/7", "acme:feedev/w", "main"),
+        ]);
+        let found = open_change_in(&github, &pulls, "acme/design", "feedev/w", "main").unwrap();
+        assert_eq!((found.number.as_str(), found.url.as_str(), found.existing), ("7", "https://github.com/acme/design/pull/7", true));
+        assert!(open_change_in(&github, &serde_json::json!([pulls[0], pulls[1], pulls[2], pulls[3]]), "acme/design", "feedev/w", "main").is_none());
+        assert!(open_change_in(&github, &serde_json::json!([]), "acme/design", "feedev/w", "main").is_none());
+        assert!(open_change_in(&github, &serde_json::json!({ "message": "Not Found" }), "acme/design", "feedev/w", "main").is_none());
+
+        let gitlab = host(Provider::GitLab, "https://gitlab.com");
+        let mrs = serde_json::json!([
+            { "iid": 8, "state": "opened", "web_url": "https://gitlab.com/acme/sub/design/-/merge_requests/8", "source_branch": "feedev/w", "target_branch": "main", "source_project_id": 9, "target_project_id": 1 },
+            { "iid": 2, "state": "opened", "web_url": "https://gitlab.com/acme/sub/design/-/merge_requests/2", "source_branch": "feedev/w", "target_branch": "main", "source_project_id": 1, "target_project_id": 1 },
+        ]);
+        let found = open_change_in(&gitlab, &mrs, "acme/sub/design", "feedev/w", "main").unwrap();
+        assert_eq!((found.number.as_str(), found.url.as_str()), ("2", "https://gitlab.com/acme/sub/design/-/merge_requests/2"), "갈래 저장소(8)는 고르지 않음");
+
+        let bitbucket = host(Provider::Bitbucket, "https://bitbucket.org");
+        let prs = serde_json::json!({ "values": [
+            { "id": 11, "state": "MERGED", "links": { "html": { "href": "https://bitbucket.org/acme/mono/pull-requests/11" } }, "source": { "branch": { "name": "feedev/w" } }, "destination": { "branch": { "name": "main" } } },
+            { "id": 12, "state": "OPEN", "links": { "html": { "href": "https://bitbucket.org/acme/mono/pull-requests/12" } }, "source": { "branch": { "name": "feedev/w" }, "repository": { "full_name": "acme/mono" } }, "destination": { "branch": { "name": "main" } } },
+        ] });
+        let found = open_change_in(&bitbucket, &prs, "acme/mono", "feedev/w", "main").unwrap();
+        assert_eq!((found.number.as_str(), found.url.as_str(), found.existing), ("12", "https://bitbucket.org/acme/mono/pull-requests/12", true));
+        assert!(open_change_in(&bitbucket, &prs, "acme/mono", "feedev/other", "main").is_none());
+        // 만들기 응답: 번호는 수든 글이든 같게 읽고, 번호도 주소도 없으면 확인하지 못한 것이다
+        assert_eq!(change_of(&gitlab, &serde_json::json!({ "iid": "15", "web_url": "https://gitlab.com/a/b/-/merge_requests/15" })).map(|c| (c.number, c.existing)), Some(("15".to_string(), false)));
+        assert!(change_of(&gitlab, &serde_json::json!({ "iid": null, "web_url": "https://evil.example/x" })).is_none());
+    }
+
+    /// GitHub 저장소를 소유자 대소문자가 다르게 넣어도('Acme/design') 응답의 head.label('acme:가지')로 그 가지의 열린 요청을 고른다.
+    /// 다른 사람의 갈래 저장소에서 같은 이름의 가지로 연 요청과 가지 이름의 대소문자가 다른 요청은 고르지 않는다
+    #[test]
+    fn the_open_change_is_picked_even_if_the_owner_was_typed_in_another_case() {
+        let github = host(Provider::GitHub, "https://github.com");
+        let pr = |n: u32, label: &str, branch: &str| {
+            serde_json::json!({ "number": n, "state": "open", "html_url": format!("https://github.com/acme/design/pull/{n}"), "head": { "ref": branch, "label": label }, "base": { "ref": "main" } })
+        };
+        // 22 는 head.label 의 가지 이름만 대소문자가 다르다(가지 이름은 대소문자를 가린다)
+        let pulls = serde_json::json!([pr(21, "someone:feedev/work-x", "feedev/work-x"), pr(22, "acme:feedev/WORK-X", "feedev/work-x"), pr(23, "acme:feedev/work-x", "feedev/work-x")]);
+        let found = open_change_in(&github, &pulls, "Acme/design", "feedev/work-x", "main").unwrap();
+        assert_eq!((found.number.as_str(), found.url.as_str(), found.existing), ("23", "https://github.com/acme/design/pull/23", true));
+        // 반대로 저장소를 소문자로 넣고 호스트에 대문자로 등록된 소유자도 같다
+        let upper = serde_json::json!([pr(24, "ACME:feedev/work-x", "feedev/work-x")]);
+        assert_eq!(open_change_in(&github, &upper, "acme/design", "feedev/work-x", "main").map(|c| c.number), Some("24".to_string()));
+        // 갈래 저장소의 요청과 가지 이름이 다른 요청만 있으면 찾지 못한다
+        assert!(open_change_in(&github, &serde_json::json!([pulls[0], pulls[1]]), "Acme/design", "feedev/work-x", "main").is_none());
     }
 
     #[test]

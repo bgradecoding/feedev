@@ -22,7 +22,7 @@ use feedev_core::{
     TestRunRecord, UpdateImplTask,
     design::{
         analyze::{self, AsIsReport, DocExtractResult, SynthesizedDraft},
-        check, devenv, diff, infra, spec,
+        check, checkpoint, devenv, diff, infra, spec,
         trace::{self, TestRunSummary, TraceReport},
         version,
     },
@@ -414,15 +414,15 @@ pub struct ApplyDraftBody {
     pub allow_code_folder: bool,
 }
 
-/// 덮어쓰기 전에 옮겨 둔 초안 체크포인트를 최근 몇 개만 남긴다(지금 옮긴 것은 늘 남는다)
-const DRAFT_CHECKPOINTS_KEPT: usize = 5;
-
 /// 설계 폴더의 design/ 을 지우지 않고 `.feedev/checkpoint/draft-<시각>/design` 으로 옮긴다(옮긴 자리를 돌려준다).
-/// 체크포인트 폴더는 git 기록에 섞이지 않게 `.gitignore` 를 둔다. 오래된 체크포인트는 최근 몇 개만 남긴다
-pub fn checkpoint_design(root: &FsPath, meta: Value) -> std::io::Result<PathBuf> {
+/// 체크포인트 폴더는 git 기록에 섞이지 않게 `.gitignore` 를 둔다. 오래된 체크포인트는 최근 몇 개만 남긴다(지금 옮긴 것은 늘 남는다).
+/// 정리 규칙은 데스크톱 앱이 같은 폴더에 남기는 체크포인트와 함께 쓴다(`checkpoint::prune`)
+pub fn checkpoint_design(root: &FsPath, mut meta: Value) -> std::io::Result<PathBuf> {
     let checkpoints = root.join(".feedev").join("checkpoint");
-    // 폴더 이름은 서버 컴퓨터의 시각(폴더를 여는 사람이 읽기 쉽게). 정확한 시각은 checkpoint.json 에 UTC 로 남긴다
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let now = Utc::now();
+    // 폴더 이름은 서버 컴퓨터의 시각(폴더를 여는 사람이 읽기 쉽고, 같은 폴더에 데스크톱 앱이 남기는 체크포인트와 같은 꼴).
+    // 오래된 것을 고를 때는 이름을 보지 않고 checkpoint.json 의 UTC 시각(at)을 본다(checkpoint::made_at)
+    let stamp = now.with_timezone(&chrono::Local).format("%Y%m%d-%H%M%S").to_string();
     let mut slot = checkpoints.join(format!("draft-{stamp}"));
     let mut n = 2;
     while slot.exists() {
@@ -434,20 +434,13 @@ pub fn checkpoint_design(root: &FsPath, meta: Value) -> std::io::Result<PathBuf>
         let _ = fs::write(checkpoints.join(".gitignore"), "*\n");
     }
     fs::rename(root.join("design"), slot.join("design"))?;
-    let _ = fs::write(slot.join("checkpoint.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
-    prune_draft_checkpoints(&checkpoints, DRAFT_CHECKPOINTS_KEPT);
-    Ok(slot)
-}
-
-fn prune_draft_checkpoints(dir: &FsPath, keep: usize) {
-    let Ok(entries) = fs::read_dir(dir) else { return };
-    let mut names: Vec<String> = entries.flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.starts_with("draft-")).collect();
-    names.sort();
-    if names.len() > keep {
-        for old in &names[..names.len() - keep] {
-            let _ = fs::remove_dir_all(dir.join(old));
-        }
+    // 만든 때(UTC)는 이 함수가 적는다(오래된 것을 고르는 기준)
+    if let Some(map) = meta.as_object_mut() {
+        map.insert("at".into(), json!(now.to_rfc3339()));
     }
+    let _ = fs::write(slot.join("checkpoint.json"), serde_json::to_string_pretty(&meta).unwrap_or_default());
+    checkpoint::prune(&checkpoints, "draft", checkpoint::KEPT, &slot);
+    Ok(slot)
 }
 
 pub async fn apply_draft(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<ApplyDraftBody>) -> AppResult<Json<SynthesizedDraft>> {
@@ -1314,6 +1307,84 @@ mod tests {
         assert_eq!(hash_of(&model), hash_of(&retitled));
         assert_ne!(hash_of(&model), hash_of(&more));
         assert_eq!(hash_of(&model).len(), 64);
+    }
+
+    /// 시험용 초안 체크포인트 하나(design/ 과, at 을 주면 checkpoint.json)
+    fn draft_slot(checkpoints: &FsPath, name: &str, at: Option<&str>) {
+        let slot = checkpoints.join(name);
+        fs::create_dir_all(slot.join("design")).unwrap();
+        fs::write(slot.join("design/model.json"), format!("{{\"slot\":\"{name}\"}}")).unwrap();
+        if let Some(at) = at {
+            fs::write(slot.join("checkpoint.json"), json!({ "reason": "앞서 남긴 것", "at": at }).to_string()).unwrap();
+        }
+    }
+
+    fn draft_slots(checkpoints: &FsPath) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(checkpoints).unwrap().flatten().filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect();
+        names.sort();
+        names
+    }
+
+    /// 초안 체크포인트 정리는 이름(그 컴퓨터의 지역 시각)의 글자 차례가 아니라 만든 때(checkpoint.json 의 UTC 시각, 없으면 폴더를 바꾼 때)로
+    /// 오래된 것을 고른다. 시간대를 서쪽으로 옮기거나 서머타임이 끝나 새 이름이 앞서 남긴 이름들보다 글자 차례로 앞서도 방금 옮긴 design/ 은 남는다
+    #[test]
+    fn draft_checkpoints_are_pruned_by_when_they_were_made_not_by_name() {
+        let root = std::env::temp_dir().join(format!("feedev-draft-cp-{}", Uuid::new_v4()));
+        let checkpoints = root.join(".feedev").join("checkpoint");
+        // 지역 시각이 더 늦던 때 남긴 것들: 이름은 새 이름보다 글자 차례로 뒤지만 만든 때(UTC)는 앞선다
+        for (name, at) in [
+            ("draft-29991231-235901", "2001-01-01T06:30:00Z"),
+            ("draft-29991231-235902", "2001-01-02T06:30:00+09:00"),
+            ("draft-29991231-235903", "2001-01-03T06:30:00Z"),
+            ("draft-29991231-235904", "2001-01-04T06:30:00Z"),
+            ("draft-29991231-235905", "2001-01-05T06:30:00Z"),
+        ] {
+            draft_slot(&checkpoints, name, Some(at));
+        }
+        // checkpoint.json 이 없는 것(손으로 옮긴 것 등)은 폴더를 바꾼 때(지금)로 본다
+        draft_slot(&checkpoints, "draft-00000000-000000", None);
+        fs::create_dir_all(root.join("design")).unwrap();
+        fs::write(root.join("design/model.json"), "{\"now\":true}").unwrap();
+
+        let slot = checkpoint_design(&root, json!({ "reason": "리빌드 초안으로 design/ 을 바꾸기 전", "by": "시험 개발자" })).unwrap();
+        assert_eq!(fs::read_to_string(slot.join("design/model.json")).unwrap(), "{\"now\":true}", "방금 옮긴 design/ 이 체크포인트에 남음");
+        assert!(!root.join("design").exists());
+        let fresh = slot.file_name().unwrap().to_string_lossy().into_owned();
+        let mut want = vec![fresh, "draft-00000000-000000".to_string(), "draft-29991231-235903".into(), "draft-29991231-235904".into(), "draft-29991231-235905".into()];
+        want.sort();
+        assert_eq!(draft_slots(&checkpoints), want, "만든 때가 이른 두 개(2001-01-01·02)만 지움");
+        let meta: Value = serde_json::from_str(&fs::read_to_string(slot.join("checkpoint.json")).unwrap()).unwrap();
+        assert!(meta["at"].as_str().is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok()) && meta["by"] == "시험 개발자", "{meta}");
+        assert!(checkpoints.join(".gitignore").is_file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 앞서 남긴 체크포인트의 만든 때가 모두 지금보다 늦어도(시계가 뒤로 보정됨) 방금 옮긴 것은 지우지 않고, 앞서 남긴 것 가운데 가장 이른 것을 지운다
+    #[test]
+    fn the_design_just_moved_is_never_pruned_even_if_the_clock_went_back() {
+        let root = std::env::temp_dir().join(format!("feedev-draft-cp-back-{}", Uuid::new_v4()));
+        let checkpoints = root.join(".feedev").join("checkpoint");
+        for (name, at) in [
+            ("draft-29991231-235901", "2999-01-02T00:00:00Z"),
+            ("draft-29991231-235902", "2999-01-01T00:00:00Z"),
+            ("draft-29991231-235903", "2999-01-03T00:00:00Z"),
+            ("draft-29991231-235904", "2999-01-04T00:00:00Z"),
+            ("draft-29991231-235905", "2999-01-05T00:00:00Z"),
+        ] {
+            draft_slot(&checkpoints, name, Some(at));
+        }
+        // 초안 체크포인트가 아닌 것(데스크톱 앱의 내보내기 체크포인트 등)은 세지도 지우지도 않는다
+        draft_slot(&checkpoints, "export-20010101-000000", Some("2001-01-01T00:00:00Z"));
+        fs::create_dir_all(root.join("design")).unwrap();
+        fs::write(root.join("design/model.json"), "{\"now\":true}").unwrap();
+
+        let slot = checkpoint_design(&root, json!({ "reason": "명령 줄 초안으로 design/ 을 바꾸기 전" })).unwrap();
+        assert_eq!(fs::read_to_string(slot.join("design/model.json")).unwrap(), "{\"now\":true}");
+        let fresh = slot.file_name().unwrap().to_string_lossy().into_owned();
+        let mut want = vec![fresh, "draft-29991231-235901".to_string(), "draft-29991231-235903".into(), "draft-29991231-235904".into(), "draft-29991231-235905".into(), "export-20010101-000000".into()];
+        want.sort();
+        assert_eq!(draft_slots(&checkpoints), want, "앞서 남긴 것 가운데 만든 때가 가장 이른 것(2999-01-01)만 지움");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// 준비 요약의 기준(기본은 작업본)을 읽지 못하면 어느 기준인지와 할 일을 붙인다. 없는 버전(404) 같은 다른 오류는 그대로

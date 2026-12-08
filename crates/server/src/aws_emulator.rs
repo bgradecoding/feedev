@@ -1034,12 +1034,36 @@ struct RunningEmulator {
     shutdown: Option<oneshot::Sender<()>>,
 }
 
-/// 내장 에뮬레이터들. 주소마다 따로 띄운다(다른 주소로 띄워도 앞의 에뮬레이터를 끄지 않는다).
-/// 어느 프로젝트가 어느 주소에 리소스를 만들었는지 기억해, 다른 프로젝트가 쓰는 에뮬레이터는 끄지 않는다
+/// 내장 에뮬레이터들. 포트마다 따로 띄운다(다른 포트로 띄워도 앞의 에뮬레이터를 끄지 않는다).
+/// 어느 프로젝트가 어느 에뮬레이터에 리소스를 만들었는지 기억해, 다른 프로젝트가 쓰는 에뮬레이터는 끄지 않는다.
+/// 에뮬레이터는 적은 주소 글자가 아니라 `emulator_key`(127.0.0.1:<포트>)로 알아본다
 pub struct AwsEmulatorManager {
     data_dir: PathBuf,
     running: Mutex<BTreeMap<String, RunningEmulator>>,
     users: Mutex<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// 에뮬레이터 주소에 포트를 적지 않았을 때의 포트(LocalStack 기본)
+const DEFAULT_EMULATOR_PORT: u16 = 4566;
+
+/// 관리자가 에뮬레이터를 알아보는 열쇠(`127.0.0.1:<포트>`). 내장 에뮬레이터는 늘 127.0.0.1 의 그 포트에 뜨므로,
+/// 이 컴퓨터를 가리키는 이름(localhost·127.0.0.1·[::1])·대소문자·끝의 '/'·적지 않은 기본 포트(4566)처럼 적은 꼴만 다른 주소는 같은 열쇠가 된다
+fn emulator_key(endpoint: &str) -> String {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let rest = lower.strip_prefix("http://").or_else(|| lower.strip_prefix("https://")).unwrap_or(&lower);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((host, tail)) => (host, tail.strip_prefix(':').unwrap_or("")),
+            None => (v6, ""),
+        },
+        None => authority.rsplit_once(':').unwrap_or((authority, "")),
+    };
+    let port = if port.is_empty() { DEFAULT_EMULATOR_PORT.to_string() } else { port.parse::<u16>().map(|p| p.to_string()).unwrap_or_else(|_| port.to_string()) };
+    let host = host.trim_end_matches('.');
+    let loopback = host.is_empty() || host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback { format!("127.0.0.1:{port}") } else { format!("{host}:{port}") }
 }
 
 impl AwsEmulatorManager {
@@ -1047,24 +1071,24 @@ impl AwsEmulatorManager {
         Self { data_dir, running: Mutex::new(BTreeMap::new()), users: Mutex::new(BTreeMap::new()) }
     }
 
-    /// 주소마다 다른 저장 폴더. 기본 주소(4566)는 예전 자리(`aws-emulator`)를 그대로 쓴다
-    fn store_dir(&self, endpoint: &str) -> PathBuf {
-        let port = endpoint.rsplit(':').next().unwrap_or("4566");
-        if port == "4566" { self.data_dir.join("aws-emulator") } else { self.data_dir.join(format!("aws-emulator-{port}")) }
+    /// 포트마다 다른 저장 폴더. 기본 포트(4566)는 예전 자리(`aws-emulator`)를 그대로 쓴다
+    fn store_dir(&self, key: &str) -> PathBuf {
+        let port = key.rsplit(':').next().unwrap_or_default();
+        if port.parse::<u16>() == Ok(DEFAULT_EMULATOR_PORT) { self.data_dir.join("aws-emulator") } else { self.data_dir.join(format!("aws-emulator-{port}")) }
     }
 
-    /// 지정한 루프백 주소(예: `http://127.0.0.1:4566`)에 내장 AWS 에뮬레이터를 띄운다. 이미 그 주소에 떠 있으면 그대로 쓴다
+    /// 지정한 루프백 주소(예: `http://127.0.0.1:4566`)에 내장 AWS 에뮬레이터를 띄운다. 이미 그 포트에 떠 있으면 그대로 쓴다
     pub async fn ensure_running(&self, endpoint: &str) -> Result<String, String> {
         let clean = clean_local_aws_endpoint(endpoint)?;
-        if self.running.lock().unwrap().contains_key(&clean) {
+        let key = emulator_key(&clean);
+        if self.running.lock().unwrap().contains_key(&key) {
             return Ok(clean);
         }
-        let bind_str = clean.trim_start_matches("http://").replace("localhost:", "127.0.0.1:");
-        let addr: SocketAddr = bind_str.parse().map_err(|e| format!("에뮬레이터 바인딩 주소 오류: {e}"))?;
+        let addr: SocketAddr = key.parse().map_err(|e| format!("에뮬레이터 바인딩 주소 오류: {e}"))?;
         let listener = tokio::net::TcpListener::bind(addr)
             .await
-            .map_err(|e| format!("로컬 AWS 에뮬레이터({bind_str}) 포트를 열지 못했습니다: {e}"))?;
-        let store = Arc::new(EmulatorStore::open(self.store_dir(&clean), clean.clone()));
+            .map_err(|e| format!("로컬 AWS 에뮬레이터({key}) 포트를 열지 못했습니다: {e}"))?;
+        let store = Arc::new(EmulatorStore::open(self.store_dir(&key), clean.clone()));
         let app = emulator_router(store);
         let (tx, rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -1074,18 +1098,19 @@ impl AwsEmulatorManager {
                 })
                 .await;
         });
-        self.running.lock().unwrap().insert(clean.clone(), RunningEmulator { shutdown: Some(tx) });
+        self.running.lock().unwrap().insert(key, RunningEmulator { shutdown: Some(tx) });
         Ok(clean)
     }
 
-    /// 그 주소의 내장 에뮬레이터를 끈다
+    /// 그 주소(포트)의 내장 에뮬레이터를 끈다
     pub fn stop(&self, endpoint: &str) -> bool {
-        match self.running.lock().unwrap().remove(endpoint) {
+        let key = emulator_key(endpoint);
+        match self.running.lock().unwrap().remove(&key) {
             Some(mut prev) => {
                 if let Some(stop) = prev.shutdown.take() {
                     let _ = stop.send(());
                 }
-                self.users.lock().unwrap().remove(endpoint);
+                self.users.lock().unwrap().remove(&key);
                 true
             }
             None => false,
@@ -1093,25 +1118,25 @@ impl AwsEmulatorManager {
     }
 
     pub fn is_running(&self, endpoint: &str) -> bool {
-        self.running.lock().unwrap().contains_key(endpoint)
+        self.running.lock().unwrap().contains_key(&emulator_key(endpoint))
     }
 
-    /// 이 프로젝트가 그 주소의 에뮬레이터에 리소스를 만들었다고 적는다
+    /// 이 프로젝트가 그 주소(포트)의 에뮬레이터에 리소스를 만들었다고 적는다
     pub fn add_user(&self, endpoint: &str, project: &str) {
         if !project.is_empty() {
-            self.users.lock().unwrap().entry(endpoint.to_string()).or_default().insert(project.to_string());
+            self.users.lock().unwrap().entry(emulator_key(endpoint)).or_default().insert(project.to_string());
         }
     }
 
     pub fn remove_user(&self, endpoint: &str, project: &str) {
-        if let Some(set) = self.users.lock().unwrap().get_mut(endpoint) {
+        if let Some(set) = self.users.lock().unwrap().get_mut(&emulator_key(endpoint)) {
             set.remove(project);
         }
     }
 
-    /// 그 주소의 에뮬레이터를 쓰는 다른 프로젝트(리소스 이름 앞말)
+    /// 그 주소(포트)의 에뮬레이터를 쓰는 다른 프로젝트(리소스 이름 앞말)
     pub fn other_users(&self, endpoint: &str, project: &str) -> Vec<String> {
-        self.users.lock().unwrap().get(endpoint).map(|s| s.iter().filter(|p| p.as_str() != project).cloned().collect()).unwrap_or_default()
+        self.users.lock().unwrap().get(&emulator_key(endpoint)).map(|s| s.iter().filter(|p| p.as_str() != project).cloned().collect()).unwrap_or_default()
     }
 }
 
@@ -2297,6 +2322,47 @@ mod tests {
         // 아무도 쓰지 않게 되면 끈다
         assert!(!destroy_local_aws(&mgr, &ep, &a, true).await.unwrap().running);
         assert!(!destroy_local_aws(&mgr, &ep2, &b, true).await.unwrap().running);
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    /// 같은 포트의 에뮬레이터는 주소를 어떻게 적었든(localhost·127.0.0.1·[::1], 대소문자, 끝의 '/', 적지 않은 기본 포트) 같은 것으로 본다
+    #[test]
+    fn emulator_key_ignores_how_the_loopback_address_is_written() {
+        let key = emulator_key("http://127.0.0.1:4567");
+        assert_eq!(key, "127.0.0.1:4567");
+        for same in ["http://localhost:4567", "http://localhost:4567/", " HTTP://LocalHost:4567/ ", "http://[::1]:4567", "http://127.0.0.1:04567", "127.0.0.1:4567"] {
+            assert_eq!(emulator_key(same), key, "{same}");
+        }
+        assert_eq!(emulator_key("http://localhost"), "127.0.0.1:4566", "포트를 적지 않으면 기본 포트");
+        assert_eq!(emulator_key("http://[::1]"), "127.0.0.1:4566");
+        assert_eq!(emulator_key(""), emulator_key(infra::DEFAULT_LOCAL_AWS_ENDPOINT));
+        assert_ne!(emulator_key("http://localhost:4568"), key, "포트가 다르면 다른 에뮬레이터");
+    }
+
+    /// 한 프로젝트가 localhost 로 띄운 내장 에뮬레이터를 다른 프로젝트가 127.0.0.1 로 함께 쓰면, 먼저 띄운 쪽이 [정리]에서 끄기를 골라도
+    /// 다른 프로젝트가 쓰는 중이라 끄지 않는다. 아무도 쓰지 않게 되면 어느 꼴로 적은 주소로든 끈다
+    #[tokio::test]
+    async fn an_emulator_shared_under_another_spelling_of_its_address_is_not_stopped() {
+        let tmp = std::env::temp_dir().join(format!("feedev-aws-spell-{}", Uuid::new_v4()));
+        let mgr = AwsEmulatorManager::new(tmp.clone());
+        let ep = free_endpoint();
+        let port = ep.rsplit(':').next().unwrap().to_string();
+        let local = format!("http://localhost:{port}/");
+        let model = json!({ "meta": { "project": "주문 관리 리빌드" }, "services": [{ "id": "core-api", "label": "주문 API" }], "resources": [{ "id": "ses", "label": "메일 발송", "group": "연계" }] });
+        let a = infra::generate_bundle_from_model_for(&model, Some("order")).local_aws;
+        let b = infra::generate_bundle_from_model_for(&model, Some("order-git")).local_aws;
+        assert!(provision_local_aws(&mgr, &local, &a, true).await.unwrap().healthy, "localhost 로 띄움");
+        let applied_b = provision_local_aws(&mgr, &ep, &b, true).await.unwrap();
+        assert!(applied_b.healthy && applied_b.summary.contains("다른 프로젝트(order)"), "{}", applied_b.summary);
+        assert!(mgr.is_running(&ep) && mgr.is_running(&local) && mgr.is_running(&format!("http://[::1]:{port}")));
+
+        let gone_a = destroy_local_aws(&mgr, &local, &a, true).await.unwrap();
+        assert!(gone_a.running && gone_a.summary.contains("다른 프로젝트(order-git)") && gone_a.summary.contains("에뮬레이터는 끄지 않았습니다"), "{}", gone_a.summary);
+        let still_b = inspect_local_aws(&mgr, &ep, &b).await.unwrap();
+        assert!(still_b.running && still_b.healthy && still_b.provisioned.iter().all(|p| p.status == "ready"), "{:?}", still_b.provisioned);
+
+        assert!(!destroy_local_aws(&mgr, &ep, &b, true).await.unwrap().running, "아무도 쓰지 않으면 끔");
+        assert!(!mgr.is_running(&local) && !mgr.is_running(&ep));
         let _ = fs::remove_dir_all(tmp);
     }
 

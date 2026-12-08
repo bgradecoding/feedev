@@ -134,6 +134,52 @@ pub fn docker_up_problem(has_bundle: bool, stale: bool) -> Option<&'static str> 
     }
 }
 
+/// [Docker LocalStack 시작·중지]가 쓰는 compose 파일(Docker 폴더 기준)
+const DOCKER_COMPOSE_FILE: &str = "infra/local-aws/docker-compose.local-aws.yml";
+/// Docker LocalStack 의 compose 프로젝트 이름. 만든 compose 파일이 있는 폴더 이름(local-aws)과 같아서, 예전에 다른 폴더(코드 폴더 등)에서 띄운 것도 같은 이름으로 끈다
+const DOCKER_PROJECT: &str = "local-aws";
+
+/// [Docker LocalStack 시작·중지]가 파일을 두는 폴더: 이 컴퓨터의 FEEDEV 앱 데이터 아래 프로젝트별 폴더.
+/// 구현 코드 폴더에는 쓰지 않는다(추적하지 않는 파일로 남아 [AI 구현+검증]이 시작 전 확인에서 멈춘다). 코드 저장소에 넣을 infra/ 파일은 인프라 PR 로 올린다
+pub fn docker_folder(slug: &str) -> PathBuf {
+    docker_folder_in(&crate::local_server::app_dir(), slug)
+}
+
+/// 앱 데이터 폴더(`app_dir`) 아래 이 프로젝트의 Docker 폴더(`local-aws/<slug>`, 폴더 이름에 쓰지 못할 글자는 뺀다)
+fn docker_folder_in(app_dir: &Path, slug: &str) -> PathBuf {
+    let clean: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    app_dir.join("local-aws").join(if clean.is_empty() { "project" } else { &clean })
+}
+
+/// [Docker LocalStack 시작]이 파일을 쓸 폴더를 이 컴퓨터 설정과 함께 고른다. 늘 앱 데이터(`app_dir`)의 Docker 폴더다:
+/// 설정에 이 프로젝트의 구현 코드 폴더나 설계 작업 폴더가 있어도 그 폴더는 고르지 않는다.
+/// 앱 데이터 폴더가 그 폴더 안에 있으면 Docker 폴더도 그 안이 되므로, 고르지 않고 까닭을 돌려준다
+pub fn pick_docker_folder(settings: &local_settings::LocalSettings, server: &str, slug: &str, app_dir: &Path) -> Result<PathBuf, String> {
+    let folder = docker_folder_in(app_dir, slug);
+    let project = [("구현 코드 폴더", settings.code_workspace_for(server, slug)), ("설계 작업 폴더", settings.workspace_for(server, slug))];
+    match project.into_iter().find_map(|(what, dir)| dir.filter(|dir| folder.starts_with(dir)).map(|dir| (what, dir))) {
+        Some((what, dir)) => Err(format!(
+            "이 컴퓨터의 FEEDEV 앱 데이터 폴더({})가 이 프로젝트의 {what}({}) 안에 있습니다. Docker LocalStack 파일이 그 폴더에 남지 않게 아무 파일도 쓰지 않았습니다. {what}를 다시 고르십시오.",
+            app_dir.display(),
+            dir.display()
+        )),
+        None => Ok(folder),
+    }
+}
+
+/// Docker LocalStack 을 켜고 끄는 명령(Docker 폴더에서 돌린다). 끌 때 구성 파일이 없으면 파일 없이 compose 프로젝트 이름으로 끈다
+pub fn docker_command(up: bool, has_compose: bool) -> String {
+    match (up, has_compose) {
+        (true, _) => format!("docker compose -p {DOCKER_PROJECT} -f {DOCKER_COMPOSE_FILE} up -d"),
+        (false, true) => format!("docker compose -p {DOCKER_PROJECT} -f {DOCKER_COMPOSE_FILE} down -v"),
+        (false, false) => format!("docker compose -p {DOCKER_PROJECT} down -v"),
+    }
+}
+
+/// [Docker LocalStack 시작] 확인 상자에 덧붙이는 안내: 어디에 쓰고 어디에는 쓰지 않는지, 코드 저장소에 넣을 파일은 어떻게 올리는지
+pub const DOCKER_FOLDER_NOTE: &str =
+    "이 폴더는 이 컴퓨터의 FEEDEV 앱 데이터 아래 이 프로젝트의 Docker 실행 파일 자리입니다. 구현 코드 폴더에는 쓰지 않습니다. 개발 코드 저장소에 넣을 인프라 파일은 [개발 코드 저장소에 PR로 올리기]로 올리십시오.";
+
 /// 기존 DB 엔진과 제안된 엔진이 다른 저장소: (기존, 제안)
 pub fn engine_changes(spec: &InfraSpec) -> Vec<(String, String)> {
     spec.datastores
@@ -1160,6 +1206,19 @@ fn write_export(folder: &Path, files: &[SpecFile], mode: WriteMode, what: &str) 
     Ok(msg)
 }
 
+/// [Docker LocalStack 시작·중지]의 뒤쪽 일. 시작은 `folder`(Docker 폴더)에 고른 방식으로 파일을 먼저 쓰고 띄운다(쓴 결과 알림도 돌려준다).
+/// 중지는 묻지 않고 파일을 쓰지 않는다: 구성 파일이 있으면 그것으로, 없으면 compose 프로젝트 이름으로 끈다. `run` 은 (돌릴 폴더, 명령)을 받아 돌린다
+fn docker_localstack_job(folder: &Path, files: &[SpecFile], up: bool, mode: WriteMode, run: impl Fn(&Path, &str) -> code_runner::VerifyOutcome) -> Result<(Option<String>, code_runner::VerifyOutcome), String> {
+    if up {
+        let wrote = write_export(folder, files, mode, "로컬 AWS 파일")?;
+        return Ok((Some(wrote), run(folder, &docker_command(true, true))));
+    }
+    let has_compose = folder.join(DOCKER_COMPOSE_FILE).is_file();
+    // 구성 파일이 없으면 폴더도 없을 수 있다. 폴더를 만들지 않고 앱 데이터 폴더(없으면 임시 폴더)에서 돌린다
+    let at = if folder.is_dir() { folder.to_path_buf() } else { Some(crate::local_server::app_dir()).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir) };
+    Ok((None, run(&at, &docker_command(false, has_compose))))
+}
+
 // ---- 인프라(IaC · 로컬 AWS 에뮬레이터) 화면 ------------------------------------
 
 pub struct InfraView {
@@ -1682,11 +1741,9 @@ impl InfraView {
         cx.notify();
     }
 
-    fn docker_target(&self) -> PathBuf {
-        local_settings::load()
-            .code_workspace_for(&self.api.server, &self.slug)
-            .or_else(|| self.api.is_local().then(|| self.status.as_ref().and_then(|s| s.folder.as_ref()).map(PathBuf::from)).flatten())
-            .unwrap_or_else(|| crate::local_server::app_dir().join("local-aws").join(&self.slug))
+    /// [Docker LocalStack 시작]이 파일을 쓸 폴더(`pick_docker_folder`): 앱 데이터의 Docker 폴더. 구현 코드 폴더·설계 작업 공간이 아니다
+    fn docker_target(&self) -> Result<PathBuf, String> {
+        pick_docker_folder(&local_settings::load(), &self.api.server, &self.slug, &crate::local_server::app_dir())
     }
 
     /// [Docker LocalStack 시작]은 폴더에 파일을 먼저 쓴다. 무엇을 어디에 쓰는지 알리고 확인을 받는다
@@ -1695,8 +1752,14 @@ impl InfraView {
             self.error = Some(problem.into());
             return cx.notify();
         }
+        let target = match self.docker_target() {
+            Ok(target) => target,
+            Err(err) => {
+                self.error = Some(err);
+                return cx.notify();
+            }
+        };
         let Some(bundle) = &self.bundle else { return };
-        let target = self.docker_target();
         // 무엇을 어디에 쓰는지(같은 이름 파일 수까지) 먼저 알리고 고르게 한다
         match code_runner::spec_write_plan(&target, &bundle.local_aws.files) {
             Ok(plan) => self.confirm_docker = Some((target, plan)),
@@ -1705,36 +1768,42 @@ impl InfraView {
         cx.notify();
     }
 
-    /// Docker LocalStack 을 켜거나 끈다. 켤 때는 확인 상자에 보인 폴더에, 고른 방식(`mode`)으로 infra/local-aws/ 파일을 먼저 쓴다
+    /// Docker LocalStack 을 켜거나 끈다. 켤 때는 확인 상자에 보인 폴더(앱 데이터의 Docker 폴더)에, 고른 방식(`mode`)으로 infra/local-aws/ 파일을 먼저 쓴다.
+    /// 끌 때는 묻지 않고 파일도 쓰지 않는다(`docker_localstack_job`)
     fn run_docker_localstack(&mut self, up: bool, mode: WriteMode, cx: &mut Context<Self>) {
         let confirmed = self.confirm_docker.take().map(|(dir, _)| dir);
-        let Some(bundle) = self.bundle.clone() else {
-            self.error = Some("먼저 [IaC 생성 및 보안 감사]를 실행하십시오".into());
-            return cx.notify();
+        // 끌 때는 파일이 필요 없다
+        let files = match (&self.bundle, up) {
+            (Some(bundle), true) => bundle.local_aws.files.clone(),
+            (_, false) => Vec::new(),
+            (None, true) => {
+                self.error = Some("먼저 [IaC 생성 및 보안 감사]를 실행하십시오".into());
+                return cx.notify();
+            }
         };
         if up && let Some(problem) = docker_up_problem(true, self.stale()) {
             self.error = Some(problem.into());
             return cx.notify();
         }
-        // 물어본 폴더와 다른 곳에 쓰지 않는다(묻는 사이 연결한 코드 폴더가 바뀌었어도)
-        let target_dir = if up { confirmed.unwrap_or_else(|| self.docker_target()) } else { self.docker_target() };
+        let target_dir = match (up, confirmed) {
+            // 물어본 폴더와 다른 곳에 쓰지 않는다
+            (true, Some(dir)) => dir,
+            (true, None) => match self.docker_target() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    self.error = Some(err);
+                    return cx.notify();
+                }
+            },
+            // 끌 때는 파일을 쓰지 않는다(있는 구성 파일만 읽는다)
+            (false, _) => docker_folder(&self.slug),
+        };
         self.busy = true;
         self.error = None;
         self.tell(Tone::Info, if up { "Docker LocalStack 컨테이너를 기동하는 중…" } else { "Docker LocalStack 컨테이너를 중지하는 중…" });
         ui::run(
             cx,
-            move || {
-                let compose = target_dir.join("infra/local-aws/docker-compose.local-aws.yml");
-                // 시작할 때(확인을 받은 뒤)나 중지할 구성 파일이 없을 때만 파일을 쓴다. 중지할 때는 있는 파일을 건드리지 않는다
-                let wrote = if up || !compose.is_file() {
-                    let mode = if up { mode } else { WriteMode::SkipExisting };
-                    Some(write_export(&target_dir, &bundle.local_aws.files, mode, "로컬 AWS 파일")?)
-                } else {
-                    None
-                };
-                let cmd = if up { "docker compose -f infra/local-aws/docker-compose.local-aws.yml up -d" } else { "docker compose -f infra/local-aws/docker-compose.local-aws.yml down -v" };
-                Ok((wrote, code_runner::run_verify_command(&target_dir, cmd, Duration::from_secs(180))))
-            },
+            move || docker_localstack_job(&target_dir, &files, up, mode, |dir, cmd| code_runner::run_verify_command(dir, cmd, Duration::from_secs(180))),
             |this, res, cx| {
                 this.busy = false;
                 match res {
@@ -2134,10 +2203,11 @@ impl Render for InfraView {
             let mut buttons = ui::row().flex_wrap();
             if same == 0 {
                 ask = ask.child(div().text_sm().child(format!("Docker LocalStack을 시작하려면 {}에 infra/local-aws/ 파일 {total}개를 먼저 씁니다(같은 이름 0개 있음). 계속할까요?", dir.display())));
+                ask = ask.child(note(DOCKER_FOLDER_NOTE, cx));
                 buttons = buttons.child(Button::new("docker-ls-up-confirm").small().primary().label("파일 쓰고 시작").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_docker_localstack(true, WriteMode::Overwrite, cx))));
             } else {
                 ask = ask.child(div().text_sm().child(format!("Docker LocalStack을 시작하기 전에 {}", write_question(dir, plan))));
-                ask = ask.child(note("옆에 .new로 쓰면 지금 있는 파일 그대로 시작합니다. 설계 작업 공간(design/이 있는 폴더)에서 덮어쓰면 지금 내용을 .feedev/checkpoint/에 먼저 남깁니다.", cx));
+                ask = ask.child(note(format!("{DOCKER_FOLDER_NOTE} 옆에 .new로 쓰면 지금 있는 파일 그대로 시작합니다."), cx));
                 buttons = buttons
                     .child(Button::new("docker-ls-up-confirm").small().danger().label("덮어쓰고 시작").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_docker_localstack(true, WriteMode::Overwrite, cx))))
                     .child(Button::new("docker-ls-up-side").small().label("옆에 .new로 쓰고 시작").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_docker_localstack(true, WriteMode::SideBySide, cx))));
@@ -2994,6 +3064,7 @@ mod tests {
     };
     use super::{Outdated, REFLECTED_NEXT, basis_gap_note, basis_switch_label, confirm_content_hash, default_basis, history_chip, last_pr_outdated_why, notice_after_failure, reflected, same_content_note, with_reflected};
     use super::{PR_CARD_NOTE, fix_then_rebuild};
+    use super::{DOCKER_FOLDER_NOTE, docker_command, docker_folder, docker_localstack_job, pick_docker_folder};
     use feedev_core::{InfraReadiness, InfraSubmission, ProjectRepo, SubmitInfraPr};
     use feedev_core::design::devenv::{DevEnvBundle, RuntimeTool};
 
@@ -3006,6 +3077,77 @@ mod tests {
         assert!(docker_up_problem(false, false).unwrap().contains("[IaC 생성 및 보안 감사]"));
         assert!(docker_up_problem(true, true).unwrap().contains("다시 만든 뒤"));
         assert_eq!(docker_up_problem(true, false), None);
+    }
+
+    #[test]
+    fn docker_localstack_files_stay_out_of_the_code_folder_and_stopping_writes_nothing() {
+        use crate::code_runner::{VerifyOutcome, WriteMode};
+        use std::{cell::RefCell, path::PathBuf};
+        // Docker 실행 파일은 이 컴퓨터의 앱 데이터 아래 프로젝트별 폴더에 둔다(구현 코드 폴더가 아니다)
+        let app = crate::local_server::app_dir();
+        assert_eq!(docker_folder("order-api"), app.join("local-aws").join("order-api"));
+        assert_eq!(docker_folder("../x"), app.join("local-aws").join("x"));
+        assert!(DOCKER_FOLDER_NOTE.contains("구현 코드 폴더에는 쓰지 않습니다") && DOCKER_FOLDER_NOTE.contains("[개발 코드 저장소에 PR로 올리기]"));
+        let dir = std::env::temp_dir().join(format!("feedev-docker-ls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 구현 코드 폴더(Git 저장소, 앞 구현이 끝난 깨끗한 상태)
+        let code = dir.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let init = "git init -q -b main && echo a > README.md && git add -A && git -c user.name=시험 -c user.email=t@example.com commit -q -m init";
+        assert!(std::process::Command::new("/bin/sh").args(["-c", init]).current_dir(&code).status().unwrap().success());
+        let docker = dir.join("app/local-aws/order");
+        let compose = docker.join("infra/local-aws/docker-compose.local-aws.yml");
+        let file = |path: &str, content: &str| SpecFile { path: path.into(), content: content.into() };
+        let files = vec![file("infra/local-aws/docker-compose.local-aws.yml", "services: {}\n"), file("infra/local-aws/init-aws.sh", "#!/bin/sh\n")];
+        let ran: RefCell<Vec<(PathBuf, String)>> = RefCell::new(Vec::new());
+        let run = |at: &std::path::Path, cmd: &str| {
+            ran.borrow_mut().push((at.to_path_buf(), cmd.to_string()));
+            VerifyOutcome { passed: true, exit_code: Some(0), duration_ms: 1, summary: "끝남".into(), output_tail: String::new() }
+        };
+        // 시작: Docker 폴더에 파일을 쓰고 그 폴더에서 띄운다
+        let (wrote, out) = docker_localstack_job(&docker, &files, true, WriteMode::Overwrite, &run).unwrap();
+        assert!(out.passed && wrote.as_deref().is_some_and(|w| w.contains("새로 쓴 파일 2개")), "{wrote:?}");
+        assert!(compose.is_file() && docker.join("infra/local-aws/init-aws.sh").is_file());
+        assert_eq!(ran.borrow().last().cloned(), Some((docker.clone(), "docker compose -p local-aws -f infra/local-aws/docker-compose.local-aws.yml up -d".to_string())));
+        // 구현 코드 폴더에는 아무것도 남지 않아 다음 [AI 구현+검증]이 시작 전 확인에서 멈추지 않는다
+        assert!(!code.join("infra").exists());
+        assert!(crate::code_runner::preflight(&code).is_ok());
+        // 중지: 묻지 않고 파일을 쓰지 않는다. 구성 파일이 있으면 그것으로 끈다(있는 파일도 고치지 않는다)
+        std::fs::write(&compose, "사람이 고친 구성\n").unwrap();
+        let (wrote, _) = docker_localstack_job(&docker, &[], false, WriteMode::SkipExisting, &run).unwrap();
+        assert!(wrote.is_none());
+        assert_eq!(std::fs::read_to_string(&compose).unwrap(), "사람이 고친 구성\n");
+        assert_eq!(ran.borrow().last().cloned(), Some((docker.clone(), "docker compose -p local-aws -f infra/local-aws/docker-compose.local-aws.yml down -v".to_string())));
+        // 구성 파일이 없으면 다시 쓰지 않고 compose 프로젝트 이름으로 끈다(예전에 다른 폴더에서 띄운 것도 같은 이름이다)
+        std::fs::remove_dir_all(dir.join("app")).unwrap();
+        let (wrote, _) = docker_localstack_job(&docker, &files, false, WriteMode::SkipExisting, &run).unwrap();
+        assert!(wrote.is_none() && !docker.exists() && !dir.join("app").exists());
+        let (at, cmd) = ran.borrow().last().cloned().unwrap();
+        assert!(cmd == "docker compose -p local-aws down -v" && at.is_dir() && !at.starts_with(&dir), "{at:?} {cmd}");
+        assert_eq!(docker_command(false, false), "docker compose -p local-aws down -v");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [Docker LocalStack 시작]이 쓸 폴더는 이 컴퓨터 설정에 이 프로젝트의 구현 코드 폴더가 있어도 앱 데이터의 Docker 폴더다(코드 폴더 아래가 아니다)
+    #[test]
+    fn docker_localstack_picks_the_app_data_folder_even_when_the_project_has_a_code_folder() {
+        use crate::local_settings::LocalSettings;
+        let server = "http://127.0.0.1:4320/";
+        let root = std::env::temp_dir().join(format!("feedev-docker-pick-{}", std::process::id()));
+        let (app, code, design) = (root.join("app"), root.join("code"), root.join("design"));
+        let mut settings = LocalSettings::default();
+        settings.set_code_workspace(server, "order", Some(code.display().to_string()));
+        settings.set_workspace(server, "order", Some(design.display().to_string()));
+        let picked = pick_docker_folder(&settings, server, "order", &app).unwrap();
+        assert_eq!(picked, app.join("local-aws").join("order"));
+        assert!(!picked.starts_with(&code) && !picked.starts_with(&design), "{picked:?}");
+        // 화면이 쓰는 앱 데이터 폴더로도 같다(중지가 쓰는 폴더와 같다)
+        assert_eq!(pick_docker_folder(&settings, server, "order", &crate::local_server::app_dir()).unwrap(), docker_folder("order"));
+        // 앱 데이터 폴더가 이 프로젝트의 코드 폴더 안이면 Docker 폴더도 그 안이 되므로 고르지 않는다
+        let err = pick_docker_folder(&settings, server, "order", &code.join("feedev-data")).unwrap_err();
+        assert!(err.contains(&format!("구현 코드 폴더({}) 안에 있습니다", code.display())) && err.ends_with("구현 코드 폴더를 다시 고르십시오."), "{err}");
+        let err = pick_docker_folder(&settings, server, "order", &design.join("feedev-data")).unwrap_err();
+        assert!(err.contains(&format!("설계 작업 폴더({}) 안에 있습니다", design.display())), "{err}");
     }
 
     #[cfg(unix)]

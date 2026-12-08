@@ -270,6 +270,28 @@ impl LocalSettings {
     pub fn connection(&self, id: &str) -> Option<&Connection> {
         self.llm.iter().find(|c| c.id == id)
     }
+    /// 기본 LLM 연결을 정한다. 그 연결이 없으면(이미 지웠으면) 바꾸지 않고 `false`(없는 연결을 기본으로 가리키지 않게)
+    pub fn set_default_llm(&mut self, id: &str) -> bool {
+        if self.connection(id).is_none() {
+            return false;
+        }
+        self.default_llm = id.to_string();
+        true
+    }
+    /// LLM 연결과 그 연결을 가리키는 것(모델 캐시 · 즐겨찾기 · 기본 연결 · 에이전트가 쓰던 연결)을 뺀다
+    fn forget_connection(&mut self, id: &str) {
+        self.llm.retain(|c| c.id != id);
+        self.cached_models.remove(id);
+        self.favorite_models.retain(|f| f.llm_id != id);
+        if self.default_llm == id {
+            self.default_llm = self.llm.first().map(|c| c.id.clone()).unwrap_or_default();
+        }
+        for agent in self.agents.values_mut() {
+            if agent.llm == id {
+                agent.llm.clear();
+            }
+        }
+    }
     pub fn agent(&self, id: &str) -> AgentSettings {
         self.agents.get(id).cloned().unwrap_or_default()
     }
@@ -468,6 +490,23 @@ fn update_in(dir: &Path, change: impl FnOnce(&mut LocalSettings)) -> Result<Loca
     change(&mut settings);
     save_to(dir, &settings)?;
     Ok(settings)
+}
+
+/// 연결을 지우지 못했을 때 알릴 글과, 그래도 키는 지웠는지(키를 지운 뒤 설정을 쓰지 못해 연결만 남았으면 참)
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoveFailed {
+    pub message: String,
+    pub key_removed: bool,
+}
+
+/// LLM 연결 하나를 지우고 저장한 설정을 돌려준다. 키를 먼저 지우고, 지운 뒤에만 설정에서 연결을 뺀다.
+/// 키를 지우지 못하면(키체인 접근을 거부했거나 잠김) 설정을 그대로 둔다: 목록에 남은 연결로 다시 지울 수 있고, 키만 남아 지울 길이 없어지지 않는다
+pub fn remove_connection(id: &str) -> Result<LocalSettings, RemoveFailed> {
+    remove_connection_in(&app_dir(), &SecretStore::current(), id)
+}
+fn remove_connection_in(dir: &Path, store: &SecretStore, id: &str) -> Result<LocalSettings, RemoveFailed> {
+    store.delete(id).map_err(|err| RemoveFailed { message: format!("{err} — 연결은 지우지 않고 그대로 두었습니다. {}에 접근할 수 있는지 확인한 뒤 다시 지우십시오.", store.describe()), key_removed: false })?;
+    update_in(dir, |settings| settings.forget_connection(id)).map_err(|err| RemoveFailed { message: format!("{err} — 키는 지웠지만 연결은 목록에 남았습니다. 다시 지우십시오."), key_removed: true })
 }
 
 /// 저장된 외관 설정(테마 모드, 기본 글꼴 크기, 고정폭 글꼴 크기, 스크롤바 동작)을 GPUI 전역 테마에 반영한다
@@ -719,6 +758,52 @@ mod tests {
         store.delete("k1").unwrap();
         store.delete("k1").unwrap();
         assert_eq!(store.get("k1").unwrap(), None);
+    }
+
+    /// 연결 지우기는 키를 먼저 지우고, 지운 뒤에만 설정에서 연결을 뺀다. 키를 지우지 못하면(키체인 접근 거부 · 잠김) 목록 · 설정 · 키를 그대로 두어
+    /// 남은 연결로 다시 지울 수 있게 한다. 키를 지운 뒤 설정을 쓰지 못해도 목록(설정 파일)에 연결이 남아 다시 지울 수 있다
+    #[test]
+    fn removing_a_connection_changes_nothing_when_its_key_cannot_be_deleted() {
+        let dir = fresh("remove");
+        let store = SecretStore::File(dir.join("secrets.json"));
+        let mut settings = LocalSettings { llm: vec![conn("a", "openai-compatible"), conn("b", "ollama")], default_llm: "a".into(), ..Default::default() };
+        settings.agents.insert("claude".into(), AgentSettings { llm: "a".into(), ..Default::default() });
+        settings.cached_models.insert("a".into(), vec![ModelInfo { id: "m".into(), label: String::new(), context: None }]);
+        settings.favorite_models.push(FavoriteModel { agent_id: "claude".into(), llm_id: "a".into(), model: "m".into(), effort: ReasoningEffort::Medium });
+        save_to(&dir, &settings).unwrap();
+        store.set("a", "sk-a").unwrap();
+
+        // 키 파일을 고쳐 쓰지 못하게 한다(옆에 쓰는 임시 파일 자리에 폴더가 있다): 키체인이 지우기를 거부한 것과 같다
+        std::fs::create_dir_all(dir.join("secrets.tmp")).unwrap();
+        let err = remove_connection_in(&dir, &store, "a").unwrap_err();
+        assert_eq!(load_from(&dir), settings, "목록 · 기본 연결 · 즐겨찾기 · 에이전트가 쓰는 연결을 바꾸지 않는다");
+        assert_eq!(store.get("a").unwrap().as_deref(), Some("sk-a"), "키도 남아 다시 지울 수 있다");
+        // 화면은 키를 다시 읽지 않는다(바뀐 것이 없고, 키체인이 접근을 또 묻지 않게)
+        assert!(!err.key_removed);
+        assert!(err.message.contains("연결은 지우지 않고 그대로 두었습니다") && err.message.contains(store.describe()) && err.message.ends_with("다시 지우십시오."), "{err:?}");
+        std::fs::remove_dir_all(dir.join("secrets.tmp")).unwrap();
+
+        // 키는 지웠는데 설정 파일을 쓰지 못했다: 연결은 목록에 남고(파일 그대로) 키만 없다. 다시 지우면 마저 지운다
+        std::fs::create_dir_all(dir.join("connections.tmp")).unwrap();
+        let err = remove_connection_in(&dir, &store, "a").unwrap_err();
+        assert_eq!(load_from(&dir), settings);
+        assert_eq!(store.get("a").unwrap(), None);
+        // 키는 지웠으므로 화면은 키 자리를 다시 읽는다
+        assert!(err.key_removed && err.message.contains("키는 지웠지만 연결은 목록에 남았습니다"), "{err:?}");
+        std::fs::remove_dir_all(dir.join("connections.tmp")).unwrap();
+
+        let saved = remove_connection_in(&dir, &store, "a").unwrap();
+        assert_eq!(load_from(&dir), saved, "돌려준 설정이 파일과 같다(화면 목록을 이것으로 맞춘다)");
+        assert_eq!(saved.llm.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert_eq!(saved.default_llm, "b", "기본 연결은 남은 첫 연결로");
+        assert!(saved.favorite_models.is_empty() && !saved.cached_models.contains_key("a") && saved.agent("claude").llm.is_empty(), "{saved:?}");
+        assert_eq!(store.get("a").unwrap(), None);
+
+        // 이미 지운 연결은 기본으로 정하지 않는다(기본 연결이 없는 연결을 가리키지 않게)
+        let mut after = saved.clone();
+        assert!(!after.set_default_llm("a"));
+        assert_eq!(after.default_llm, "b");
+        assert!(after.set_default_llm("b"));
     }
 
     /// 운영체제의 키 보관소에 실제로 넣고 읽고 지워 본다. 사용자의 키 보관소를 건드리므로 보통 때는 돌리지 않는다:

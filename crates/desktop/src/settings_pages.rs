@@ -960,8 +960,15 @@ impl LlmSettingsView {
 
     // 이 화면의 저장은 지금 파일의 설정에 바꾼 것만 더한다(`local_settings::update`: 이 화면을 연 뒤 다른 메뉴에서 도는 설계 작업 등이 적은 것을 덮지 않게)
     fn make_default(&mut self, id: String, cx: &mut Context<Self>) {
-        match local_settings::update(|s| s.default_llm = id) {
-            Ok(saved) => self.settings = saved,
+        // 파일에 그 연결이 있을 때만 기본으로 정한다(없는 연결을 가리키지 않게). 목록은 저장한 설정으로 맞춘다
+        let mut found = false;
+        match local_settings::update(|s| found = s.set_default_llm(&id)) {
+            Ok(saved) => {
+                self.settings = saved;
+                if !found {
+                    self.error = Some("그 연결은 이미 지워져 기본으로 정하지 못했습니다.".into());
+                }
+            }
             Err(err) => self.error = Some(err),
         }
         cx.notify();
@@ -993,28 +1000,23 @@ impl LlmSettingsView {
         self.error = None;
         ui::run(
             cx,
-            move || {
-                let settings = local_settings::update(|settings| {
-                    settings.llm.retain(|c| c.id != id);
-                    settings.cached_models.remove(&id);
-                    settings.favorite_models.retain(|f| f.llm_id != id);
-                    if settings.default_llm == id {
-                        settings.default_llm = settings.llm.first().map(|c| c.id.clone()).unwrap_or_default();
-                    }
-                    for agent in settings.agents.values_mut() {
-                        if agent.llm == id {
-                            agent.llm.clear();
-                        }
-                    }
-                })?;
-                SecretStore::current().delete(&id)?;
-                Ok(settings)
-            },
+            // 키를 먼저 지우고, 지운 뒤에만 설정에서 연결을 뺀다(키를 지우지 못하면 설정을 그대로 둔다)
+            move || Ok(local_settings::remove_connection(&id)),
             |this, res, cx| match res {
-                Ok(settings) => {
+                Ok(Ok(settings)) => {
                     this.settings = settings;
                     this.notice = Some("연결과 그 키를 지웠습니다.".into());
                     this.refresh(cx);
+                }
+                Ok(Err(failed)) => {
+                    // 지우지 못했으면 지금 파일의 설정으로 목록을 맞춘다
+                    this.settings = local_settings::load();
+                    this.notice = None;
+                    this.error = Some(failed.message);
+                    // 키를 지웠을 때만 키 자리를 다시 읽는다. 키를 지우지 못했으면 바뀐 것이 없다(다시 읽으면 키체인이 접근을 또 묻고, 거부하면 남은 키를 '키 없음'으로 보인다)
+                    if failed.key_removed {
+                        this.refresh(cx);
+                    }
                 }
                 Err(err) => this.error = Some(err),
             },
@@ -1093,15 +1095,10 @@ impl LlmSettingsView {
             .children(rows)
     }
 
-    fn connection_row(&self, ix: usize, c: &Connection, cx: &mut Context<Self>) -> Div {
+    fn connection_row(&self, ix: usize, c: &Connection, store: &SecretStore, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let preset = c.preset().map_or("", |p| p.label);
-        let key = match self.keys.get(&c.id) {
-            Some(KeySource::Stored) => "키체인 저장됨".to_string(),
-            Some(KeySource::Env(name)) => format!("환경 변수 {name}"),
-            _ if c.preset().is_some_and(|p| p.needs_key) => "키 없음".to_string(),
-            _ => "키 불필요".to_string(),
-        };
+        let key = key_place(self.keys.get(&c.id), store, c.preset().is_some_and(|p| p.needs_key));
         let cached_cnt = self.settings.cached_models.get(&c.id).map(Vec::len).unwrap_or(0);
         let model = if c.model.is_empty() { "모델을 정하지 않음".to_string() } else { c.model.clone() };
         let mut info = v_flex()
@@ -1236,6 +1233,16 @@ impl LlmSettingsView {
     }
 }
 
+/// 연결 줄에 적는 키의 자리. 넣어 둔 키는 실제로 둔 보관소(운영체제의 키 보관소, `FEEDEV_SECRET_STORE=file` 이면 파일)를 머리말과 같은 이름으로 적는다
+fn key_place(source: Option<&KeySource>, store: &SecretStore, needs_key: bool) -> String {
+    match source {
+        Some(KeySource::Stored) => format!("{}에 저장됨", store.describe()),
+        Some(KeySource::Env(name)) => format!("환경 변수 {name}"),
+        _ if needs_key => "키 없음".to_string(),
+        _ => "키 불필요".to_string(),
+    }
+}
+
 fn describe_outcome(outcome: llm_client::TestOutcome) -> String {
     let reply = outcome.reply;
     let seconds = outcome.millis as f64 / 1000.0;
@@ -1255,7 +1262,7 @@ fn describe_outcome(outcome: llm_client::TestOutcome) -> String {
 impl Render for LlmSettingsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = SecretStore::current();
-        let rows: Vec<Div> = self.settings.llm.iter().enumerate().map(|(ix, c)| self.connection_row(ix, c, cx)).collect();
+        let rows: Vec<Div> = self.settings.llm.iter().enumerate().map(|(ix, c)| self.connection_row(ix, c, &store, cx)).collect();
         let mut page = ui::page("local-llm", crate::app::LOCAL_LLM_LABEL, cx)
             .child(note(format!("이 컴퓨터에서 쓰는 모델 연결과 기본 추론 설정입니다. 서버에 올라가지 않으며, API 키는 {}에 안전하게 보관합니다.", store.describe()), cx))
             .children(self.error.as_ref().map(|e| error_banner(e, cx)))
@@ -1756,5 +1763,29 @@ mod readiness_tests {
         let _ = std::fs::create_dir_all(&empty);
         assert!(usable_agents(&LocalSettings::default(), &[empty.clone()]).is_empty());
         let _ = std::fs::remove_dir_all(&empty);
+    }
+}
+
+#[cfg(test)]
+mod llm_connection_tests {
+    // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
+    use super::{KeySource, SecretStore, key_place};
+
+    /// 연결 줄의 키 자리는 실제 보관소를 따른다: 파일 보관소(`FEEDEV_SECRET_STORE=file`)인데 '키체인'이라고 하지 않고, 머리말과 같은 이름을 쓴다
+    #[test]
+    fn the_key_chip_names_the_store_that_holds_the_key() {
+        let file = SecretStore::File(std::env::temp_dir().join("feedev-key-place").join("secrets.json"));
+        let in_file = key_place(Some(&KeySource::Stored), &file, true);
+        assert_eq!(in_file, "이 계정만 읽을 수 있는 파일에 저장됨");
+        assert!(!in_file.contains("키체인"), "{in_file}");
+        assert!(in_file.starts_with(file.describe()), "머리말(API 키는 …에 안전하게 보관합니다)과 같은 이름: {in_file}");
+        let keychain = SecretStore::Keychain;
+        assert_eq!(key_place(Some(&KeySource::Stored), &keychain, true), format!("{}에 저장됨", keychain.describe()));
+        #[cfg(target_os = "macos")]
+        assert_eq!(key_place(Some(&KeySource::Stored), &keychain, false), "macOS 키체인에 저장됨");
+        // 넣어 둔 키가 없을 때는 보관소와 상관없다
+        assert_eq!(key_place(Some(&KeySource::Env("OPENAI_API_KEY")), &file, true), "환경 변수 OPENAI_API_KEY");
+        assert_eq!(key_place(Some(&KeySource::None), &file, true), "키 없음");
+        assert_eq!(key_place(None, &keychain, false), "키 불필요");
     }
 }

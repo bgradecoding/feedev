@@ -371,6 +371,15 @@ async fn main() -> Result<()> {
             let secrets = SecretBox::load(&data_dir, secret_key)?;
             let git = Git::new(&data_dir)?;
             gitapi::clear_stale_syncs(&db).await?;
+            // 가리는 규칙이 넓어지기 전에 저장한 동작 비교 결과를 지금 규칙으로 다시 가려 써 둔다(한 번. 읽을 때도 가리므로 뜨는 것을 기다리게 하지 않는다)
+            let rehide = db.clone();
+            tokio::spawn(async move {
+                match backend_ade::rehide_saved_secrets(&rehide).await {
+                    Ok(0) => {}
+                    Ok(count) => println!("동작 비교 결과 {count}건의 비밀값을 지금 규칙으로 다시 가렸습니다"),
+                    Err(err) => println!("주의: 저장한 동작 비교 결과의 비밀값을 다시 가리지 못했습니다: {}", err.message),
+                }
+            });
             let storage = match storage.as_str() {
                 "local" => Storage::local(data_dir.join("files"))?,
                 "s3" => Storage::s3(s3_bucket, s3_prefix, s3_endpoint).await?,

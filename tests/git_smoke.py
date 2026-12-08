@@ -18,7 +18,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from fake_git_host import ACCOUNTS, BITBUCKET_EMAIL, TOKENS, FakeHost
@@ -85,6 +87,20 @@ def b64(text):
 def remote_show(provider, repo, ref, path):
     done = subprocess.run(['git', '--git-dir', bare(provider, repo), 'show', f'{ref}:{path}'], env=GIT_ENV, capture_output=True, text=True)
     return done.stdout if done.returncode == 0 else None
+
+
+def host_api(provider, method, path, body, token, user=None):
+    """시험용 호스트의 REST API 를 바로 부른다(사람이 호스트에서 하는 일). (상태, 본문)"""
+    headers = {'User-Agent': 'git-smoke', 'Content-Type': 'application/json', 'Accept': 'application/vnd.github+json' if provider == 'github' else 'application/json'}
+    if provider == 'github':
+        headers['X-GitHub-Api-Version'] = '2022-11-28'
+    headers['Authorization'] = f'Basic {b64(f"{user}:{token}")}' if user else f'Bearer {token}'
+    req = urllib.request.Request(f'{BASE}/api/{provider}{path}', data=json.dumps(body).encode(), headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req) as res:
+            return res.status, json.loads(res.read() or b'null')
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read() or b'null')
 
 
 def infra_pr_path(path):
@@ -400,6 +416,51 @@ check('함께 올린 두 변경이 서로 다른 자동 가지(feedev/work-<날�
       [st for st, _ in autos] == [200, 200] and len(set(auto_names)) == 2
       and all(len(n.split('-')) == 4 and n.startswith('feedev/work-') and len(n.split('-')[-1]) == 6 for n in auto_names)
       and all(f'자동 이름 판 {i}' in (remote_show('gitlab', GL, f'refs/heads/{auto_names[i - 1]}', 'AGENTS.md') or '') for i in (1, 2)), autos)
+# 같은 내용을 함께 두 번 보내면(두 번 누름·다시 보냄) 앞 요청이 가지를 올리고 PR 을 만들어 적은 뒤에 뒤 요청이 그 기록을 본다:
+# 가지 이름을 비워도 가지와 PR 은 한 벌이고, 뒤 요청은 앞 결과를 돌려받는다
+work_refs = lambda: set(git('--git-dir', bare('gitlab', GL), 'for-each-ref', '--format=%(refname)', 'refs/heads/feedev').split())
+twice = {'branch': '', 'title': '두 번 누름', 'files': [{'path': 'AGENTS.md', 'contentBase64': b64('# 작업 규칙\n두 번 누른 판\n')}]}
+refs_t, posts_t = work_refs(), gl_posts()
+with ThreadPoolExecutor(max_workers=2) as pool:
+    pair = list(pool.map(lambda _: call('dev', 'POST', W, twice), range(2)))
+check('함께 온 같은 요청은 가지 하나와 PR 하나만 만들고, 둘이 같은 가지·커밋·PR 을 받음(하나는 만듦, 하나는 같음)',
+      [s for s, _ in pair] == [200, 200] and sorted(b.get('outcome', '') for _, b in pair) == ['created', 'same']
+      and len({(b['branch'], b['commit'], b['changeUrl']) for _, b in pair}) == 1 and pair[0][1]['changeUrl']
+      and work_refs() - refs_t == {f"refs/heads/{pair[0][1]['branch']}"} and gl_posts() == posts_t + 1,
+      (pair, sorted(work_refs() - refs_t), gl_posts() - posts_t))
+# PR 만 못 만든 뒤 호스트에서 그 가지가 지워졌다(사람이나 정리 봇): 같은 내용으로 다시 올리면 없는 가지로 PR 을 다시 청하지 않고 가지부터 다시 올린다.
+# 가지 이름을 비웠으면 새 자동 가지로, 이름을 적었으면 그 이름으로 올린다
+gone = {'branch': '', 'title': '지워진 가지', 'files': [{'path': 'AGENTS.md', 'contentBase64': b64('# 작업 규칙\n지워진 가지 판\n')}]}
+fake.fail_changes['gitlab'] = 1
+half_gone = expect('가지 이름을 비우고 올리다 PR 만 실패', 'dev', 'POST', W, 200, gone)
+check('가지만 올라감', half_gone.get('outcome') == 'partial' and remote_head('gitlab', GL, f"refs/heads/{half_gone['branch']}") == half_gone['commit'], half_gone)
+git('--git-dir', bare('gitlab', GL), 'update-ref', '-d', f"refs/heads/{half_gone['branch']}")
+posts_g = gl_posts()
+regone = expect('그 가지가 지워진 뒤 같은 내용으로 다시 올림', 'dev', 'POST', W, 200, gone)
+check('새 자동 가지에 다시 올리고 PR 을 만듦(지워진 가지로 PR 을 다시 청하지 않음)',
+      regone.get('outcome') == 'created' and regone['changeUrl'] and regone['error'] == '' and regone['branch'] != half_gone['branch'] and regone['branch'].startswith('feedev/work-')
+      and remote_head('gitlab', GL, f"refs/heads/{regone['branch']}") == regone['commit'] and gl_posts() == posts_g + 1, regone)
+again_gone = expect('또 같은 내용으로 올림', 'dev', 'POST', W, 200, gone)
+check('새로 올린 가지와 PR 을 돌려줌', again_gone.get('outcome') == 'same' and (again_gone['branch'], again_gone['changeUrl']) == (regone['branch'], regone['changeUrl']), again_gone)
+named_gone = {'branch': 'feedev/work-gone', 'title': '지워진 가지(이름 적음)', 'files': [{'path': 'AGENTS.md', 'contentBase64': b64('# 작업 규칙\n이름을 적은 지워진 가지 판\n')}]}
+fake.fail_changes['gitlab'] = 1
+half_named = expect('가지 이름을 적어 올리다 PR 만 실패', 'dev', 'POST', W, 200, named_gone)
+git('--git-dir', bare('gitlab', GL), 'update-ref', '-d', 'refs/heads/feedev/work-gone')
+renamed = expect('그 가지가 지워진 뒤 같은 내용으로 다시 올림(이름 적음)', 'dev', 'POST', W, 200, named_gone)
+check('같은 가지 이름으로 가지를 다시 올리고 PR 을 만듦',
+      half_named.get('outcome') == 'partial' and renamed.get('outcome') == 'created' and renamed['branch'] == 'feedev/work-gone' and renamed['changeUrl'] and renamed['error'] == ''
+      and remote_head('gitlab', GL, 'refs/heads/feedev/work-gone') == renamed['commit'], (half_named, renamed))
+# PR 만 못 만든 기록을 같은 내용으로 함께 두 번 다시 올려도 PR 은 한 번만 청하고 둘이 같은 PR 을 받는다(앞 요청이 적은 PR 주소가 지워지지 않음)
+retry_twice = {'branch': 'feedev/work-twice', 'title': '두 번 다시 올림', 'files': [{'path': 'AGENTS.md', 'contentBase64': b64('# 작업 규칙\n두 번 다시 올린 판\n')}]}
+fake.fail_changes['gitlab'] = 1
+half_twice = expect('PR 만 못 만든 기록을 남김', 'dev', 'POST', W, 200, retry_twice)
+posts_r = gl_posts()
+with ThreadPoolExecutor(max_workers=2) as pool:
+    retried = list(pool.map(lambda _: call('dev', 'POST', W, retry_twice), range(2)))
+check('함께 온 다시 올리기는 PR 을 한 번만 만들고 둘이 같은 PR 을 받으며, 그 뒤에도 기록에 그 PR 이 남음',
+      half_twice.get('outcome') == 'partial' and [s for s, _ in retried] == [200, 200] and sorted(b.get('outcome', '') for _, b in retried) == ['created', 'same']
+      and len({b['changeUrl'] for _, b in retried}) == 1 and retried[0][1]['changeUrl'] and gl_posts() == posts_r + 1
+      and (lambda s: s.get('outcome') == 'same' and s['changeUrl'] == retried[0][1]['changeUrl'])(call('dev', 'POST', W, retry_twice)[1]), (half_twice, retried, gl_posts() - posts_r))
 # 다른 사람이 같은 가지에 같은 내용을 이미 올렸으면 앞 결과를 돌려주되, '같은 가지 이름으로 다시 올리라'고 하지 않고 새 가지 이름을 권한다
 # (고쳐서 같은 가지로 올리면 그 사람의 가지라 막히므로)
 pushes_d, posts_d = receives(), gl_posts()
@@ -420,6 +481,42 @@ check('병합된 PR 을 따라가지 않고 새 PR 을 만들며 병합된 기�
       reused.get('outcome') == 'created' and reused['branch'] == 'feedev/work-resp-2' and reused['changeUrl'] and reused['changeUrl'] != own['changeUrl']
       and git('--git-dir', bare('gitlab', GL), 'rev-parse', f"{reused['commit']}^") == gl_merged and remote_head('gitlab', GL, 'refs/heads/feedev/work-resp-2') == reused['commit']
       and '병합 뒤 개발자 판' in (remote_show('gitlab', GL, reused['commit'], 'AGENTS.md') or '') and '관리자 보완판' in (remote_show('gitlab', GL, 'refs/heads/main', 'AGENTS.md') or ''), reused)
+# ---- 호스트에서 직접 만든 병합 요청: PR 만 못 만든 뒤 안내대로 사람이 호스트에서 만들었으면, 다시 청할 때 호스트가 '이미 있음'으로 거절한다.
+# 그때 그 가지의 열린 요청을 찾아 기록에 주소·번호를 적는다(같은 내용을 다시 올렸으면 '같음', 가지를 새 내용으로 바꿨으면 '바꿈')
+hand = lambda branch, text: {'branch': branch, 'title': '호스트에서 만든 요청', 'files': [{'path': 'AGENTS.md', 'contentBase64': b64(f'# 작업 규칙\n{text}\n')}]}
+gl_looks = lambda repo: [e for e in fake.log if e['provider'] == 'gitlab' and e['method'] == 'GET' and e['path'] == f'/projects/{repo}/merge_requests']
+fake.fail_changes['gitlab'] = 1
+half_hand = expect('PR 만 못 만든 기록을 남김(그 뒤 사람이 호스트에서 직접 만듦)', 'dev', 'POST', W, 200, hand('feedev/work-hand', '호스트에서 요청을 만든 판'))
+check('가지만 올라감(호스트에서 만들 갈래)', half_hand.get('outcome') == 'partial' and half_hand['changeUrl'] == '' and remote_head('gitlab', GL, 'refs/heads/feedev/work-hand') == half_hand['commit'], half_hand)
+hand_url, hand_number = fake.open_on_host('gitlab', GL, 'feedev/work-hand', 'main', '사람이 호스트에서 만든 요청')
+twin = host_api('gitlab', 'POST', f"/projects/{urllib.parse.quote(GL, safe='')}/merge_requests", {'source_branch': 'feedev/work-hand', 'target_branch': 'main', 'title': '같은 가지의 둘째 요청'}, renewed)
+check('시험용 호스트도 실제 호스트처럼 같은 가지의 열린 요청이 있으면 새로 만들지 않고 거절함(GitLab 409)', twin[0] == 409 and 'already exists' in json.dumps(twin[1]), twin)
+pushes_h, posts_h, looks_h = receives(), gl_posts(), len(gl_looks(GL))
+found = expect('호스트에서 요청을 직접 만든 뒤 같은 내용으로 다시 올림', 'dev', 'POST', W, 200, hand('feedev/work-hand', '호스트에서 요청을 만든 판'))
+check("호스트가 거절하면 그 가지의 열린 요청을 찾아 주소·번호를 적고 '같음'으로 알림(부분 실패·오류가 아니고 가지는 다시 올리지 않음)",
+      found.get('outcome') == 'same' and (found['changeUrl'], found['changeNumber'], found['error'], found['commit']) == (hand_url, hand_number, '', half_hand['commit'])
+      and '호스트에 이미 열려 있는 병합 요청을 찾아 연결했습니다' in found.get('nextStep', '') and receives() == pushes_h and gl_posts() == posts_h + 1, found)
+look = (gl_looks(GL)[looks_h:] or [{}])[-1]
+check('찾을 때 GitLab 문서의 거르기(열림·그 가지·기준 가지)로 물음',
+      len(gl_looks(GL)) == looks_h + 1 and urllib.parse.parse_qs(look.get('query', '')) == {'state': ['opened'], 'source_branch': ['feedev/work-hand'], 'target_branch': ['main']} and look.get('auth') == 'bearer', look)
+again_hand = expect('또 같은 내용으로 올림(찾은 요청)', 'dev', 'POST', W, 200, hand('feedev/work-hand', '호스트에서 요청을 만든 판'))
+check('기록에 적힌 요청을 돌려주고 호스트에 다시 청하지도 묻지도 않음', again_hand.get('outcome') == 'same' and again_hand['changeUrl'] == hand_url and gl_posts() == posts_h + 1 and len(gl_looks(GL)) == looks_h + 1, again_hand)
+fake.fail_changes['gitlab'] = 1
+half_next = expect('이름을 적은 가지에 올리다 PR 만 실패(그 뒤 사람이 호스트에서 직접 만듦)', 'dev', 'POST', W, 200, hand('feedev/work-hand-next', '첫 판'))
+next_url, next_number = fake.open_on_host('gitlab', GL, 'feedev/work-hand-next', 'main', '사람이 호스트에서 만든 요청')
+pushes_n, posts_n = receives(), gl_posts()
+moved = expect('호스트에서 요청을 만든 뒤 고친 내용을 같은 가지로 올림', 'dev', 'POST', W, 200, hand('feedev/work-hand-next', '리뷰 반영판'))
+check("가지를 새 내용으로 바꾸고, 호스트가 거절하면 그 가지의 열린 요청을 찾아 적으며 '바꿈'으로 알림(그 요청이 새 커밋을 따라옴)",
+      half_next.get('outcome') == 'partial' and moved.get('outcome') == 'updated' and (moved['changeUrl'], moved['changeNumber'], moved['error']) == (next_url, next_number, '')
+      and moved['commit'] != half_next['commit'] and remote_head('gitlab', GL, 'refs/heads/feedev/work-hand-next') == moved['commit'] and receives() > pushes_n and gl_posts() == posts_n + 1
+      and '그 병합 요청에 새 내용이 반영되었습니다' in moved.get('nextStep', ''), moved)
+third = expect('또 고쳐 같은 가지로 올림', 'dev', 'POST', W, 200, hand('feedev/work-hand-next', '셋째 판'))
+check('기록에 요청이 있으니 그 요청이 따라오고 호스트에 다시 청하지 않음', third.get('outcome') == 'updated' and third['changeUrl'] == next_url and third['commit'] != moved['commit'] and gl_posts() == posts_n + 1, third)
+posts_p = gl_posts()
+again_pr = expect('그 가지로 [PR 만들기]를 눌러도 새로 만들지 않음', 'dev', 'POST', '/api/projects/git-gl/design/pr', 200, {'branch': 'feedev/work-hand', 'title': '다시 누른 PR 만들기'})
+check("호스트가 거절하면 열린 요청을 찾아 돌려주고 '같음'으로 알림",
+      again_pr.get('outcome') == 'same' and (again_pr['changeUrl'], again_pr['changeNumber'], again_pr['error']) == (hand_url, hand_number, '') and gl_posts() == posts_p + 1
+      and '호스트에 이미 열려 있는 병합 요청을 찾아 연결했습니다' in again_pr.get('nextStep', ''), again_pr)
 expect('저장소에 없는 기준 커밋은 막음', 'dev', 'POST', W, 409, {**work, 'branch': 'feedev/work-unknown', 'baseCommit': 'deadbeefdeadbeef'})
 expect('기준 커밋 형식이 틀리면 거절', 'dev', 'POST', W, 400, {**work, 'branch': 'feedev/work-unknown', 'baseCommit': 'not-a-commit'})
 check('막은 요청은 가지를 만들지 않음', not has_ref('gitlab', GL, 'refs/heads/feedev/work-unknown'))
@@ -471,6 +568,17 @@ done = expect('다시 누르면 요청만 다시 만듦', 'admin', 'POST', f'{Q}
 check('가지를 다시 올리지 않고 풀 리퀘스트가 생김', done['changeUrl'] == f'{BASE}/github/{GH}/pull/1' and done['branch'] == half['branch'] and done['error'] == '' and len([u for u in fake.git_users if u == ('github', 'x-access-token', 'receive')]) == pushes, done)
 pr = [e for e in fake.log if e['provider'] == 'github' and e['method'] == 'POST'][-1]
 check('풀 리퀘스트의 주소와 본문이 GitHub 문서의 모양', pr['path'] == f'/repos/{GH}/pulls' and pr['auth'] == 'bearer' and pr['body']['head'] == done['branch'] and pr['body']['base'] == 'main' and sid in pr['body']['title'], pr)
+twin = host_api('github', 'POST', f'/repos/{GH}/pulls', {'title': '같은 가지의 둘째 PR', 'head': done['branch'], 'base': 'main'}, gh_token)
+check('시험용 호스트도 같은 가지의 열린 PR 이 있으면 거절함(GitHub 422)', twin[0] == 422 and 'already exists' in json.dumps(twin[1]), twin)
+gh_posts = lambda: len([e for e in fake.log if e['provider'] == 'github' and e['method'] == 'POST'])
+gh_looks = lambda: [e for e in fake.log if e['provider'] == 'github' and e['method'] == 'GET' and e['path'] == f'/repos/{GH}/pulls']
+posts_gh, looks_gh = gh_posts(), len(gh_looks())
+gh_found = expect('PR 이 열려 있는 가지로 [PR 만들기]를 눌러도 새로 만들지 않음(GitHub)', 'admin', 'POST', '/api/projects/git-gh/design/pr', 200, {'branch': done['branch'], 'title': '다시 누른 PR 만들기'})
+gh_look = gh_looks()[looks_gh:]
+check("호스트가 거절하면 그 가지의 열린 PR 을 찾아 돌려주고 '같음'으로 알림(GitHub)",
+      gh_found.get('outcome') == 'same' and (gh_found['changeUrl'], gh_found['changeNumber'], gh_found['error']) == (done['changeUrl'], done['changeNumber'], '') and gh_posts() == posts_gh + 1, gh_found)
+check('찾을 때 GitHub 문서의 거르기(열림·소유자:가지·기준 가지)로 물음',
+      len(gh_look) == 1 and urllib.parse.parse_qs(gh_look[0]['query']) == {'state': ['open'], 'head': [f"acme:{done['branch']}"], 'base': ['main']} and gh_look[0]['auth'] == 'bearer', gh_look)
 
 # ---- 기존 코드 저장소를 쓰임 '설계 원본'으로 넣었을 때 ---------------------------------
 expect('폴더 없이 프로젝트 git-legacy 를 만듦', 'admin', 'POST', '/api/projects', 201, {'slug': 'git-legacy', 'name': '레거시 연결 시험'})
@@ -518,6 +626,17 @@ check('파일이 그 폴더 아래에 놓임', changed == [f'design-review/data/
 pr = [e for e in fake.log if e['provider'] == 'bitbucket' and e['method'] == 'POST'][-1]
 check('풀 리퀘스트의 주소와 본문이 Bitbucket 문서의 모양(API 토큰은 Basic 으로)', pr['path'] == f'/repositories/{BB}/pullrequests' and pr['auth'] == 'basic' and pr['body']['source']['branch']['name'] == pub['branch'] and pr['body']['destination']['branch']['name'] == 'main' and sid in pr['body']['title'], pr)
 check('접근 토큰의 계정 확인은 Bearer 로 물었음', any(e['provider'] == 'bitbucket' and e['path'] == '/user' and e['auth'] == 'bearer' for e in fake.log))
+twin = host_api('bitbucket', 'POST', f'/repositories/{BB}/pullrequests', {'title': '같은 가지의 둘째 PR', 'source': {'branch': {'name': pub['branch']}}, 'destination': {'branch': {'name': 'main'}}}, bb_api, user=BITBUCKET_EMAIL)
+check('시험용 호스트도 같은 가지의 열린 PR 이 있으면 거절함(Bitbucket 400)', twin[0] == 400 and 'open' in json.dumps(twin[1]), twin)
+bb_posts = lambda: len([e for e in fake.log if e['provider'] == 'bitbucket' and e['method'] == 'POST'])
+bb_looks = lambda: [e for e in fake.log if e['provider'] == 'bitbucket' and e['method'] == 'GET' and e['path'] == f'/repositories/{BB}/pullrequests']
+posts_bb, looks_bb = bb_posts(), len(bb_looks())
+bb_found = expect('PR 이 열려 있는 가지로 [PR 만들기]를 눌러도 새로 만들지 않음(Bitbucket)', 'admin', 'POST', '/api/projects/git-bb/design/pr', 200, {'branch': pub['branch'], 'title': '다시 누른 PR 만들기'})
+bb_look = bb_looks()[looks_bb:]
+check("호스트가 거절하면 그 가지의 열린 PR 을 찾아 돌려주고 '같음'으로 알림(Bitbucket)",
+      bb_found.get('outcome') == 'same' and (bb_found['changeUrl'], bb_found['changeNumber'], bb_found['error']) == (pub['changeUrl'], pub['changeNumber'], '') and bb_posts() == posts_bb + 1, bb_found)
+check('찾을 때 Bitbucket 문서의 거르기(열림·q 로 가지와 기준 가지)로 물음(API 토큰은 Basic 으로)',
+      len(bb_look) == 1 and urllib.parse.parse_qs(bb_look[0]['query']) == {'state': ['OPEN'], 'q': [f'source.branch.name="{pub["branch"]}" AND destination.branch.name="main"']} and bb_look[0]['auth'] == 'basic', bb_look)
 
 # ---- 인프라 · 배포 준비: 인프라 파일을 개발 코드 저장소에 PR 로 올리기(UX-63) ---------------------------
 IP = '/api/projects/infra-pr'
@@ -849,7 +968,43 @@ check('작업본 기준을 읽지 못했다고 알리고 원본 형식을 고치
 check('버전 기준 요약은 그대로 받음', call('dev', 'GET', f'{SP}/infra/readiness?version=v0.4')[1].get('version') == 'v0.4')
 open(same_model, 'w', encoding='utf-8').write(good_model)
 check('작업본을 되돌리면 다시 받음', call('dev', 'GET', f'{SP}/infra/readiness')[1].get('version') == 'work')
-for rid in (copy_repo['id'], same_repo['id']):
+# 호스트에서 직접 만든 인프라 PR: PR 만 못 만든 뒤 사람이 호스트에서 만들었으면, 다시 청할 때 호스트가 거절한다. 그 가지의 열린 PR 을 찾아 기록에 적는다
+# (같은 내용을 다시 누르면 '같음', 작업본을 고쳐 같은 가지로 올리면 '바꿈'). 앞 기록과 섞이지 않게 새 개발 코드 저장소에서 한다
+FOUND_APP = 'acme/infra-found'
+git('clone', '-q', '--bare', same_src, bare('gitlab', FOUND_APP))
+found_repo = expect('호스트에서 PR 을 직접 만들 개발 코드 저장소를 넣음', 'admin', 'POST', f'{SP}/git/repos', 201, {'connectionId': same_conn['id'], 'role': 'code', 'path': FOUND_APP})
+check('받아 옴(infra-found)', wait_ready('infra-same', found_repo['id'])['state'] == 'ready')
+fake.fail_changes['gitlab'] = 1
+half_f = expect('인프라 PR 만 못 만든 기록을 남김(그 뒤 사람이 호스트에서 직접 만듦)', 'dev', 'POST', f'{SP}/infra/pr', 200, {'version': 'v0.4', 'repoId': found_repo['id']})
+check('가지만 올라감(infra-found)', half_f['branch'] == 'feedev/infra-v0.4' and half_f['changeUrl'] == '' and '만들지 못했습니다' in half_f['error'] and remote_head('gitlab', FOUND_APP, 'refs/heads/feedev/infra-v0.4') == half_f['commit'], half_f)
+f_url, f_number = fake.open_on_host('gitlab', FOUND_APP, 'feedev/infra-v0.4', 'main', '사람이 호스트에서 만든 인프라 PR')
+pushes_f, posts_f, looks_f = receives(), gl_posts(), len(gl_looks(FOUND_APP))
+retry_f = expect('호스트에서 PR 을 만든 뒤 같은 내용으로 다시 누름', 'dev', 'POST', f'{SP}/infra/pr', 200, {'version': 'v0.4', 'repoId': found_repo['id']})
+f_look = gl_looks(FOUND_APP)[looks_f:]
+check('호스트가 거절하면 그 가지의 열린 PR 을 찾아 주소·번호를 적고 오류를 지움(가지는 다시 올리지 않음)',
+      (retry_f['branch'], retry_f['commit'], retry_f['changeUrl'], retry_f['changeNumber'], retry_f['error']) == (half_f['branch'], half_f['commit'], f_url, f_number, '')
+      and receives() == pushes_f and gl_posts() == posts_f + 1
+      and len(f_look) == 1 and urllib.parse.parse_qs(f_look[0]['query']) == {'state': ['opened'], 'source_branch': ['feedev/infra-v0.4'], 'target_branch': ['main']}, (retry_f, f_look))
+again_f = expect('또 누름(찾은 인프라 PR)', 'dev', 'POST', f'{SP}/infra/pr', 200, {'version': 'v0.4', 'repoId': found_repo['id']})
+check('기록에 적힌 PR 을 돌려주고 호스트에 다시 청하지 않음', again_f == retry_f and gl_posts() == posts_f + 1, again_f)
+m = json.load(open(same_model))
+m['services'].append({'id': 'archive', 'label': '보관 작업', 'desc': '지난 주문 보관'})
+json.dump(m, open(same_model, 'w'), ensure_ascii=False, indent=2)
+fake.fail_changes['gitlab'] = 1
+half_fw = expect('작업본 인프라 PR 만 못 만든 기록(그 뒤 사람이 호스트에서 직접 만듦)', 'dev', 'POST', f'{SP}/infra/pr', 200, {'version': 'work', 'repoId': found_repo['id']})
+fw_url, fw_number = fake.open_on_host('gitlab', FOUND_APP, 'feedev/infra-work', 'main', '사람이 호스트에서 만든 작업본 인프라 PR')
+m['services'].append({'id': 'ledger', 'label': '장부 마감', 'desc': '월말 마감'})
+json.dump(m, open(same_model, 'w'), ensure_ascii=False, indent=2)
+pushes_fw, posts_fw = receives(), gl_posts()
+next_fw = expect('작업본을 고쳐 같은 가지로 다시 올림(infra-found)', 'dev', 'POST', f'{SP}/infra/pr', 200, {'version': 'work', 'repoId': found_repo['id']})
+check('가지를 새 내용으로 바꾸고, 호스트가 거절하면 그 가지의 열린 PR 을 찾아 적음(새 PR 을 만들지 않고 그 PR 이 새 커밋을 따라옴)',
+      half_fw['branch'] == next_fw['branch'] == 'feedev/infra-work' and half_fw['changeUrl'] == '' and (next_fw['changeUrl'], next_fw['changeNumber'], next_fw['error']) == (fw_url, fw_number, '')
+      and next_fw['commit'] != half_fw['commit'] and remote_head('gitlab', FOUND_APP, 'refs/heads/feedev/infra-work') == next_fw['commit'] and receives() > pushes_fw and gl_posts() == posts_fw + 1, next_fw)
+if args.db:
+    audited = subprocess.run(['psql', '-d', args.db, '-Atqc', f"select a.detail->>'outcome' from audit_log a where a.action = 'infra.submit_pr' and a.detail->>'repo' = '{FOUND_APP}' order by a.id"], capture_output=True, text=True)
+    check('감사 기록(infra-found): 부분 실패 · 같음(찾은 PR) · 같음 · 부분 실패 · 바꿈(찾은 PR)', audited.stdout.split() == ['partial', 'same', 'same', 'partial', 'updated'], audited.stdout + audited.stderr)
+open(same_model, 'w', encoding='utf-8').write(good_model)
+for rid in (copy_repo['id'], same_repo['id'], found_repo['id']):
     expect('infra-same 의 저장소를 뺌', 'admin', 'DELETE', f'{SP}/git/repos/{rid}', 200)
 expect('infra-same 의 연결을 지움', 'admin', 'DELETE', f'{SP}/git/connections/{same_conn["id"]}', 200)
 

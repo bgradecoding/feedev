@@ -900,17 +900,21 @@ async fn last_submission_of(db: &PgPool, project: Uuid, repo: Uuid, content_hash
     Ok(latest.filter(|l| l.id == found.id))
 }
 
-/// 올린 뒤 화면에 보일 다음 할 일
-fn next_step_of(outcome: &str, word: &str, version_id: &str) -> String {
+/// 올린 뒤 화면에 보일 다음 할 일. `found` 는 병합 요청을 새로 만들지 않고, 그 가지에 이미 열려 있던 요청(호스트에서 직접 만든 것 등)을 찾아 이은 때다
+fn next_step_of(outcome: &str, word: &str, version_id: &str, found: bool) -> String {
     let after_merge = if version_id.is_empty() {
         "호스트에서 병합한 뒤 [저장소]에서 설계 원본 저장소를 동기화하면 설계 검토에 반영됩니다".to_string()
     } else {
         format!("호스트에서 병합한 뒤 [저장소]에서 설계 원본 저장소를 동기화하면 새 버전 {version_id} 이 설계 검토에 보입니다")
     };
-    match outcome {
-        "partial" => format!("가지는 올라갔습니다. 같은 내용으로 다시 올리면 가지는 그대로 두고 {word}만 다시 만듭니다(호스트에서 직접 만들어도 됩니다)"),
-        "same" => format!("같은 내용을 이미 올렸습니다. 리뷰를 반영하려면 고친 뒤 같은 가지 이름으로 다시 올리십시오. 열린 {word}에 새 내용이 반영됩니다. {after_merge}"),
-        "updated" => format!("열린 {word}에 새 내용이 반영되었습니다. {after_merge}"),
+    let found_line = format!("호스트에 이미 열려 있는 {} 찾아 연결했습니다", object_word(word));
+    match (outcome, found) {
+        ("partial", _) => format!("가지는 올라갔습니다. 같은 내용으로 다시 올리면 가지는 그대로 두고 {word}만 다시 만듭니다(호스트에서 직접 만들어도 됩니다)"),
+        ("same", true) => format!("{found_line}. 리뷰를 반영하려면 고친 뒤 같은 가지 이름으로 다시 올리십시오. 열린 {word}에 새 내용이 반영됩니다. {after_merge}"),
+        ("same", false) => format!("같은 내용을 이미 올렸습니다. 리뷰를 반영하려면 고친 뒤 같은 가지 이름으로 다시 올리십시오. 열린 {word}에 새 내용이 반영됩니다. {after_merge}"),
+        ("updated", true) => format!("{found_line}. 그 {word}에 새 내용이 반영되었습니다. {after_merge}"),
+        ("updated", false) => format!("열린 {word}에 새 내용이 반영되었습니다. {after_merge}"),
+        (_, true) => format!("{found_line}. {after_merge}"),
         _ => after_merge,
     }
 }
@@ -925,32 +929,73 @@ pub(crate) fn object_word(word: &str) -> String {
     format!("{word}{}", if batchim { "을" } else { "를" })
 }
 
-/// 호스트에 병합 요청을 만든다. 가지는 이미 올라가 있다. 만들지 못하면 (빈 주소, 빈 번호, 까닭)을 돌려준다(부분 실패)
-async fn request_change(state: &Shared, target: &RepoTarget, branch: &str, title: &str, details: &str) -> (String, String, String) {
-    let word = target.connection.host.provider.change_word();
-    let change = NewChange { repo: &target.path, source: branch, target: &target.branch, title, body: details };
-    match state.hosts.create_change(&target.connection.host, &target.connection.cred, &change).await {
-        Ok(c) => (c.url, c.number, String::new()),
-        Err(err) => (String::new(), String::new(), format!("가지는 올렸지만 {} 만들지 못했습니다: {}", object_word(word), err.message)),
+/// 병합 요청을 만든(또는 찾은) 결과. 만들지 못했으면 주소·번호가 비고 `error` 에 까닭이 있다(부분 실패)
+struct Opened {
+    url: String,
+    number: String,
+    error: String,
+    /// 새로 만들지 않고 그 가지에 이미 열려 있던 요청(호스트에서 직접 만든 것 등)을 찾아 이은 것
+    found: bool,
+}
+
+impl Opened {
+    /// 이번에 한 일: 주소가 없으면 부분 실패(`partial`), 이미 열려 있던 요청을 찾았으면 `found_as`
+    /// (같은 내용을 다시 올렸으면 `same`, 가지를 새 내용으로 바꿨으면 `updated`. 그 요청이 새 커밋을 따라온다), 아니면 새로 만듦(`created`)
+    fn outcome(&self, found_as: &'static str) -> &'static str {
+        if self.url.is_empty() {
+            "partial"
+        } else if self.found {
+            found_as
+        } else {
+            "created"
+        }
     }
 }
 
-/// 병합 요청을 만들고 그 결과를 올린 기록에 적는다. 실패하면 부분 실패(`partial`)로 알린다
-async fn open_change(state: &Shared, target: &RepoTarget, row: Uuid, branch: &str, title: &str, details: &str) -> AppResult<(String, String, String)> {
-    let (url, number, error) = request_change(state, target, branch, title, details).await;
-    sqlx::query("update design_submissions set change_url = $2, change_number = $3, error = $4 where id = $1").bind(row).bind(&url).bind(&number).bind(&error).execute(&state.db).await?;
-    Ok((url, number, error))
+/// 호스트에 병합 요청을 만든다. 가지는 이미 올라가 있다. 그 가지에 열린 요청이 이미 있어 호스트가 거절하면(호스트에서 직접 만든 것 등)
+/// 그 요청을 찾아 돌려준다(`found`). 만들지도 찾지도 못하면 빈 주소·번호와 까닭을 돌려준다(부분 실패)
+async fn request_change(state: &Shared, target: &RepoTarget, branch: &str, title: &str, details: &str) -> Opened {
+    let word = target.connection.host.provider.change_word();
+    let change = NewChange { repo: &target.path, source: branch, target: &target.branch, title, body: details };
+    match state.hosts.create_change(&target.connection.host, &target.connection.cred, &change).await {
+        Ok(c) => Opened { url: c.url, number: c.number, error: String::new(), found: c.existing },
+        Err(err) => Opened { url: String::new(), number: String::new(), error: format!("가지는 올렸지만 {} 만들지 못했습니다: {}", object_word(word), err.message), found: false },
+    }
+}
+
+/// 병합 요청을 만들고(또는 그 가지에 이미 열린 요청을 찾고) 그 결과를 올린 기록에 적는다. 실패하면 부분 실패(`partial`)로 알린다.
+/// 만들지 못했어도 기록에 이미 적힌 요청 주소(그 사이 [PR만 다시 만들기] 등으로 만든 것)는 지우지 않는다. 기록에 남은 결과를 돌려준다
+async fn open_change(state: &Shared, target: &RepoTarget, row: Uuid, branch: &str, title: &str, details: &str) -> AppResult<Opened> {
+    let opened = request_change(state, target, branch, title, details).await;
+    let saved = sqlx::query(
+        "update design_submissions set \
+         change_url = case when $2 = '' then change_url else $2 end, \
+         change_number = case when $2 = '' then change_number else $3 end, \
+         error = case when $2 = '' and change_url <> '' then error else $4 end \
+         where id = $1 returning change_url, change_number, error",
+    )
+    .bind(row)
+    .bind(&opened.url)
+    .bind(&opened.number)
+    .bind(&opened.error)
+    .fetch_optional(&state.db)
+    .await?;
+    Ok(match saved {
+        Some(saved) => Opened { url: saved.get("change_url"), number: saved.get("change_number"), error: saved.get("error"), found: opened.found },
+        None => opened,
+    })
 }
 
 /// 로컬 작업 공간에서 고친 설계 변경분(`design/`, 선택적 새 버전 `versions/<v>/`, 선택적 `data/responses/<세션>.json`)을
 /// 서버에서 다시 검사한 뒤 가지에 커밋해 올리고 병합 요청(풀 리퀘스트)을 만든다.
 /// - 검사는 실제로 커밋할 트리(원격 기준 가지의 맨 끝 + 제출 파일)로 한다
 /// - 작업 공간을 받은 뒤(`baseCommit`) 원격에서 바뀐 파일이 제출 파일과 겹치면 막는다(동료의 변경을 되돌리지 않게)
-/// - 같은 가지에 다시 올리면: 같은 내용이면 앞 결과를 돌려주고(병합 요청만 못 만들었으면 요청만 다시 만든다),
+/// - 같은 가지에 다시 올리면: 같은 내용이면 앞 결과를 돌려주고(병합 요청만 못 만들었으면 요청만 다시 만든다. 그 사이 가지가 지워졌으면 가지부터 다시 올린다),
 ///   가지 머리가 이 사람이 이 도구로 올린 커밋이면 새 내용으로 바꾼다(열린 병합 요청이 따라온다).
 ///   다른 사람이 이 도구로 올린 커밋이면 막는다(새 가지 이름을 권한다). 다만 그 커밋이 이미 기준 가지에 병합되었으면 빠질 변경이 없으니 새 내용으로 바꾸고 새 요청을 만든다.
 ///   남이 git 으로 올린 커밋이 있으면 막는다
 /// - 가지 이름을 비우면 시각과 짧은 난수 조각으로 새 가지를 만든다(같은 초에 올려도 겹치지 않게)
+/// - 같은 저장소에 함께 온 요청은 하나씩 한다(두 번 눌러도 가지와 요청이 한 벌)
 pub async fn submit_design_work(state: &Shared, user: &AuthUser, ctx: &ProjectCtx, body: SubmitWorkPr) -> AppResult<WorkSubmission> {
     ctx.require(perm::DESIGN_WORK, "설계 작업 PR 올리기")?;
     // 받아 왔지만 아직 설계가 없는 저장소에도 첫 설계를 올릴 수 있다. 아직 받아 오지 못했으면 검토 화면과 같은 글로 알린다
@@ -1037,32 +1082,41 @@ pub async fn submit_design_work(state: &Shared, user: &AuthUser, ctx: &ProjectCt
         }
     }
 
-    // 같은 내용을 이미 올렸다(가지 이름을 비웠으면 어느 가지든): 앞 결과를 돌려준다. 병합 요청만 못 만들었으면 요청만 다시 만든다
+    let dir = state.repo_dir(ctx.id, repo_id);
+    let remote = target.connection.remote(&target.path);
+    // 함께 온 같은 요청(두 번 누름·다시 보냄)이 서로의 기록을 못 본 채 가지와 병합 요청을 두 벌 만들거나 앞 결과를 덮어쓰지 않게,
+    // 같은 내용을 찾는 것부터 가지를 올리고 병합 요청을 만들어 적는 것까지 이 저장소의 잠금 안에서 한다
+    let lock = state.repo_lock(repo_id);
+    let _git = lock.lock().await;
+
+    // 같은 내용을 이미 올렸다(가지 이름을 비웠으면 어느 가지든): 앞 결과를 돌려준다. 병합 요청만 못 만들었으면 요청만 다시 만든다.
+    // 다만 그 사이 가지가 지워졌거나 남이 바꿨으면 요청을 만들 수 없으니 아래에서 가지부터 다시 올린다(또는 막는다)
     let earlier = if wanted.is_empty() { last_submission_of(&state.db, ctx.id, repo_id, &content_hash).await? } else { last_submission_on(&state.db, ctx.id, repo_id, wanted).await? };
     if let Some(prev) = earlier.filter(|p| p.content_hash == content_hash) {
-        let (change_url, change_number, error, outcome) = if prev.change_url.is_empty() {
-            let (url, number, error) = open_change(state, &target, prev.id, &prev.branch, &title, &details).await?;
-            let outcome = if url.is_empty() { "partial" } else { "created" };
-            (url, number, error, outcome)
+        let found = if !prev.change_url.is_empty() {
+            Some((Opened { url: prev.change_url.clone(), number: prev.change_number.clone(), error: String::new(), found: false }, "same"))
+        } else if state.git.ls_remote(&remote, Some(&prev.branch)).await.map_err(git_failed)?.branch_commit.as_deref() == Some(prev.commit.as_str()) {
+            // 요청만 다시 만든다. 그 사이 호스트에서 직접 만들었으면 그 요청을 찾아 적는다(같은 내용이라 '같음')
+            let opened = open_change(state, &target, prev.id, &prev.branch, &title, &details).await?;
+            let outcome = opened.outcome("same");
+            Some((opened, outcome))
         } else {
-            (prev.change_url.clone(), prev.change_number.clone(), String::new(), "same")
+            None
         };
-        state.audit(Some(user.id), Some(ctx.id), "design.submit_pr", json!({ "branch": prev.branch, "commit": prev.commit, "changeUrl": change_url, "outcome": outcome })).await;
-        // 다른 사람이 올린 가지면 '같은 가지 이름으로 다시 올리라'고 하지 않는다(고쳐 올리면 그 사람의 가지라 막힌다)
-        let next_step = if outcome == "same" && prev.submitted_by != Some(user.id) {
-            others_same_step(&prev.branch, user_name_of(&state.db, prev.submitted_by).await?.as_deref(), &next_step_of("created", word, version_id))
-        } else {
-            next_step_of(outcome, word, version_id)
-        };
-        return Ok(WorkSubmission { next_step, branch: prev.branch, commit: prev.commit, change_url, change_number, error, outcome: outcome.into() });
+        if let Some((opened, outcome)) = found {
+            state.audit(Some(user.id), Some(ctx.id), "design.submit_pr", json!({ "branch": prev.branch, "commit": prev.commit, "changeUrl": opened.url, "outcome": outcome })).await;
+            // 다른 사람이 올린 가지면 '같은 가지 이름으로 다시 올리라'고 하지 않는다(고쳐 올리면 그 사람의 가지라 막힌다)
+            let next_step = if outcome == "same" && prev.submitted_by != Some(user.id) {
+                others_same_step(&prev.branch, user_name_of(&state.db, prev.submitted_by).await?.as_deref(), &next_step_of("created", word, version_id, opened.found))
+            } else {
+                next_step_of(outcome, word, version_id, opened.found)
+            };
+            return Ok(WorkSubmission { next_step, branch: prev.branch, commit: prev.commit, change_url: opened.url, change_number: opened.number, error: opened.error, outcome: outcome.into() });
+        }
     }
 
     let branch = if wanted.is_empty() { auto_work_branch() } else { wanted.to_string() };
-    let dir = state.repo_dir(ctx.id, repo_id);
-    let remote = target.connection.remote(&target.path);
     let (row, commit, previous, follows) = {
-        let lock = state.repo_lock(repo_id);
-        let _git = lock.lock().await;
         let previous = last_submission_on(&state.db, ctx.id, repo_id, &branch).await?;
         let head = state.git.fetch_tip(&remote, &dir, &target.branch).await.map_err(git_failed)?;
         // 작업 공간을 받은 뒤 기준 가지가 바뀌었고, 바뀐 파일이 올릴 파일과 겹치면 막는다(동료가 먼저 병합한 변경을 되돌리지 않게)
@@ -1217,19 +1271,20 @@ pub async fn submit_design_work(state: &Shared, user: &AuthUser, ctx: &ProjectCt
         (row, commit, previous, follows)
     };
 
-    let (change_url, change_number, error, outcome) = match previous.filter(|_| follows) {
+    let (opened, outcome) = match previous.filter(|_| follows) {
         Some(prev) => {
             sqlx::query("update design_submissions set change_url = $2, change_number = $3 where id = $1").bind(row).bind(&prev.change_url).bind(&prev.change_number).execute(&state.db).await?;
-            (prev.change_url, prev.change_number, String::new(), "updated")
+            (Opened { url: prev.change_url, number: prev.change_number, error: String::new(), found: false }, "updated")
         }
         None => {
-            let (url, number, error) = open_change(state, &target, row, &branch, &title, &details).await?;
-            let outcome = if url.is_empty() { "partial" } else { "created" };
-            (url, number, error, outcome)
+            // 앞 기록에 요청이 없어도(부분 실패 뒤 호스트에서 직접 만듦 등) 그 가지에 열린 요청이 있으면 그 요청이 새 커밋을 따라온다('바꿈')
+            let opened = open_change(state, &target, row, &branch, &title, &details).await?;
+            let outcome = opened.outcome("updated");
+            (opened, outcome)
         }
     };
-    state.audit(Some(user.id), Some(ctx.id), "design.submit_pr", json!({ "branch": branch, "commit": commit, "changeUrl": change_url, "files": prefixed.len(), "outcome": outcome })).await;
-    Ok(WorkSubmission { next_step: next_step_of(outcome, word, version_id), branch, commit, change_url, change_number, error, outcome: outcome.into() })
+    state.audit(Some(user.id), Some(ctx.id), "design.submit_pr", json!({ "branch": branch, "commit": commit, "changeUrl": opened.url, "files": prefixed.len(), "outcome": outcome })).await;
+    Ok(WorkSubmission { next_step: next_step_of(outcome, word, version_id, opened.found), branch, commit, change_url: opened.url, change_number: opened.number, error: opened.error, outcome: outcome.into() })
 }
 
 /// 개발자가 로컬에서 직접 올린(push) 작업 가지에 대해 Git 호스트의 병합 요청(PR/MR)을 만든다
@@ -1251,13 +1306,16 @@ pub async fn create_design_pr(state: &Shared, user: &AuthUser, ctx: &ProjectCtx,
     }
     let description = if body.description.trim().is_empty() { format!("FEEDEV 로컬 작업 공간에서 올린 설계 변경입니다.\n\n- 요청자: {}", user.name) } else { body.description.trim().to_string() };
     let change = NewChange { repo: &target.path, source: branch, target: &target.branch, title: &title, body: &description };
+    // 그 가지에 열린 요청이 이미 있으면(호스트에서 직접 만든 것 등) 그 요청을 돌려받는다
     let created = state.hosts.create_change(&target.connection.host, &target.connection.cred, &change).await?;
     // 이 도구가 올린 가지였으면 그 기록에 요청을 적는다(다시 올릴 때 요청을 또 만들지 않게)
     let last = last_submission_on(&state.db, ctx.id, repo_id, branch).await?;
     if let Some(last) = &last {
         sqlx::query("update design_submissions set change_url = $2, change_number = $3, error = '' where id = $1").bind(last.id).bind(&created.url).bind(&created.number).execute(&state.db).await?;
     }
-    state.audit(Some(user.id), Some(ctx.id), "design.create_pr", json!({ "branch": branch, "changeUrl": created.url })).await;
+    // 이미 열려 있던 요청을 찾았으면 '같음'(새로 만들지 않음)
+    let outcome = if created.existing { "same" } else { "created" };
+    state.audit(Some(user.id), Some(ctx.id), "design.create_pr", json!({ "branch": branch, "changeUrl": created.url, "outcome": outcome })).await;
     let word = target.connection.host.provider.change_word();
     Ok(WorkSubmission {
         branch: branch.to_string(),
@@ -1265,8 +1323,8 @@ pub async fn create_design_pr(state: &Shared, user: &AuthUser, ctx: &ProjectCtx,
         change_url: created.url,
         change_number: created.number,
         error: String::new(),
-        outcome: "created".into(),
-        next_step: next_step_of("created", word, ""),
+        outcome: outcome.into(),
+        next_step: next_step_of(outcome, word, "", created.existing),
     })
 }
 
@@ -1529,9 +1587,10 @@ pub async fn submit_infra(state: &Shared, user: &AuthUser, ctx: &ProjectCtx, rep
             let still_there = tip.as_deref() == Some(prev.commit.as_str());
             known_tip = Some(tip);
             if still_there {
-                let (url, number, error) = request_change(state, &target, &prev.branch, &title, &infra_details(user, &upload, &label, None)).await;
-                sqlx::query("update infra_submissions set change_url = $2, change_number = $3, error = $4 where id = $1").bind(prev.id).bind(&url).bind(&number).bind(retry_hint(error)).execute(&state.db).await?;
-                Some(if url.is_empty() { "partial" } else { "created" })
+                // 요청만 다시 만든다. 그 사이 호스트에서 직접 만들었으면 그 요청을 찾아 적는다(같은 내용이라 '같음')
+                let opened = request_change(state, &target, &prev.branch, &title, &infra_details(user, &upload, &label, None)).await;
+                sqlx::query("update infra_submissions set change_url = $2, change_number = $3, error = $4 where id = $1").bind(prev.id).bind(&opened.url).bind(&opened.number).bind(retry_hint(opened.error.clone())).execute(&state.db).await?;
+                Some(opened.outcome("same"))
             } else {
                 None
             }
@@ -1650,11 +1709,11 @@ pub async fn submit_infra(state: &Shared, user: &AuthUser, ctx: &ProjectCtx, rep
     let (url, number, error, outcome) = match previous.filter(|_| follows) {
         Some(prev) => (prev.change_url, prev.change_number, String::new(), "updated"),
         None => {
-            // 바뀐 파일을 읽지 못했으면 올린 파일 목록을 싣는다
+            // 바뀐 파일을 읽지 못했으면 올린 파일 목록을 싣는다. 그 가지에 열린 요청이 이미 있으면(호스트에서 직접 만든 것 등) 그 요청이 새 커밋을 따라온다('바꿈')
             let listed = Some(changes.as_slice()).filter(|c| !c.is_empty());
-            let (url, number, error) = request_change(state, &target, &branch, &title, &infra_details(user, &upload, &label, listed)).await;
-            let outcome = if url.is_empty() { "partial" } else { "created" };
-            (url, number, retry_hint(error), outcome)
+            let opened = request_change(state, &target, &branch, &title, &infra_details(user, &upload, &label, listed)).await;
+            let outcome = opened.outcome("updated");
+            (opened.url, opened.number, retry_hint(opened.error), outcome)
         }
     };
     sqlx::query("update infra_submissions set change_url = $2, change_number = $3, error = $4 where id = $1").bind(row).bind(&url).bind(&number).bind(&error).execute(&state.db).await?;
@@ -1705,13 +1764,13 @@ mod tests {
         }
         assert!(others_branch_conflict("feedev/x", None).message.contains("다른 사람이 FEEDEV로"));
         // 다른 사람이 같은 가지에 같은 내용을 이미 올렸으면 '같은 가지 이름으로 다시 올리라'고 하지 않는다(고쳐 올리면 막히므로 새 가지 이름을 권한다)
-        let after = next_step_of("created", "PR", "");
+        let after = next_step_of("created", "PR", "", false);
         let step = others_same_step("feedev/login-fix", Some("김개발"), &after);
         for want in ["같은 내용을 다른 사람(김개발)이 가지 feedev/login-fix 에 이미 올렸습니다", "새 가지 이름(예: feedev/login-fix-2)으로 올리십시오", &after] {
             assert!(step.contains(want), "{want}: {step}");
         }
         assert!(!step.contains("같은 가지 이름으로 다시"), "{step}");
-        assert!(next_step_of("same", "PR", "").contains("같은 가지 이름으로 다시 올리십시오"), "본인 가지면 예전 글 그대로");
+        assert!(next_step_of("same", "PR", "", false).contains("같은 가지 이름으로 다시 올리십시오"), "본인 가지면 예전 글 그대로");
         let (a, b) = (auto_work_branch(), auto_work_branch());
         assert_ne!(a, b, "같은 초에 만든 이름도 다름");
         for name in [&a, &b] {
@@ -1719,6 +1778,34 @@ mod tests {
             let tail = name.strip_prefix("feedev/work-").unwrap();
             let parts: Vec<&str> = tail.split('-').collect();
             assert!(parts.len() == 3 && parts[0].len() == 8 && parts[1].len() == 6 && parts[2].len() == 6 && parts[2].bytes().all(|c| c.is_ascii_hexdigit()), "{name}");
+        }
+    }
+
+    /// 그 가지에 이미 열려 있던 요청(호스트에서 직접 만든 것 등)을 찾아 이었으면 새로 만들었다고 하지 않고 찾아 연결했다고 알린다
+    #[test]
+    fn an_open_request_found_on_the_branch_is_reported_as_found_not_made() {
+        let opened = |url: &str, found: bool| Opened { url: url.into(), number: if url.is_empty() { String::new() } else { "7".into() }, error: String::new(), found };
+        assert_eq!(opened("https://host/pr/7", true).outcome("same"), "same", "같은 내용을 다시 올렸는데 열린 요청을 찾음");
+        assert_eq!(opened("https://host/pr/7", true).outcome("updated"), "updated", "새 내용을 올렸고 열린 요청이 새 커밋을 따라옴");
+        assert_eq!(opened("https://host/pr/7", false).outcome("same"), "created", "새로 만듦");
+        assert_eq!(opened("", false).outcome("updated"), "partial", "만들지도 찾지도 못함");
+        let gitlab = Provider::GitLab.change_word();
+        let github = Provider::GitHub.change_word();
+        let same = next_step_of("same", gitlab, "", true);
+        for want in ["호스트에 이미 열려 있는 병합 요청을 찾아 연결했습니다", "같은 가지 이름으로 다시 올리십시오"] {
+            assert!(same.contains(want), "{want}: {same}");
+        }
+        assert!(!same.contains("같은 내용을 이미 올렸습니다"), "{same}");
+        let updated = next_step_of("updated", github, "v-1", true);
+        for want in ["호스트에 이미 열려 있는 풀 리퀘스트를 찾아 연결했습니다", "그 풀 리퀘스트에 새 내용이 반영되었습니다", "새 버전 v-1"] {
+            assert!(updated.contains(want), "{want}: {updated}");
+        }
+        assert!(next_step_of("created", github, "", true).starts_with("호스트에 이미 열려 있는 풀 리퀘스트를 찾아 연결했습니다."));
+        // 찾지 않았으면 예전 글 그대로
+        assert!(next_step_of("same", gitlab, "", false).starts_with("같은 내용을 이미 올렸습니다"));
+        assert!(next_step_of("updated", gitlab, "", false).starts_with("열린 병합 요청에 새 내용이 반영되었습니다"));
+        for outcome in ["created", "same", "updated"] {
+            assert!(!next_step_of(outcome, gitlab, "", false).contains("찾아 연결"), "{outcome}");
         }
     }
 
