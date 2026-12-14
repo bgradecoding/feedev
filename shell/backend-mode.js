@@ -68,7 +68,7 @@ const today = () => {
 };
 
 export function createBackendController(ctx) {
-  const { $, h, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
+  const { $, h, icon, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
 
   const B = {
     bundle: null,
@@ -184,21 +184,17 @@ export function createBackendController(ctx) {
   // 아니면 관리자에게 부탁하라고 알린다
   const workHidden = () =>
     B.bundle?.canChangeSettings
-      ? "작업본이 보이지 않는 프로젝트입니다. 데스크톱 앱의 프로젝트 설정에서 \"작업본(design/)을 내부용 보기에 '작업본' 버전으로 보이기\"를 켜면 작업본에서 계약을 고칠 수 있습니다"
-      : '작업본이 보이지 않는 프로젝트입니다. 프로젝트 관리자에게 작업본 보이기를 켜 달라고 요청하십시오';
+      ? '작업본이 숨겨져 있습니다. 데스크톱 앱의 프로젝트 설정에서 [내부용 보기에 작업본 표시]를 켜세요.'
+      : '작업본이 숨겨져 있습니다. 프로젝트 관리자에게 작업본 표시를 요청하세요.';
   // 위쪽 안내문. 작업본 계약을 고친다는 말은 지금 그 일을 할 수 있을 때만(작업본이 있고 고칠 권한이 있을 때) 한다
-  const HINT_VIEW = '백엔드 API 모드 · 화면 요소를 누르면 연동 API 를 열고, 필드·테이블을 눌러 코멘트를 남깁니다';
   const syncHint = (tool) => {
     const el = $('mode-hint');
     if (!el) return;
     const b = tool ? B.bundle : null;
-    el.textContent = !b?.canEditWork
-      ? HINT_VIEW
-      : S.versionId === 'work'
-        ? '백엔드 API 모드 · 화면 요소를 누르면 연동 API 를 열고, 필드·테이블에서 코멘트를 남기거나 작업본 계약을 고칩니다'
-        : b.hasWork
-          ? '백엔드 API 모드 · 화면 요소를 누르면 연동 API 를 열고, 필드·테이블에서 코멘트를 남기고, [작업본 편집]으로 작업본 계약을 고칩니다'
-          : HINT_VIEW;
+    const hint = S.docId || S.stepId ? '목록에서 API 선택' : '화면 요소를 눌러 API 확인';
+    el.textContent = !b?.canEditWork ? hint
+      : S.versionId === 'work' ? '작업본에서 계약 편집 가능'
+      : b.hasWork ? '계약을 수정하려면 [작업본 편집]' : hint;
     // 좁은 폭에서는 말줄임으로 줄어드므로 전체 글을 툴팁으로 보인다
     el.title = el.textContent;
   };
@@ -305,50 +301,15 @@ export function createBackendController(ctx) {
       st = doc.createElement('style');
       st.id = 'rv-xray-style';
       st.textContent = `
-        html { transition: filter 0.38s ease, background-color 0.38s ease, color 0.3s ease; }
-        html.rv-backend {
-          --ink: #dcffe8;
-          --muted: #82dba9;
-          --line: #1a4f31;
-          --bg: #05110a;
-          --card: #081a10;
-          --accent: #00d96f;
-          --accent-ink: #02140a;
-        }
-        html.rv-backend body { background-color: #05110a !important; color: #dcffe8 !important; }
-        html.rv-backend .topbar,
-        html.rv-backend .appbar { background: #041009 !important; border-bottom-color: #18492d !important; }
-        html.rv-backend .brand strong,
-        html.rv-backend h1,
-        html.rv-backend h2,
-        html.rv-backend h3,
-        html.rv-backend strong { color: #e2ffec !important; }
-        html.rv-backend .brand span,
-        html.rv-backend .muted { color: #7ed6a4 !important; }
-        html.rv-backend .font-btn { background: #092013 !important; border-color: #1d5937 !important; color: #dcffe8 !important; }
-        html.rv-backend .nav-link { background: #091d12 !important; color: #8be0af !important; border: 1px solid #164429 !important; }
-        html.rv-backend .nav-link.is-active { background: #00d96f !important; color: #02140a !important; border-color: #00ff88 !important; }
-        html.rv-backend .card,
-        html.rv-backend .dialog,
-        html.rv-backend .list,
-        html.rv-backend .empty { background: #081a10 !important; border-color: #194d30 !important; color: #dcffe8 !important; }
-        html.rv-backend .item-list li { background: #0b2316 !important; border-color: #1a4f31 !important; color: #dcffe8 !important; }
-        html.rv-backend .badge { background: rgba(0, 230, 118, 0.14) !important; color: #6ee7b7 !important; border: 1px solid rgba(0, 230, 118, 0.32) !important; }
-        html.rv-backend .search,
-        html.rv-backend .input,
-        html.rv-backend input,
-        html.rv-backend select,
-        html.rv-backend textarea { background: #04110a !important; border-color: #1d5937 !important; color: #dcffe8 !important; }
-        html.rv-backend .btn { background: #00c965 !important; border-color: #00e676 !important; color: #02140a !important; }
-        html.rv-backend .btn.secondary { background: #092013 !important; border-color: #00d96f !important; color: #6ee7b7 !important; }
+        /* 시연본의 배경과 글자색은 한 쌍이다. 검토 도구는 연결 표시만 덧그린다. */
         html.rv-backend [data-rid] {
-          outline: 1.5px dashed rgba(0, 230, 118, 0.68) !important;
+          outline: 1px dashed rgba(5, 148, 99, 0.55) !important;
           outline-offset: 2px !important;
           cursor: pointer !important;
           transition: outline-color 0.18s ease, box-shadow 0.18s ease !important;
         }
         html.rv-backend [data-rid]:hover {
-          outline: 2px solid #22d3ee !important;
+          outline: 2px solid #008963 !important;
           box-shadow: 0 0 0 4px rgba(34, 211, 238, 0.2) !important;
         }
       `;
@@ -414,6 +375,8 @@ export function createBackendController(ctx) {
 
   const pickInterface = (iid, play = false) => {
     if (!iid || !S.ix?.interfaces.has(iid)) return;
+    // 검색에 가려진 연결 요소를 시연 화면에서 직접 선택한 경우에도 그 API를 연다.
+    if (B.query && !visibleInterfaces().some((item) => item.id === iid)) B.query = '';
     selectInterface(iid);
     B.lastXraySig = '';
     renderInspector();
@@ -490,7 +453,7 @@ export function createBackendController(ctx) {
       });
     }
     const activeIf = B.hoverIf || B.selectedIf;
-    const sig = JSON.stringify([S.screenId, sb?.onLoadInterface, items, activeIf, S.scale, S.session?.comments?.length ?? 0]);
+    const sig = JSON.stringify([S.screenId, sb?.onLoadInterface, items, activeIf, S.scale, S.width, designer(), S.session?.comments?.length ?? 0]);
     if (sig === B.lastXraySig) return;
     B.lastXraySig = sig;
 
@@ -504,20 +467,22 @@ export function createBackendController(ctx) {
           {
             type: 'button',
             class: `xray-onload${activeIf === itf.id ? ' is-active' : ''}`,
-            style: `transform:scale(${1 / S.scale})`,
-            title: `화면 진입 시 호출되는 API (${itf.id} · 누르면 오른쪽에서 자세히 보기)`,
+            title: `화면 진입 시 호출 · ${itf.id} · ${itf.method} ${itf.path}`,
+            'aria-label': `화면 진입 시 호출 · ${itf.method} ${itf.path} 열기`,
             onclick: (ev) => (ev.stopPropagation(), pickInterface(itf.id, true)),
           },
-          `${designer() ? '⚡ onLoad' : '화면 진입 시 호출'} · ${itf.method} ${itf.path}`,
+          `${designer() ? 'onLoad' : '화면 진입'} · ${itf.method}`,
           cCnt ? ` (${cCnt})` : '',
         ),
       );
     }
 
+    // 진입 API는 기기 아래에 두고, 요소 배지만 시연 화면과 같은 비율로 맞춘다.
+    const regions = [];
     for (const item of items) {
       const isHi = activeIf === item.iid;
       const cCnt = interfaceCountComments(item.iid);
-      nodes.push(
+      regions.push(
         h(
           'div',
           {
@@ -552,6 +517,12 @@ export function createBackendController(ctx) {
           ),
         ),
       );
+    }
+    if (regions.length) {
+      nodes.push(h('div', {
+        class: 'xray-regions',
+        style: `width:${100 / S.scale}%;height:${100 / S.scale}%;transform:scale(${S.scale})`,
+      }, ...regions));
     }
     layer.replaceChildren(...nodes);
   };
@@ -598,20 +569,18 @@ export function createBackendController(ctx) {
     layoutXray();
   };
 
-  const visibleInterfaces = () => {
-    if (!S.model) return [];
-    const all = S.model.interfaces ?? [];
-    let list = all;
-    if (B.scope === 'screen' && !S.docId && !S.stepId) {
-      const sb = screenBinding();
-      const ids = new Set(sb?.interfaces ?? []);
-      // 이 화면에 직접 묶인 API 가 하나도 없으면 자동으로 전체 API 를 보여 빈 화면을 방지한다
-      if (ids.size > 0) list = all.filter((i) => ids.has(i.id));
-    } else if (S.stepId) {
-      const st = S.ix?.steps.get(S.stepId);
-      const actIfs = new Set((st?.actions ?? []).map((aid) => S.ix?.actions.get(aid)?.interface).filter(Boolean));
-      if (actIfs.size > 0) list = all.filter((i) => actIfs.has(i.id));
+  const linkedInterfaceIds = () => {
+    if (S.stepId) {
+      const step = S.ix?.steps.get(S.stepId);
+      return new Set((step?.actions ?? []).map((id) => S.ix?.actions.get(id)?.interface).filter(Boolean));
     }
+    return new Set(S.docId ? [] : screenBinding()?.interfaces ?? []);
+  };
+
+  const visibleInterfaces = () => {
+    const all = S.model?.interfaces ?? [];
+    const ids = linkedInterfaceIds();
+    const list = B.scope === 'screen' && ids.size ? all.filter((item) => ids.has(item.id)) : all;
     const q = B.query.trim().toLowerCase();
     if (!q) return list;
     return list.filter(
@@ -626,6 +595,8 @@ export function createBackendController(ctx) {
 
   const autoSelectInterface = () => {
     const vis = visibleInterfaces();
+    // 빈 검색 결과에서는 실행 대상을 노출하지 않고 기존 입력과 선택을 유지한다.
+    if (!vis.length && B.query.trim()) return;
     if (B.selectedIf && vis.some((i) => i.id === B.selectedIf)) {
       if (B.reqBodyForIf !== B.selectedIf) syncRunnerDefaults(B.selectedIf);
       return;
@@ -1302,15 +1273,52 @@ export function createBackendController(ctx) {
   };
 
   // ---- 8. 탭별 렌더링 ----------------------------------------------------------
-  // 응답 상태 시나리오: [번호, 단추 글, 화면 상태]. '페이로드 · 필드'와 '응답 확인' 탭이 같은 한국어 이름을 쓴다
+  // 응답 상태: [번호, 표시 이름, 화면 상태]. 두 탭 모두 계약 예시의 HTTP 상태 코드를 쓴다.
   const scenarioList = (samp) => [
-    ['ok', `${samp?.okStatus ?? 200} 정상`, 'normal'],
-    ['empty', '200 빈 데이터', 'empty'],
+    ['ok', `${samp?.responses?.ok?.status ?? samp?.okStatus ?? 200} 정상`, 'normal'],
+    ['empty', `${samp?.responses?.empty?.status ?? 200} 빈 데이터`, 'empty'],
     ['400', '400 입력오류', null],
     ['401', '401 미인증', 'denied'],
     ['403', '403 권한없음', 'denied'],
     ['500', '500 서버오류', 'error'],
   ];
+
+  // 두 탭의 선택값은 공유하되 페이로드 탭에서만 시연 화면 상태도 바꾼다.
+  const scenarioPicker = (samp, syncScreen) => {
+    const choices = scenarioList(samp);
+    return h(
+      'label',
+      { class: 'row bx-scenario' },
+      '응답 상태',
+      h(
+        'select',
+        {
+          value: B.scenario,
+          'data-fk': 'scenario',
+          onchange: (e) => {
+            B.scenario = e.target.value;
+            const uiState = choices.find(([id]) => id === B.scenario)?.[2];
+            if (syncScreen && uiState && !S.docId && !S.stepId && S.ix?.screens.get(S.screenId)?.states.some((st) => st.id === uiState)) {
+              setState(uiState);
+            }
+            renderInspector();
+          },
+        },
+        choices.map(([id, label]) => h('option', { value: id }, label)),
+      ),
+    );
+  };
+
+  const iconButton = (name, label, props) =>
+    h('button', { type: 'button', class: 'tb mini icon', title: label, 'aria-label': label, ...props }, icon(name));
+
+  const commentAction = (target) =>
+    isOpen() ? iconButton('comment', `${target.label} 코멘트`, {
+      onclick: (e) => {
+        e.stopPropagation();
+        askComment(target);
+      },
+    }) : null;
 
   // 이름·타입·코드 칸: 낱말 경계에만 줄바꿈 자리(wbr)를 두고, 가장 긴 낱말의 글자 수를 적어 둔다(fitTables 가 마지막 수단을 고를 때 씀).
   // 낱말 뒤의 빈칸은 세지 않는다(빈칸과 괄호 앞에서 줄을 바꿀 수 있는 'character varying(255)' 은 가장 긴 낱말이 'character')
@@ -1331,9 +1339,7 @@ export function createBackendController(ctx) {
     const reqFields = contract.request ?? [];
     const resFields = contract.response ?? [];
     const errors = contract.errors ?? [];
-    const pickedResp = samp?.responses?.[B.scenario] ?? { status: 200, body: {} };
-
-    const scenMap = scenarioList(samp);
+    const pickedResp = samp?.responses?.[B.scenario];
 
     // 구분 표는 짧게(매개변수는 위치 query·path·header) 두어 기본 폭 인스펙터에서도 설명 칸이 읽히게 한다
     const fieldRows = [
@@ -1344,41 +1350,11 @@ export function createBackendController(ctx) {
     ];
 
     return [
-      h(
-        'div',
-        { class: 'row' },
-        h('span', { class: 'sec' }, '응답 상태 시나리오'),
-        h('span', { class: 'spacer' }),
-        h(
-          'div',
-          { class: 'preset-bar' },
-          scenMap.map(([id, label, uiState]) =>
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'preset-chip',
-                'aria-pressed': String(B.scenario === id),
-                'data-fk': `sc-${id}`,
-                style: B.scenario === id ? 'border-color:#00ff88;color:#00ff88;background:rgba(0,230,118,0.16)' : '',
-                onclick: () => {
-                  B.scenario = id;
-                  if (uiState && !S.docId && !S.stepId && S.ix?.screens.get(S.screenId)?.states.some((s) => s.id === uiState)) {
-                    setState(uiState);
-                  }
-                  renderInspector();
-                },
-              },
-              label,
-            ),
-          ),
-        ),
-      ),
       samp?.request?.body != null
         ? h(
             'div',
             {},
-            h('div', { class: 'row' }, h('span', { class: 'sec' }, `요청 페이로드 (${itf.method})`), h('span', { class: 'spacer' }), h('button', { type: 'button', class: 'tb mini', onclick: () => copyText(JSON.stringify(samp.request.body, null, 2), '요청 JSON 을 복사했습니다') }, '복사')),
+            h('div', { class: 'row' }, h('span', { class: 'sec' }, '요청 본문'), h('span', { class: 'spacer' }), iconButton('copy', '요청 JSON 복사', { onclick: () => copyText(JSON.stringify(samp.request.body, null, 2), '요청 JSON을 복사했습니다') })),
             h('pre', { class: 'bx-code' }, JSON.stringify(samp.request.body, null, 2)),
           )
         : null,
@@ -1388,16 +1364,16 @@ export function createBackendController(ctx) {
         h(
           'div',
           { class: 'row' },
-          h('span', { class: 'sec' }, `응답 데이터 (HTTP ${pickedResp.status})`),
+          scenarioPicker(samp, true),
           h('span', { class: 'spacer' }),
-          h('button', { type: 'button', class: 'tb mini', onclick: () => copyText(JSON.stringify(pickedResp.body ?? {}, null, 2), '응답 JSON 을 복사했습니다') }, '복사'),
+          iconButton('copy', '응답 JSON 복사', { onclick: () => copyText(JSON.stringify(pickedResp?.body ?? {}, null, 2), '응답 JSON을 복사했습니다') }),
         ),
-        h('pre', { class: 'bx-code' }, JSON.stringify(pickedResp.body ?? {}, null, 2)),
+        h('pre', { class: 'bx-code' }, JSON.stringify(pickedResp?.body ?? {}, null, 2)),
       ),
       h(
         'div',
         {},
-        h('div', { class: 'row' }, h('span', { class: 'sec' }, `입출력 필드 · 오류 계약 (${fieldRows.length}건)`), h('span', { class: 'meta' }, '행을 눌러 필드 단위 코멘트 등록')),
+        h('div', { class: 'sec' }, `필드와 오류 (${fieldRows.length})`),
         fieldRows.length
           ? h(
               'table',
@@ -1424,26 +1400,16 @@ export function createBackendController(ctx) {
                       'td',
                       { class: 'bx-act' },
                       cnt ? h('button', { type: 'button', class: 'count', style: 'margin-right:4px;border:0', onclick: (ev) => (ev.stopPropagation(), focusTarget(tgt)) }, String(cnt)) : null,
-                      isOpen()
-                        ? h('button', { type: 'button', class: 'tb mini', onclick: (ev) => (ev.stopPropagation(), askComment(tgt)) }, '코멘트')
-                        : null,
+                      commentAction(tgt),
                       canEdit
-                        ? h(
-                            'button',
-                            {
-                              type: 'button',
-                              class: 'tb mini',
-                              style: 'margin-left:4px',
-                              disabled: B.editBusy,
-                              title: '이 항목을 아래 빠른 반영 칸에 불러와 고치기',
-                              'data-fk': `edit-${fr.sec}-${fr.name}${fr.sec === 'params' ? `-${fr.loc}` : ''}`,
-                              onclick: (ev) => {
-                                ev.stopPropagation();
-                                loadFieldDraft(fr);
-                              },
+                        ? iconButton('edit', `${fr.name} 편집`, {
+                            disabled: B.editBusy,
+                            'data-fk': `edit-${fr.sec}-${fr.name}${fr.sec === 'params' ? `-${fr.loc}` : ''}`,
+                            onclick: (ev) => {
+                              ev.stopPropagation();
+                              loadFieldDraft(fr);
                             },
-                            '편집',
-                          )
+                          })
                         : null,
                       canEdit ? removeButton(itf, fr) : null,
                     ),
@@ -1469,29 +1435,11 @@ export function createBackendController(ctx) {
     ];
   };
 
-  // 작업본으로 옮겨 계약을 고치라는 안내. 내부용 보기의 설계 작업자에게만 보인다(회의 화면에 작업 방식을 두지 않음).
-  // 작업본이 보이지 않는 프로젝트면 옮기는 단추 대신 켜는 곳을 알린다
-  const renderWorkSwitchHint = () => {
-    if (!designer() || !B.bundle?.canEditWork) return null;
-    if (S.versionId === 'work') return null;
-    return h(
-      'div',
-      { class: 'bx-form' },
-      h(
-        'div',
-        { class: 'row' },
-        h(
-          'span',
-          { class: 'meta' },
-          B.bundle?.hasWork ? `현재 고정 버전(${S.versionId})을 보고 있습니다. 계약을 직접 편집하려면 작업본(work)으로 전환하십시오.` : workHidden(),
-        ),
-        h('span', { class: 'spacer' }),
-        B.bundle?.hasWork
-          ? h('button', { type: 'button', class: 'tb mini primary', onclick: () => openWork() }, '작업본(work) 열기')
-          : null,
-      ),
-    );
-  };
+  // 작업본 전환은 항상 보이는 머리글에 한 번만 둔다. 전환할 수 없을 때만 설정 방법을 안내한다.
+  const renderWorkSwitchHint = () =>
+    designer() && B.bundle?.canEditWork && S.versionId !== 'work' && !B.bundle.hasWork
+      ? h('div', { class: 'bx-form' }, h('div', { class: 'meta' }, workHidden()))
+      : null;
 
   // 작업본 계약 항목 지우기. 브라우저에서는 확인창으로 묻고, 앱 안(끼워 넣기, 대화상자를 쓰지 않음)에서는 3초 안에 한 번 더 눌러야 지운다
   const removeButton = (itf, fr) => {
@@ -1501,11 +1449,10 @@ export function createBackendController(ctx) {
       'button',
       {
         type: 'button',
-        class: 'tb mini danger',
-        style: 'margin-left:4px',
+        class: armed ? 'tb mini danger' : 'tb mini icon',
         disabled: B.editBusy,
         title: armed ? '한 번 더 누르면 작업본 계약에서 지웁니다' : '작업본 계약에서 이 항목 제거',
-        'aria-label': `${fr.sec}.${fr.name} 항목 삭제`,
+        'aria-label': `${fr.sec}.${fr.name} ${armed ? '삭제 확인' : '항목 삭제'}`,
         'data-fk': `remove-${key}`,
         onclick: async (ev) => {
           ev.stopPropagation();
@@ -1529,7 +1476,7 @@ export function createBackendController(ctx) {
           applyContractPatch({ op: 'remove_field', interfaceId: itf.id, section: fr.sec, key: fr.name, ...(fr.sec === 'params' ? { payload: { in: fr.loc } } : {}) });
         },
       },
-      armed ? '삭제 확인' : '×',
+      armed ? '삭제 확인' : icon('trash'),
     );
   };
 
@@ -1987,7 +1934,7 @@ export function createBackendController(ctx) {
   const renderNextSteps = (itf, sr, canEdit, issues) => {
     const parts = [];
     if (issues) {
-      if (canEdit) parts.push(h('div', { class: 'meta', 'data-fk': 'rn-edit-here' }, '작업본 계약에 바로 반영할 수 있습니다: 위의 [+ … 계약 등록]·[… 로 바꾸기]를 누르거나 [페이로드 · 필드]에서 고치십시오.'));
+      if (canEdit) parts.push(h('div', { class: 'meta', 'data-fk': 'rn-edit-here' }, '작업본 계약에 바로 반영할 수 있습니다: 위의 [+ … 계약 등록]·[… 로 바꾸기]를 누르거나 [페이로드]에서 고치십시오.'));
       else if (B.bundle?.canEditWork && B.bundle?.hasWork)
         parts.push(
           h(
@@ -2099,25 +2046,25 @@ export function createBackendController(ctx) {
       h(
         'div',
         { class: 'row' },
-        h(
-          'div',
-          { class: 'seg small', role: 'group' },
-          h('button', { type: 'button', 'aria-pressed': String(!live), 'data-fk': 'rn-mock', onclick: () => ((B.runMode = 'mock'), renderInspector()) }, tool ? '계약 Mock 실행' : '계약 예시 실행'),
-          canLive
-            ? h('button', { type: 'button', 'aria-pressed': String(live), 'data-fk': 'rn-live', onclick: () => ((B.runMode = 'live'), renderInspector()) }, '⚡ 로컬 백엔드 실호출')
-            : null,
-        ),
+        canLive
+          ? h(
+              'div',
+              { class: 'seg small', role: 'group', 'aria-label': '실행 방식' },
+              h('button', { type: 'button', title: '계약 예시로 실행', 'aria-pressed': String(!live), 'data-fk': 'rn-mock', onclick: () => ((B.runMode = 'mock'), renderInspector()) }, 'Mock'),
+              h('button', { type: 'button', title: '로컬 백엔드 실호출', 'aria-pressed': String(live), 'data-fk': 'rn-live', onclick: () => ((B.runMode = 'live'), renderInspector()) }, '실호출'),
+            )
+          : h('span', { class: 'sec' }, '계약 예시'),
         h('span', { class: 'spacer' }),
         h(
           'button',
           { type: 'button', class: 'tb mini primary', disabled: B.simBusy, 'data-fk': 'rn-run', onclick: () => executeSimulation(itf) },
-          B.simBusy ? '호출 중…' : '▶ 요청 실행',
+          icon('play'), B.simBusy ? '호출 중…' : '요청 실행',
         ),
       ),
       liveBlockedReason ? h('div', { class: 'meta', 'data-fk': 'rn-blocked' }, liveBlockedReason) : null,
       // 동작 비교(AS-IS ↔ TO-BE)도 같은 관문을 지난다. 막힌 까닭을 고치면 함께 쓸 수 있다는 것을 알린다(설계 작업자에게만)
       liveBlockedReason
-        ? h('div', { class: 'meta', 'data-fk': 'rn-blocked-compare' }, '같은 까닭으로 AS-IS ↔ TO-BE 동작 비교(나란히 비교)도 쓸 수 없습니다. 실호출이 열리면 동작 비교도 함께 열립니다.')
+        ? h('div', { class: 'meta', 'data-fk': 'rn-blocked-compare' }, '동작 비교(나란히 비교)도 쓸 수 없습니다.')
         : null,
       live
         ? h(
@@ -2126,61 +2073,43 @@ export function createBackendController(ctx) {
             h(
               'div',
               { class: 'meta' },
-              'FEEDEV 서버가 자기 컴퓨터의 루프백(127.0.0.1 / localhost)에서 실행 중인 백엔드 서버에 실제 HTTP 요청을 보냅니다. [▶ 요청 실행]은 AS-IS 주소로 보내 설계 계약과 견주고, 아래 [나란히 비교]는 같은 요청을 AS-IS·TO-BE 두 주소에 보내 응답끼리 견줍니다.',
+              'FEEDEV 서버의 localhost로 실제 요청을 보냅니다. 요청 실행은 AS-IS만, 나란히 비교는 두 서버를 호출합니다.',
             ),
             // 기존 시스템(AS-IS) 주소는 실호출과 나란히 비교가 함께 쓴다. 새 시스템(TO-BE) 주소는 나란히 비교에만 쓴다
             h(
               'div',
               { class: 'row' },
-              h('span', { class: 'meta bx-label' }, 'AS-IS 주소(기존 시스템)'),
+              h('span', { class: 'meta bx-label' }, 'AS-IS 주소'),
               h('input', { style: 'flex:1', placeholder: 'http://127.0.0.1:18080', 'aria-label': 'AS-IS 주소(기존 시스템)', 'data-fk': 'rn-base', value: B.baseUrl, oninput: (e) => (B.baseUrl = e.target.value) }),
             ),
             h(
               'div',
               { class: 'row' },
-              h('span', { class: 'meta bx-label' }, 'TO-BE 주소(새 시스템)'),
+              h('span', { class: 'meta bx-label' }, 'TO-BE 주소 · 비교용'),
               h('input', { style: 'flex:1', placeholder: 'http://127.0.0.1:3000', 'aria-label': 'TO-BE 주소(새 시스템)', 'data-fk': 'rn-tobe', value: B.toBeUrl, oninput: (e) => (B.toBeUrl = e.target.value) }),
             ),
             h(
               'div',
               { class: 'row' },
-              h('input', { style: 'flex:1', placeholder: 'Authorization (예: Token xxx 또는 Bearer xxx)', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: (e) => (B.authHeader = e.target.value) }),
+              h('span', { class: 'meta bx-label' }, 'Authorization'),
+              h('input', { type: 'password', autocomplete: 'off', style: 'flex:1', placeholder: 'Bearer … 또는 Token …', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: (e) => (B.authHeader = e.target.value) }),
             ),
             // 서버는 Authorization·Accept·X-* 머리글만 넘긴다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없다는 것을 미리 알린다
-            h('div', { class: 'meta', 'data-fk': 'rn-cookie-note' }, '쿠키(Cookie) 머리글은 보내지 않습니다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없으니 Authorization 으로 인증하는 길을 쓰십시오.'),
+            h('div', { class: 'meta', 'data-fk': 'rn-cookie-note' }, '쿠키(Cookie) 머리글은 보내지 않습니다. 인증에는 Authorization을 사용하세요.'),
             // 무엇을 확인하는 호출인지: 성공 경로(기본)인지, 계약에 선언한 오류를 일부러 내는 요청인지. 성공 경로에 온 4xx 는 '선언된 오류와 일치'로 통과시키지 않는다
             h(
               'div',
               { class: 'row' },
-              h('span', { class: 'meta' }, '확인할 것'),
+              h('span', { class: 'meta bx-label' }, '기대 응답'),
               h(
                 'select',
-                { value: B.expectError, 'aria-label': '확인할 것', 'data-fk': 'rn-expect', onchange: (e) => ((B.expectError = e.target.value), renderInspector()) },
-                h('option', { value: '' }, `성공 경로(기대 ${okStatus})`),
-                ...declaredErrors.map((er) => h('option', { value: String(er.status) }, `일부러 보낸 오류 요청 → ${er.status}${er.code ? ` ${er.code}` : ''}${er.when ? ` (${er.when})` : ''}`)),
+                { value: B.expectError, 'aria-label': '기대 응답', 'data-fk': 'rn-expect', onchange: (e) => ((B.expectError = e.target.value), renderInspector()) },
+                h('option', { value: '' }, `${okStatus} 성공`),
+                ...declaredErrors.map((er) => h('option', { value: String(er.status) }, `${er.status}${er.code ? ` ${er.code}` : ''}${er.when ? ` (${er.when})` : ''}`)),
               ),
             ),
           )
-        : // 시나리오 단추는 '페이로드 · 필드' 탭과 같은 한국어 이름(고객·회의용 보기에도 보인다)
-          h(
-            'div',
-            { class: 'row' },
-            h('span', { class: 'meta' }, '응답 상태 시나리오:'),
-            scenarioList(samp).map(([sc, label]) =>
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'preset-chip',
-                  'aria-pressed': String(B.scenario === sc),
-                  'data-fk': `rn-sc-${sc}`,
-                  style: B.scenario === sc ? 'border-color:#00ff88;color:#00ff88' : '',
-                  onclick: () => ((B.scenario = sc), renderInspector()),
-                },
-                label,
-              ),
-            ),
-          ),
+        : scenarioPicker(samp, false),
       pathKeys.length || queryKeys.length || live
         ? h(
             'div',
@@ -2216,8 +2145,7 @@ export function createBackendController(ctx) {
                   h(
                     'div',
                     { class: 'row' },
-                    h('button', { type: 'button', class: 'tb mini', 'data-fk': 'rn-qx-add', onclick: () => (B.extraQuery.push({ name: '', value: '' }), renderInspector()) }, '+ 계약에 없는 쿼리'),
-                    h('span', { class: 'meta' }, '레거시가 받는 검색·조회 조건을 더해 보냅니다(계약은 바꾸지 않음)'),
+                    h('button', { type: 'button', class: 'tb mini', 'data-fk': 'rn-qx-add', title: '계약을 바꾸지 않고 이번 요청에만 쿼리 추가', onclick: () => (B.extraQuery.push({ name: '', value: '' }), renderInspector()) }, icon('plus'), '쿼리 추가'),
                   ),
                 ]
               : null,
@@ -2449,7 +2377,7 @@ export function createBackendController(ctx) {
       h(
         'div',
         { class: 'meta' },
-        '같은 요청을 기존 시스템과 새 시스템에 나란히 보내 상태·머리글·본문(칸 이름·타입·값)을 견줍니다. 결과는 저장되어 다시 들어와도 보이고, 동작 비교 통과율은 이름 대조 이관률과 따로 셉니다.',
+        '두 서버의 응답 상태, 헤더, 본문을 비교해 결과를 저장합니다.',
       ),
       h(
         'div',
@@ -2469,7 +2397,7 @@ export function createBackendController(ctx) {
           },
         }),
       ),
-      h('div', { class: 'meta' }, '이름만 적으면 어느 깊이에서나, 점 경로(article.id · articles[].id)로 적으면 그 자리만 값을 견주지 않습니다. 있는지와 타입은 견줍니다.'),
+      h('div', { class: 'meta' }, '이름(id)은 모든 위치에, 경로(article.id)는 해당 위치에만 적용됩니다. 필드 유무와 타입은 계속 비교합니다.'),
       h(
         'div',
         { class: 'row' },
@@ -2491,7 +2419,7 @@ export function createBackendController(ctx) {
           '쓰기 요청(POST·PUT·PATCH·DELETE)도 보내기',
         ),
       ),
-      h('div', { class: 'meta' }, '[이 버전의 모든 API 비교]는 계약의 예시 요청을 씁니다. 쓰기 요청은 두 시스템의 데이터를 바꾸므로 켰을 때만 보냅니다.'),
+      h('div', { class: 'meta' }, '전체 비교에는 계약 예시를 씁니다. 쓰기 요청을 포함하면 두 서버의 데이터가 변경됩니다.'),
       !B.toBeUrl.trim() ? h('div', { class: 'meta', 'data-fk': 'cmp-need-tobe' }, '위의 TO-BE 주소(새 시스템)를 적으면 같은 요청을 두 곳에 보내 응답을 견줄 수 있습니다.') : null,
       cmp?.dropped?.length ? h('div', { class: 'meta', 'data-fk': 'cmp-dropped' }, `보내지 않은 머리글: ${cmp.dropped.join(', ')} (FEEDEV 는 Authorization·Accept·X-* 머리글만 넘깁니다)`) : null,
       B.cmpError
@@ -2540,7 +2468,7 @@ export function createBackendController(ctx) {
               { type: 'button', class: 'tb mini danger', disabled: Boolean(busy) || B.cmpClearing, 'data-fk': 'cmp-clear', onclick: () => clearComparisons() },
               B.cmpClearing ? '지우는 중…' : '비교 기록 지우기',
             ),
-            h('span', { class: 'meta' }, `${S.versionId === 'work' ? '작업본' : `${S.versionId} 버전`}의 저장된 비교 기록을 모두 지웁니다. 잘못 견준 기록을 지우고 다시 견줄 때 쓰십시오.`),
+            h('span', { class: 'meta' }, `${S.versionId === 'work' ? '작업본' : `${S.versionId} 버전`}의 비교 기록 전체를 삭제합니다.`),
           )
         : null,
     );
@@ -2701,7 +2629,7 @@ export function createBackendController(ctx) {
         ),
       );
     const contractWay = canEdit
-      ? '[페이로드 · 필드]에서 작업본 계약을 고치십시오'
+      ? '[페이로드]에서 작업본 계약을 고치십시오'
       : B.bundle?.canEditWork && B.bundle?.hasWork
         ? `작업본에서 계약을 고치십시오(지금은 고정 버전 ${S.versionId})`
         : `${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 계약을 고친 뒤 올리십시오`;
@@ -2855,20 +2783,12 @@ export function createBackendController(ctx) {
                         'td',
                         { class: 'bx-act' },
                         cCnt ? h('button', { type: 'button', class: 'count', style: 'margin-right:4px;border:0', onclick: (ev) => (ev.stopPropagation(), focusTarget(cTarget)) }, String(cCnt)) : null,
-                        isOpen() ? h('button', { type: 'button', class: 'tb mini', onclick: (ev) => (ev.stopPropagation(), askComment(cTarget)) }, '코멘트') : null,
+                        commentAction(cTarget),
                         canEdit
-                          ? h(
-                              'button',
-                              {
-                                type: 'button',
-                                class: 'tb mini',
-                                style: 'margin-left:4px',
-                                title: '이 컬럼을 아래 칸에 불러와 고치기',
-                                'data-fk': `col-edit-${ent.id}-${col.name}`,
-                                onclick: (ev) => (ev.stopPropagation(), loadColumn(ent, col)),
-                              },
-                              '편집',
-                            )
+                          ? iconButton('edit', `${col.name} 편집`, {
+                              'data-fk': `col-edit-${ent.id}-${col.name}`,
+                              onclick: (ev) => (ev.stopPropagation(), loadColumn(ent, col)),
+                            })
                           : null,
                       ),
                     );
@@ -3115,8 +3035,8 @@ export function createBackendController(ctx) {
       h(
         'div',
         { class: 'card' },
-        h('div', { class: 'row' }, h('strong', {}, '명세 · 코드 에이전트 연동 내보내기')),
-        h('p', { class: 'note' }, '이 API 의 입출력 계약, DB 엔티티, 추적 태그(@feedev)와 반영할 확정 세션의 코멘트를 묶어 백엔드 코딩 에이전트 지시문으로 복사합니다. 확정 전 세션의 코멘트는 넣지 않습니다.'),
+        h('div', { class: 'row' }, h('strong', {}, '에이전트 지시문')),
+        h('p', { class: 'note' }, 'API 계약, DB 엔티티, 추적 태그와 선택한 세션의 확정 코멘트를 포함합니다.'),
         h(
           'div',
           { class: 'row' },
@@ -3136,14 +3056,8 @@ export function createBackendController(ctx) {
           ),
           B.refLoading ? h('span', { class: 'meta' }, '불러오는 중…') : null,
         ),
-        // 고정 버전을 보는 중이면 지시문의 계약은 그 버전의 것이다. 최신 계약(작업본)으로 만들려면 작업본에서 연다(고른 확정 세션은 그대로)
         S.versionId !== 'work' && B.bundle?.hasWork
-          ? h(
-              'div',
-              { class: 'row', 'data-fk': 'amend-work-hint' },
-              h('span', { class: 'meta' }, `지시문의 계약은 지금 보는 ${S.versionId} 의 것입니다. 최신 계약(작업본)으로 만들려면 작업본에서 여십시오(고른 확정 세션은 그대로 둡니다).`),
-              h('button', { type: 'button', class: 'tb mini', 'data-fk': 'amend-open-work', onclick: () => openWork() }, '작업본에서 열기'),
-            )
+          ? h('div', { class: 'meta', 'data-fk': 'amend-work-hint' }, `${S.versionId} 계약 기준입니다. 작업본을 열어도 세션은 유지됩니다.`)
           : null,
         h(
           'div',
@@ -3160,7 +3074,7 @@ export function createBackendController(ctx) {
                 copyText(promptText, '백엔드 수정 지시문을 복사했습니다 · 다음: 코드 에이전트에 붙여 넣으십시오');
               },
             },
-            '백엔드 수정 지시문 복사',
+            icon('copy'), '지시문 복사',
           ),
           B.bundle?.openapiYaml
             ? h('button', { type: 'button', class: 'tb mini', onclick: () => copyText(B.bundle.openapiYaml, 'OpenAPI 3.1 YAML 을 복사했습니다') }, 'OpenAPI YAML 복사')
@@ -3175,14 +3089,14 @@ export function createBackendController(ctx) {
           h(
             'span',
             { class: 'meta', 'data-fk': 'copy-next' },
-            `다음: 복사한 지시문을 코드 에이전트에 붙여 넣어 이 API 를 고치게 하십시오. 확정 세션 전체를 설계에 반영하려면 ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 ${ref ? `이 세션(${ref.id})` : '그 세션'}을 에이전트에게 맡기십시오.`,
+            `지시문은 코드 에이전트에 붙여 넣어 사용합니다. ${ref ? `이 세션(${ref.id})` : '확정 세션'} 전체는 ${EMBED ? '' : '데스크톱 앱의 '}[설계 작업]에서 맡기십시오.`,
           ),
           EMBED
             ? h(
                 'button',
                 {
                   type: 'button',
-                  class: 'tb mini primary',
+                  class: 'tb mini',
                   'data-fk': 'to-work-session',
                   disabled: !ref,
                   title: ref ? `${ref.id} 세션을 [설계 작업]에서 에이전트에게 맡깁니다` : '위에서 반영할 확정 세션을 고르면 그 세션을 [설계 작업]으로 넘깁니다',
@@ -3198,7 +3112,7 @@ export function createBackendController(ctx) {
               )
             : null,
         ),
-        EMBED && !ref ? h('div', { class: 'meta', 'data-fk': 'to-work-hint' }, '위에서 반영할 확정 세션을 고르면 [설계 작업으로]로 그 세션을 넘길 수 있습니다.') : null,
+        EMBED && !ref ? h('div', { class: 'meta', 'data-fk': 'to-work-hint' }, '반영할 확정 세션을 고르면 설계 작업으로 보낼 수 있습니다.') : null,
       ),
       h('div', { class: 'sec' }, ref ? `반영할 확정 코멘트 (${ref.id} · 기준 ${ref.versionId} · ${confirmed.length}건)` : '반영할 확정 코멘트'),
       ...(ref
@@ -3210,8 +3124,8 @@ export function createBackendController(ctx) {
               'div',
               { class: 'card empty', 'data-fk': 'ref-none' },
               candidates.length
-                ? '위에서 반영할 확정 세션을 고르면 그 세션의 코멘트가 보이고 지시문에 들어갑니다.'
-                : '확정해 공유한 세션이 아직 없습니다. 회의에서 단 코멘트는 [피드백 확정 및 공유]를 마친 뒤 지시문과 계약 근거에 씁니다.',
+                ? '세션을 선택하면 확정 코멘트가 표시됩니다.'
+                : '세션을 확정해 공유하면 코멘트를 반영할 수 있습니다.',
             ),
           ]),
       excluded ? h('div', { class: 'meta', 'data-fk': 'ref-excluded' }, `공유에서 뺀 코멘트 ${excluded}건은 넣지 않았습니다`) : null,
@@ -3222,9 +3136,6 @@ export function createBackendController(ctx) {
             ...pendingList.map((c) => commentCard(c, { kind: 'pending' })),
           ]
         : []),
-      !pendingList.length && isOpen()
-        ? h('div', { class: 'row' }, h('button', { type: 'button', class: 'tb mini primary', onclick: () => askComment(targetForInterface(itf)) }, '+ 이 API에 첫 코멘트 남기기'))
-        : null,
       h('div', { class: 'sec' }, '지시문 미리보기'),
       h('pre', { class: 'bx-code', 'data-fk': 'prompt-preview' }, promptText),
     ];
@@ -3266,6 +3177,11 @@ export function createBackendController(ctx) {
     if (body && st.body && st.shown === shown) body.scrollTop = st.body;
     host.dataset.shown = shown;
     if (strip && st.strip) strip.scrollTop = st.strip;
+    const active = strip?.querySelector('.is-active');
+    if (active && (st.shown !== shown || st.key === 'search')) {
+      const top = active.getBoundingClientRect().top - strip.getBoundingClientRect().top;
+      if (top < 0 || top + active.offsetHeight > strip.clientHeight) strip.scrollTop += top;
+    }
     if (!st.key) return;
     const el = host.querySelector(`[data-fk="${CSS.escape(st.key)}"]`);
     if (!el || el === document.activeElement) return;
@@ -3418,7 +3334,7 @@ export function createBackendController(ctx) {
       syncHint(false);
       host.dataset.shown = '';
       return host.replaceChildren(
-        h('div', { class: 'bx-head' }, h('span', { class: 'bx-pulse' }), h('span', { class: 'bx-title' }, '백엔드 API')),
+        h('div', { class: 'bx-head' }, h('span', { class: 'bx-title' }, '백엔드 API')),
         h('div', { class: 'bx-body' }, noVersionCard()),
       );
     }
@@ -3432,7 +3348,7 @@ export function createBackendController(ctx) {
       host.dataset.shown = '';
       const failed = !B.loading && B.bundleError?.key === bundleKey() ? B.bundleError.message : '';
       return host.replaceChildren(
-        h('div', { class: 'bx-head' }, h('span', { class: 'bx-pulse' }), h('span', { class: 'bx-title' }, failed ? '백엔드 API · 불러오지 못함' : '백엔드 API · 불러오는 중')),
+        h('div', { class: 'bx-head' }, h('span', { class: 'bx-title' }, failed ? '백엔드 API · 불러오지 못함' : '백엔드 API · 불러오는 중')),
         h(
           'div',
           { class: 'bx-body' },
@@ -3454,9 +3370,9 @@ export function createBackendController(ctx) {
     autoSelectInterface();
     const allIfs = S.model?.interfaces ?? [];
     const sb = screenBinding();
-    const screenIfCount = sb?.interfaces?.length ?? 0;
+    const screenIfCount = linkedInterfaceIds().size;
     const vis = visibleInterfaces();
-    const itf = vis.find((i) => i.id === B.selectedIf) ?? allIfs.find((i) => i.id === B.selectedIf) ?? null;
+    const itf = vis.find((i) => i.id === B.selectedIf);
     const samp = itf ? B.bundle?.samples?.[itf.id] : null;
     const entIds = itf ? B.bundle?.interfaceEntities?.[itf.id] ?? [] : [];
     const allEntities = S.model?.entities ?? [];
@@ -3469,72 +3385,51 @@ export function createBackendController(ctx) {
     const head = h(
       'div',
       { class: 'bx-head' },
-      h('span', { class: 'bx-pulse' }),
-      h('span', { class: 'bx-title' }, tool ? 'SYS://BACKEND_XRAY' : '백엔드 API'),
+      h('span', {
+        class: 'bx-title',
+        title: B.bundle.coverage ? `API ${B.bundle.coverage.interfacesTotal} · 엔티티 ${B.bundle.coverage.entitiesTotal}` : null,
+      }, tool ? 'API X-Ray' : '백엔드 API'),
       h('span', { class: 'chip' }, tool ? `${S.versionId}${canEdit ? ' · 계약 편집 가능' : ''}` : S.versionId === 'work' ? '작업본' : S.versionId),
-      B.bundle?.coverage
-        ? h('span', { class: 'meta' }, `API ${B.bundle.coverage.interfacesTotal} · 엔티티 ${B.bundle.coverage.entitiesTotal}`)
-        : null,
       h('span', { class: 'spacer' }),
-      tool && B.bundle?.canEditWork && S.versionId !== 'work' && B.bundle?.hasWork
-        ? h('button', { type: 'button', class: 'tb mini primary', 'data-fk': 'head-work', onclick: () => openWork() }, '작업본 편집')
+      tool && S.versionId !== 'work' && B.bundle?.hasWork
+        ? h('button', { type: 'button', class: 'tb mini primary', 'data-fk': 'head-work', onclick: () => openWork() }, B.bundle.canEditWork ? '작업본 편집' : '작업본 열기')
         : null,
-      h(
-        'button',
-        {
-          type: 'button',
-          class: 'tb mini',
-          title: '백엔드 API 보기를 넓게 펼치거나 화면과 함께 보기로 되돌리기',
-          'data-fk': 'head-expand',
-          onclick: () => {
-            B.expanded = !B.expanded;
-            renderInspector();
-            setTimeout(() => ctx.fit?.(), 50);
-          },
+      iconButton(B.expanded ? 'split' : 'expand', B.expanded ? '시연 화면과 함께 보기' : 'API 패널 넓히기', {
+        'data-fk': 'head-expand',
+        'aria-pressed': String(B.expanded),
+        onclick: () => {
+          B.expanded = !B.expanded;
+          renderInspector();
+          setTimeout(() => ctx.fit?.(), 50);
         },
-        B.expanded ? '화면과 함께 보기' : '⇔ 넓게',
-      ),
+      }),
     );
 
     const toolbar = h(
       'div',
       { class: 'bx-toolbar' },
-      h(
-        'div',
-        { class: 'seg small', role: 'group' },
-        h(
-          'button',
-          {
-            type: 'button',
-            'aria-pressed': String(B.scope === 'screen'),
-            'data-fk': 'scope-screen',
-            onclick: () => {
-              B.scope = 'screen';
-              autoSelectInterface();
-              renderInspector();
-            },
-          },
-          `이 화면 API (${screenIfCount || allIfs.length})`,
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            'aria-pressed': String(B.scope === 'all'),
-            'data-fk': 'scope-all',
-            onclick: () => {
-              B.scope = 'all';
-              autoSelectInterface();
-              renderInspector();
-            },
-          },
-          `전체 API (${allIfs.length})`,
-        ),
-      ),
+      screenIfCount
+        ? h(
+            'div',
+            { class: 'seg small', role: 'group', 'aria-label': 'API 범위' },
+            [['screen', `${S.stepId ? '이 단계' : '이 화면'} API (${screenIfCount})`], ['all', `전체 API (${allIfs.length})`]].map(([scope, label]) =>
+              h('button', {
+                type: 'button',
+                'aria-pressed': String(B.scope === scope),
+                'data-fk': `scope-${scope}`,
+                onclick: () => {
+                  B.scope = scope;
+                  renderInspector();
+                },
+              }, label),
+            ),
+          )
+        : h('span', { class: 'meta' }, `전체 API (${allIfs.length})`),
       h('input', {
         type: 'search',
         class: 'bx-search',
-        placeholder: '메서드 · 경로 · 이름 검색',
+        placeholder: 'API 검색',
+        title: '메서드, 경로, 이름, ID 또는 서비스로 검색',
         'aria-label': 'API 검색',
         'data-fk': 'search',
         value: B.query,
@@ -3550,7 +3445,7 @@ export function createBackendController(ctx) {
       'div',
       { class: 'bx-api-strip' },
       ...(vis.length
-        ? vis.map((item, idx) => {
+        ? vis.map((item) => {
             const isOnLoad = sb?.onLoadInterface === item.id;
             const boundEls = (sb?.elements ?? []).filter((e) => e.interfaceId === item.id);
             const cCnt = interfaceCountComments(item.id);
@@ -3559,7 +3454,6 @@ export function createBackendController(ctx) {
               'div',
               {
                 class: `bx-api-card${B.selectedIf === item.id ? ' is-active' : ''}`,
-                style: `animation-delay:${Math.min(idx * 28, 180)}ms`,
                 onmouseenter: () => {
                   B.hoverIf = item.id;
                   layoutXray();
@@ -3569,7 +3463,7 @@ export function createBackendController(ctx) {
                   layoutXray();
                 },
               },
-              // 카드 고르기는 단추라 Tab 으로 가서 Enter·Space 로 고를 수 있다. [+ 코멘트]는 그 옆(안이 아님)에 둔다
+              // 키보드로도 API를 고를 수 있게 한다. 코멘트는 선택한 API에 한 번만 노출한다.
               h(
                 'button',
                 {
@@ -3591,15 +3485,14 @@ export function createBackendController(ctx) {
                 h(
                   'span',
                   { class: 'bx-api-info' },
-                  h('span', { class: 'bx-path' }, item.path),
+                  h('span', { class: 'bx-path', title: item.path }, item.path),
                   h(
                     'span',
                     { class: 'bx-sub' },
-                    h('span', { class: 'mono' }, item.id),
                     h('span', {}, item.name),
                     isOnLoad ? h('span', { class: 'chip 합의' }, tool ? 'onLoad' : '화면 진입') : null,
                     boundEls.length ? h('span', { class: 'chip' }, boundEls.map((e) => e.elementLabel).join(', ')) : null,
-                    permRow?.access ? h('span', { class: 'meta' }, `🔒 ${permRow.access}`) : null,
+                    permRow?.access ? h('span', { class: 'bx-access' }, icon('lock'), permRow.access) : null,
                     // 기존 API 대응 표시는 내부용 보기에서만 둔다(화면 항목·호출 흐름 카드와 같은 규칙. 회의용 보기와 고객 화면에는 AS-IS 표시가 없다).
                     // 마우스를 올리면 기존 API 와 코드 위치를 보인다
                     S.view === 'internal' && item.asIs
@@ -3608,31 +3501,10 @@ export function createBackendController(ctx) {
                   ),
                 ),
               ),
-              h(
-                'div',
-                { class: 'row', style: 'flex-wrap:nowrap' },
-                cCnt ? h('span', { class: 'count' }, String(cCnt)) : null,
-                isOpen()
-                  ? h(
-                      'button',
-                      {
-                        type: 'button',
-                        class: 'tb mini',
-                        title: '이 API 전체에 코멘트',
-                        'data-fk': `api-comment-${item.id}`,
-                        onclick: (ev) => {
-                          ev.stopPropagation();
-                          pickInterface(item.id, false);
-                          askComment(targetForInterface(item));
-                        },
-                      },
-                      '+ 코멘트',
-                    )
-                  : null,
-              ),
+              cCnt ? h('span', { class: 'count', title: `코멘트 ${cCnt}건` }, String(cCnt)) : null,
             );
           })
-        : [h('div', { class: 'card empty' }, '조건에 맞는 API 엔드포인트가 없습니다.')]),
+        : []),
     );
 
     // 코드 에이전트 지시문·명세 내보내기 탭은 내부용 보기의 설계 작업자에게만 보인다(회의 화면에 작업 방식·도구 이름을 두지 않음).
@@ -3670,26 +3542,30 @@ export function createBackendController(ctx) {
     };
 
     if (!itf) {
-      place(apiStrip, h('div', { class: 'bx-body' }, h('div', { class: 'card empty' }, '표시할 API 인터페이스가 없습니다.')));
+      place(h('div', { class: 'bx-body' },
+        h('p', { class: 'meta', role: 'status', 'data-fk': 'no-api' },
+          allIfs.length ? '검색 결과가 없습니다. 다른 검색어를 입력하세요.' : '이 버전에 등록된 API가 없습니다.',
+        ),
+      ));
       return;
     }
 
     const tabs = h(
       'div',
-      { class: 'bx-tabs', role: 'tablist' },
+      { class: 'bx-tabs', role: 'group', 'aria-label': 'API 상세' },
       [
-        ['payload', '페이로드 · 필드'],
-        ['runner', tool ? '실행 · Drift 검증' : '응답 확인'],
-        ['entities', `데이터 · 규칙 (${linkedEntities.length})`],
-        canUseAgent ? ['amend', '코멘트 · 에이전트'] : null,
+        ['payload', '페이로드', '요청과 응답, 필드와 오류'],
+        ['runner', tool ? '실행' : '응답 확인', tool ? '실행 · Drift 검증' : '계약 예시로 응답 확인'],
+        ['entities', '데이터', `연결된 엔티티 ${linkedEntities.length}개와 동작 조건`],
+        canUseAgent ? ['amend', '코멘트 · 에이전트', '확정 코멘트와 에이전트 지시문'] : null,
       ]
         .filter(Boolean)
-        .map(([id, label]) =>
+        .map(([id, label, title]) =>
           h(
             'button',
             {
               type: 'button',
-              role: 'tab',
+              title,
               'aria-pressed': String(tab === id),
               'data-fk': `tab-${id}`,
               onclick: () => {
@@ -3716,19 +3592,13 @@ export function createBackendController(ctx) {
       { class: 'bx-body' },
       h(
         'div',
-        { class: 'card' },
-        h(
-          'div',
-          { class: 'row' },
-          h('span', { class: `m-badge ${itf.method.toUpperCase()}` }, itf.method.toUpperCase()),
-          h('strong', { class: 'mono', style: 'font-size:13px' }, itf.path),
-          h('span', { class: 'spacer' }),
-          h('span', { class: 'mono' }, itf.id),
-          isOpen()
-            ? h('button', { type: 'button', class: 'tb mini primary', onclick: () => askComment(targetForInterface(itf)) }, '이 API 코멘트')
-            : null,
-        ),
-        h('div', { class: 'meta' }, `${itf.name} · 서비스 ${itf.service} · 기능 ${itf.function}`),
+        { class: 'row bx-context' },
+        h('span', { class: 'mono', 'data-fk': 'api-id' }, itf.id),
+        h('span', { class: 'meta' }, [itf.service, itf.function].filter(Boolean).join(' · ')),
+        h('span', { class: 'spacer' }),
+        isOpen()
+          ? h('button', { type: 'button', class: 'tb mini', 'data-fk': 'api-comment', onclick: () => askComment(targetForInterface(itf)) }, icon('comment'), '이 API 코멘트')
+          : null,
       ),
       ...bodyParts.filter(Boolean),
     );

@@ -3,7 +3,7 @@
 //! 특징:
 //!   1. 에이전트 선택 + 모델 선택 드롭다운 패널 + 추론 강도(`기본/낮음/보통/높음`)를 한 줄 막대에 통합
 //!   2. 공급자별 그룹화: `★ 즐겨찾기`, `에이전트 추천 별칭`, `연결된 로컬/클라우드 공급자(라우팅)`
-//!   3. 세션 오버라이드(`● 이 작업만 변경`) vs `[기본값으로 저장]` / `[원래대로]` 즉시 전환(Zed Agent Panel 방식)
+//!   3. 세션 오버라이드(`이 작업만 적용`) vs `[기본값으로 저장]` / `[원래대로]` 즉시 전환(Zed Agent Panel 방식)
 //!   4. `★` 즐겨찾기 토글 및 `⌥M` 빠른 순환, 공급자 모델 실시간 불러오기 캐시 연동
 
 use feedev_core::llm::{self, Connection, ModelTier, ReasoningEffort};
@@ -11,6 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    menu::{DropdownMenu as _, PopupMenuItem},
     input::{Input, InputEvent, InputState},
     v_flex,
 };
@@ -186,7 +187,7 @@ impl ModelPicker {
         cx.notify();
     }
 
-    /// 저장된 에이전트 기본 설정과 지금 화면의 선택이 다른지(Zed 의 세션 오버라이드 점 `●` 표시 기준)
+    /// 저장된 에이전트 기본 설정과 지금 화면의 선택이 다른지(이 작업만 적용 표시 기준)
     pub fn is_overridden(&self) -> bool {
         let Some(id) = self.selected_agent else { return false };
         let saved = self.settings.agent(id);
@@ -509,50 +510,43 @@ impl Render for ModelPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let secondary = cx.theme().secondary;
-
-        // 1. 에이전트 선택 줄
-        let mut agent_row = h_flex().gap_1p5().flex_wrap().items_center().child(div().text_xs().font_semibold().text_color(muted).child("실행 에이전트"));
-        if !self.scanned {
-            agent_row = agent_row.child(note("탐지 중…", cx));
-        }
-        for (ix, (id, detected)) in self.found.iter().enumerate() {
-            let Some(def) = agents::agent(id) else { continue };
-            let usable = detected.path.is_some() && detected.problem.is_empty();
-            let aid: &'static str = def.id;
-            let label = if usable {
-                def.label.to_string()
-            } else {
-                format!("{} (미설치)", def.label)
-            };
-            agent_row = agent_row.child(
-                Button::new(("mp-agent", ix))
-                    .xsmall()
-                    .label(label)
-                    .selected(self.selected_agent == Some(aid))
-                    .disabled(!usable)
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_agent(aid, cx))),
-            );
-        }
-
-        let mut root = v_flex()
-            .gap_2()
-            .p_3()
-            .rounded(cx.theme().radius)
-            .bg(secondary)
-            .border_1()
-            .border_color(border)
-            .child(agent_row);
-
+        let mut root = v_flex().gap_2();
         let Some(agent_id) = self.selected_agent else {
-            if self.scanned {
-                root = root.child(note(format!("설치된 코드 에이전트가 없습니다. 왼쪽 아래 [사용자 이름 · 설정] → [{}]에서 설치 안내를 확인하십시오.", crate::app::LOCAL_AGENTS_LABEL), cx));
-            }
-            return root;
+            let message = if self.scanned {
+                format!("사용할 수 있는 에이전트가 없습니다. 설정의 [{}]에서 설치와 연결을 확인하세요.", crate::app::LOCAL_AGENTS_LABEL)
+            } else {
+                "코드 에이전트 확인 중…".into()
+            };
+            return root.child(note(message, cx));
         };
         let Some(def) = agents::agent(agent_id) else { return root };
 
-        // 2. 모델 선택 트리거 + 세션 오버라이드 표시 + 추론 강도 + 즐겨찾기 순환
+        // 실행 화면에서는 쓸 수 있는 에이전트만 고른다. 설치와 연결 진단은 설정에 둔다.
+        let choices: Vec<_> = self.found.iter()
+            .filter(|(_, detected)| detected.path.is_some() && detected.problem.is_empty())
+            .filter_map(|(id, _)| agents::agent(id))
+            .collect();
+        let picker = cx.weak_entity();
+        let agent_menu = Button::new("mp-agent")
+            .small()
+            .label(def.label)
+            .dropdown_caret(true)
+            .tooltip("실행 에이전트 선택")
+            .dropdown_menu(move |mut menu, _, _| {
+                for agent in &choices {
+                    let id = agent.id;
+                    let picker = picker.clone();
+                    menu = menu.item(PopupMenuItem::new(agent.label).checked(id == agent_id).on_click(move |_, _, cx| {
+                        let _ = picker.update(cx, |this, cx| {
+                            if this.found.iter().any(|(a, d)| *a == id && d.path.is_some() && d.problem.is_empty()) {
+                                this.select_agent(id, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            });
+
         let overridden = self.is_overridden();
         let fav_count = self
             .settings
@@ -561,11 +555,13 @@ impl Render for ModelPicker {
             .filter(|f| f.agent_id == agent_id || f.agent_id.is_empty())
             .count();
 
-        let mut model_bar = h_flex().gap_2().flex_wrap().items_center();
+        let mut model_bar = h_flex().gap_2().flex_wrap().items_center()
+            .child(div().text_xs().text_color(muted).child("에이전트"))
+            .child(agent_menu);
         if !def.model_flag.is_empty() || def.routing != agents::Routing::None {
             let active_label = self.active_model_label();
             model_bar = model_bar
-                .child(div().text_xs().font_semibold().text_color(muted).child("모델"))
+                .child(div().pl_2().text_xs().text_color(muted).child("모델"))
                 .child(
                     Button::new("mp-toggle")
                         .small()
@@ -595,28 +591,31 @@ impl Render for ModelPicker {
 
         // 추론 강도 선택기 (Claude Code / Codex 지원)
         if matches!(def.id, "claude" | "codex") {
-            let mut effort_group = h_flex().gap_1().items_center().child(div().pl_2().text_xs().text_color(muted).child("추론 강도"));
-            for (eix, eff) in ReasoningEffort::ALL.iter().copied().enumerate() {
-                effort_group = effort_group.child(
-                    Button::new(("mp-effort", eix))
-                        .xsmall()
-                        .ghost()
-                        .label(eff.label())
-                        .selected(self.effort == eff)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.effort = eff;
-                            cx.emit(ModelPickerEvent::Changed);
-                            cx.notify();
-                        })),
-                );
-            }
-            model_bar = model_bar.child(effort_group);
+            let effort = self.effort;
+            let picker = cx.weak_entity();
+            model_bar = model_bar
+                .child(div().pl_2().text_xs().text_color(muted).child("추론 강도"))
+                .child(Button::new("mp-effort").small().label(effort.label()).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+                    for value in ReasoningEffort::ALL.iter().copied() {
+                        let picker = picker.clone();
+                        menu = menu.item(PopupMenuItem::new(value.label()).checked(effort == value).on_click(move |_, _, cx| {
+                            let _ = picker.update(cx, |this, cx| {
+                                if this.selected_agent == Some(agent_id) && this.effort != value {
+                                    this.effort = value;
+                                    cx.emit(ModelPickerEvent::Changed);
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                }));
         }
 
-        // Zed 스타일 세션 오버라이드 점(`●`) + [기본값으로 저장] / [원래대로]
+        // 기본값과 다른 설정 + [기본값으로 저장] / [원래대로]
         if overridden {
             model_bar = model_bar
-                .child(accent_chip("● 이 작업만 변경됨", cx))
+                .child(accent_chip("이 작업만 적용", cx))
                 .child(
                     Button::new("mp-save-default")
                         .xsmall()

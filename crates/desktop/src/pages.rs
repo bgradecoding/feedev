@@ -1190,8 +1190,8 @@ impl Render for SettingsView {
             )
             .child(card("설계 원본 소스", &format!("서버 컴퓨터의 설계 작업 폴더를 직접 쓸지, [{repos}]에 연결한 Git 설계 저장소를 설계 원본으로 쓸지 정합니다.")).child(root_field).children(confirm))
             .child(
-                card("검토 공개 범위 · 작업본 노출 정책", "내부 팀의 작업본 미리보기와 고객 역할에 노출할 버전을 세밀하게 제한합니다.")
-                    .child(Switch::new("show-work").label("작업본(design/)을 내부용 보기에 '작업본' 버전으로 노출").checked(self.show_work).on_change(cx.listener(|this, v: &bool, _, cx| {
+                card("검토 공개 범위", "작업본은 내부용으로만 볼 수 있습니다.")
+                    .child(Switch::new("show-work").label("내부용 보기에 작업본 표시").checked(self.show_work).on_change(cx.listener(|this, v: &bool, _, cx| {
                         this.show_work = *v;
                         cx.notify();
                     })))

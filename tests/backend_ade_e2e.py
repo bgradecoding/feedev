@@ -12,7 +12,7 @@
 7. 새 프로젝트 템플릿(공지 목록) 프로젝트: Mock 계약 일치 · 한 줄 서식 보존 편집 · 최상위 새 필드 실호출 감지와 추정 타입 등록 · 기존 검사 오류는 두고 새 오류만 거부 · 실호출 허용 표시(liveAllowed)
    · 폼 밖의 키(pk)를 지키는 컬럼 편집 · JSON 이 아니거나 256KiB 에서 잘린 응답은 계약 필드를 비교하지 않음 · 도중에 끊긴 실호출과 막은 실호출도 감사 기록
 8. 실제 Headless Chrome(CDP) 브라우저를 띄워 시연(1) → 매트릭스 백엔드 API(3) 전환 애니메이션·포스퍼 그린 테마·화면 X-Ray 배지·인스펙터 필드 코멘트 등록·시연 복귀까지 콘솔 오류 0건 검증 (스크린샷 저장 선택 지원).
-9. 브라우저 인스펙터의 편집·코멘트 흐름: 펼침 목록 값, 검색 칸 초점, 다른 API 로 옮긴 뒤의 실행 결과·엔티티, 1-클릭 등록 본문, × 확인, 키보드 카드 고르기,
+9. 브라우저 인스펙터의 편집·코멘트 흐름: 펼침 목록 값, 검색 칸 초점, 다른 API 로 옮긴 뒤의 실행 결과·엔티티, 1-클릭 등록 본문, 삭제 확인, 키보드 카드 고르기,
    코멘트 근거(basis) 편집, 고치던 코멘트 보호, 미리 채운 글 붙이기, 모드를 바꾸지 않는 코멘트 따라가기, 끼워 넣기(앱) 알림, 고객 화면의 에이전트 탭 숨김
 10. 인스펙터 회귀(실제 키·마우스): 숫자가 아닌 오류 상태, 같은 버전·보기의 번들 실패 알림, 검색으로 바뀐 API 의 고치던 글, 빈칸이 든 타입의 줄바꿈,
    글자 본문의 잘림 표시, 버전·보기를 바꿀 때 읽던 자리, 번들을 받는 동안 누른 화면 요소, 작업본 보이기가 꺼진 뒤의 받아 오기, 버전이 없는 프로젝트
@@ -764,8 +764,8 @@ const until = async (fn, ms = 8000) => {
 const insp = () => document.getElementById('backend-inspector');
 const btnIn = (root, sub) => [...(root || document).querySelectorAll('button')].find((b) => b.textContent.includes(sub));
 const tabBtn = (sub) => btnIn(insp().querySelector('.bx-tabs'), sub);
-// 본문 머리 카드(메서드 · 경로 · 번호)의 인터페이스 번호
-const shownIf = () => insp().querySelector('.bx-body > .card .row > span.mono:last-of-type')?.textContent || '';
+// 선택한 API의 본문에 표시된 인터페이스 번호
+const shownIf = () => insp().querySelector('.bx-body [data-fk="api-id"]')?.textContent || '';
 const hookPatches = () => {
   if (window.__patchHook) return;
   window.__patchHook = true;
@@ -824,7 +824,7 @@ const shownTexts = async () => {
   attrs($('xray-layer')); attrs(document.querySelector('.stage-bar')); attrs($('mode-backend'));
   return texts;
 };
-// 회의용 보기·고객 화면에 나오면 안 되는 내부 표기·도구 낱말(정규식). 'OK'·'EMPTY' 는 시나리오 단추의 영어 이름, '(Rules)'·'Request' 는 영어 덧말
+// 회의용 보기·고객 화면에 나오면 안 되는 내부 표기·도구 낱말(정규식). 'OK'·'EMPTY' 는 응답 상태 목록의 영어 이름, '(Rules)'·'Request' 는 영어 덧말
 const MEETING_LEAKS = ['작업본 편집', '작업본\\(work\\)', '실호출', 'SYS://', 'X-Ray', 'XRAY', 'Mock', 'Drift', 'onLoad', 'FEEDEV', '에이전트', '계약 수정', '계약 편집',
   '매트릭스', '인스펙터', '\\bOK\\b', '\\bEMPTY\\b', '\\(Rules\\)', '추가하거나', 'Request', '설계 작업 권한'];
 const leaksIn = (texts, extra = []) => [...MEETING_LEAKS, ...extra].filter((p) => texts.some((t) => new RegExp(p).test(t)));
@@ -2123,16 +2123,77 @@ export default router;
             if SHOTS_DIR:
                 cdp.screenshot(os.path.join(SHOTS_DIR, '02-matrix-backend-xray-payload.png'))
 
+            compact_ui = page_js(cdp, """
+                const scenario = () => insp().querySelector('select[data-fk="scenario"]');
+                const selected = shownIf();
+                const result = {
+                  count: scenario().options.length,
+                  comments: insp().querySelectorAll('[data-fk="api-comment"]').length,
+                  duplicate: insp().querySelectorAll('.bx-api-card button:not(.bx-api-pick)').length,
+                  unnamed: [...insp().querySelectorAll('button')].filter((btn) => !btn.textContent.trim() && !btn.getAttribute('aria-label')).length,
+                };
+                scenario().value = '400';
+                scenario().dispatchEvent(new Event('change'));
+                tabBtn('실행').click();
+                result.runner = scenario().value;
+                scenario().value = 'ok';
+                scenario().dispatchEvent(new Event('change'));
+                tabBtn('페이로드').click();
+                const search = insp().querySelector('[data-fk="search"]');
+                search.focus();
+                search.value = '일치하지않는검색어';
+                search.dispatchEvent(new Event('input'));
+                result.empty = Boolean(insp().querySelector('[data-fk="no-api"]')) && !shownIf() && !insp().querySelector('.bx-tabs');
+                search.value = '';
+                search.dispatchEvent(new Event('input'));
+                result.back = Boolean(selected && shownIf() === selected && scenario().value === 'ok' && document.activeElement === search);
+                return result;
+            """)
+            check('응답 상태 목록은 두 탭에서 선택을 공유하며, API 코멘트는 한 곳에 표시하고 아이콘에는 이름이 있음',
+                  compact_ui['count'] == 6 and compact_ui['runner'] == '400' and compact_ui['comments'] == 1
+                  and compact_ui['duplicate'] == 0 and compact_ui['unnamed'] == 0, compact_ui)
+            check('검색 결과가 없으면 다른 API를 노출하지 않고, 검색어를 지우면 선택한 API와 검색 초점을 유지함',
+                  compact_ui['empty'] and compact_ui['back'], compact_ui)
+
+            # 좁은 화면에서 두 패널이 본문을 함께 가리지 않고, 진입 API도 시연 화면을 덮지 않는다.
+            cdp.send('Emulation.setDeviceMetricsOverride', {'width': 390, 'height': 810, 'deviceScaleFactor': 1, 'mobile': False})
+            try:
+                narrow = page_js(cdp, """
+                    await wait(650);
+                    const panelOpen = (side) => $('toggle-' + side).getAttribute('aria-expanded') === 'true'
+                        && !document.querySelector('.' + side).inert && document.querySelector('.' + side).getClientRects().length > 0;
+                    const r = { closed: !panelOpen('left') && !panelOpen('right') };
+                    const badge = document.querySelector('.xray-onload');
+                    r.clear = !badge || badge.getBoundingClientRect().top >= $('frame').getBoundingClientRect().bottom;
+                    r.fits = ['.top', '.stage-bar', '.bx-head', '.bx-tabs', '.bx-toolbar'].every((selector) => {
+                        const el = document.querySelector(selector);
+                        return el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1;
+                    });
+                    $('toggle-left').click();
+                    r.left = panelOpen('left') && !panelOpen('right');
+                    $('toggle-right').click();
+                    r.right = !panelOpen('left') && panelOpen('right');
+                    $('toggle-right').click();
+                    return r;
+                """)
+            finally:
+                cdp.send('Emulation.clearDeviceMetricsOverride')
+            check('390px에서 도구와 탭이 넘치지 않고, 패널은 하나씩 열리며 진입 API가 시연 화면을 가리지 않음',
+                  all(narrow[k] for k in ('closed', 'fits', 'clear', 'left', 'right')), narrow)
+
             # 3) 인스펙터 표에서 API 필드 [코멘트] 클릭 → 프리셋 선택 → 코멘트 등록 E2E!
             comment_ui = cdp.eval_js('''
                 (async () => {
-                  const rowBtn = [...document.querySelectorAll('#backend-inspector .bx-table button')].find((b) => b.textContent.trim() === '코멘트');
+                  const rowBtn = document.querySelector('#backend-inspector .bx-table button[aria-label$=" 코멘트"]');
                   if (rowBtn) rowBtn.click();
-                  else document.querySelector('#backend-inspector .bx-api-card button')?.click();
+                  else document.querySelector('#backend-inspector [data-fk="api-comment"]')?.click();
                   await new Promise((r) => setTimeout(r, 150));
                   const placeholder = document.querySelector('#composer textarea')?.placeholder || '';
-                  const preset = document.querySelector('#composer .preset-chip');
-                  if (preset) preset.click();
+                  const preset = document.querySelector('#composer [data-fk="comment-preset"]');
+                  if (preset) {
+                    preset.value = '0';
+                    preset.dispatchEvent(new Event('change'));
+                  }
                   await new Promise((r) => setTimeout(r, 100));
                   const ta = document.querySelector('#composer textarea');
                   const beforeVal = ta ? ta.value : '';
@@ -2156,14 +2217,14 @@ export default router;
             check('백엔드 모드 코멘트 칸에도 실제 개인정보를 적지 않는다는 안내가 있음(환자 정보처럼 한 업무에 묶인 말이 아님)',
                   '실제 개인정보는 적지 않습니다' in comment_ui['placeholder'] and '환자' not in comment_ui['placeholder'], comment_ui['placeholder'])
 
-            # 4) [실행 · Drift 검증] 탭에서 실제 Conduit 로컬 서버를 브라우저 UI 로 실호출!
+            # 4) [실행] 탭에서 실제 Conduit 로컬 서버를 브라우저 UI 로 실호출!
             live_ui = cdp.eval_js(f'''
                 (async () => {{
                   const tabs = [...document.querySelectorAll('#backend-inspector .bx-tabs button')];
                   const runnerTab = tabs.find((b) => b.textContent.includes('실행'));
                   runnerTab?.click();
                   await new Promise((r) => setTimeout(r, 120));
-                  const liveToggle = [...document.querySelectorAll('#backend-inspector button')].find((b) => b.textContent.includes('로컬 백엔드 실호출'));
+                  const liveToggle = [...document.querySelectorAll('#backend-inspector button')].find((b) => b.textContent.trim() === '실호출' && b.title === '로컬 백엔드 실호출');
                   liveToggle?.click();
                   await new Promise((r) => setTimeout(r, 100));
                   const urlInput = document.querySelector('#backend-inspector .bx-form input');
@@ -2233,7 +2294,7 @@ export default router;
             pair = next(((a, b) for a in linked for b in linked if linked[a][0] != linked[b][0]), None)
             check('작업본에 연결 엔티티가 서로 다른 인터페이스 둘이 있음(엔티티 고르기 시험 재료)', pair is not None, linked)
 
-            # F1) 작업본: 펼침 목록 값이 다시 그린 뒤에도 고른 값, × 는 확인한 뒤에만 지움
+            # F1) 작업본: 펼침 목록 값이 다시 그린 뒤에도 고른 값, 삭제 버튼은 확인한 뒤에만 지움
             page_js(cdp, f'''
                 hookPatches();
                 await selectVersion('work');
@@ -2256,10 +2317,10 @@ export default router;
                 const r = { afterRequest, afterParams: show(section()), type: show(insp().querySelector('[data-fk="fd-type"]')), loc: show(insp().querySelector('[data-fk="fd-loc"]')) };
                 section().value = 'response'; section().dispatchEvent(new Event('change'));
                 await wait(150);
-                // × 는 누르면 확인창이 뜨고, 닫으면 아무것도 보내지 않는다
+                // 삭제 버튼은 누르면 확인창이 뜨고, 닫으면 아무것도 보내지 않는다
                 const rows = () => [...insp().querySelectorAll('.bx-table tbody tr')];
                 const before = rows().length;
-                const x = rows().map((tr) => [...tr.querySelectorAll('button')].find((b) => b.textContent.trim() === '×')).find(Boolean);
+                const x = insp().querySelector('.bx-table tbody button[data-fk^="remove-"]');
                 window.__patches = [];
                 x.click();
                 r.dialogOpen = Boolean(await until(() => $('dlg-confirm').open, 3000));
@@ -2274,7 +2335,7 @@ export default router;
                   sel_ui['afterRequest']['value'] == 'request' and sel_ui['afterRequest']['shown'].startswith('요청')
                   and sel_ui['afterParams']['value'] == 'params' and sel_ui['type']['value'] == 'integer' and sel_ui['loc']['value'] == 'query',
                   sel_ui)
-            check('계약 항목 × 는 확인창을 띄우고, 닫으면 지우지 않음(PATCH 없음)',
+            check('계약 항목 삭제 버튼은 확인창을 띄우고, 닫으면 지우지 않음(PATCH 없음)',
                   sel_ui['dialogOpen'] is True and '작업본에서 지웁니다' in sel_ui['dialogText'] and sel_ui['patchesAfterCancel'] == 0 and sel_ui['rowsKept'] is True,
                   sel_ui)
 
@@ -2639,7 +2700,7 @@ export default router;
             cdp.send('Emulation.clearDeviceMetricsOverride')
             page_js(cdp, 'await wait(600);')
             n1440 = narrow[1440]
-            check('1440 폭 기본 인스펙터에서 계약·컬럼 표의 [편집]·[×]·[코멘트] 가 인스펙터 안에 있고 설명 칸이 한 글자 폭이 아님',
+            check('1440 폭 기본 인스펙터에서 계약·컬럼 표의 [편집]·[삭제]·[코멘트] 가 인스펙터 안에 있고 설명 칸이 한 글자 폭이 아님',
                   n1440['width'] < 450 and n1440['payloadButtons'] > 0 and n1440['payloadOutside'] == 0 and n1440['payloadDesc'] >= 80
                   and n1440['entityButtons'] > 0 and n1440['entityOutside'] == 0 and n1440['entityDesc'] >= 80,
                   narrow)
@@ -2727,7 +2788,7 @@ export default router;
                   ((basis_ui or {}).get('refStyle') or {}).get('inline') is None and ((basis_ui or {}).get('refStyle') or {}).get('bg') == 'rgb(2, 10, 5)'
                   and ((basis_ui or {}).get('refStyle') or {}).get('color') == 'rgb(220, 255, 232)',
                   (basis_ui or {}).get('refStyle'))
-            check("[백엔드 수정 지시문 복사] 옆에 복사한 뒤 할 일(코드 에이전트에 붙여 넣기 · 세션 전체는 [설계 작업])이 한 줄로 있고, 복사 알림도 다음 할 일을 말함",
+            check("[지시문 복사] 옆에 복사한 뒤 할 일(코드 에이전트에 붙여 넣기 · 세션 전체는 [설계 작업])이 한 줄로 있고, 복사 알림도 다음 할 일을 말함",
                   '코드 에이전트에 붙여 넣어' in (basis_ui or {}).get('copyNext', '') and '[설계 작업]' in (basis_ui or {}).get('copyNext', '')
                   and (basis_ui or {}).get('copyToast') == '백엔드 수정 지시문을 복사했습니다 · 다음: 코드 에이전트에 붙여 넣으십시오',
                   {k: (basis_ui or {}).get(k) for k in ('copyNext', 'copyToast')})
@@ -2859,13 +2920,13 @@ export default router;
             ''')
             check("작업본에서 확정 세션(v0.2)을 읽기 전용으로 볼 때 담당자 안내는 '고정된 버전을 고른 뒤 [새 세션]'이고, 코멘트 칸에는 [v0.2 버전으로 돌아가기]만 있음(작업본으로는 세션을 열 수 없음)",
                   shared_ro['work']['version'] == 'work' and shared_ro['work']['session'] == bsid and '기준 v0.2 · 읽기 전용' in shared_ro['work']['pill']
-                  and shared_ro['work']['composer'].startswith('확정해 공유한 세션(기준 v0.2)입니다. 코멘트는 읽기만 할 수 있습니다.')
-                  and '위의 [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오.' in shared_ro['work']['composer']
+                  and shared_ro['work']['composer'].startswith('확정해 공유한 세션(기준 v0.2)입니다. 읽기 전용입니다.')
+                  and '위의 [버전]에서 고정된 버전을 고른 뒤 [새 세션]을 여세요.' in shared_ro['work']['composer']
                   and shared_ro['work']['buttons'] == ['v0.2 버전으로 돌아가기'],
                   shared_ro['work'])
-            check("[v0.2 버전으로 돌아가기]로 돌아오면 같은 확정 세션이고, 안내는 '[새 세션]으로 다음 세션을 여십시오'와 [새 세션] 단추",
+            check("[v0.2 버전으로 돌아가기]로 돌아오면 같은 확정 세션이고, 안내는 '[새 세션]을 여세요'와 [새 세션] 단추",
                   shared_ro['v02']['version'] == 'v0.2' and shared_ro['v02']['session'] == bsid and shared_ro['v02']['buttons'] == ['새 세션']
-                  and '더 받을 의견이 있으면 [새 세션]으로 다음 세션을 여십시오.' in shared_ro['v02']['composer'] and '고정된 버전을 고른 뒤' not in shared_ro['v02']['composer'],
+                  and '[새 세션]을 여세요.' in shared_ro['v02']['composer'] and '고정된 버전을 고른 뒤' not in shared_ro['v02']['composer'],
                   shared_ro['v02'])
 
             # F28) 공유에서 뺀 코멘트(include=false, UX-17): 내부용 보기에서는 '공유 제외' 표시와 함께 보이고, 회의용 보기에서는 목록·건수·검토 표에서 빠진다
@@ -3138,7 +3199,7 @@ export default router;
                 rec.click();
                 await wait(300);
                 r.merged = ta().value;
-                r.kind = [...document.querySelectorAll('#composer .pick button')].find((b) => b.getAttribute('aria-pressed') === 'true')?.textContent || '';
+                r.kind = document.querySelector('#composer .comment-choice select')?.value || '';
                 r.toast = $('toast').textContent;
                 return r;
             ''')
@@ -3252,7 +3313,7 @@ export default router;
                   flash_ui['before'] is True and flash_ui['renders'] > 0 and flash_ui['leaked'] == 0 and flash_ui['external'] == 'true',
                   flash_ui)
             check("관리자의 회의용 보기 인스펙터·화면 배지·안내문과 툴팁(title)에 작업본·실호출·도구 표기(X-Ray·Mock·Drift·onLoad·SYS://·매트릭스)와 영어 덧말(OK·EMPTY·(Rules)·Request)이 없음",
-                  flash_ui['leakWords'] == [] and len(flash_ui['tabs']) == 3 and flash_ui['hint'].startswith('백엔드 API 모드'),
+                  flash_ui['leakWords'] == [] and len(flash_ui['tabs']) == 3 and flash_ui['hint'] == '화면 요소를 눌러 API 확인',
                   flash_ui)
             # F24) 내부용 보기에서 레거시를 실호출한 뒤 [회의용]으로 바꾸면(UX-13): 실호출 결과(이 컴퓨터 주소·실제 응답 본문·차이)와
             #      내부용에서 친 경로값이 회의용 보기에 남지 않는다. 내부용으로 돌아와도 앞 결과는 버려져 있다(다시 실행해야 보임)
@@ -3263,7 +3324,7 @@ export default router;
                 await until(() => $('sel-session').value === {json.dumps(ui_sid)});
                 if ($('view-internal').getAttribute('aria-pressed') !== 'true') {{ $('view-internal').click(); await wait(700); }}
                 if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
-                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'));
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'API X-Ray' && insp().querySelector('.bx-tabs'));
                 await pickApi({json.dumps(get_art_if['id'])});
                 tabBtn('실행').click();
                 (await until(() => insp().querySelector('[data-fk="rn-live"]'))).click();
@@ -3285,7 +3346,7 @@ export default router;
                 Object.assign(r, {{ host: t.includes('127.0.0.1'), live: t.includes('실서버 응답'), body: t.includes('ADE 백엔드 모드 실호출 검증 아티클'), typed: [...insp().querySelectorAll('input')].some((i) => i.value === 'ade-e2e-verified'),
                                    drift: Boolean(insp().querySelector('.bx-drift')), leakWords: leaksIn([t]), runnerTab: Boolean(runner) }});
                 $('view-internal').click();
-                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'), 8000);
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'API X-Ray' && insp().querySelector('.bx-tabs'), 8000);
                 await wait(300);
                 tabBtn('실행').click();
                 await wait(250);
@@ -3307,7 +3368,7 @@ export default router;
                 ss.value = ''; ss.dispatchEvent(new Event('change'));
                 await wait(400);
                 if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
-                await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'));
+                await until(() => insp().querySelector('.bx-title')?.textContent === 'API X-Ray' && insp().querySelector('.bx-tabs'));
                 await pickApi({json.dumps(get_art_if['id'])});
                 tabBtn('실행').click();
                 (await until(() => insp().querySelector('[data-fk="rn-live"]'))).click();
@@ -3344,7 +3405,7 @@ export default router;
                   next_ui)
             check("작업본에서 다시 보낸 결과의 '다음 할 일'은 그 자리에서 쓸 수 없는 [새 세션]을 바로 권하지 않고, 고정된 버전을 고른 뒤 [새 세션]이라고 코멘트 칸과 같은 판단으로 안내",
                   '위의 [버전]에서 고정된 버전을 고른 뒤 [새 세션]' in next_ui.get('noSessionWork', '') and '작업본에는 세션을 열 수 없습니다' in next_ui.get('noSessionWork', '')
-                  and '작업본에는 피드백 세션을 열 수 없습니다' in next_ui.get('composerWork', ''),
+                  and '작업본에서는 세션을 열 수 없습니다' in next_ui.get('composerWork', ''),
                   {k: next_ui.get(k) for k in ('noSessionWork', 'composerWork')})
             check('[결과 복사]는 판정과 차이를 Markdown 으로 담고 응답 본문과 이 컴퓨터 주소는 넣지 않음',
                   next_ui.get('md', '').startswith('### 레거시 실호출 결과') and '판정: ⚠' in next_ui.get('md', '') and '미선언 응답 필드: unexpected' in next_ui.get('md', '')
@@ -3374,7 +3435,7 @@ export default router;
                 const title = () => insp().querySelector('.bx-title')?.textContent || '';
                 // 도구 화면(지금 버전·보기의 번들로 그림). ver 를 주면 머리의 버전도 그 버전이어야 한다(남아 있던 앞 버전의 도구 화면에 맞지 않게)
                 const headVersion = () => (insp().querySelector('.bx-head .chip')?.textContent || '').split(' · ')[0];
-                const tool = (ver) => until(() => title() === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs') && (!ver || headVersion() === ver), 8000);
+                const tool = (ver) => until(() => title() === 'API X-Ray' && insp().querySelector('.bx-tabs') && (!ver || headVersion() === ver), 8000);
                 await selectVersion('v0.2');
                 const ss = $('sel-session');
                 ss.value = {json.dumps(ui_sid)}; ss.dispatchEvent(new Event('change'));
@@ -3415,7 +3476,7 @@ export default router;
                 await wait(2400);
                 r.rapid = {{ view: $('view-internal').getAttribute('aria-pressed'), title: title(), agent: Boolean(tabBtn('에이전트')), edit: insp().querySelectorAll('[data-fk^="edit-"]').length }};
                 unhook();
-                // (라) 내부용 '데이터 · 규칙' 탭에서 [회의용](번들 1.5초 늦춤): 받는 동안에도 내부용 DDL(FEEDEV·DDL·schema.sql)이 보이지 않음
+                // (라) 내부용 '데이터' 탭에서 [회의용](번들 1.5초 늦춤): 받는 동안에도 내부용 DDL(FEEDEV·DDL·schema.sql)이 보이지 않음
                 // 버전을 고른 뒤 그 버전 원본을 받는 동안(컴퓨터가 바쁘면 0.5초를 넘는다)에는 앞 버전(작업본)을 그린 도구 화면이 남아 있다.
                 // 그 화면에서 탭을 누르면 v0.2 번들을 받는 중이라 DDL 이 아직 없다(통합 1차 전체 시험에서 흔들린 까닭). 머리의 버전이 v0.2 인 도구 화면을 기다린다
                 await selectVersion('v0.2');
@@ -3461,17 +3522,17 @@ export default router;
                   and fresh_ui.get('customerLook') == 0 and fresh_ui.get('loadingSeen', 0) > 0,
                   fresh_ui)
             check('늦게 온 회의용 번들이 내부용 번들을 덮지 않음: [회의용]→[내부용]을 빠르게 눌러도 내부용 도구(지시문 탭·[편집])가 돌아옴',
-                  (fresh_ui.get('rapid') or {}).get('view') == 'true' and (fresh_ui.get('rapid') or {}).get('title') == 'SYS://BACKEND_XRAY'
+                  (fresh_ui.get('rapid') or {}).get('view') == 'true' and (fresh_ui.get('rapid') or {}).get('title') == 'API X-Ray'
                   and (fresh_ui.get('rapid') or {}).get('agent') is True and (fresh_ui.get('rapid') or {}).get('edit', 0) > 0,
                   fresh_ui.get('rapid'))
-            check("내부용→회의용으로 바꾸는 동안(번들 늦춤)과 회의용 번들 요청이 실패한 뒤에도 '데이터 · 규칙' 탭에 FEEDEV·DDL·schema.sql 이 보이지 않고, 실패하면 까닭과 [다시 시도]",
+            check("내부용→회의용으로 바꾸는 동안(번들 늦춤)과 회의용 번들 요청이 실패한 뒤에도 '데이터' 탭에 FEEDEV·DDL·schema.sql 이 보이지 않고, 실패하면 까닭과 [다시 시도]",
                   fresh_ui.get('ddlBefore') is True and fresh_ui.get('midLoading') is True and fresh_ui.get('flashLeaks') == 0
                   and (fresh_ui.get('fail') or {}).get('title') == '백엔드 API · 불러오지 못함' and (fresh_ui.get('fail') or {}).get('retry') is True
                   and '시험 실패 500' in (fresh_ui.get('fail') or {}).get('reason', '') and (fresh_ui.get('fail') or {}).get('leak') == []
                   and (fresh_ui.get('retried') or {}).get('tabs') == 3 and (fresh_ui.get('retried') or {}).get('ddl') is False,
                   {k: fresh_ui.get(k) for k in ('ddlBefore', 'midLoading', 'flashLeaks', 'afterExternal', 'fail', 'retried')})
-            check("작업본이 있는 프로젝트의 고정 버전 안내문은 지금 할 수 있는 일([작업본 편집]으로 고침)을, 작업본에서는 '작업본 계약을 고칩니다'를 말함",
-                  '[작업본 편집]으로 작업본 계약을 고칩니다' in fresh_ui.get('hintFixed', '') and fresh_ui.get('hintWork', '').endswith('코멘트를 남기거나 작업본 계약을 고칩니다'),
+            check("작업본이 있는 프로젝트의 고정 버전 안내문은 지금 할 수 있는 일([작업본 편집]으로 고침)을, 작업본에서는 계약 편집 가능을 알림",
+                  '[작업본 편집]' in fresh_ui.get('hintFixed', '') and fresh_ui.get('hintWork', '') == '작업본에서 계약 편집 가능',
                   {k: fresh_ui.get(k) for k in ('hintFixed', 'hintWork')})
 
             # F20) 작업본 보이기가 꺼진 프로젝트: 근거 단추 대신 켜는 곳을 알리고, 작업본으로 옮기는 단추를 내지 않음(옮긴다고 알리고 옮기지 않던 문제)
@@ -3506,11 +3567,11 @@ export default router;
                 return { basisButtons: insp().querySelectorAll('[data-fk^="basis-C-"]').length, versions: [...$('sel-version').options].map((o) => o.value), hint: $('mode-hint').textContent, found: Boolean(btn) };
             ''')
             check('작업본 보이기가 꺼진 프로젝트에서는 근거 단추·작업본 전환 단추 대신 프로젝트 설정에서 켜라는 안내를 보임',
-                  off[0] == 200 and on[0] == 200 and hidden_ui['basisButtons'] == 0 and '작업본이 보이지 않는 프로젝트' in hidden_ui['hint']
-                  and '작업본이 보이지 않는 프로젝트' in hidden_ui['switchHint'] and hidden_ui['switchButton'] is False and hidden_ui['headWork'] is False,
+                  off[0] == 200 and on[0] == 200 and hidden_ui['basisButtons'] == 0 and '작업본이 숨겨져 있습니다' in hidden_ui['hint']
+                  and '작업본이 숨겨져 있습니다' in hidden_ui['switchHint'] and hidden_ui['switchButton'] is False and hidden_ui['headWork'] is False,
                   {'off': off[0], 'on': on[0], **hidden_ui})
             check("작업본이 보이지 않으면 위쪽 안내문이 '작업본 계약을 고칩니다'를 말하지 않고, 프로젝트 설정 권한이 있는 관리자에게는 데스크톱 앱의 실제 설정 이름을 알림",
-                  '작업본 계약을 고' not in hidden_ui.get('modeHint', '') and "작업본(design/)을 내부용 보기에 '작업본' 버전으로 보이기" in hidden_ui['hint']
+                  '작업본' not in hidden_ui.get('modeHint', '') and '[내부용 보기에 작업본 표시]' in hidden_ui['hint']
                   and '데스크톱 앱의 프로젝트 설정' in hidden_ui['switchHint'],
                   hidden_ui)
             check('관리자가 작업본 보이기를 켜면 보기를 바꾸지 않아도 10초 받아 오기 뒤 버전 목록에 작업본이 생기고 근거 단추가 돌아옴',
@@ -3531,9 +3592,9 @@ export default router;
             ''')
             on2 = proj_settings(True)
             check('작업본이 보이지 않는 프로젝트에서 프로젝트 설정 권한이 없는 개발자에게는 관리자에게 켜 달라고 요청하라고 알리고, 안내문은 작업본을 고친다고 하지 않음',
-                  off2[0] == 200 and on2[0] == 200 and dev_hidden.get('title') == 'SYS://BACKEND_XRAY'
-                  and '프로젝트 관리자에게 작업본 보이기를 켜 달라고 요청하십시오' in dev_hidden.get('switchHint', '') and '데스크톱 앱' not in dev_hidden.get('switchHint', '')
-                  and '작업본 계약을 고' not in dev_hidden.get('modeHint', ''),
+                  off2[0] == 200 and on2[0] == 200 and dev_hidden.get('title') == 'API X-Ray'
+                  and '프로젝트 관리자에게 작업본 표시를 요청하세요' in dev_hidden.get('switchHint', '') and '데스크톱 앱' not in dev_hidden.get('switchHint', '')
+                  and '작업본' not in dev_hidden.get('modeHint', ''),
                   dev_hidden)
 
             errs_main = errs_admin + page_js(cdp, 'return window.__e2eErrors || []')
@@ -3585,20 +3646,20 @@ export default router;
                 r.versionMsgs = window.__msgs.slice(mark3).filter((m) => m.type === 'version-request');
                 r.chipAfterRequest = insp().querySelector('.bx-head .chip')?.textContent || '';
                 r.viewAfterRequest = window.__msgs.slice(mark3).filter((m) => m.type === 'view').map((m) => m.version);
-                // 앱이 작업본으로 옮기라고 시키면 옮긴다. 거기서 × 는 한 번 눌러서는 지우지 않는다(대화상자 대신 두 번 누름)
+                // 앱이 작업본으로 옮기라고 시키면 옮긴다. 거기서 삭제 버튼은 한 번 눌러서는 지우지 않는다(대화상자 대신 두 번 누름)
                 window.__feedev.cmd({{ type: 'version', id: 'work' }});
                 await until(() => (insp().querySelector('.bx-head .chip')?.textContent || '').startsWith('work'), 8000);
                 await pickApi({json.dumps(get_art_if['id'])});
                 tabBtn('페이로드').click();
                 await until(() => insp().querySelector('.bx-table tbody tr'));
                 window.__patches = [];
-                const x = () => [...insp().querySelectorAll('.bx-table tbody button')].find((b) => ['×', '삭제 확인'].includes(b.textContent.trim()));
+                const x = () => insp().querySelector('.bx-table tbody button[data-fk^="remove-"]');
                 x().click();
                 await wait(200);
                 r.armed = x()?.textContent.trim();
                 r.patchesAfterOne = window.__patches.length;
                 await wait(3300);
-                r.disarmed = x()?.textContent.trim();
+                r.disarmed = x()?.querySelector('svg') && x().getAttribute('aria-label')?.endsWith('항목 삭제');
                 r.errors = window.__e2eErrors || [];
                 return r;
             ''')
@@ -3615,8 +3676,8 @@ export default router;
                   embed_ui['versionMsgs'] == [{'type': 'version-request', 'id': 'work'}] and embed_ui['chipAfterRequest'].startswith('v0.2')
                   and all(v == 'v0.2' for v in embed_ui['viewAfterRequest']),
                   {k: embed_ui.get(k) for k in ('versionMsgs', 'chipAfterRequest', 'viewAfterRequest')})
-            check("끼워 넣기: × 는 한 번 누르면 '삭제 확인'으로 바뀔 뿐 보내지 않고, 3초가 지나면 되돌아감",
-                  embed_ui['armed'] == '삭제 확인' and embed_ui['patchesAfterOne'] == 0 and embed_ui['disarmed'] == '×' and embed_ui['errors'] == [],
+            check("끼워 넣기: 삭제 버튼은 한 번 누르면 '삭제 확인'으로 바뀔 뿐 보내지 않고, 3초가 지나면 되돌아감",
+                  embed_ui['armed'] == '삭제 확인' and embed_ui['patchesAfterOne'] == 0 and embed_ui['disarmed'] is True and embed_ui['errors'] == [],
                   {k: embed_ui.get(k) for k in ('armed', 'patchesAfterOne', 'disarmed', 'errors')})
 
             # F21) 단추를 누르는 중(누름과 뗌 사이)에 코멘트를 받아 와도 다시 그리지 않고, 뗀 뒤에 그림(그 누름이 사라지지 않게)
@@ -3771,16 +3832,16 @@ export default router;
                 const v1 = $('screen').contentDocument;
                 window.__feedev.cmd({{ type: 'version', id: 'work' }});
                 await untilVersion('work', v1);
-                await until(() => $('composer').textContent.includes('작업본에는'), 4000);
+                await until(() => $('composer').textContent.includes('작업본에서는'), 4000);
                 r.work = $('composer').textContent;
                 r.errors = window.__e2eErrors || [];
                 return r;
             """)
             picker_texts = (pickers_ui or {}).get('composer', '') + (pickers_ui or {}).get('work', '') + ''.join((pickers_ui or {}).get('toasts') or [])
             check("끼워 넣기(데스크톱 앱)의 코멘트 안내는 앱의 고르기 칸 '왼쪽 [피드백 세션]'·'왼쪽 [버전]'을 가리키고 '위의 ['를 쓰지 않음(앱 패널의 안내와 같은 낱말)",
-                  '왼쪽 [피드백 세션]에서 진행 중인 세션을 고르면 코멘트를 달 수 있습니다.' in (pickers_ui or {}).get('composer', '')
+                  '왼쪽 [피드백 세션]에서 진행 중인 세션을 고르세요.' in (pickers_ui or {}).get('composer', '')
                   and any('왼쪽 [피드백 세션]' in t for t in (pickers_ui or {}).get('toasts') or [])
-                  and '작업본에는 피드백 세션을 열 수 없습니다. 왼쪽 [버전]에서 고정된 버전을 고르십시오.' in (pickers_ui or {}).get('work', '')
+                  and '작업본에서는 세션을 열 수 없습니다. 왼쪽 [버전]에서 고정된 버전을 고르세요.' in (pickers_ui or {}).get('work', '')
                   and '위의 [' not in picker_texts and (pickers_ui or {}).get('errors') == [],
                   pickers_ui)
 
@@ -4311,7 +4372,7 @@ export default router;
                     obs.disconnect();
                     const r = {{ view: $('view-external').getAttribute('aria-pressed'), toasts: seen, busy: insp().querySelector('[data-fk="rn-run"]')?.disabled ?? null }};
                     $('view-internal').click();
-                    await until(() => insp().querySelector('.bx-title')?.textContent === 'SYS://BACKEND_XRAY' && insp().querySelector('.bx-tabs'), 8000);
+                    await until(() => insp().querySelector('.bx-title')?.textContent === 'API X-Ray' && insp().querySelector('.bx-tabs'), 8000);
                     await wait(300);
                     r.errors = window.__e2eErrors || [];
                     return r;
@@ -4554,7 +4615,7 @@ export default router;
             check('거부된 까닭(오류 발생 조건을 적으라는 400)이 알림이 사라진 뒤에도 반영 칸 안의 안내 줄로 남음',
                   g4.get('title') == '새 항목 추가: 오류 418' and g4.get('apply') == '새로 추가' and g4.get('toastHidden') is True and '오류 발생 조건(when)을 적으십시오' in g4.get('note', ''),
                   g4)
-            # G5) 표 줄바꿈: 밑줄 없는 긴 코드·타입 행이 있어도 1440×900·1280×800 기본(양쪽 패널 편 상태)에서 가로 스크롤이 없고 [편집]·[×]가 인스펙터 안이며,
+            # G5) 표 줄바꿈: 밑줄 없는 긴 코드·타입 행이 있어도 1440×900·1280×800 기본(양쪽 패널 편 상태)에서 가로 스크롤이 없고 [편집]·[삭제]가 인스펙터 안이며,
             #     이름(nextCursor·totalCount·published_at)은 낱말 경계에서만 줄이 바뀜(줄마다 첫 글자 위치를 글자별 Range 로 잼)
             table_ui = {}
             for width, height in ((1440, 900), (1280, 800)):
@@ -4617,7 +4678,7 @@ export default router;
                 ''')
             cdp.send('Emulation.clearDeviceMetricsOverride')
             page_js(cdp, 'await wait(600);')
-            check('밑줄 없는 긴 코드(ResourceAlreadyExistsException)·타입(NotificationDeliveryStatusEnum·array<AttachmentDownloadLink>) 행이 있어도 1440·1280 기본 폭에서 계약·컬럼 표에 가로 스크롤이 없고 [편집]·[×]가 인스펙터 안',
+            check('밑줄 없는 긴 코드(ResourceAlreadyExistsException)·타입(NotificationDeliveryStatusEnum·array<AttachmentDownloadLink>) 행이 있어도 1440·1280 기본 폭에서 계약·컬럼 표에 가로 스크롤이 없고 [편집]·[삭제]가 인스펙터 안',
                   all(set(['ResourceAlreadyExistsException', 'NotificationDeliveryStatusEnum', 'array<AttachmentDownloadLink>']) <= set(table_ui[w]['types'])
                       and table_ui[w]['payload']['hscroll'] is False and table_ui[w]['payload']['buttons'] > 0 and table_ui[w]['payload']['outside'] == 0
                       and table_ui[w]['entities']['hscroll'] is False and table_ui[w]['entities']['buttons'] > 0 and table_ui[w]['entities']['outside'] == 0
@@ -4867,7 +4928,7 @@ export default router;
             h2['retried'] = page_js(cdp, "await until(() => !insp().querySelector('[data-fk=\"bundle-stale\"]'), 6000); await wait(300);" + H_STALE)
             check("반영 뒤 같은 버전·보기의 번들을 다시 받지 못하면 그려 둔 표는 두고 머리 아래에 '최신 내용을 받지 못함: <까닭>'과 [다시 시도]를 알림(role=alert)으로 보임",
                   h2['failed']['stale'].startswith('최신 내용을 받지 못함: 시험용 번들 실패') and h2['failed']['role'] == 'alert' and h2['failed']['retry'] is True
-                  and h2['failed']['row'] is True and h2['failed']['example'] is False and h2['failed']['title'] == 'SYS://BACKEND_XRAY',
+                  and h2['failed']['row'] is True and h2['failed']['example'] is False and h2['failed']['title'] == 'API X-Ray',
                   h2)
             check('[다시 시도]를 실제 마우스로 누르면 다시 받아 알림 줄이 사라지고 응답 예시에도 새 필드(pageSize)가 들어감',
                   h2['retried']['stale'] == '' and h2['retried']['example'] is True,
@@ -5027,7 +5088,7 @@ export default router;
             h_open('v0.1', 'IF-EX-02')
             page_js(cdp, f'''
                 const ss = $('sel-session'); ss.value = {json.dumps(h_sid)}; ss.dispatchEvent(new Event('change'));
-                await until(() => $('sel-session').value === {json.dumps(h_sid)} && $('composer').textContent.includes('[코멘트]'), 6000);
+                await until(() => $('sel-session').value === {json.dumps(h_sid)} && $('composer').textContent.includes('코멘트 아이콘'), 6000);
                 await wait(400);
                 if (shownIf() !== 'IF-EX-02') await pickApi('IF-EX-02');
                 window.__bundleDelay = 1500;
@@ -5883,11 +5944,11 @@ export default router;
                 if (!wasAll) {{ insp().querySelector('[data-fk="scope-screen"]')?.click(); await wait(200); }}
                 const texts = await shownTexts();
                 const leakWords = leaksIn(texts, ['작업본']);
-                // '응답 확인' 탭의 시나리오 단추는 '페이로드 · 필드' 탭과 같은 한국어 이름
+                // '응답 확인' 탭의 응답 상태 목록은 '페이로드' 탭과 같은 한국어 이름
                 tabBtn('페이로드').click(); await wait(150);
-                const payloadChips = [...insp().querySelectorAll('[data-fk^="sc-"]')].map((b) => b.textContent.trim());
+                const payloadChips = [...insp().querySelectorAll('[data-fk="scenario"] option')].map((b) => b.textContent.trim());
                 tabBtn('응답 확인').click(); await wait(150);
-                const runnerChips = [...insp().querySelectorAll('[data-fk^="rn-sc-"]')].map((b) => b.textContent.trim());
+                const runnerChips = [...insp().querySelectorAll('[data-fk="scenario"] option')].map((b) => b.textContent.trim());
                 // POST 의 요청 본문이 JSON 이 아니면 한국어 칸 이름 그대로 알린다
                 await pickApi({json.dumps(post_art_if['id'])});
                 tabBtn('응답 확인').click();
@@ -5911,10 +5972,10 @@ export default router;
                   and cust_ui['errors'] == [],
                   cust_ui)
             check('고객 화면의 인스펙터·화면 배지·안내문과 툴팁(title)에 도구 표기(X-Ray·Mock·Drift·SYS://·onLoad·매트릭스)와 작업본·실호출·권한 안내·계약 수정·영어 덧말(OK·EMPTY·(Rules)·Request)이 없음',
-                  cust_ui['leakWords'] == [] and cust_ui['hint'].startswith('백엔드 API 모드')
+                  cust_ui['leakWords'] == [] and cust_ui['hint'] == '화면 요소를 눌러 API 확인'
                   and cust_ui['backendTitle'] == '백엔드 API · 화면에 연동된 API 와 데이터 보기 (단축키 3 또는 B)',
                   cust_ui)
-            check("'응답 확인' 탭의 시나리오 단추는 '페이로드 · 필드' 탭과 같은 한국어 이름이고, 요청 본문 오류 알림은 '요청 본문(JSON)이 올바른 JSON 형식이 아닙니다'",
+            check("'응답 확인' 탭의 응답 상태 목록은 '페이로드' 탭과 같은 한국어 이름이고, 요청 본문 오류 알림은 '요청 본문(JSON)이 올바른 JSON 형식이 아닙니다'",
                   len(cust_ui['runnerChips']) == 6 and cust_ui['runnerChips'] == cust_ui['payloadChips'] and cust_ui['runnerChips'][1:] == ['200 빈 데이터', '400 입력오류', '401 미인증', '403 권한없음', '500 서버오류']
                   and '요청 본문(JSON)이 올바른 JSON 형식이 아닙니다' in cust_ui['toasts'],
                   {k: cust_ui.get(k) for k in ('payloadChips', 'runnerChips', 'toasts')})

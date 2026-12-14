@@ -20,10 +20,11 @@ use feedev_core::{
     perm,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     v_flex,
 };
@@ -278,6 +279,101 @@ fn version_label(v: &str, status: Option<&DesignStatus>) -> String {
     if v == "work" { work_label(status) } else { v.to_string() }
 }
 
+/// 설계 기준을 바꿀 때마다 해당 화면에서 파일을 다시 만든다.
+fn basis_picker<V: 'static>(status: Option<&DesignStatus>, version: &str, disabled: bool, change: fn(&mut V, String, &mut Context<V>), cx: &mut Context<V>) -> Div {
+    let current = version.to_string();
+    let mut choices = vec![("work".to_string(), work_label(status))];
+    if let Some(status) = status {
+        choices.extend(status.versions.iter().rev().map(|v| (v.id.clone(), v.id.clone())));
+    }
+    let owner = cx.weak_entity();
+    let button = Button::new("basis-picker").small().label(version_label(version, status)).dropdown_caret(true).disabled(disabled);
+    ui::row().child(note("설계 기준", cx)).child(button.dropdown_menu(move |menu, _, _| {
+        let mut menu = menu.scrollable(true);
+        for (id, name) in &choices {
+            let owner = owner.clone();
+            let value = id.clone();
+            menu = menu.item(PopupMenuItem::new(name.clone()).checked(*id == current).disabled(disabled).on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |this, cx| change(this, value.clone(), cx));
+            }));
+        }
+        menu
+    }))
+}
+
+/// 파일을 고르면 미리보기를 연다. 파일 이름은 경로 전체를 써서 같은 이름의 파일도 구분한다.
+fn file_preview<V: 'static>(
+    id: &'static str,
+    label: &'static str,
+    files: &[SpecFile],
+    selected: Option<&str>,
+    select: fn(&mut V, Option<String>),
+    copied: fn(&mut V),
+    cx: &mut Context<V>,
+) -> Div {
+    if files.is_empty() {
+        return div();
+    }
+    let current = files.iter().find(|f| selected == Some(f.path.as_str()));
+    let paths: Vec<_> = files.iter().map(|f| (f.path.clone(), selected == Some(f.path.as_str()))).collect();
+    let title = current.map(|f| f.path.clone()).unwrap_or_else(|| format!("{label} {}개 미리보기", files.len()));
+    let owner = cx.weak_entity();
+    let button = Button::new(id).small().ghost().icon(IconName::FileText).label(title).dropdown_caret(true);
+    let mut bar = ui::row().flex_wrap().child(button.dropdown_menu(move |menu, _, _| {
+        let mut menu = menu.scrollable(true);
+        for (path, checked) in &paths {
+            let owner = owner.clone();
+            let value = path.clone();
+            menu = menu.item(PopupMenuItem::new(value.clone()).checked(*checked).on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    select(this, Some(value.clone()));
+                    cx.notify();
+                });
+            }));
+        }
+        menu
+    }));
+    let Some(file) = current else { return bar };
+    let content = file.content.clone();
+    let mut lines: Vec<String> = content.lines().take(180).map(|line| if line.is_empty() { " ".into() } else { line.to_string() }).collect();
+    let remaining = content.lines().count().saturating_sub(lines.len());
+    if remaining > 0 {
+        lines.push(format!("… {remaining}줄 생략 · 복사하거나 내보내면 전체 내용을 볼 수 있습니다."));
+    }
+    bar = bar
+        .child(Button::new((id, 0usize)).small().ghost().icon(IconName::Copy).label("파일 복사").on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+            copied(this);
+            cx.notify();
+        })))
+        .child(Button::new((id, 1usize)).small().ghost().icon(IconName::Close).tooltip("미리보기 닫기").accessibility_label("미리보기 닫기").on_click(cx.listener(move |this, _, _, cx| {
+            select(this, None);
+            cx.notify();
+        })));
+    v_flex().gap_2().child(bar).child(
+        div().id((id, 2usize)).max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(4.)).bg(cx.theme().secondary).children(lines.into_iter().map(|l| div().text_xs().child(l))),
+    )
+}
+
+fn runtime_list(tools: &[RuntimeTool], open: bool, toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> Div {
+    let ready = tools.iter().filter(|t| t.available).count();
+    let mut list = v_flex().gap_1().child(
+        ui::row().child(Button::new("runtime-tools").small().ghost().toggled(open).icon(if open { IconName::ChevronDown } else { IconName::ChevronRight })
+            .label(format!("이 컴퓨터의 도구 · {ready}/{}개 사용 가능", tools.len())).on_click(toggle)),
+    );
+    if open {
+        for tool in tools {
+            list = list.child(
+                ui::row()
+                    .child(chip(if tool.available { "준비됨" } else { "없음" }, cx))
+                    .child(div().w(px(210.)).text_sm().child(tool.label.clone()))
+                    .child(div().flex_1().min_w_0().text_xs().text_color(cx.theme().muted_foreground).child(tool.version.clone())),
+            );
+        }
+    }
+    list
+}
+
 /// 묶음을 만든 설계 기준: '이 파일은 v0.2에서 만듦(1d3284f8)'. 서버가 기준을 돌려주지 않으면(예전 서버) 고른 기준과 버전의 내용 값으로 적는다
 pub fn bundle_basis(version: &str, tree_hash: &str, picked: Option<&str>, status: Option<&DesignStatus>) -> String {
     let made_from = if version.is_empty() { picked.unwrap_or_default() } else { version };
@@ -487,7 +583,7 @@ fn pr_name(sub: &InfraSubmission) -> String {
 }
 
 /// 카드 3(인프라 PR)의 설명. 올라가는 파일은 서버와 같은 규칙(`feedev_core::design::infra_pr_path`)으로 고른다: 하위 폴더의 Dockerfile·compose 는 올라가지 않는다
-const PR_CARD_NOTE: &str = "인프라 파일(infra/ 아래 전부 · 맨 위 Dockerfile · 맨 위 docker-compose*.yml)을 개발 코드 저장소의 새 가지 feedev/infra-<버전>에 올리고 PR을 만듭니다. 서버가 같은 생성기로 그 기준의 파일을 다시 만들어 올리고, 올린 기록(버전 · 내용 해시 · 커밋 · PR)을 남깁니다. 기준 가지에는 직접 올리지 않습니다.";
+const PR_CARD_NOTE: &str = "서버가 infra/ 아래 전부와 맨 위 Dockerfile, 맨 위 docker-compose*.yml을 새 가지 feedev/infra-<버전>에 올립니다. 기준 가지에는 직접 올리지 않습니다.";
 
 /// '이미 반영됨'(올릴 변경이 없음)의 다음 할 일. 배포 준비 요약과 올린 결과가 같은 말을 쓴다
 const REFLECTED_NEXT: &str = "다음: 이 기준의 인프라 파일은 개발 코드 저장소의 기준 가지에 이미 들어 있어 올릴 변경이 없습니다(이미 반영됨). 배포 준비를 마쳤습니다. 설계를 바꾸면 [IaC 생성 및 보안 감사]로 다시 만든 뒤 올리십시오.";
@@ -1236,14 +1332,16 @@ pub struct InfraView {
     bundle_version: Option<String>,
     /// 가장 최근 분석(기존 시스템의 스택과 운영 의존성)
     latest_analysis: Option<AnalysisReportRecord>,
-    tab: usize,
+    preview: Option<String>,
+    tools_open: bool,
     // 로컬 AWS 에뮬레이터(LocalStack · 내장 에뮬레이터)
     aws_tools: Vec<RuntimeTool>,
     endpoint: Entity<InputState>,
     use_builtin: bool,
     local_aws_status: Option<LocalAwsStatus>,
     inspector: Option<LocalAwsInspectorSnapshot>,
-    local_tab: usize,
+    local_preview: Option<String>,
+    stack_open: bool,
     docker_log: String,
     /// [리소스 정리·중지]를 한 번 눌렀다(한 번 더 눌러야 실행한다)
     confirm_destroy: bool,
@@ -1299,13 +1397,15 @@ impl InfraView {
             bundle: None,
             bundle_version: None,
             latest_analysis: None,
-            tab: 0,
+            preview: None,
+            tools_open: false,
             aws_tools: Vec::new(),
             endpoint,
             use_builtin: true,
             local_aws_status: None,
             inspector: None,
-            local_tab: 0,
+            local_preview: None,
+            stack_open: false,
             docker_log: String::new(),
             confirm_destroy: false,
             confirm_docker: None,
@@ -1416,8 +1516,8 @@ impl InfraView {
                         let [missing, _, _] = coverage_counts(&b.ops_coverage);
                         let tone = if b.audit.passed && missing == 0 { Tone::Ok } else { Tone::Warn };
                         this.tell(tone, format!("만들었습니다({}): {} · {}", bundle_basis(&b.version, &b.tree_hash, Some(&ver), this.status.as_ref()), b.audit.summary, b.local_aws.summary));
-                        this.tab = 0;
-                        this.local_tab = 0;
+                        this.preview = None;
+                        this.local_preview = None;
                         this.bundle = Some(b);
                         this.bundle_version = Some(ver);
                         if st.is_some() {
@@ -1840,10 +1940,7 @@ impl Render for InfraView {
         let remote = !self.api.is_local();
         let stale = self.stale();
         // 제목은 왼쪽 메뉴·개요 카드와 같은 이름이다
-        let mut page = ui::page("infra", menu_label("infra"), cx).child(note(
-            "설계 원본(model.json)에서 운영용 Terraform·Kubernetes·Docker 구성을 만들고 보안을 감사합니다. 로컬 AWS(LocalStack 또는 FEEDEV 내장 에뮬레이터)에 백엔드 인프라(S3·SQS·SNS·Secrets·SSM·KMS·Logs·Events·SES·DynamoDB·ECR)를 만들어 확인한 뒤, 개발 코드 저장소에 PR로 올립니다.",
-            cx,
-        ));
+        let mut page = ui::page("infra", menu_label("infra"), cx);
         if let Some(err) = &self.error {
             page = page.child(error_banner(err, cx));
         }
@@ -1865,28 +1962,33 @@ impl Render for InfraView {
             page = page.child(self.readiness_box(cx));
         }
 
-        let mut versions = vec!["work".to_string()];
-        if let Some(st) = &self.status {
-            for v in st.versions.iter().rev().take(10) {
-                versions.push(v.id.clone());
+        let ver_row = basis_picker(self.status.as_ref(), &self.version, self.pr.busy.is_some(), |this: &mut Self, version, cx| {
+            if this.pr.busy.is_none() {
+                this.switch_basis(version, cx);
             }
-        }
-        let ver_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("설계 기준")).children(versions.into_iter().enumerate().map(|(ix, v)| {
-            let sel = self.version == v;
-            let label = version_label(&v, self.status.as_ref());
-            // 인프라 PR을 올리는 동안에는 기준을 바꾸지 않는다(올리는 묶음과 보이는 묶음이 같게)
-            Button::new(("infra-ver", ix)).xsmall().label(label).selected(sel).disabled(self.pr.busy.is_some()).on_click(cx.listener(move |this, _, _, cx| this.switch_basis(v.clone(), cx)))
-        }));
+        }, cx);
 
         // ---- 카드 1: 운영 IaC 생성 · 보안 감사 ------------------------------------
         let gen_button = Button::new("infra-gen").small().label(if self.busy { "생성 중" } else { "IaC 생성 및 보안 감사" }).disabled(self.busy || self.pr.busy.is_some()).on_click(cx.listener(|this, _, _, cx| this.generate(cx)));
-        let mut c1 = card("1. 운영 IaC 생성 · 보안 감사 (Terraform · Kubernetes · Docker)", cx).child(ver_row).child(
-            ui::row()
-                .flex_wrap()
-                .child(if self.bundle.is_none() || stale { gen_button.primary() } else { gen_button })
-                .children(self.bundle.is_some().then(|| Button::new("infra-export-all").small().label(EXPORT_ALL_LABEL).disabled(self.busy || stale).on_click(cx.listener(|this, _, window, cx| this.export_files(true, true, window, cx)))))
-                .children(self.bundle.is_some().then(|| Button::new("infra-export").small().ghost().label("운영 IaC만 내보내기").disabled(self.busy || stale).on_click(cx.listener(|this, _, window, cx| this.export_files(true, false, window, cx))))),
-        );
+        let mut actions = ui::row().flex_wrap().child(ver_row).child(if self.bundle.is_none() || stale { gen_button.primary() } else { gen_button });
+        if self.bundle.is_some() {
+            let owner = cx.weak_entity();
+            let disabled = self.busy || stale;
+            actions = actions.child(Button::new("infra-export").small().label("내보내기").dropdown_caret(true).disabled(disabled).dropdown_menu(move |mut menu, _, _| {
+                for (label, prod, local) in [(EXPORT_ALL_LABEL, true, true), ("운영 IaC만 내보내기", true, false), ("로컬 AWS만 내보내기", false, true)] {
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(label).disabled(disabled).on_click(move |_, window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            if !this.busy {
+                                this.export_files(prod, local, window, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            }));
+        }
+        let mut c1 = card("1. 운영 인프라와 보안 감사", cx).child(actions);
         if let Some(p) = &self.pending_export {
             c1 = c1.child(
                 export_question(p, cx).child(
@@ -1926,10 +2028,20 @@ impl Render for InfraView {
                     .flex_wrap()
                     .child(chip(basis.clone(), cx))
                     .child(audit_chip)
-                    .child(chip(format!("클라우드 {}", b.spec.cloud), cx))
-                    .child(chip(format!("리전 {}", b.spec.region), cx))
-                    .child(chip(format!("서비스 {}개", b.spec.services.len()), cx))
-                    .child(chip(format!("데이터저장소 {}개", b.spec.datastores.len()), cx)),
+                    .child(note(format!("{} · {}", b.spec.cloud, b.spec.region), cx))
+                    .child(
+                        Button::new("infra-stack")
+                            .small()
+                            .ghost()
+                            .icon(if self.stack_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                            .label(format!("서비스 {}개 · 데이터 저장소 {}개", b.spec.services.len(), b.spec.datastores.len()))
+                            .toggled(self.stack_open)
+                            .tooltip("런타임, 포트, DB 엔진 보기")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.stack_open = !this.stack_open;
+                                cx.notify();
+                            })),
+                    ),
             );
             // 목표 스택: 분석에서 정하지 않은 제안 값이다. 근거(기존 스택)와 남은 질문을 함께 보인다
             if b.spec.status == "제안" || !b.spec.ask.is_empty() {
@@ -1939,14 +2051,16 @@ impl Render for InfraView {
                 }
                 c1 = c1.child(target);
             }
-            let mut stack = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("새 시스템"));
-            for s in &b.spec.services {
-                stack = stack.child(chip(service_label(s), cx));
+            if self.stack_open {
+                let mut stack = h_flex().gap_1().flex_wrap().items_center();
+                for s in &b.spec.services {
+                    stack = stack.child(chip(service_label(s), cx));
+                }
+                for d in &b.spec.datastores {
+                    stack = stack.child(chip(datastore_chip_label(d), cx));
+                }
+                c1 = c1.child(stack).child(note("제안 값은 설계 원본에서 확정한 뒤 다시 생성하세요.", cx));
             }
-            for d in &b.spec.datastores {
-                stack = stack.child(chip(datastore_chip_label(d), cx));
-            }
-            c1 = c1.child(stack);
             if has_legacy_values(&b.spec) {
                 // 분석이 채운 값(설계 원본의 기존 스택)을 쓴다. 분석의 연계 이름으로 따로 짐작하지 않는다
                 if !b.spec.basis.is_empty() {
@@ -1968,11 +2082,10 @@ impl Render for InfraView {
                             c1 = c1.child(div().text_xs().text_color(danger).child(engine_change_warning(&legacy_db.join(", "), &proposed_db.join(", "))));
                         }
                     }
-                    None if self.loaded => c1 = c1.child(note(format!("기존 시스템 분석이 없어 견주지 못했습니다. [{}]에서 분석하면 기존 스택을 나란히 보입니다.", menu_label("analysis")), cx)),
+                    None if self.loaded => c1 = c1.child(note(format!("기존 스택을 비교하려면 [{}]에서 코드를 분석하세요.", menu_label("analysis")), cx)),
                     None => {}
                 }
             }
-            c1 = c1.child(note("런타임·포트·DB 엔진에 '(제안)'이 붙은 것은 설계에서 아직 정하지 않은 값입니다. 정해지면 설계 원본에 적고 다시 만드십시오.", cx));
             // 감사 통과가 기존 기능을 다 옮겼다는 뜻은 아니다: 옮길 운영 의존성이 새 인프라에 있는지 보인다
             if !b.ops_coverage.is_empty() {
                 let mut deps = v_flex().gap_1().p_2().rounded(px(4.)).border_1().border_color(if missing > 0 { danger } else { warning }).child(
@@ -1980,7 +2093,7 @@ impl Render for InfraView {
                         .gap_2()
                         .flex_wrap()
                         .items_center()
-                        .child(div().text_xs().font_semibold().child("옮길 운영 의존성 — 기존 시스템이 쓰던 것이 새 인프라에 있는지"))
+                        .child(div().text_xs().font_semibold().child("운영 의존성 이관"))
                         .child(if missing > 0 { chip(format!("빠짐 {missing}건"), cx).border_color(danger).text_color(danger) } else { chip("빠짐 0건", cx) })
                         .child(chip(format!("확인 필요 {to_check}건"), cx))
                         .child(chip(format!("대응 {covered}건"), cx)),
@@ -2039,7 +2152,7 @@ impl Render for InfraView {
                     c1 = c1.child(deps);
                 }
             }
-            c1 = c1.child(note("보안 감사는 새 인프라 파일의 보안 규칙과 목표 스택·옮길 운영 의존성을 봅니다. 기존 시스템의 기능이 다 옮겨졌는지는 보지 않습니다.", cx));
+            c1 = c1.child(note("감사 범위는 보안 규칙, 목표 스택, 운영 의존성입니다. 기능 이관 여부는 별도로 확인하세요.", cx));
             for f in sorted_findings(&b.audit.findings) {
                 let color = match f.severity.as_str() {
                     "P0" => danger,
@@ -2048,26 +2161,7 @@ impl Render for InfraView {
                 };
                 c1 = c1.child(div().text_xs().text_color(color).child(format!("· [{}] {} ({}) — {}", f.severity, f.rule, f.target, f.message)));
             }
-            let tab_row = h_flex().gap_1().flex_wrap().children(b.files.iter().enumerate().map(|(ix, f)| {
-                Button::new(("infra-tab", ix)).xsmall().label(f.path.clone()).selected(self.tab == ix).on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = ix;
-                    cx.notify();
-                }))
-            }));
-            let content = b.files.get(self.tab).map(|f| f.content.as_str()).unwrap_or("");
-            let total = content.lines().count();
-            let mut preview_lines: Vec<String> = content.lines().take(180).map(|l| if l.is_empty() { " ".into() } else { l.to_string() }).collect();
-            if total > 180 {
-                preview_lines.push(format!("… (+{}줄 더 있음 · [내보내기]로 전체 확인)", total - 180));
-            }
-            let copy_content = content.to_string();
-            c1 = c1
-                .child(h_flex().gap_2().items_center().justify_between().child(tab_row).child(Button::new("infra-copy").xsmall().ghost().label("파일 복사").on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_content.clone()));
-                    this.tell(Tone::Info, "선택한 인프라 파일을 클립보드에 복사했습니다.");
-                    cx.notify();
-                }))))
-                .child(div().id("infra-preview").max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(4.)).border_1().border_color(border).children(preview_lines.into_iter().map(|l| div().text_xs().child(l))));
+            c1 = c1.child(file_preview("infra-files", "운영 파일", &b.files, self.preview.as_deref(), |this: &mut Self, path| this.preview = path, |this| this.tell(Tone::Info, "운영 파일을 복사했습니다."), cx));
         }
         page = page.child(c1);
         // DB 엔진이 바뀌면 생성기가 넣는 이관 계획(infra/migration/…)의 확인 목록
@@ -2077,11 +2171,10 @@ impl Render for InfraView {
 
         // ---- 카드 2: 로컬 AWS 에뮬레이터 (LocalStack · 내장 에뮬레이터) -------------
         let docker_ready = self.aws_tools.iter().any(|t| t.id == "docker" && t.available);
-        let mut c2 = card("2. 로컬 AWS 에뮬레이터로 백엔드 인프라 구축 (LocalStack · 내장 에뮬레이터)", cx)
-            .child(note("외부 LocalStack(Docker)이 실행 중이면 그대로 연결하고, Docker 나 Terraform 이 없어도 FEEDEV 내장 AWS 에뮬레이터를 바로 띄워 실제 AWS 프로토콜(SigV4)로 리소스를 만들고 왕복 스모크 검증까지 수행합니다.", cx));
+        let mut c2 = card("2. 로컬 AWS 검증", cx);
         if remote {
             c2 = c2.child(div().px_3().py_2().rounded(px(4.)).border_1().border_color(warning).text_sm().child(format!(
-                "지금 붙은 서버({})는 이 컴퓨터가 아닙니다. 로컬 AWS 에뮬레이터는 서버 컴퓨터에서 뜨고, 아래 주소(127.0.0.1…)는 서버 컴퓨터 안의 주소입니다. 이 컴퓨터의 앱이나 코드는 그 주소에 붙을 수 없습니다.",
+                "에뮬레이터는 서버 컴퓨터({})에서 실행됩니다. 이 컴퓨터에서는 서버의 127.0.0.1 주소에 연결할 수 없습니다.",
                 self.api.server
             )));
         }
@@ -2089,19 +2182,10 @@ impl Render for InfraView {
         if !self.loaded {
             c2 = c2.child(note("이 컴퓨터의 도구를 확인하는 중…", cx));
         } else if !self.aws_tools.is_empty() {
-            let title = if remote { "이 컴퓨터의 도구(에뮬레이터를 띄우는 서버 컴퓨터와 다를 수 있음)" } else { "이 컴퓨터의 도구" };
-            let mut tools_box = v_flex().gap_1().p_2().rounded(px(4.)).border_1().border_color(border).child(div().text_xs().text_color(muted).child(title));
-            for t in &self.aws_tools {
-                tools_box = tools_box.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(chip(if t.available { "준비됨" } else { "없음" }, cx))
-                        .child(div().w(px(210.)).text_xs().font_semibold().child(t.label.clone()))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(t.version.clone())),
-                );
-            }
-            c2 = c2.child(tools_box);
+            c2 = c2.child(runtime_list(&self.aws_tools, self.tools_open, cx.listener(|this, _, _, cx| {
+                this.tools_open = !this.tools_open;
+                cx.notify();
+            }), cx));
         }
 
         c2 = c2.child(
@@ -2109,8 +2193,8 @@ impl Render for InfraView {
                 .gap_3()
                 .items_end()
                 .flex_wrap()
-                .child(div().w(px(260.)).child(field(if remote { "에뮬레이터 주소 (서버 컴퓨터 안의 루프백 주소)" } else { "에뮬레이터 주소 (루프백 전용)" }, Input::new(&self.endpoint), cx)))
-                .child(Switch::new("aws-use-builtin").label("LocalStack 미실행 시 내장 AWS 에뮬레이터 자동 시작").checked(self.use_builtin).on_change(cx.listener(|this, v: &bool, _, cx| {
+                .child(div().w(px(260.)).child(field(if remote { "에뮬레이터 주소 (서버 컴퓨터 안의 루프백 주소)" } else { "에뮬레이터 주소 (루프백 전용)" }, Input::new(&self.endpoint).aria_label("에뮬레이터 주소"), cx)))
+                .child(Switch::new("aws-use-builtin").label("LocalStack이 꺼져 있으면 내장 에뮬레이터 시작").checked(self.use_builtin).on_change(cx.listener(|this, v: &bool, _, cx| {
                     this.use_builtin = *v;
                     cx.notify();
                 }))),
@@ -2145,7 +2229,7 @@ impl Render for InfraView {
                 Button::new("local-aws-apply").small().primary().label(if self.busy { "만드는 중…" } else { "로컬 AWS 인프라 생성·적용" }).disabled(self.busy || stale).on_click(cx.listener(|this, _, _, cx| this.apply_local_aws(cx))),
             );
         }
-        actions = actions.child(Button::new("local-aws-status").small().label("상태 새로고침").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.refresh_local_aws(cx))));
+        actions = actions.child(Button::new("local-aws-status").small().ghost().icon(IconName::RefreshCw).tooltip("로컬 AWS 상태 새로고침").accessibility_label("로컬 AWS 상태 새로고침").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.refresh_local_aws(cx))));
         if self.can_work {
             actions = actions.child(Button::new("local-aws-destroy").small().ghost().label("리소스 정리·중지").disabled(self.busy || self.confirm_destroy).on_click(cx.listener(|this, _, _, cx| {
                 // 한 번 더 누르게 한다
@@ -2154,14 +2238,13 @@ impl Render for InfraView {
             })));
         }
         if self.bundle.is_some() {
-            actions = actions.child(Button::new("local-aws-export").small().ghost().label("infra/local-aws/ 내보내기").disabled(self.busy || stale).on_click(cx.listener(|this, _, window, cx| this.export_files(false, true, window, cx))));
             let env_text = self
                 .local_aws_status
                 .as_ref()
                 .map(|st| st.env_vars.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n"))
                 .or_else(|| self.bundle.as_ref().and_then(|b| b.local_aws.files.iter().find(|f| f.path.ends_with(".env.local-aws")).map(|f| f.content.clone())))
                 .unwrap_or_default();
-            actions = actions.child(Button::new("local-aws-copy-env").small().ghost().label(".env.local-aws 복사").on_click(cx.listener(move |this, _, _, cx| {
+            actions = actions.child(Button::new("local-aws-copy-env").small().ghost().icon(IconName::Copy).label("환경변수 복사").tooltip(".env.local-aws 복사").on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(env_text.clone()));
                 if remote {
                     this.tell(Tone::Warn, "로컬 AWS 접속 환경변수(.env.local-aws)를 복사했습니다. 이 값의 주소는 서버 컴퓨터 안의 주소라 이 컴퓨터에서는 붙지 않습니다.");
@@ -2336,24 +2419,9 @@ impl Render for InfraView {
             && !b.local_aws.files.is_empty()
         {
             let la = &b.local_aws;
-            c2 = c2.child(div().pt_1().text_xs().font_semibold().child(format!("생성된 LocalStack · Terraform 로컬 파일 ({}개) — {}", la.files.len(), la.summary)));
-            let local_tabs = h_flex().gap_1().flex_wrap().children(la.files.iter().enumerate().map(|(ix, f)| {
-                let short = f.path.strip_prefix("infra/local-aws/").unwrap_or(&f.path).to_string();
-                Button::new(("local-aws-tab", ix)).xsmall().label(short).selected(self.local_tab == ix).on_click(cx.listener(move |this, _, _, cx| {
-                    this.local_tab = ix;
-                    cx.notify();
-                }))
-            }));
-            let lcontent = la.files.get(self.local_tab).map(|f| f.content.as_str()).unwrap_or("");
-            let lcopy = lcontent.to_string();
-            let llines: Vec<String> = lcontent.lines().take(160).map(|l| if l.is_empty() { " ".into() } else { l.to_string() }).collect();
-            c2 = c2
-                .child(h_flex().gap_2().items_center().justify_between().child(local_tabs).child(Button::new("local-aws-copy-file").xsmall().ghost().label("파일 복사").on_click(cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(lcopy.clone()));
-                    this.tell(Tone::Info, "선택한 로컬 AWS 파일을 클립보드에 복사했습니다.");
-                    cx.notify();
-                }))))
-                .child(div().id("local-aws-preview").max_h(px(300.)).overflow_y_scroll().p_3().rounded(px(4.)).border_1().border_color(border).children(llines.into_iter().map(|l| div().text_xs().child(l))));
+            c2 = c2.child(note(la.summary.clone(), cx)).child(file_preview(
+                "local-aws-files", "로컬 AWS 파일", &la.files, self.local_preview.as_deref(), |this: &mut Self, path| this.local_preview = path, |this| this.tell(Tone::Info, "로컬 AWS 파일을 복사했습니다."), cx,
+            ));
         }
 
         page.child(c2).child(self.pr_card(stale, cx))
@@ -2368,7 +2436,7 @@ impl InfraView {
         let head = h_flex().gap_2().items_center().justify_between();
         // 받는 동안에는 앞 요약을 그대로 두고 단추로 알린다
         let loading = self.deploy_seq != self.deploy_applied;
-        let refresh = Button::new("infra-ready-refresh").xsmall().ghost().label(if loading && self.readiness.is_some() { "받는 중…" } else { "새로고침" }).disabled(self.pr.busy.is_some() || loading).on_click(cx.listener(|this, _, _, cx| {
+        let refresh = Button::new("infra-ready-refresh").small().ghost().icon(IconName::RefreshCw).tooltip("배포 준비 요약 새로고침").accessibility_label("배포 준비 요약 새로고침").loading(loading && self.readiness.is_some()).disabled(self.pr.busy.is_some() || loading).on_click(cx.listener(|this, _, _, cx| {
             this.load_deploy(true, cx);
             cx.notify();
         }));
@@ -2428,10 +2496,7 @@ impl InfraView {
                     // 다음 할 일의 [로컬 AWS 인프라 생성·적용]·[개발 코드 저장소에 PR로 올리기]는 이 계정에서 누를 수 없다
                     b = b.child(div().text_xs().text_color(cx.theme().warning).child("로컬 AWS 적용과 인프라 PR은 설계 작업 권한이 있는 사람이 합니다. 위 다음 할 일은 그 사람에게 요청하십시오."));
                 }
-                b.child(div().text_xs().text_color(muted).child(format!(
-                    "요약은 이 화면의 설계 기준({})으로 받습니다. 기준을 바꾸면 요약도 그 기준으로 다시 받습니다. 로컬 AWS 확인은 서버가 아는 마지막 결과입니다.",
-                    version_name(&self.version, self.status.as_ref())
-                )))
+                b.child(div().text_xs().text_color(muted).child("로컬 AWS 상태는 서버의 마지막 확인 결과입니다."))
             }
         }
     }
@@ -2511,7 +2576,7 @@ impl InfraView {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
         let border = cx.theme().border;
-        let mut c = card("3. 배포 준비 — 개발 코드 저장소에 PR로 올리기", cx).child(note(PR_CARD_NOTE, cx));
+        let mut c = card("3. 인프라 PR", cx);
         let code_repo = code_repo_known(self.code_repos.as_deref(), self.readiness_ok());
         let blocked = pr_block_reason(self.can_work, code_repo, self.bundle.is_some(), stale);
         let mut actions = ui::row().flex_wrap().child(
@@ -2535,7 +2600,9 @@ impl InfraView {
 
         // 확인 창: 올릴 파일 · 기준 · 내용 해시 · 대상 저장소 · 가지
         if let Some(p) = &self.pr.confirm {
-            let mut ask = v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(warning).child(div().text_sm().font_semibold().child("개발 코드 저장소에 이 인프라 파일을 PR로 올릴까요?"));
+            let mut ask = v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(warning)
+                .child(div().text_sm().font_semibold().child("개발 코드 저장소에 이 인프라 파일을 PR로 올릴까요?"))
+                .child(note(PR_CARD_NOTE, cx));
             let hash = abbrev(&p.tree_hash, 12);
             ask = ask.child(div().text_xs().child(format!("· 기준: {}{}", version_name(&p.version, self.status.as_ref()), if hash.is_empty() { String::new() } else { format!(" (내용 해시 {hash})") })));
             match self.code_repos.as_deref() {
@@ -2676,7 +2743,8 @@ pub struct DevEnvView {
     latest_analysis: Option<AnalysisReportRecord>,
     bundle: Option<DevEnvBundle>,
     bundle_version: Option<String>,
-    tab: usize,
+    preview: Option<String>,
+    tools_open: bool,
     sandbox_cmd: Entity<InputState>,
     sandbox_out: String,
     pending_export: Option<PendingExport>,
@@ -2702,7 +2770,8 @@ impl DevEnvView {
             latest_analysis: None,
             bundle: None,
             bundle_version: None,
-            tab: 0,
+            preview: None,
+            tools_open: false,
             sandbox_cmd: cx.new(|cx| InputState::new(window, cx).placeholder("예: docker compose -f docker-compose.dev.yml config -q").default_value("docker compose -f docker-compose.dev.yml config -q")),
             sandbox_out: String::new(),
             pending_export: None,
@@ -2764,7 +2833,7 @@ impl DevEnvView {
             match res {
                 Ok((b, ver)) => {
                     this.tell(Tone::Ok, format!("{} 기준 개발환경 표준 파일 {}개를 만들었습니다.", version_label(&ver, this.status.as_ref()), b.files.len()));
-                    this.tab = 0;
+                    this.preview = None;
                     this.bundle = Some(b);
                     this.bundle_version = Some(ver);
                 }
@@ -2926,7 +2995,7 @@ impl Render for DevEnvView {
         let danger = cx.theme().danger;
         let warning = cx.theme().warning;
         let stale = self.stale();
-        let mut page = ui::page("devenv", "개발환경 (Devcontainer · Compose · 예시 시드 · 런타임)", cx);
+        let mut page = ui::page("devenv", menu_label("devenv"), cx);
         if let Some(err) = &self.error {
             page = page.child(error_banner(err, cx));
         }
@@ -2953,42 +3022,33 @@ impl Render for DevEnvView {
         }
 
         // 카드 1: 로컬 런타임 진단
-        let mut c1 = card("이 컴퓨터의 개발 · 샌드박스 런타임 상태", cx);
         if !self.loaded {
-            c1 = c1.child(note("이 컴퓨터의 도구를 확인하는 중…", cx));
+            page = page.child(note("이 컴퓨터의 도구를 확인하는 중…", cx));
+        } else {
+            page = page.child(runtime_list(&self.runtimes, self.tools_open, cx.listener(|this, _, _, cx| {
+                this.tools_open = !this.tools_open;
+                cx.notify();
+            }), cx));
         }
-        for rt in &self.runtimes {
-            c1 = c1.child(h_flex().gap_2().child(chip(if rt.available { "준비됨" } else { "없음" }, cx)).child(div().w(px(210.)).text_sm().child(rt.label.clone())).child(div().text_xs().text_color(muted).child(rt.version.clone())));
-        }
-        page = page.child(c1);
 
         // 카드 2: 개발환경 파일 생성
-        let mut versions = vec!["work".to_string()];
-        if let Some(st) = &self.status {
-            for v in st.versions.iter().rev().take(10) {
-                versions.push(v.id.clone());
-            }
-        }
-        let ver_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("설계 기준")).children(versions.into_iter().enumerate().map(|(ix, v)| {
-            let sel = self.version == v;
-            let label = version_label(&v, self.status.as_ref());
-            Button::new(("devenv-ver", ix)).xsmall().label(label).selected(sel).on_click(cx.listener(move |this, _, _, cx| {
-                if this.version != v {
-                    this.version = v.clone();
-                    // 내보내는 파일이 고른 기준과 같게 곧바로 다시 만든다
-                    if this.bundle.is_some() && !this.busy {
-                        this.generate(cx);
-                    }
+        let ver_row = basis_picker(self.status.as_ref(), &self.version, false, |this: &mut Self, v, cx| {
+            if this.version != v {
+                this.version = v;
+                // 내보내는 파일이 고른 기준과 같게 곧바로 다시 만든다
+                if this.bundle.is_some() && !this.busy {
+                    this.generate(cx);
                 }
-                cx.notify();
-            }))
-        }));
+            }
+            cx.notify();
+        }, cx);
         let psql_ready = self.runtimes.iter().any(|r| r.id == "psql" && r.available);
-        let mut c2 = card("표준 개발환경 파일 생성 (.devcontainer · Compose · .env.example · seed.sql)", cx).child(ver_row).child(
+        let mut c2 = card("개발환경 파일", cx).child(
             ui::row()
                 .flex_wrap()
+                .child(ver_row)
                 .child(Button::new("devenv-gen").small().primary().label(if self.busy { "생성 중" } else { "개발환경 구성 생성" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.generate(cx))))
-                .children(psql_ready.then(|| Button::new("devenv-pg-verify").small().label("PostgreSQL 스키마+시드 드라이런 검증").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.verify_postgres_ddl_seed(cx)))))
+                .children(psql_ready.then(|| Button::new("devenv-pg-verify").small().label("PostgreSQL 스키마·시드 검증").tooltip("임시 로컬 DB에서 드라이런 실행").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.verify_postgres_ddl_seed(cx)))))
                 .children(self.bundle.is_some().then(|| Button::new("devenv-export").small().label("폴더에 내보내기").disabled(self.busy || stale).on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))),
         );
         // 드라이런은 PostgreSQL만 본다. 기존 시스템이 다른 DB면 그 사실을 함께 알린다(설계 원본의 분석 값이 있으면 위 '다른 점'이 이미 알린다)
@@ -3020,23 +3080,16 @@ impl Render for DevEnvView {
                     if self.busy { "다시 만드는 중입니다…" } else { "[개발환경 구성 생성]으로 다시 만드십시오." }
                 )));
             }
-            let tab_row = h_flex().gap_1().flex_wrap().children(b.files.iter().enumerate().map(|(ix, f)| {
-                Button::new(("devenv-tab", ix)).xsmall().label(f.path.clone()).selected(self.tab == ix).on_click(cx.listener(move |this, _, _, cx| {
-                    this.tab = ix;
-                    cx.notify();
-                }))
-            }));
-            let content = b.files.get(self.tab).map(|f| f.content.as_str()).unwrap_or("");
-            c2 = c2.child(tab_row).child(div().id("devenv-preview").max_h(px(320.)).overflow_y_scroll().p_3().rounded(px(4.)).border_1().border_color(border).children(content.lines().take(140).map(|l| div().text_xs().child(if l.is_empty() { " ".into() } else { l.to_string() }))));
+            c2 = c2.child(file_preview("devenv-files", "개발환경 파일", &b.files, self.preview.as_deref(), |this: &mut Self, path| this.preview = path, |this| this.tell(Tone::Info, "개발환경 파일을 복사했습니다."), cx));
         }
         page = page.child(c2);
 
         // 카드 3: 빠른 환경 점검 명령 실행
         let linked = local_settings::load().code_workspace_for(&self.api.server, &self.slug);
-        let linked_label = linked.as_ref().map(|p| format!("연결된 코드 폴더: {}", p.display())).unwrap_or_else(|| "연결된 로컬 코드 폴더가 없습니다. 오른쪽 [코드 폴더 고르기]로 폴더를 고르십시오.".into());
-        let mut c3 = card("로컬 작업 폴더 환경 점검 명령 실행", cx)
-            .child(h_flex().gap_2().items_center().justify_between().child(div().text_xs().text_color(muted).child(linked_label)).child(Button::new("devenv-pick-code").xsmall().label("코드 폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_code_folder(window, cx)))))
-            .child(h_flex().gap_2().items_end().child(div().flex_1().child(field("점검 명령", Input::new(&self.sandbox_cmd), cx))).child(Button::new("devenv-run").small().label("실행").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_sandbox_check(cx)))));
+        let linked_label = linked.as_ref().map(|p| format!("연결된 코드 폴더: {}", p.display())).unwrap_or_else(|| "코드 폴더를 연결하세요.".into());
+        let mut c3 = card("로컬 환경 점검", cx)
+            .child(h_flex().gap_2().items_center().justify_between().child(div().text_xs().text_color(muted).child(linked_label)).child(Button::new("devenv-pick-code").small().icon(IconName::FolderOpen).label("코드 폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_code_folder(window, cx)))))
+            .child(h_flex().gap_2().items_end().child(div().flex_1().child(field("점검 명령", Input::new(&self.sandbox_cmd).aria_label("점검 명령"), cx))).child(Button::new("devenv-run").small().icon(IconName::Play).label("실행").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_sandbox_check(cx)))));
         if !self.sandbox_out.is_empty() {
             c3 = c3.child(div().id("devenv-out").max_h(px(200.)).overflow_y_scroll().p_2().rounded(px(4.)).border_1().border_color(border).children(self.sandbox_out.lines().map(|l| div().text_xs().child(l.to_string()))));
         }

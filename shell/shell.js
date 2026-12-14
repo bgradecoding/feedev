@@ -21,6 +21,35 @@ const h = (tag, props, ...children) => {
   if (selectValue !== undefined) el.value = selectValue;
   return el;
 };
+// 공통 선 아이콘. 버튼의 텍스트 또는 aria-label이 동작을 설명한다.
+const paths = {
+  left: 'M3 4h18v16H3zM9 4v16',
+  right: 'M3 4h18v16H3zM15 4v16',
+  expand: 'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
+  split: 'M3 4h18v16H3zM12 4v16',
+  reset: 'M3 4v6h6M3 10a9 9 0 1 1 2 8',
+  plus: 'M12 5v14M5 12h14',
+  play: 'M6 4l13 8-13 8z',
+  comment: 'M4 4h16v13H9l-5 4zM8 9h8m-8 4h5',
+  edit: 'M4 16 16 4l4 4L8 20H4zM13 7l4 4',
+  copy: 'M9 9h11v12H9zM5 15H3V3h11v2',
+  lock: 'M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 5v2',
+  trash: 'M3 6h18M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7',
+};
+const icon = (name) => {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', 'ui-icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', paths[name]);
+  svg.append(path);
+  return svg;
+};
+for (const [id, name] of [['toggle-left', 'left'], ['toggle-right', 'right'], ['btn-new-session', 'plus'], ['btn-reset-demo', 'reset']]) {
+  $(id).prepend(icon(name));
+}
 // 이 화면이 놓인 주소. 프로젝트별 주소(/p/<프로젝트>/)로 띄운 서버에서는 그 앞부분이고, 한 프로젝트만 띄운 서버에서는 비어 있다.
 const BASE = location.pathname.replace(/\/+$/, '');
 const api = async (method, url, body) => {
@@ -130,7 +159,7 @@ const sessionElsewhere = () => Boolean(S.session) && S.session.versionId !== S.v
 // 알림·안내에 쓰는 버전 이름: 작업본은 '작업본', 고정 버전은 'v0.2 버전'
 const versionName = (id) => (id === 'work' ? '작업본' : `${id} 버전`);
 // 코멘트를 달 수 없을 때 무엇을 하면 되는지. 세션 상태와 권한에 맞춰 그 사람이 할 수 있는 일만 안내한다(데스크톱 앱도 같은 문구를 쓴다)
-const ASK_OWNER = '담당자에게 세션을 열어 달라고 요청하십시오';
+const ASK_OWNER = '담당자에게 새 세션을 요청하세요';
 // 버전·세션 고르기 칸이 있는 곳: 브라우저에서는 위쪽 막대, 데스크톱 앱(끼워 넣기)에서는 위쪽 막대를 감추고 앱의 왼쪽 패널에서 고른다
 // (앱의 review/mod.rs PICKERS_AT 과 같은 낱말. 가운데 영역의 시스템 단계·알림에 보이는 안내가 앱 패널의 안내와 어긋나지 않게)
 const PICKERS_AT = EMBED ? '왼쪽' : '위의';
@@ -142,8 +171,8 @@ const notOpenedHint = (what) => (S.openError ? `설계 버전을 열지 못해 $
 const commentHint = () => {
   // 검토 기록을 읽지 못했다(권한·버전을 아직 모름): 버전을 만들라고 하지 않고 가운데 안내와 같은 까닭을 알린다
   if (S.loadError) return `설계 검토를 열 수 없어 코멘트를 달 수 없습니다. ${S.loadError}`;
-  if (!canComment()) return '이 프로젝트에서는 코멘트를 달 권한이 없습니다. 필요하면 프로젝트 관리자에게 요청하십시오.';
-  if (!S.versions.length) return canInternal() ? '설계 버전이 없어 코멘트를 달 수 없습니다. 버전을 먼저 만드십시오.' : '아직 공유된 설계가 없어 코멘트를 달 수 없습니다.';
+  if (!canComment()) return '관리자에게 코멘트 권한을 요청하세요.';
+  if (!S.versions.length) return canInternal() ? '코멘트를 남기려면 설계 버전을 먼저 만드세요.' : '설계가 공유되면 코멘트를 남길 수 있습니다.';
   // 볼 버전은 있는데 아직 열지 못했다(원본을 받지 못함 등): 세션을 고르라고 하지 않고 가운데 안내와 같은 까닭을 알린다
   if (!S.versionId) return notOpenedHint('코멘트를 달');
   const status = S.session?.status;
@@ -151,14 +180,13 @@ const commentHint = () => {
     const base = sessionElsewhere() ? `(기준 ${S.session.versionId})` : '';
     const what = status === 'shared' ? `확정해 공유한 세션${base}입니다` : `폐기한 세션${base}입니다`;
     // 작업본으로는 세션을 열 수 없다(작업본을 보며 확정 세션을 읽는 중이면 고정 버전부터 고르라고 알린다)
-    const next = isWorkVersion() ? `${PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오` : '[새 세션]으로 다음 세션을 여십시오';
-    return isOwner() ? `${what}. 코멘트는 읽기만 할 수 있습니다. 더 받을 의견이 있으면 ${next}.` : `${what}. 코멘트는 읽기만 할 수 있습니다. 더 남길 의견이 있으면 ${ASK_OWNER}.`;
+    const next = isWorkVersion() ? `${PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]을 여세요` : '[새 세션]을 여세요';
+    return isOwner() ? `${what}. 읽기 전용입니다. ${next}.` : `${what}. 읽기 전용입니다. ${ASK_OWNER}.`;
   }
-  if (sessionElsewhere())
-    return `이 세션(${S.session.id})은 ${S.session.versionId} 버전의 세션이라 지금 보는 ${versionName(S.versionId)}에서는 코멘트를 읽기만 할 수 있습니다. 코멘트를 달려면 ${S.session.versionId} 버전으로 돌아가십시오.`;
-  if (isWorkVersion()) return `작업본에는 피드백 세션을 열 수 없습니다. ${PICKERS_AT} [버전]에서 고정된 버전을 고르십시오.`;
-  if (S.sessions.some((x) => x.versionId === S.versionId && x.status === 'open')) return `${PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르면 코멘트를 달 수 있습니다.`;
-  return isOwner() ? '진행 중인 피드백 세션이 없습니다. [새 세션]으로 시작하면 코멘트를 달 수 있습니다.' : `진행 중인 피드백 세션이 없습니다. 코멘트를 남기려면 ${ASK_OWNER}.`;
+  if (sessionElsewhere()) return `지금 보는 ${versionName(S.versionId)}에서는 코멘트를 읽기만 할 수 있습니다. ${S.session.versionId} 버전으로 돌아가세요.`;
+  if (isWorkVersion()) return `작업본에서는 세션을 열 수 없습니다. ${PICKERS_AT} [버전]에서 고정된 버전을 고르세요.`;
+  if (S.sessions.some((x) => x.versionId === S.versionId && x.status === 'open')) return `${PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르세요.`;
+  return isOwner() ? '코멘트를 남기려면 [새 세션]을 여세요.' : `진행 중인 세션이 없습니다. ${ASK_OWNER}.`;
 };
 // 처리 결과의 작업 요약. 회의용 보기에서 내부 메모의 처리 결과가 섞여 있으면 보이는 코멘트의 것으로 다시 센다
 // (서버가 고객에게 보내는 요약 review.rs 의 plan_of 와 같은 꼴: '코멘트 2건 처리(반영 1 · 보류 1)')
@@ -295,7 +323,8 @@ const fit = () => {
   const area = $('stage-area');
   const pad = S.width === 'phone' ? 64 : 40;
   const availW = Math.max(200, area.clientWidth - pad);
-  const availH = Math.max(200, area.clientHeight - pad);
+  // 진입 API 버튼이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
+  const availH = Math.max(120, area.clientHeight - pad - (S.mode === 'backend' ? 30 : 0));
   let height = d.h;
   if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
   else {
@@ -437,15 +466,7 @@ const setMode = (mode) => {
   $('body').classList.toggle('is-backend', mode === 'backend');
   frameDoc()?.documentElement.classList.toggle('rv-comment', mode === 'comment');
   $('mode-hint').textContent =
-    mode === 'backend'
-      ? '백엔드 API 모드 · 화면 요소를 누르면 연동 API 를 열고, 필드·테이블을 눌러 코멘트를 남깁니다'
-      : mode !== 'comment'
-        ? ''
-        : S.stepId
-          ? '코멘트 모드 · [이 단계에 코멘트]나 처리 흐름 단계의 [코멘트]를 누르면 그 항목에 코멘트'
-          : S.docId
-            ? '코멘트 모드 · 표의 행이나 문단을 누르면 그 항목에 코멘트'
-            : '코멘트 모드 · 요소를 누르면 그 요소에, 빈 곳을 누르면 화면 전체에 코멘트';
+    mode !== 'comment' ? '' : S.stepId ? '코멘트를 남길 단계를 선택하세요' : S.docId ? '표의 행이나 문단을 선택하세요' : '요소를 선택하거나 빈 곳을 눌러 화면 전체에 코멘트를 남기세요';
   // 안내문은 좁은 폭에서 말줄임으로 줄어드므로 전체 글을 툴팁으로 둔다(백엔드 모드에서는 인스펙터가 고쳐 쓴다)
   $('mode-hint').title = $('mode-hint').textContent;
   if (mode !== 'comment') showHover(null);
@@ -497,7 +518,9 @@ const setTarget = async (target, preset) => {
     // 화면이 채운 글(실호출 결과 등)은 우리 쪽이 본 것이다. 고객의 말로 남지 않게 발언자를 '우리'로 둔다(바꿀 수는 있음)
     if (canInternal()) S.draft.speaker = '우리';
   }
-  if (target) setRightTab('comments');
+  if (target) {
+    setRightTab('comments');
+  }
   renderComposer();
   renderComments();
   if (target) $('composer').querySelector('textarea')?.focus();
@@ -536,7 +559,7 @@ const focusTarget = (t) => {
     return;
   }
   // 화면에도 문서에도 묶이지 않은 데이터 모델 코멘트는 볼 곳을 알린다
-  if (t.type === 'entity' && !t.screen) toast('데이터 모델은 백엔드 API 모드(3)의 [데이터 · 규칙]에서 볼 수 있습니다');
+  if (t.type === 'entity' && !t.screen) toast('데이터 모델은 백엔드 API 모드(3)의 [데이터]에서 볼 수 있습니다');
   if (t.screen && t.screen !== S.screenId) go(t.screen, t.state);
   else if (t.state && t.state !== currentState()) setState(t.state);
   if (t.type === 'element') setTimeout(() => showHover(t.id), 350);
@@ -840,6 +863,8 @@ const renderStageBar = () => {
   $('screen-id').textContent = sc.id;
   setStageTitle(sc.title);
   const widths = S.model.apps.find((a) => a.id === sc.app).widths;
+  $('width-seg').hidden = widths.length < 2;
+  $('sel-state').parentElement.hidden = sc.states.length < 2;
   $('width-seg').replaceChildren(...widths.map((w) => h('button', { type: 'button', 'aria-pressed': String(S.width === w), onclick: () => ((S.width = w), (S.widthByApp[sc.app] = w), renderStageBar(), fit()) }, DEVICES[w].label)));
   $('sel-state').replaceChildren(...sc.states.map((st) => h('option', { value: st.id }, st.label)));
   $('sel-state').value = currentState() || sc.states[0].id;
@@ -847,6 +872,7 @@ const renderStageBar = () => {
 
 // ---- 오른쪽: 코멘트 -------------------------------------------------------
 const setRightTab = (tab) => {
+  showPanel('right', true);
   S.rightTab = tab;
   for (const b of document.querySelectorAll('[data-right]')) b.setAttribute('aria-pressed', String(b.dataset.right === tab));
   for (const name of ['comments', 'flow', 'items']) $(`pane-${name}`).hidden = name !== tab;
@@ -854,14 +880,17 @@ const setRightTab = (tab) => {
 const targetLine = (t, clickable) =>
   h(clickable ? 'button' : 'span', { type: clickable ? 'button' : null, class: 'target', onclick: clickable ? () => focusTarget(t) : null }, h('span', { class: 'mono' }, t.id), h('span', {}, [TYPE_LABEL[t.type], t.label, t.state && t.type !== 'step' ? `상태 ${screenStateLabel(t)}` : ''].filter(Boolean).join(' · ')));
 const screenStateLabel = (t) => S.ix.screens.get(t.screen)?.states.find((s) => s.id === t.state)?.label ?? t.state;
-const picker = (options, value, onPick) => h('span', { class: 'pick', role: 'group' }, options.map((o) => h('button', { type: 'button', 'aria-pressed': String(o === value), onclick: () => onPick(o) }, o)));
+const picker = (label, options, value, onPick) =>
+  h('label', { class: 'comment-choice' }, label,
+    h('select', { value, onchange: (e) => onPick(e.target.value) }, options.map((o) => h('option', { value: o }, o))),
+  );
 
 const renderComposer = () => {
   const host = $('composer');
   if (!isOpen() || !canComment()) {
     // 코멘트를 달 수 없을 때: 세션 상태와 권한에 맞춰 무엇을 하면 되는지 알린다. [새 세션]은 세션을 열 수 있는 사람에게만 둔다
     // 회의용 보기·고객에게도 보이므로 계약을 고칠 수 있다는 말과 도구 이름을 쓰지 않는다
-    const hint = S.mode === 'backend' && !S.session ? `백엔드 API 보기에서 API 데이터와 계약을 볼 수 있습니다. ${commentHint()}` : commentHint();
+    const hint = commentHint();
     const canStart = isOwner() && canComment() && S.versions.length > 0 && !isWorkVersion();
     // 다른 버전의 세션을 읽기 전용으로 보는 중이면 그 세션의 기준 버전으로 돌아가는 길을 둔다(목록에 그 버전이 있을 때)
     const back =
@@ -887,12 +916,12 @@ const renderComposer = () => {
         'div',
         { class: 'card empty' },
         S.mode === 'backend'
-          ? '백엔드 API 보기에서 API · 입출력 필드 · DB 테이블/컬럼의 [코멘트]를 누르십시오.'
-          : '코멘트 모드에서 화면 요소를 누르거나, 프로세스 · 호출 흐름 · 화면 항목의 [코멘트]를 누르십시오.',
+          ? 'API, 필드 또는 테이블에서 코멘트 아이콘을 누르세요.'
+          : '코멘트 모드에서 의견을 남길 요소를 선택하세요.',
         h(
           'div',
           { class: 'row' },
-          h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget(targetOfScreen()) }, '이 화면 전체에 코멘트'),
+          h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget(targetOfScreen()) }, '화면 전체'),
           h('button', { type: 'button', class: 'tb mini', onclick: () => setTarget({ type: 'general', id: 'GENERAL', label: '화면에 속하지 않는 의견', screen: '', state: '' }) }, '전체 의견'),
         ),
       ),
@@ -902,9 +931,10 @@ const renderComposer = () => {
   const el = S.target.type === 'element' ? S.ix.elements.get(S.target.id) : null;
   const isApiTarget = API_TARGETS.includes(S.target.type) || S.mode === 'backend';
   const text = h('textarea', {
+    'aria-label': '코멘트 내용',
     placeholder: isApiTarget
-      ? 'API 입출력 필드, 검증 조건, 응답 형식, 데이터 모델 변경 사항을 적습니다 (⌘+Enter 등록). 실제 개인정보는 적지 않습니다.'
-      : '회의에서 나온 말이나 합의한 내용을 적습니다. 실제 개인정보는 적지 않습니다.',
+      ? 'API 변경 사항을 적으세요. 실제 개인정보는 적지 않습니다.'
+      : '의견이나 합의 내용을 적으세요. 실제 개인정보는 적지 않습니다.',
     value: d.text,
     oninput: (e) => (d.text = e.target.value),
     onkeydown: (e) => (e.metaKey || e.ctrlKey) && e.key === 'Enter' && submit(),
@@ -929,29 +959,31 @@ const renderComposer = () => {
       { class: 'card composer' },
       h('div', { class: 'row' }, h('strong', {}, S.editing ? `${S.editing} 수정` : '새 코멘트'), targetLine(S.target, false)),
       el ? h('p', { class: 'note' }, el.desc) : S.target.context ? h('p', { class: 'note' }, S.target.context) : null,
-      h('div', { class: 'row' }, picker(KINDS, d.kind, (v) => ((d.kind = v), renderComposer())), canInternal() ? picker(SPEAKERS, d.speaker, (v) => ((d.speaker = v), renderComposer())) : null),
+      h(
+        'div',
+        { class: 'row' },
+        picker('종류', KINDS, d.kind, (v) => (d.kind = v)),
+        canInternal() ? picker('발언자', SPEAKERS, d.speaker, (v) => (d.speaker = v)) : null,
+      ),
       isApiTarget
         ? h(
-            'div',
-            { class: 'preset-bar' },
-            API_COMMENT_PRESETS.map((pr) =>
-              h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'preset-chip',
-                  onclick: () => {
-                    d.kind = pr.kind;
-                    d.text = d.text.trim() ? `${d.text.trim()}\n${pr.text}` : pr.text;
-                    // 빠른 문구는 우리 쪽이 정리한 글이다(고객의 말로 남지 않게. 바꿀 수는 있음)
-                    if (canInternal()) d.speaker = '우리';
-                    renderComposer();
-                    $('composer').querySelector('textarea')?.focus();
-                  },
-                },
-                pr.label,
-              ),
-            ),
+            'select',
+            {
+              'aria-label': '코멘트 예시 삽입',
+              'data-fk': 'comment-preset',
+              onchange: (e) => {
+                const pr = API_COMMENT_PRESETS[e.target.value];
+                if (!pr) return;
+                d.kind = pr.kind;
+                d.text = d.text.trim() ? `${d.text.trim()}\n${pr.text}` : pr.text;
+                // 빠른 문구를 고객의 발언으로 기록하지 않는다.
+                if (canInternal()) d.speaker = '우리';
+                renderComposer();
+                $('composer').querySelector('textarea')?.focus();
+              },
+            },
+            h('option', { value: '', disabled: true, selected: true }, '코멘트 예시 삽입…'),
+            API_COMMENT_PRESETS.map((pr, i) => h('option', { value: String(i) }, pr.label)),
           )
         : null,
       text,
@@ -959,10 +991,10 @@ const renderComposer = () => {
         'div',
         { class: 'row' },
         // 내부 메모 체크는 내부용 보기 권한이 있는 사람에게만 그린다(고객이 체크해도 서버는 받지 않는다)
-        canInternal() ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모(회의용 보기에서 숨김)') : null,
+        canInternal() ? h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: d.internal, onchange: (e) => (d.internal = e.target.checked) }), '내부 메모 · 회의용에서 숨김') : null,
         h('span', { class: 'spacer' }),
         h('button', { type: 'button', class: 'tb', onclick: () => setTarget(null) }, '취소'),
-        h('button', { type: 'button', class: 'tb primary', onclick: submit }, S.editing ? '저장' : '등록'),
+        h('button', { type: 'button', class: 'tb primary', title: '⌘ 또는 Ctrl + Enter', onclick: submit }, S.editing ? '저장' : '등록'),
       ),
     ),
   );
@@ -1232,13 +1264,14 @@ const renderSelectors = () => {
     pill.textContent = `${STATUS_LABEL[S.session.status]} · 코멘트 ${comments().length}${kept ? ` · 기준 ${kept.versionId} · 읽기 전용` : ''}`;
   }
   $('btn-review').disabled = !S.session;
-  $('btn-review').hidden = !isOwner();
+  $('btn-review').hidden = !isOwner() || !S.session;
+  $('btn-new-session').classList.toggle('primary', !S.session && S.versions.some((v) => !v.work));
   $('btn-new-session').hidden = !isOwner();
   // 고정된 버전이 없으면 세션을 열 수 없다(작업본으로는 열지 않는다)
   $('btn-new-session').disabled = !S.versions.some((v) => !v.work);
-  $('sel-session').disabled = !S.versions.length;
+  $('sel-session').disabled = !kept && !ofVersion.length;
   $('viewer').hidden = isOwner();
-  $('viewer').textContent = `접속: ${S.viewer.name ?? ''}`;
+  $('viewer').textContent = S.viewer.name ?? '';
 };
 // 오른쪽 호출 흐름 카드의 [코멘트] 단추는 세션이 열려 있을 때만 있다. 세션이 열리거나 닫히면 카드를 다시 그린다
 let flowOpen = null;
@@ -1297,7 +1330,8 @@ const fetchModel = async () => {
   if (S.docId && !S.docs.some((d) => d.id === S.docId)) S.docId = null; // 이 버전에 없는 문서를 보고 있었으면 화면 시연으로 돌아간다
   if (S.stepId && (!S.ix.steps.get(S.stepId) || S.ix.steps.get(S.stepId).screen)) S.stepId = null; // 이 버전에 없는 단계도 같다
   showStage();
-  $('project').textContent = `${S.model.meta.project} · ${S.model.meta.scope}`;
+  $('project').textContent = S.model.meta.project;
+  $('project').title = [S.model.meta.project, S.model.meta.scope].filter(Boolean).join(' · ');
   renderDiagram();
   if (S.flow.current) showAction(S.ix.actions.get(S.flow.current.id) ?? S.flow.current, false);
   // 문서 목록은 여기서 만든 것이 기준이다. 앱은 이 목록으로 왼쪽의 문서 탭을 그린다(문서마다 코멘트를 달 수 있는 대상의 번호까지)
@@ -1760,8 +1794,25 @@ $('mode-backend')?.addEventListener('click', () => setMode('backend'));
 $('view-external').addEventListener('click', guard(() => setView('external')));
 $('view-internal').addEventListener('click', guard(() => setView('internal')));
 $('sel-state').addEventListener('change', (e) => setState(e.target.value));
-$('toggle-left').addEventListener('click', () => ($('body').classList.toggle('no-left'), fit()));
-$('toggle-right').addEventListener('click', () => ($('body').classList.toggle('no-right'), fit()));
+const compactLayout = matchMedia('(max-width: 980px)');
+const showPanel = (side, open) => {
+  if (EMBED) return;
+  if (open && compactLayout.matches) showPanel(side === 'left' ? 'right' : 'left', false);
+  $('body').classList.toggle(`no-${side}`, !open);
+  $(`toggle-${side}`).setAttribute('aria-expanded', String(open));
+  document.querySelector(`.${side}`).inert = !open;
+};
+const syncPanels = () => {
+  for (const side of ['left', 'right']) showPanel(side, !compactLayout.matches);
+};
+syncPanels();
+compactLayout.addEventListener('change', syncPanels);
+for (const side of ['left', 'right']) {
+  $(`toggle-${side}`).addEventListener('click', () => showPanel(side, $('body').classList.contains(`no-${side}`)));
+}
+document.querySelector('.left-scroll').addEventListener('click', (event) => {
+  if (compactLayout.matches && event.target.closest('button.nav-item')) showPanel('left', false);
+});
 $('btn-reset-demo').addEventListener('click', () => {
   try {
     for (const key of Object.keys(sessionStorage)) if (/^(isos|feedev)-demo/.test(key)) sessionStorage.removeItem(key);
@@ -1804,11 +1855,12 @@ const retryOpen = () => {
 backend = createBackendController({
   $,
   h,
+  icon,
   api,
   S,
   toast,
   guard,
-  isOpen,
+  isOpen: () => isOpen() && canComment(),
   comments,
   countFor,
   frameDoc,

@@ -12,7 +12,7 @@ use feedev_core::{
     TestRunRecord, review::ReviewState, sysperm,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -201,10 +201,9 @@ pub fn leave_question(develop_warning: Option<&str>, develop_stopping: bool, wor
 
 // ---- 개요 5단계: 인프라 · 배포 준비 -------------------------------------------------
 
-/// 개요 5단계 카드에 보일 것: 요약 · 칩(빨간 칩인지) · 다음 할 일 · 마지막 PR(단추 글, 주소)
+/// 개요 5단계 카드에 보일 것: 현황 · 다음 할 일 · 마지막 PR(단추 글, 주소)
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfraCardText {
-    pub summary: String,
     pub badges: Vec<(String, bool)>,
     pub next: String,
     pub pr: Option<(String, String)>,
@@ -286,9 +285,8 @@ fn infra_pr_state(pr: &InfraSubmission, r: &InfraReadiness) -> (String, bool) {
 
 /// 서버가 알린 인프라 · 배포 준비 요약(`InfraReadiness`)을 카드 글로 바꾼다. `infra` · `repos` 는 메뉴 이름이다
 pub fn infra_card_text(r: &InfraReadiness, infra: &str, repos: &str) -> InfraCardText {
-    let summary = "설계 버전으로 만든 인프라 파일(IaC · Dockerfile · 개발환경)을 감사하고 로컬 AWS로 확인한 뒤, 개발 코드 저장소에 PR로 올립니다.".to_string();
     if r.version.is_empty() {
-        return InfraCardText { summary, badges: Vec::new(), next: "먼저 1~3단계에서 설계 초안과 버전을 만드십시오. 그 설계로 인프라 파일을 만듭니다.".into(), pr: None };
+        return InfraCardText { badges: Vec::new(), next: "1~3단계에서 설계 버전을 먼저 만들어 주세요.".into(), pr: None };
     }
     let [p0, p1, p2] = r.audit_counts;
     let mut badges = vec![(format!("기준 {}", version_name(&r.version)), false), (format!("감사 P0 {p0} · P1 {p1} · P2 {p2}"), p0 > 0)];
@@ -344,7 +342,7 @@ pub fn infra_card_text(r: &InfraReadiness, infra: &str, repos: &str) -> InfraCar
         let label = if pr.change_number.is_empty() { "PR 열기".to_string() } else { format!("PR #{} 열기", pr.change_number) };
         (label, pr.change_url.clone())
     });
-    InfraCardText { summary, badges, next, pr }
+    InfraCardText { badges, next, pr }
 }
 
 // ---- 새 리빌드 프로젝트 마법사 --------------------------------------------------------
@@ -1016,31 +1014,29 @@ impl Render for LoginView {
         // 처음 열었을 때: 이 컴퓨터에 서버와 DB를 만들기 전에 어디서 시작할지 고른다
         if matches!(self.local, Local::Choose) {
             form = form
-                .child(note("어디에서 시작할지 고르십시오.", cx))
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(Button::new("start-here").primary().label("이 컴퓨터에서 시작").on_click(cx.listener(|this, _, window, cx| this.start_here(window, cx))))
-                        .child(note("혼자 쓰거나 처음 써 볼 때. 이 컴퓨터에 FEEDEV 서버를 띄우고, PostgreSQL에 FEEDEV가 쓸 DB를 만든 뒤 관리자 계정을 만듭니다.", cx)),
+                        .child(Button::new("start-here").primary().icon(IconName::HardDrive).label("이 컴퓨터에서 시작").on_click(cx.listener(|this, _, window, cx| this.start_here(window, cx))))
+                        .child(note("로컬 서버를 시작하고 PostgreSQL DB와 관리자 계정을 만듭니다.", cx)),
                 )
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(Button::new("team-login").label("팀 서버에 로그인").on_click(cx.listener(|this, _, window, cx| this.team_login(window, cx))))
-                        .child(note("팀이 쓰는 FEEDEV 서버가 있으면 그 주소(https://…)와 받은 계정으로 들어갑니다. 이 컴퓨터에는 서버도 DB도 만들지 않습니다.", cx)),
+                        .child(Button::new("team-login").icon(IconName::Network).label("팀 서버에 로그인").on_click(cx.listener(|this, _, window, cx| this.team_login(window, cx))))
+                        .child(note("팀에서 받은 서버 주소와 계정으로 접속합니다.", cx)),
                 );
             return v_flex().size_full().items_center().justify_center().child(form);
         }
         if self.in_setup() {
             form = form
-                .child(note("처음 사용입니다. 이 컴퓨터의 FEEDEV를 관리할 계정을 만드십시오. 이 계정으로 프로젝트와 다른 사람의 계정을 만듭니다.", cx))
+                .child(note("프로젝트와 사용자 계정을 관리할 첫 관리자 계정을 만드세요.", cx))
                 .child(field("이름", Input::new(&self.name), cx))
                 .child(field("이메일", Input::new(&self.email), cx))
                 .child(field("비밀번호", Input::new(&self.password), cx))
                 .child(field("비밀번호 확인", Input::new(&self.confirm), cx));
         } else {
             form = form
-                .child(note("프로젝트의 설계를 함께 보고 검토하는 도구", cx))
                 .child(field("서버 주소", Input::new(&self.server), cx))
                 .child(field("이메일", Input::new(&self.email), cx))
                 .child(field("비밀번호", Input::new(&self.password), cx));
@@ -1073,12 +1069,11 @@ impl Render for LoginView {
                 // 팀 서버에 붙으려는 사람이 쓰지 않을 이 컴퓨터의 관리자 계정부터 만들지 않게 한다
                 form.child(
                     ui::row()
-                        .child(Button::new("to-team").xsmall().ghost().label("팀 서버에 로그인").on_click(cx.listener(|this, _, window, cx| this.team_login(window, cx))))
-                        .child(note("팀이 쓰는 서버가 있으면 그 주소로 들어갑니다", cx)),
+                        .child(Button::new("to-team").small().ghost().icon(IconName::Network).label("팀 서버에 로그인").on_click(cx.listener(|this, _, window, cx| this.team_login(window, cx)))),
                 )
             })
             .when(!in_setup && self.bundled && other_server && !starting, |form| {
-                form.child(ui::row().child(Button::new("to-local").xsmall().ghost().label("이 컴퓨터에서 시작").on_click(cx.listener(|this, _, window, cx| this.start_here(window, cx)))).child(note("이 컴퓨터에 서버를 띄워 혼자 씁니다", cx)))
+                form.child(ui::row().child(Button::new("to-local").small().ghost().icon(IconName::HardDrive).label("이 컴퓨터에서 시작").tooltip("로컬 서버 시작").on_click(cx.listener(|this, _, window, cx| this.start_here(window, cx)))))
             })
             .map(|form| v_flex().size_full().items_center().justify_center().child(form))
     }
@@ -1336,21 +1331,16 @@ pub fn refresh_design_fields(project: &mut ProjectDetail, fresh: &ProjectDetail)
 /// 개요 3단계(설계 작업) 카드의 글과 칩. Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 '버전으로 남기지 않은 변경'이라고 하지 않고, 내 작업 공간에서 병합 요청으로 올리는 길을 적는다
 pub fn work_stage_text(ds: &DesignStatus, label: &dyn Fn(&str) -> String) -> (String, Vec<(String, bool)>) {
     let state_txt = if !ds.has_design {
-        format!("작업본(design/)이 아직 없습니다. [{}]에서 초안을 만들거나 [{}]에서 설계 원본을 만드십시오.", label("analysis"), label("work"))
+        format!("[{}]에서 초안을 만들거나 [{}]에서 설계 원본을 만드세요.", label("analysis"), label("work"))
     } else if ds.source == "git" {
         // Git 설계 저장소는 서버가 작업본과 버전을 견주지 않는다(같은지 모르므로 '남기지 않은 변경'이라고 하지 않는다)
-        format!("설계 원본은 Git 저장소에서 받습니다. [{}]의 내 작업 공간에서 피드백을 반영해 병합 요청으로 올리고, 병합한 뒤 [동기화]하면 새 버전이 [{}]에 보입니다.", label("work"), label("review"))
+        format!("내 작업 공간에서 피드백을 반영해 병합 요청을 올리세요. 병합 후 동기화하면 [{}]에 새 버전이 표시됩니다.", label("review"))
     } else if ds.same_as.is_some() {
         "작업본이 최신 고정 버전과 같습니다. 피드백을 반영하고 독립 리뷰를 받은 뒤 새 버전을 만드십시오.".into()
     } else {
-        "작업본(design/)에 아직 버전으로 남기지 않은 변경이 있습니다. 검사한 뒤 새 버전을 만드십시오.".into()
+        "작업본을 검사한 뒤 새 버전을 만드세요.".into()
     };
-    let source = match ds.source.as_str() {
-        "folder" => "설계 작업 폴더",
-        "git" => "Git 저장소",
-        _ => "없음",
-    };
-    let mut b = vec![(format!("원본: {source}"), false), (format!("버전 {}개", ds.versions.len()), false)];
+    let mut b = vec![(format!("버전 {}개", ds.versions.len()), false)];
     if let Some(same) = &ds.same_as {
         b.push((format!("작업본 = {same}"), false));
     } else if ds.has_design && ds.source == "folder" {
@@ -1397,16 +1387,34 @@ struct OverviewStats {
     project: Option<ProjectDetail>,
 }
 
+fn tool_summary(ai: &AiReadiness) -> String {
+    let mut missing = Vec::new();
+    if ai.agents.is_empty() {
+        missing.push("코드 에이전트");
+    }
+    if ai.git.is_none() {
+        missing.push("Git");
+    }
+    if ai.chrome.is_none() {
+        missing.push("Chrome");
+    }
+    let tools = if missing.is_empty() { "코드 에이전트 · Git · Chrome 준비됨".into() } else { format!("{} 설치 경로 확인 필요", missing.join(", ")) };
+    let llm = match &ai.llm {
+        Some((_, true)) => "외부 LLM 연결",
+        Some((_, false)) => "로컬·내부망 LLM 연결",
+        None => "LLM 미연결 (선택)",
+    };
+    format!("{tools} · {llm}")
+}
+
 /// 개요의 단계 카드 하나
 struct StageCard {
     step: u8,
     menu: &'static str,
     button_id: &'static str,
     summary: String,
-    /// 칩과, 결과를 믿기 전에 볼 것인지(빨간 칩)
+    /// 상태와, 결과를 믿기 전에 볼 것인지(빨간 글씨)
     badges: Vec<(String, bool)>,
-    /// '다음 할 일' 칩의 글을 바꿀 때(예: '다음: 초안 만들기')
-    next_chip: Option<String>,
     /// 여는 단추의 글을 바꿀 때(예: '초안 만들기')
     button: Option<String>,
     /// 카드 아래에 덧붙이는 것(다음 할 일 줄, PR 단추)
@@ -1418,6 +1426,8 @@ pub struct MainView {
     settings_open: bool,
     /// 개요에서 [단계별 현황 보기]로 1~5단계 카드를 모두 펼쳤는지(접혀 있으면 다음 할 일 카드만)
     overview_details: bool,
+    /// 도구 버전과 설치 경로, 연결 설정은 필요할 때만 펼친다.
+    tools_open: bool,
     api: Api,
     me: Me,
     project: Option<ProjectDetail>,
@@ -1498,6 +1508,7 @@ impl MainView {
         let mut this = Self {
             settings_open: false,
             overview_details: false,
+            tools_open: false,
             api,
             me,
             project: None,
@@ -1700,6 +1711,7 @@ impl MainView {
     fn close_project(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
         self.overview_details = false;
+        self.tools_open = false;
         self.project = None;
         self.work = None;
         self.infra = None;
@@ -2532,7 +2544,7 @@ impl MainView {
         let subtitle = self.project.as_ref().map(|p| format!("내 역할: {}", p.summary.role_name)).unwrap_or_else(|| "프로젝트 고르기".into());
         let mut sidebar = Sidebar::new("main-sidebar").w(px(220.)).header(SidebarHeader::new().child(v_flex().flex_1().overflow_hidden().child(div().font_semibold().child(title)).child(div().text_xs().text_color(cx.theme().muted_foreground).child(subtitle))));
         if self.project.is_some() {
-            sidebar = sidebar.child(SidebarGroup::new("").child(SidebarMenu::new().children([SidebarMenuItem::new("프로젝트 목록으로").icon(IconName::ChevronLeft).on_click(cx.listener(|this, _, window, cx| {
+            sidebar = sidebar.child(SidebarGroup::new("").child(SidebarMenu::new().children([SidebarMenuItem::new("프로젝트 목록").icon(IconName::ChevronLeft).on_click(cx.listener(|this, _, window, cx| {
                 if !this.ask_before_leaving_work(window, cx, |this, _, cx| this.close_project(cx)) {
                     this.close_project(cx);
                 }
@@ -2593,7 +2605,7 @@ impl MainView {
             row = row.child(Button::new("band-stop").xsmall().label("멈추기").on_click(cx.listener(move |_, _, _, cx| view.update(cx, |v, cx| v.stop_run(cx)))));
         } else if band == RunBand::Finished {
             // 결과는 [설계 작업]의 실행 이력에도 남는다
-            row = row.child(Button::new("band-close").xsmall().ghost().label("닫기").on_click(cx.listener(|this, _, _, cx| {
+            row = row.child(Button::new("band-close").small().ghost().icon(IconName::Close).tooltip("알림 닫기").accessibility_label("알림 닫기").on_click(cx.listener(|this, _, _, cx| {
                 this.work = None;
                 cx.notify();
             })));
@@ -2608,7 +2620,7 @@ impl MainView {
             let open = self.wizard.is_some() || self.new_project.is_some();
             // 만드는 동안에는 닫지 않는다(늦게 온 응답이 다시 연 마법사를 고치지 않게)
             let toggle = Button::new("new-project").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.toggle_wizard(window, cx)));
-            page = page.child(ui::row().child(if open { toggle.ghost().label("취소") } else { toggle.primary().label("새 리빌드 프로젝트") }).children((!open).then(|| note("기존 코드를 분석해 새 설계로 다시 만드는 프로젝트를 네 단계로 만듭니다", cx))));
+            page = page.child(ui::row().child(if open { toggle.ghost().label("취소") } else { toggle.primary().icon(IconName::Plus).label("새 리빌드 프로젝트") }));
         }
         if let Some(w) = &self.wizard {
             page = page.child(self.wizard_box(w, cx));
@@ -2643,15 +2655,18 @@ impl MainView {
     /// 새 리빌드 프로젝트 마법사
     fn wizard_box(&self, w: &RebuildWizard, cx: &mut Context<Self>) -> Div {
         let local = self.api.is_local();
-        let (primary, danger) = (cx.theme().primary, cx.theme().danger);
-        let choice = |id: &'static str, label: String, on: bool| {
-            let b = Button::new(id).small().label(label);
-            if on { b.primary() } else { b }
+        let danger = cx.theme().danger;
+        let choice = |id: &'static str, label: &'static str, on: bool| Button::new(id).small().label(label).selected(on).toggled(on);
+        let folder_field = |design: bool, cx: &mut Context<Self>| {
+            let (id, title, input) = if design {
+                ("wz-pick-design", "빈 폴더 또는 기존 FEEDEV 설계 폴더", &w.design_folder)
+            } else {
+                ("wz-pick-legacy", "기존 코드 폴더 경로", &w.folder)
+            };
+            let pick = Button::new(id).small().icon(IconName::FolderOpen).label("폴더 고르기")
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_wizard_folder(design, window, cx)));
+            field(title, ui::row().child(div().flex_1().min_w_0().child(Input::new(input))).child(pick), cx)
         };
-        let steps = h_flex().gap_1().flex_wrap().children(WizardStep::ALL.iter().map(|s| {
-            let c = chip(format!("{} {}", s.number(), s.title()), cx);
-            if *s == w.step { c.border_color(primary).text_color(primary) } else { c }
-        }));
         let mut b = v_flex()
             .max_w(px(720.))
             .gap_3()
@@ -2659,44 +2674,41 @@ impl MainView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .child(div().font_semibold().child(format!("새 리빌드 프로젝트 · {}/4 {}", w.step.number(), w.step.title())))
-            .child(steps);
+            .child(ui::row().child(div().font_semibold().child(w.step.title())).child(note(format!("{} / {}", w.step.number(), WizardStep::ALL.len()), cx)));
         match w.step {
             WizardStep::Name => {
                 let slug = w.slug.read(cx).value().trim().to_string();
                 let slug_note = match slug_problem(&slug) {
-                    _ if slug.is_empty() => note("주소는 영문 소문자로 시작하고 영문 소문자·숫자·붙임표(-)만 씁니다(40자까지). 이름에 영문이 있으면 알아서 채웁니다.", cx),
+                    _ if slug.is_empty() => note("영문 소문자로 시작해 소문자, 숫자, -만 입력하세요. 최대 40자입니다.", cx),
                     Some(problem) => div().text_sm().text_color(danger).child(problem),
                     None => note(format!("프로젝트 링크: {}/p/{slug}/", self.api.server), cx),
                 };
-                b = b.child(field("이름 · 고객 화면과 설계 문서에 보입니다", Input::new(&w.name), cx)).child(field("주소(영문, 링크에 쓰임)", Input::new(&w.slug), cx)).child(slug_note);
+                b = b.child(field("프로젝트 이름 (고객 화면과 설계 문서에 공개)", Input::new(&w.name), cx)).child(field("프로젝트 주소", Input::new(&w.slug), cx)).child(slug_note);
             }
             WizardStep::Legacy => {
                 b = b
-                    .child(note("다시 만들 기존 시스템의 코드를 고릅니다. 분석은 코드를 읽기만 하고 고치지 않습니다.", cx))
+                    .child(note("기존 코드는 읽기 전용으로 분석합니다.", cx))
                     .child(
                         ui::row()
-                            .child(choice("wz-legacy-folder", "이 컴퓨터 폴더".into(), w.legacy == LegacyKind::Folder).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Folder, cx))))
-                            .child(choice("wz-legacy-git", "Git 저장소".into(), w.legacy == LegacyKind::Git).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Git, cx)))),
+                            .child(choice("wz-legacy-folder", "이 컴퓨터 폴더", w.legacy == LegacyKind::Folder).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Folder, cx))))
+                            .child(choice("wz-legacy-git", "Git 저장소", w.legacy == LegacyKind::Git).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Git, cx)))),
                     );
                 b = match w.legacy {
                     LegacyKind::Folder => b
-                        .child(ui::row().child(Button::new("wz-pick-legacy").small().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_wizard_folder(false, window, cx)))).child(note("또는 아래 칸에 전체 경로를 적습니다", cx)))
-                        .child(field("기존 코드 폴더(이 컴퓨터)", Input::new(&w.folder), cx))
-                        .child(note(if local { "이 폴더는 [분석 · 설계]의 AS-IS 폴더로도 남습니다." } else { "서버가 다른 컴퓨터에 있어도 이 컴퓨터에서 읽어 분석 결과만 보냅니다. 이 폴더는 [분석 · 설계]의 AS-IS 폴더로도 남습니다." }, cx)),
+                        .child(folder_field(false, cx))
+                        .child(note(if local { "[분석 · 설계]의 AS-IS 폴더로 저장됩니다." } else { "로컬에서 분석하고 결과만 서버로 보냅니다. [분석 · 설계]의 AS-IS 폴더로 저장됩니다." }, cx)),
                     LegacyKind::Git => {
                         let can_add_hosts = feedev_core::has(&self.me.system_permissions, sysperm::GIT_HOSTS);
                         let hosts = if w.hosts.is_empty() && can_add_hosts {
                             // 적던 마법사는 그대로 남는다. [프로젝트]로 돌아오면 넣은 호스트를 다시 받는다
                             ui::row()
-                                .child(note("쓸 수 있는 Git 호스트가 없습니다. [Git 호스트]에서 먼저 넣은 뒤 왼쪽 [프로젝트]로 돌아오십시오. 적던 내용은 그대로 남습니다.", cx))
-                                .child(Button::new("wz-open-hosts").xsmall().label("Git 호스트 열기").on_click(cx.listener(|this, _, window, cx| this.open_menu("git-hosts", window, cx))))
+                                .child(note("호스트를 추가하고 [프로젝트]로 돌아오세요. 입력한 내용은 유지됩니다.", cx))
+                                .child(Button::new("wz-open-hosts").small().label("Git 호스트 열기").on_click(cx.listener(|this, _, window, cx| this.open_menu("git-hosts", window, cx))))
                         } else if w.hosts.is_empty() {
                             div().child(note("쓸 수 있는 Git 호스트가 없습니다. 시스템 관리자가 [Git 호스트]에서 먼저 넣어야 합니다.", cx))
                         } else {
                             ui::row().flex_wrap().children(w.hosts.iter().enumerate().map(|(ix, h)| {
-                                let b = Button::new(("wz-host", ix)).small().label(h.name.clone());
-                                (if ix == w.host { b.primary() } else { b }).on_click(cx.listener(move |this, _, _, cx| {
+                                Button::new(("wz-host", ix)).small().label(h.name.clone()).selected(ix == w.host).toggled(ix == w.host).on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(w) = &mut this.wizard {
                                         w.host = ix;
                                         w.problem = None;
@@ -2711,22 +2723,22 @@ impl MainView {
                             .children(bitbucket.then(|| field("Atlassian 계정 이메일", Input::new(&w.git_email), cx)))
                             .child(field("저장소", Input::new(&w.git_path), cx))
                             .child(field("가지", Input::new(&w.git_branch), cx))
-                            .child(note(format!("쓰임은 AS-IS 코드(분석할 기존 시스템의 코드)로 고정됩니다. 토큰은 서버가 암호화해 두고 다시 보이지 않습니다. 연결은 프로젝트를 만든 뒤 [{}]에서 고칠 수 있습니다.", menu_label("repos")), cx))
+                            .child(note(format!("AS-IS 코드로 연결합니다. 서버에 암호화한 토큰은 다시 볼 수 없습니다. 연결은 [{}]에서 변경하세요.", menu_label("repos")), cx))
                     }
                 };
             }
             WizardStep::Design => {
-                let (auto_label, folder_label) = if local { ("앱이 새 빈 폴더를 만듦(권장)", "폴더 직접 고르기") } else { ("폴더 없이 만들기", "서버 컴퓨터의 폴더 경로 적기") };
+                let (auto_label, folder_label) = if local { ("새 폴더 생성 (권장)", "직접 선택") } else { ("폴더 없이 만들기", "서버 경로 입력") };
                 b = b
-                    .child(note("새 설계(design/ · versions/)가 저장될 곳입니다. 기존 코드 폴더와 다른 곳이어야 합니다.", cx))
+                    .child(note("기존 코드 폴더와 다른 곳에 새 설계를 저장하세요.", cx))
                     .child(
                         ui::row()
-                            .child(choice("wz-design-auto", auto_label.into(), w.design == DesignChoice::Auto).on_click(cx.listener(|this, _, _, cx| this.set_wizard_design(DesignChoice::Auto, cx))))
-                            .child(choice("wz-design-folder", folder_label.into(), w.design == DesignChoice::Folder).on_click(cx.listener(|this, _, _, cx| this.set_wizard_design(DesignChoice::Folder, cx)))),
+                            .child(choice("wz-design-auto", auto_label, w.design == DesignChoice::Auto).on_click(cx.listener(|this, _, _, cx| this.set_wizard_design(DesignChoice::Auto, cx))))
+                            .child(choice("wz-design-folder", folder_label, w.design == DesignChoice::Folder).on_click(cx.listener(|this, _, _, cx| this.set_wizard_design(DesignChoice::Folder, cx)))),
                     );
                 b = match (w.design, local) {
-                    (DesignChoice::Auto, true) => b.child(note("이 컴퓨터의 FEEDEV 앱 폴더 안에 이 프로젝트의 새 빈 설계 작업 폴더를 만듭니다.", cx)),
-                    (DesignChoice::Auto, false) => b.child(note(format!("서버에는 폴더 없이 만듭니다. 설계 원본은 프로젝트를 만든 뒤 [{}]에서 Git 설계 저장소를 연결해 받습니다.", menu_label("repos")), cx)),
+                    (DesignChoice::Auto, true) => b.child(note("FEEDEV 앱 폴더 안에 새 폴더를 만듭니다.", cx)),
+                    (DesignChoice::Auto, false) => b.child(note(format!("프로젝트를 만든 뒤 [{}]에서 Git 설계 저장소를 연결하세요.", menu_label("repos")), cx)),
                     (DesignChoice::Folder, true) => {
                         // 폴더는 칸을 고칠 때 뒤에서 본다. 그리는 동안에는 본 결과만 읽는다(잠든 네트워크 공유도 화면을 붙잡지 않게)
                         let key = design_check_key(&w.values(cx));
@@ -2734,12 +2746,11 @@ impl MainView {
                         let checking = w.design_checking && cached.is_none() && !key.0.is_empty();
                         // 같은 글이 아래에 [다음]을 막은 까닭으로도 보이면 한 번만 보인다
                         let warning = cached.filter(|p| w.problem.as_deref() != Some(*p)).map(str::to_string);
-                        b.child(ui::row().child(Button::new("wz-pick-design").small().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_wizard_folder(true, window, cx)))).child(note("빈 폴더나, 이미 쓰던 FEEDEV 설계 폴더(design/·versions/가 있는 곳)", cx)))
-                            .child(field("설계 작업 폴더", Input::new(&w.design_folder), cx))
+                        b.child(folder_field(true, cx))
                             .children(warning.map(|p| error_banner(&p, cx)))
                             .children(checking.then(|| note("고른 폴더를 확인하는 중…", cx)))
                     }
-                    (DesignChoice::Folder, false) => b.child(field("설계 작업 폴더(서버 컴퓨터)", Input::new(&w.design_folder), cx)).child(note("서버 컴퓨터의 폴더라 이 컴퓨터에서는 미리 보지 못합니다. 서버가 기존 코드 폴더인지 다시 봅니다.", cx)),
+                    (DesignChoice::Folder, false) => b.child(field("서버의 설계 작업 폴더 경로", Input::new(&w.design_folder), cx)).child(note("프로젝트를 만들 때 서버에서 경로를 확인합니다.", cx)),
                 };
             }
             WizardStep::Start => {
@@ -2758,7 +2769,7 @@ impl MainView {
                     .child(line("이름 · 주소", format!("{} · {}", v.name, v.slug), cx))
                     .child(line("기존 코드", legacy, cx))
                     .child(line("설계 작업 폴더", design, cx))
-                    .child(note(format!("만들면 개요가 열리고 기존 코드 분석이 바로 시작됩니다. 끝나면 [{}]에서 초안을 만듭니다.", menu_label("analysis")), cx));
+                    .child(note("프로젝트를 만들면 기존 코드 분석을 바로 시작합니다.", cx));
             }
         }
         if let Some(problem) = &w.problem {
@@ -2770,11 +2781,7 @@ impl MainView {
         } else {
             nav.child(Button::new("wz-next").small().primary().label("다음").on_click(cx.listener(|this, _, _, cx| this.wizard_next(cx))))
         };
-        b.child(nav).child(
-            ui::row()
-                .child(Button::new("wz-advanced").xsmall().ghost().label("고급: 빈 프로젝트 직접 만들기").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.open_advanced(window, cx))))
-                .child(note("기존 코드 없이 만들거나 설명 · 설계 폴더를 직접 정할 때", cx)),
-        )
+        b.child(nav.child(div().flex_1()).child(Button::new("wz-advanced").small().ghost().label("빈 프로젝트 만들기").tooltip("고급 · 기존 코드 없이 폴더와 설명 직접 설정").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.open_advanced(window, cx)))))
     }
 
     fn set_wizard_legacy(&mut self, legacy: LegacyKind, cx: &mut Context<Self>) {
@@ -2807,7 +2814,7 @@ impl MainView {
         let danger = cx.theme().danger;
         // 주소는 적는 동안 검사한다
         let slug_note = match slug_problem(&slug) {
-            _ if slug.is_empty() => note("영문 소문자로 시작하고 영문 소문자·숫자·붙임표(-)만 씁니다(40자까지). 이름에 영문이 있으면 알아서 채웁니다.", cx),
+            _ if slug.is_empty() => note("영문 소문자로 시작해 소문자, 숫자, -만 입력하세요. 최대 40자입니다.", cx),
             Some(problem) => div().text_sm().text_color(cx.theme().danger).child(problem),
             None => note(format!("프로젝트 링크: {}/p/{slug}/", self.api.server), cx),
         };
@@ -2819,14 +2826,13 @@ impl MainView {
             .border_1()
             .border_color(cx.theme().border)
             .rounded(cx.theme().radius)
-            .child(ui::row().child(div().font_semibold().child("고급: 빈 프로젝트 직접 만들기")).child(Button::new("to-wizard").xsmall().ghost().label("마법사로 돌아가기").on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx)))))
-            .child(field("이름 · 고객 화면과 설계 문서에 보입니다", Input::new(&form.name), cx))
+            .child(ui::row().child(div().font_semibold().child("빈 프로젝트 만들기")).child(Button::new("to-wizard").small().ghost().icon(IconName::ChevronLeft).label("마법사로 돌아가기").on_click(cx.listener(|this, _, window, cx| this.open_wizard(window, cx)))))
+            .child(field("프로젝트 이름 (고객 화면과 설계 문서에 공개)", Input::new(&form.name), cx))
             .children(name_problem.map(|p| div().text_sm().text_color(danger).child(p)))
-            .child(field("주소(영문, 링크에 쓰임)", Input::new(&form.slug), cx))
+            .child(field("프로젝트 주소", Input::new(&form.slug), cx))
             .child(slug_note);
         let create_row = ui::row()
-            .child(Button::new("create-project").primary().label("만들기").loading(self.busy).disabled(self.busy || blocked).on_click(cx.listener(|this, _, window, cx| this.create_project(window, cx))))
-            .child(note("만들면 그 프로젝트의 개요가 열립니다", cx));
+            .child(Button::new("create-project").primary().label("만들기").loading(self.busy).disabled(self.busy || blocked).on_click(cx.listener(|this, _, window, cx| this.create_project(window, cx))));
         // 설계 작업 폴더와 설명은 [폴더·설명 추가]를 펼쳐 적는다. 그 칸에 문제가 있으면 접지 않고 보인다
         let forced = form.root_warning.is_some() || description_problem.is_some();
         if !forced {
@@ -2843,20 +2849,20 @@ impl MainView {
             let what = if !root_value.is_empty() {
                 format!("설계 작업 폴더: {root_value}")
             } else if local {
-                "설계 작업 폴더를 정하지 않으면 이 컴퓨터의 FEEDEV 앱 폴더 안에 새 폴더를 만들어 시작합니다.".to_string()
+                "FEEDEV 앱 폴더 안에 새 설계 작업 폴더를 만듭니다.".to_string()
             } else {
-                format!("설계 작업 폴더 없이 만들고, 설계 원본은 프로젝트의 [{}]에서 Git 설계 저장소를 연결해 받습니다.", menu_label("repos"))
+                format!("프로젝트를 만든 뒤 [{}]에서 Git 설계 저장소를 연결하세요.", menu_label("repos"))
             };
             return box_.child(note(what, cx)).child(create_row);
         }
         box_ = box_
-            .child(field("설계 작업 폴더(새 설계가 저장될 빈 폴더, 기존 코드 폴더와 다른 곳)", Input::new(&form.root), cx))
-            .children(local.then(|| ui::row().child(Button::new("pick-root").small().label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_root(window, cx)))).child(note("빈 폴더나, 이미 쓰던 FEEDEV 설계 폴더(design/·versions/가 있는 곳)를 고릅니다", cx))))
+            .child(field("설계 작업 폴더 (기존 코드 폴더와 다른 곳)", Input::new(&form.root), cx))
+            .children(local.then(|| ui::row().child(Button::new("pick-root").small().icon(IconName::FolderOpen).label("폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_root(window, cx)))).child(note("빈 폴더 또는 기존 FEEDEV 설계 폴더", cx))))
             .child(note(
                 if local {
-                    format!("비워 두면 이 컴퓨터의 FEEDEV 앱 폴더 안에 새 설계 작업 폴더를 만들어 바로 시작합니다. 기존 코드는 여기가 아니라 프로젝트를 만든 뒤 [{}]에서 AS-IS 폴더로 연결합니다.", menu_label("analysis"))
+                    format!("비워 두면 앱 폴더 안에 새 폴더를 만듭니다. 기존 코드는 [{}]에서 연결하세요.", menu_label("analysis"))
                 } else {
-                    format!("서버 컴퓨터의 폴더 경로를 적습니다. 비워 두면 폴더 없이 만들고, 설계 원본은 프로젝트의 [{}]에서 Git 설계 저장소를 연결해 받습니다.", menu_label("repos"))
+                    format!("서버의 폴더 경로를 입력하거나, 비워 두고 나중에 [{}]에서 Git 설계 저장소를 연결하세요.", menu_label("repos"))
                 },
                 cx,
             ));
@@ -2873,96 +2879,84 @@ impl MainView {
         box_.child(field("설명(선택) · 고객 화면과 설계 문서에 보입니다", Input::new(&form.description), cx)).children(description_problem.map(|p| div().text_sm().text_color(danger).child(p))).child(create_row)
     }
 
-    /// 이 컴퓨터의 AI 준비 상태 카드: 코드 에이전트 · LLM 연결 · git · 크롬. 없는 것은 설정 화면으로 가는 단추와 할 일을 보인다
+    /// 설치 경로와 버전은 펼쳐서 확인한다. 외부 모델 연결과 빠진 도구는 접어도 보인다.
     fn ai_card(&self, cx: &mut Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
-        let line = |state: &'static str, what: &'static str, detail: String, cx: &mut Context<Self>| {
-            h_flex().gap_2().items_center().child(div().w(px(80.)).child(chip(state, cx))).child(div().w(px(120.)).text_sm().font_semibold().child(what)).child(div().flex_1().min_w_0().text_xs().text_color(muted).child(detail))
+        let status = match &self.ai {
+            _ if self.ai_checking => "확인 중…".into(),
+            Some(ai) => tool_summary(ai),
+            None => "상태를 확인하지 못했습니다".into(),
         };
-        let open = |btn_id: &'static str, target: &'static str, label: &'static str, cx: &mut Context<Self>| Button::new(btn_id).xsmall().label(format!("{label} 열기")).on_click(cx.listener(move |this, _, window, cx| this.open_local(target, window, cx)));
-        let mut card = v_flex().gap_2().p_4().rounded(cx.theme().radius).border_1().border_color(cx.theme().border).child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(div().font_semibold().child("이 컴퓨터의 AI 준비"))
-                .child(div().flex_1())
-                .child(Button::new("ai-recheck").xsmall().ghost().label(if self.ai_checking { "확인하는 중" } else { "다시 확인" }).disabled(self.ai_checking).on_click(cx.listener(|this, _, _, cx| this.load_ai(cx)))),
-        );
-        let Some(ai) = &self.ai else {
-            return card.child(note("코드 에이전트, LLM 연결, git, 크롬이 이 컴퓨터에 있는지 확인하는 중입니다…", cx));
+        let toggle = Button::new("overview-tools")
+            .ghost()
+            .small()
+            .icon(if self.tools_open { IconName::ChevronDown } else { IconName::ChevronRight })
+            .label("로컬 도구")
+            .toggled(self.tools_open)
+            .accessibility_label(if self.tools_open { "로컬 도구 접기" } else { "로컬 도구 펼치기" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tools_open = !this.tools_open;
+                cx.notify();
+            }));
+        let mut card = v_flex().gap_2().border_t_1().border_color(cx.theme().border).pt_3()
+            .child(ui::row().flex_wrap().child(toggle).child(note(status, cx)));
+        let Some(ai) = self.ai.as_ref().filter(|_| self.tools_open) else { return card };
+        let line = |what: &'static str, detail: String, cx: &App| {
+            ui::row().pl_3().gap_3().child(div().w(px(120.)).flex_shrink_0().text_sm().font_semibold().child(what)).child(div().flex_1().min_w_0().text_sm().text_color(cx.theme().muted_foreground).child(detail))
         };
-        // 코드 에이전트: 설계 작업과 구현을 맡긴다
+        let open = |id: &'static str, target: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            Button::new(id).small().ghost().icon(IconName::Settings).tooltip(label).accessibility_label(label).on_click(cx.listener(move |this, _, window, cx| this.open_local(target, window, cx)))
+        };
         let agents = if ai.agents.is_empty() {
-            line("없음", "코드 에이전트", "설치된 코드 에이전트가 없습니다. 설계 작업과 구현을 AI에게 맡기려면 Claude Code나 Codex CLI 같은 에이전트를 설치하고 [시험 실행]으로 확인하십시오.".into(), cx)
+            "Claude Code나 Codex CLI 등을 설치한 뒤 시험 실행하세요.".into()
         } else {
-            let names = ai.agents.iter().map(|a| format!("{}{}{}", a.label, if a.version.is_empty() { String::new() } else { format!(" {}", a.version) }, if a.is_default { "(기본)" } else { "" })).collect::<Vec<_>>().join(" · ");
-            line("준비됨", "코드 에이전트", names, cx)
+            ai.agents.iter().map(|a| format!("{}{}{}", a.label, if a.version.is_empty() { String::new() } else { format!(" {}", a.version) }, if a.is_default { " (기본)" } else { "" })).collect::<Vec<_>>().join(" · ")
         };
-        card = card.child(agents.child(open("ai-open-agents", "local-agents", LOCAL_AGENTS_LABEL, cx)));
-        // LLM 연결: 고르는 것(독립 리뷰, 에이전트를 다른 모델로 돌리기)
+        card = card.child(line("코드 에이전트", agents, cx).child(open("ai-open-agents", "local-agents", LOCAL_AGENTS_LABEL, cx)));
         let llm = match &ai.llm {
-            None => line("없음(선택)", "LLM 연결", "LLM 연결이 없습니다. 다른 모델로 독립 리뷰를 받거나 에이전트를 다른 모델로 돌릴 때 만드십시오.".into(), cx),
+            None => "선택 사항 · 독립 리뷰나 다른 모델이 필요할 때 연결하세요.".into(),
             Some((label, external)) => {
                 let more = if ai.llm_count > 1 { format!(" 외 {}개", ai.llm_count - 1) } else { String::new() };
-                line("준비됨", "LLM 연결", format!("{label}{more} · {}", if *external { "밖의 모델로 보냄" } else { "이 컴퓨터·안쪽 망" }), cx)
+                format!("{label}{more} · {}", if *external { "외부 모델로 전송" } else { "로컬·내부망" })
             }
         };
-        card = card.child(llm.child(open("ai-open-llm", "local-llm", LOCAL_LLM_LABEL, cx)));
-        card = card.child(match &ai.git {
-            Some(version) => line("준비됨", "git", version.clone(), cx),
-            None => line("없음", "git", "git이 없습니다. 터미널에서 xcode-select --install 로 설치하십시오. 구현 가지와 저장소 작업에 씁니다.".into(), cx),
-        });
-        card.child(match &ai.chrome {
-            Some(path) => line("준비됨", "크롬", format!("화면 검증(브라우저 검증)에 씁니다 · {}", path.display()), cx),
-            None => line("없음", "크롬", "크롬을 찾지 못했습니다. 설계 작업의 화면 검증을 하려면 Google Chrome을 설치하거나 CHROME_PATH 환경 변수로 자리를 알려 주십시오.".into(), cx),
-        })
+        card.child(line("LLM 연결", llm, cx).child(open("ai-open-llm", "local-llm", LOCAL_LLM_LABEL, cx)))
+            .child(line("Git", ai.git.clone().unwrap_or_else(|| "터미널에서 xcode-select --install 명령으로 설치하세요.".into()), cx))
+            .child(line("Chrome", ai.chrome.as_ref().map(|path| path.display().to_string()).unwrap_or_else(|| "화면 검증을 위해 Chrome을 설치하거나 CHROME_PATH에 경로를 지정하세요.".into()), cx))
     }
 
-    /// 개요의 단계 카드 하나. 이름과 단추는 왼쪽 메뉴의 이름을 그대로 쓴다. 단계 번호는 왼쪽 메뉴가 번호를 보일 때만 붙인다
+    /// 다음 단계만 주 동작으로 강조한다. 다른 단계는 같은 순서와 이름의 간단한 행으로 보여 준다.
     fn stage_card(&self, card: StageCard, is_next: bool, numbered: bool, cx: &mut Context<Self>) -> Div {
-        let Some(p) = &self.project else { return div() };
-        let (border, muted, radius, primary, danger) = (cx.theme().border, cx.theme().muted_foreground, cx.theme().radius, cx.theme().primary, cx.theme().danger);
-        let title = p.menu.iter().find(|m| m.id == card.menu).map(|m| m.label.clone()).unwrap_or_else(|| menu_label(card.menu));
-        let can_open = p.menu.iter().any(|m| m.id == card.menu && m.stage == "ready");
-        let next_chip = card.next_chip.clone().unwrap_or_else(|| "다음 할 일".into());
-        let mut c = v_flex()
-            .flex_1()
-            .min_w(px(300.))
-            .gap_2()
-            .p_4()
-            .rounded(radius)
-            .border_1()
-            .border_color(if is_next { primary } else { border })
-            .child(h_flex().gap_2().items_center().children(numbered.then(|| chip(format!("{}단계", card.step), cx))).child(div().font_semibold().child(title.clone())).children(is_next.then(|| chip(next_chip, cx))))
-            .child(div().text_sm().text_color(muted).child(card.summary));
+        let Some(item) = self.project.as_ref().and_then(|p| p.menu.iter().find(|m| m.id == card.menu && m.stage == "ready")) else { return div() };
+        let title = menu_entry_label(item, numbered);
+        let menu = card.menu;
+        let open = format!("{} 열기", item.label);
+        let button = Button::new(card.button_id).tooltip(open.clone()).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
+        let button = if is_next {
+            button.primary().icon(IconName::ArrowRight).label(card.button.unwrap_or(open))
+        } else {
+            button.ghost().icon(IconName::ChevronRight).accessibility_label(open)
+        };
+        let mut body = v_flex().gap_1().flex_1().min_w_0()
+            .child(ui::row().child(div().font_semibold().child(title)).children(is_next.then(|| note("다음 할 일", cx))))
+            .children((!card.summary.is_empty()).then(|| div().text_sm().child(card.summary)));
         if !card.badges.is_empty() {
-            // '부분 분석'처럼 결과를 믿기 전에 볼 것은 빨간 칩으로
-            c = c.child(h_flex().gap_1().flex_wrap().children(card.badges.into_iter().map(|(b, alert)| {
-                let el = chip(b, cx);
-                if alert { el.border_color(danger).text_color(danger) } else { el }
+            let danger = cx.theme().danger;
+            let muted = cx.theme().muted_foreground;
+            body = body.child(ui::row().gap_3().flex_wrap().children(card.badges.into_iter().map(|(text, alert)| {
+                div().text_sm().text_color(if alert { danger } else { muted }).when(alert, |d| d.font_semibold()).child(text)
             })));
         }
-        if let Some(extra) = card.extra {
-            c = c.child(extra);
-        }
-        if can_open {
-            let menu = card.menu;
-            let b = Button::new(card.button_id).small().label(card.button.unwrap_or_else(|| format!("{title} 열기"))).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
-            c = c.child(ui::row().child(if is_next { b.primary() } else { b }));
-        }
-        c
+        ui::row().gap_4()
+            .when(is_next, |row| row.p_4().rounded(cx.theme().radius).bg(cx.theme().secondary))
+            .when(!is_next, |row| row.px_3().py_3().border_b_1().border_color(cx.theme().border))
+            .child(body.children(card.extra))
+            .child(button)
     }
 
     /// 마법사로 만든 프로젝트의 첫 분석: 도는 중 · 끝남(다음: 초안 만들기) · 실패
     fn first_run_card(&self, run: &FirstAnalysis, cx: &mut Context<Self>) -> Div {
-        let analysis = menu_label("analysis");
-        let border = match run.phase {
-            FirstPhase::Running => cx.theme().border,
-            FirstPhase::Done(_) => cx.theme().primary,
-            FirstPhase::Failed { .. } => cx.theme().danger,
-        };
-        let card = v_flex().gap_2().p_4().rounded(cx.theme().radius).border_1().border_color(border);
-        let close = Button::new("first-run-close").xsmall().ghost().label("닫기").on_click(cx.listener(|this, _, _, cx| {
+        let card = v_flex().gap_2().p_4().rounded(cx.theme().radius).bg(cx.theme().secondary);
+        let close = Button::new("first-run-close").small().ghost().icon(IconName::Close).tooltip("분석 알림 닫기").accessibility_label("분석 알림 닫기").on_click(cx.listener(|this, _, _, cx| {
             this.first_run = None;
             cx.notify();
         }));
@@ -2974,30 +2968,29 @@ impl MainView {
             .map(|p| design_source_hint(self.api.is_local(), self.me.user.system_admin, p));
         match &run.phase {
             FirstPhase::Running => card
-                .child(div().font_semibold().child(format!("기존 코드를 분석하는 중입니다 · {} · {}분째", run.what, run.started.elapsed().as_secs() / 60)))
-                .child(note(format!("파일이 많으면 몇 분 걸립니다. 그동안 다른 메뉴를 보셔도 됩니다([{analysis}]의 분석 실행 단추는 끝날 때까지 꺼 둡니다). 끝나면 여기와 1단계 카드에 결과가 보입니다."), cx)),
+                .child(div().font_semibold().child(format!("기존 코드 분석 중 · {} · {}분 경과", run.what, run.started.elapsed().as_secs() / 60)))
+                .child(note("다른 메뉴로 이동해도 분석은 계속됩니다.", cx)),
             FirstPhase::Done(summary) if source_hint.is_some() => {
                 let (hint, menus) = source_hint.unwrap_or_default();
                 let mut row = ui::row();
                 for (ix, menu) in menus.into_iter().enumerate() {
-                    let b = Button::new(("first-run-source", ix)).small().label(format!("{} 열기", menu_label(menu))).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
+                    let b = Button::new(("first-run-source", ix)).small().label(menu_label(menu)).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
                     row = row.child(if ix == 0 { b.primary() } else { b });
                 }
-                card.child(div().font_semibold().child(format!("분석을 마쳤습니다 · {}", run.what)))
+                card.child(div().font_semibold().child(format!("분석 완료 · {}", run.what)))
                     .child(div().text_sm().child(summary.clone()))
-                    .child(div().text_sm().font_semibold().child(format!("다음: 설계 원본 연결 — {hint} 연결한 뒤 [{analysis}]에서 초안을 씁니다(미리보기는 지금도 됩니다).")))
-                    .child(row.child(Button::new("first-run-preview").small().label(format!("{analysis} 열기")).on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx)))).child(close))
+                    .child(div().text_sm().font_semibold().child(hint))
+                    .child(row.child(Button::new("first-run-preview").small().ghost().label("초안 미리보기").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx)))).child(close))
             }
             FirstPhase::Done(summary) => card
-                .child(div().font_semibold().child(format!("분석을 마쳤습니다 · {}", run.what)))
+                .child(div().font_semibold().child(format!("분석 완료 · {}", run.what)))
                 .child(div().text_sm().child(summary.clone()))
-                .child(div().text_sm().font_semibold().child(format!("다음: 초안 만들기 — [{analysis}]에서 초안을 미리 보고 설계 작업 폴더에 씁니다.")))
-                .child(ui::row().child(Button::new("first-run-draft").small().primary().label(format!("[{analysis}]에서 초안 만들기")).on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx)))).child(close)),
+                .child(ui::row().child(Button::new("first-run-draft").small().primary().icon(IconName::ArrowRight).label("초안 만들기").tooltip("분석 · 설계에서 초안 미리보기").on_click(cx.listener(|this, _, window, cx| this.open_menu("analysis", window, cx)))).child(close)),
             FirstPhase::Failed { why, go } => {
                 let go = *go;
                 card.child(div().font_semibold().text_color(cx.theme().danger).child("첫 분석을 마치지 못했습니다"))
                     .child(div().text_sm().child(why.clone()))
-                    .child(ui::row().child(Button::new("first-run-retry").small().label(format!("{} 열기", menu_label(go))).on_click(cx.listener(move |this, _, window, cx| this.open_menu(go, window, cx)))).child(close))
+                    .child(ui::row().child(Button::new("first-run-retry").small().primary().label(menu_label(go)).on_click(cx.listener(move |this, _, window, cx| this.open_menu(go, window, cx)))).child(close))
             }
         }
     }
@@ -3036,36 +3029,40 @@ impl MainView {
         });
 
         let (source_text, source_alert) = design_source_chip(&p.design_source, p.design_ready, has_menu("repos"));
-        let source_chip = if source_alert { chip(source_text, cx).border_color(danger).text_color(danger) } else { chip(source_text, cx) };
+        let slug = p.summary.slug.clone();
+        let refresh = Button::new("reload-overview").small().ghost().icon(IconName::RefreshCw).tooltip("현황 새로고침").accessibility_label("현황 새로고침").on_click(cx.listener(move |this, _, _, cx| {
+            this.load_overview(slug.clone(), cx);
+            this.load_ai(cx);
+        }));
         let mut page = ui::page("overview", p.summary.name.clone(), cx)
             .child(
-                h_flex()
-                    .gap_2()
+                ui::row()
+                    .gap_3()
                     .flex_wrap()
-                    .items_center()
-                    .child(chip(format!("내 역할: {}", p.summary.role_name), cx))
-                    .child(chip(p.summary.slug.clone(), cx))
-                    .child(source_chip)
-                    // 이 컴퓨터에 둔 폴더 이름은 그 단계를 보는 사람에게만 보인다(고객에게는 기존 코드 폴더 이름을 보이지 않는다)
-                    .children(ov.and_then(|o| o.as_is_folder.as_ref()).filter(|_| has_menu("analysis")).map(|f| chip(format!("AS-IS 폴더: {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx)))
-                    .children(ov.and_then(|o| o.code_folder.as_ref()).filter(|_| has_menu("develop")).map(|f| chip(format!("개발 코드: {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx))),
+                    .child(note(p.summary.slug.clone(), cx))
+                    .child(note(source_text, cx).when(source_alert, |d| d.text_color(danger)))
+                    // 이 컴퓨터에 둔 폴더 이름은 그 단계를 보는 사람에게만 보인다.
+                    .children(ov.and_then(|o| o.as_is_folder.as_ref()).filter(|_| has_menu("analysis")).map(|f| note(format!("AS-IS 폴더 · {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx)))
+                    .children(ov.and_then(|o| o.code_folder.as_ref()).filter(|_| has_menu("develop")).map(|f| note(format!("개발 코드 · {}", f.file_name().and_then(|n| n.to_str()).unwrap_or("연결됨")), cx)))
+                    .child(div().flex_1())
+                    .child(refresh),
             )
             .children((!p.summary.description.is_empty()).then(|| div().text_sm().child(p.summary.description.clone())));
 
         // 마법사로 만든 프로젝트의 첫 분석(마친 뒤 분석 초안이 생겼으면 1단계 카드가 그다음 할 일을 보인다. 예시 한 벌은 초안이 아니다)
-        let first_run = self.first_run.as_ref().filter(|r| r.slug == p.summary.slug);
-        if let Some(run) = first_run.filter(|r| first_run_shown(&r.phase, has_design_live && !sample_design)) {
+        let first_run = self.first_run.as_ref().filter(|r| r.slug == p.summary.slug && first_run_shown(&r.phase, has_design_live && !sample_design));
+        if let Some(run) = first_run {
             page = page.child(self.first_run_card(run, cx));
         }
         // 설계 원본이 없으면 할 일과 그 메뉴를 보인다(이 컴퓨터 서버의 시스템 관리자는 화면마다 같은 처방, 원격 서버의 관리자는 [저장소] · [프로젝트 설정])
-        if p.design_source == "none" {
+        if p.design_source == "none" && !(needs_source && first_run.is_some_and(|r| matches!(r.phase, FirstPhase::Done(_)))) {
             let (hint, menus) = design_source_hint(self.api.is_local(), self.me.user.system_admin, p);
             page = page.child(error_banner(&hint, cx));
             if !menus.is_empty() {
                 let mut row = ui::row();
                 for (ix, menu) in menus.into_iter().enumerate() {
-                    let b = Button::new(("overview-design-go", ix)).small().label(format!("{} 열기", label(menu))).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
-                    row = row.child(if ix == 0 { b.primary() } else { b });
+                    let b = Button::new(("overview-design-go", ix)).small().label(label(menu)).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
+                    row = row.child(if ix == 0 && first_run.is_none() { b.primary() } else { b });
                 }
                 page = page.child(row);
             }
@@ -3076,9 +3073,8 @@ impl MainView {
             step: 1,
             menu: "analysis",
             button_id: "go-analysis",
-            summary: "기존 코드(이 컴퓨터의 폴더나 AS-IS Git 저장소)와 자료실 문서를 분석해 새 설계 초안과 첫 버전(v0.1)을 만듭니다.".into(),
+            summary: "기존 코드와 문서를 분석해 첫 설계 초안을 만드세요.".into(),
             badges: ov.filter(|o| o.asis_repos > 0).map(|o| vec![(format!("AS-IS Git {}개", o.asis_repos), false)]).unwrap_or_default(),
-            next_chip: None,
             button: None,
             extra: None,
         };
@@ -3089,37 +3085,29 @@ impl MainView {
             // 아무것도 찾지 못한 분석이 1단계를 '끝남'처럼 보이게 하지 않는다
             let found_nothing = crate::analysis_page::empty_report_reason(rep).is_some();
             s1.summary = if found_nothing {
-                format!("가장 최근 분석에서 API·테이블·화면을 찾지 못했습니다. [{}]에서 분석할 기존 코드 폴더를 확인하고 다시 분석하십시오.", label("analysis"))
+                "API·테이블·화면을 찾지 못했습니다. 기존 코드 폴더를 확인하고 다시 분석하세요.".into()
             } else if sample_design {
                 // [설계 작업]에서 만든 예시 한 벌은 리빌드 초안이 아니다: 분석 결과로 초안을 써야 첫 버전을 만든다(직접 쓴 설계면 [설계 작업]에서 버전을 만든다)
-                s1.next_chip = Some("다음: 초안 만들기".into());
                 s1.button = Some("초안 만들기".into());
-                format!(
-                    "지금 설계 작업 폴더의 design/은 분석 초안에서 나오지 않았습니다([{work}]의 [설계 원본 만들기]로 놓은 예시 한 벌 등). [{analysis}]에서 분석 결과로 초안을 미리 보고, 기존 design/ 덮어쓰기를 허용해 설계 작업 폴더에 쓰십시오. 직접 쓴 설계를 그대로 검토하려면 [{work}]의 [버전 만들기]로 버전을 만드십시오.",
-                    work = label("work"),
-                    analysis = label("analysis")
-                )
+                format!("분석 초안을 저장하면 기존 design/을 덮어씁니다. 직접 쓴 설계를 유지하려면 [{}]에서 버전을 만드세요.", label("work"))
             } else if has_design_live && version_count == 0 && p.design_source == "folder" {
-                format!("초안이 있습니다. [{}]에서 초안으로 첫 버전(v0.1)을 만드십시오.", label("analysis"))
+                "설계 초안으로 첫 버전(v0.1)을 만드세요.".into()
             } else if let Some(line) = partial {
-                format!("{line}. [{}]에서 빠진 파일을 확인하고, 필요하면 그 폴더를 따로 분석하십시오.", label("analysis"))
+                format!("{line}. 누락된 파일을 확인하세요.")
             } else if !has_design_live && needs_source {
                 // 분석은 끝났지만 초안을 쓸 설계 원본이 없다(원격 서버에서 '폴더 없이 만들기'): 먼저 설계 원본을 연결한다(위 안내의 메뉴)
-                s1.next_chip = Some("다음: 설계 원본 연결".into());
-                format!("{} · 다음: 초안을 쓸 설계 원본이 아직 없습니다. 위 안내대로 설계 원본을 연결한 뒤 [{}]에서 초안을 쓰십시오(미리보기는 지금도 됩니다).", rep.summary, label("analysis"))
+                "설계 원본을 연결하기 전에도 초안을 미리 볼 수 있습니다.".into()
             } else if !has_design_live {
                 // 분석은 끝났고 초안이 아직 없다: 다음은 초안 만들기
-                s1.next_chip = Some("다음: 초안 만들기".into());
                 s1.button = Some("초안 만들기".into());
-                format!("{} · 다음: [{}]에서 초안을 미리 보고 설계 작업 폴더에 쓰십시오.", rep.summary, label("analysis"))
+                "분석 결과로 만든 초안을 확인하고 설계 작업 폴더에 저장하세요.".into()
             } else {
                 rep.summary.clone()
             };
         }
         // 마법사가 첫 분석을 돌리는 중이면 1단계 카드도 그렇다고 보인다(그동안 [분석 실행]을 또 누르지 않게)
         if first_run.is_some_and(|r| matches!(r.phase, FirstPhase::Running)) {
-            s1.summary = "기존 코드를 분석하는 중입니다. 끝나면 결과와 다음 할 일이 여기에 보입니다.".into();
-            s1.next_chip = Some("분석하는 중".into());
+            s1.summary = "기존 코드 분석 중…".into();
         }
 
         let s2 = match ov.and_then(|o| o.review.as_ref()) {
@@ -3127,53 +3115,51 @@ impl MainView {
                 let vers = rv.versions.iter().filter(|v| !v.work).count();
                 let open_s = rv.sessions.iter().filter(|s| s.status == "open").count();
                 let shared_s = rv.sessions.iter().filter(|s| s.status == "shared").count();
-                let latest = rv.versions.iter().rev().find(|v| !v.work).or(rv.versions.last()).map(|v| v.id.clone()).unwrap_or_else(|| "없음".into());
+                let latest = rv.versions.iter().rev().find(|v| !v.work).or(rv.versions.last()).map(|v| version_name(&v.id)).unwrap_or_else(|| "없음".into());
                 let mut b = vec![(format!("최신 {latest}"), false), (format!("고정 버전 {vers}개"), false), (format!("진행 세션 {open_s} · 확정 {shared_s}"), false)];
                 if let Some(m) = &rv.meeting_session {
                     b.push((format!("회의 세션 {m}"), false));
                 }
-                ("검토 현황".to_string(), b)
+                (String::new(), b)
             }
-            None => ("화면 시연과 설계 문서, 호출 흐름을 팀·고객과 함께 보고 피드백을 확정합니다.".into(), Vec::new()),
+            None => ("화면과 설계 문서를 함께 검토하세요.".into(), Vec::new()),
         };
 
         let s3 = match ov.and_then(|o| o.design.as_ref()) {
             Some(ds) => work_stage_text(ds, &label),
-            None => ("확정된 피드백을 AI 에이전트와 반영하고, 검사와 독립 리뷰를 거쳐 새 버전을 만듭니다.".into(), Vec::new()),
+            None => ("확정된 피드백을 반영해 새 버전을 만드세요.".into(), Vec::new()),
         };
 
         let s4 = match ov {
             Some(o) if o.tasks_total > 0 || o.tests.targets > 0 => (
-                "구현 현황".to_string(),
+                String::new(),
                 vec![
                     (format!("구현 태스크 완료 {}/{}", o.tasks_done, o.tasks_total), false),
                     (format!("리뷰 대기 {}건", o.tasks_review), false),
                     (o.tests.pass_chip(), false),
                 ],
             ),
-            _ => ("확정된 설계로 구현 태스크를 만들고, 기존 코드(AS-IS)와 같은 동작인지 확인하며 구현합니다.".into(), ov.filter(|o| o.code_repos > 0).map(|o| vec![(format!("코드 Git {}개", o.code_repos), false)]).unwrap_or_default()),
+            _ => ("구현 태스크를 만들고 기존 코드와 동작을 비교하세요.".into(), ov.filter(|o| o.code_repos > 0).map(|o| vec![(format!("코드 Git {}개", o.code_repos), false)]).unwrap_or_default()),
         };
 
         // 5단계: 인프라 · 배포 준비(받기 전에는 '확인하는 중…')
         let s5 = match self.infra.as_ref().filter(|(slug, _)| *slug == p.summary.slug).map(|(_, r)| r) {
-            None => StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: "확인하는 중…".into(), badges: Vec::new(), next_chip: None, button: None, extra: None },
+            None => StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: "확인하는 중…".into(), badges: Vec::new(), button: None, extra: None },
             Some(Err(err)) => StageCard {
                 step: 5,
                 menu: "infra",
                 button_id: "go-infra",
-                summary: format!("인프라 · 배포 준비 상태를 받지 못했습니다({err}). [{}]에서 직접 확인하십시오.", label("infra")),
+                summary: format!("배포 준비 상태를 불러오지 못했습니다. {err}"),
                 badges: Vec::new(),
-                next_chip: None,
                 button: None,
                 extra: None,
             },
             Some(Ok(r)) => {
                 let text = infra_card_text(r, &label("infra"), &label("repos"));
-                let mut extra = v_flex().gap_1().child(div().text_sm().font_semibold().child(format!("다음 할 일: {}", text.next)));
-                if let Some((pr_label, url)) = text.pr.clone() {
-                    extra = extra.child(ui::row().child(Button::new("infra-pr-open").xsmall().label(pr_label).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))).child(note(r.last_pr.as_ref().map(|pr| pr.change_url.clone()).unwrap_or_default(), cx)));
-                }
-                StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: text.summary, badges: text.badges, next_chip: None, button: None, extra: Some(extra) }
+                let extra = text.pr.map(|(pr_label, url)| {
+                    ui::row().child(Button::new("infra-pr-open").small().ghost().icon(IconName::ExternalLink).label(pr_label).tooltip(url.clone()).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))))
+                });
+                StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: text.next, badges: text.badges, button: None, extra }
             }
         };
 
@@ -3181,31 +3167,32 @@ impl MainView {
         // 구현 태스크를 다 끝냈으면 5단계(인프라 · 배포 준비)도 '다음 할 일'이 된다
         let cards: Vec<StageCard> = [
             s1,
-            StageCard { step: 2, menu: "review", button_id: "go-review", summary: s2.0, badges: s2.1, next_chip: None, button: None, extra: None },
-            StageCard { step: 3, menu: "work", button_id: "go-work", summary: s3.0, badges: s3.1, next_chip: None, button: None, extra: None },
-            StageCard { step: 4, menu: "develop", button_id: "go-develop", summary: s4.0, badges: s4.1, next_chip: None, button: None, extra: None },
+            StageCard { step: 2, menu: "review", button_id: "go-review", summary: s2.0, badges: s2.1, button: None, extra: None },
+            StageCard { step: 3, menu: "work", button_id: "go-work", summary: s3.0, badges: s3.1, button: None, extra: None },
+            StageCard { step: 4, menu: "develop", button_id: "go-develop", summary: s4.0, badges: s4.1, button: None, extra: None },
             s5,
         ]
         .into_iter()
         .filter(|c| has_menu(c.menu))
         .collect();
-        // 기본으로는 '다음 할 일' 단계 카드만 보이고, 나머지 단계는 [단계별 현황 보기]로 펼친다.
-        // 다음 할 일을 아직 모르거나(현황을 받기 전) 그 단계가 이 사람에게 보이지 않으면 열 수 있는 단계를 모두 보인다
+        // 첫 분석이나 원본 연결이 우선인 동안에는 같은 작업을 단계 카드에서 또 권하지 않는다.
+        let setup = first_run.is_some() || p.design_source == "none";
         let next_shown = cards.iter().any(|c| stage_is_next(c.step, next_step));
-        let show_all = self.overview_details || !next_shown;
-        let can_fold = next_shown && cards.len() > 1;
-        let review_card_shown = cards.iter().any(|c| c.menu == "review" && (show_all || stage_is_next(c.step, next_step)));
-        let mut row = h_flex().gap_3().flex_wrap().items_stretch();
+        let can_fold = (setup || next_shown) && cards.len() > 1;
+        let show_all = self.overview_details || !can_fold;
+        let stage_visible = |step| show_all || (!setup && stage_is_next(step, next_step));
+        let mut details = v_flex();
         for card in cards {
-            let is_next = stage_is_next(card.step, next_step);
-            if show_all || is_next {
-                row = row.child(self.stage_card(card, is_next, numbered, cx));
+            if !setup && stage_is_next(card.step, next_step) {
+                page = page.child(self.stage_card(card, true, numbered, cx));
+            } else if show_all {
+                details = details.child(self.stage_card(card, false, numbered, cx));
+            } else if setup && card.menu == "analysis" {
+                // 첫 분석 결과가 부분 분석이거나 커밋하지 않은 변경을 포함하면 접혀 있어도 경고한다.
+                for (warning, _) in card.badges.into_iter().filter(|(_, alert)| *alert) {
+                    page = page.child(div().text_sm().text_color(danger).child(warning));
+                }
             }
-        }
-        page = page.child(row);
-        // 설계가 있으면 [설계 검토]로 바로 간다(설계 검토 카드가 보이면 그 카드의 단추로 충분하다)
-        if has_design_live && has_menu("review") && !review_card_shown {
-            page = page.child(ui::row().child(Button::new("review-current").primary().label(label("review")).on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx)))));
         }
         // 확인 필요: 그 단계를 보는 사람에게만 보인다(고객에게 기존 코드의 위험이나 구현 기록을 보이지 않는다)
         if let Some(o) = ov {
@@ -3217,37 +3204,44 @@ impl MainView {
                 }
             }
             if has_menu("develop") {
-                if o.tasks_review > 0 {
+                if o.tasks_review > 0 && !stage_visible(4) {
                     attention.push(format!("리뷰 대기 {}건", o.tasks_review));
                 }
                 // 지금도 실패 중인 것만 센다(4단계 카드의 '자동 시험 통과'와 같은 값)
                 attention.extend(o.tests.failing_chip());
             }
             // Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 보지 않는다(work_copy_changed)
-            if has_menu("work") && o.design.as_ref().is_some_and(work_copy_changed) {
+            if has_menu("work") && !stage_visible(3) && o.design.as_ref().is_some_and(work_copy_changed) {
                 attention.push("버전으로 남기지 않은 변경 있음".into());
             }
             if !attention.is_empty() {
-                page = page.child(ui::row().flex_wrap().child(div().font_semibold().child("확인 필요")).children(attention.into_iter().map(|s| chip(s, cx))));
+                page = page.child(ui::row().flex_wrap().child(Icon::new(IconName::CircleAlert).size_4()).child(div().text_sm().font_semibold().child("확인 필요")).child(note(attention.join(" · "), cx)));
             }
         }
         if can_fold {
-            page = page.child(ui::row().child(Button::new("overview-details").small().ghost().label(if self.overview_details { "단계별 현황 접기" } else { "단계별 현황 보기" }).on_click(cx.listener(|this, _, _, cx| {
-                this.overview_details = !this.overview_details;
-                cx.notify();
-            }))));
+            let toggle = Button::new("overview-details").small().ghost()
+                .icon(if self.overview_details { IconName::ChevronDown } else { IconName::ChevronRight })
+                .label("단계별 현황")
+                .toggled(self.overview_details)
+                .accessibility_label(if self.overview_details { "단계별 현황 접기" } else { "단계별 현황 보기" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.overview_details = !this.overview_details;
+                    cx.notify();
+                }));
+            let mut row = ui::row().child(toggle);
+            // 설계 검토 행이 접혀 있을 때만 바로 가기를 보인다.
+            if !stage_visible(2) && has_design_live && has_menu("review") {
+                row = row.child(div().flex_1()).child(Button::new("review-current").small().ghost().icon(IconName::Frame).label(label("review")).on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx))));
+            }
+            page = page.child(row);
         }
-
-        // 나머지 메뉴(확정된 피드백, 자료실, 저장소, 개발환경)는 왼쪽 메뉴에 있으니 여기에 다시 두지 않는다. AI 준비는 AI에게 맡기는 사람에게만 보인다
+        if show_all {
+            page = page.child(details);
+        }
         if has_menu("work") || has_menu("develop") {
             page = page.child(self.ai_card(cx));
         }
-        let slug_reload = p.summary.slug.clone();
-        let refresh = ui::row().child(Button::new("reload-overview").small().ghost().label("현황 새로고침").on_click(cx.listener(move |this, _, _, cx| {
-            this.load_overview(slug_reload.clone(), cx);
-            this.load_ai(cx);
-        })));
-        page.child(refresh).into_any_element()
+        page.into_any_element()
     }
 }
 
@@ -3419,6 +3413,22 @@ mod tests {
         let developer = feedev_core::builtin_roles().into_iter().find(|r| r.id == "developer").unwrap();
         let menu = feedev_core::project_menu(&developer.permissions);
         assert!(feedev_core::REBUILD_STEPS.iter().all(|id| menu.iter().any(|m| m.id == *id)) && feedev_core::shows_step_numbers(&menu));
+    }
+
+    #[test]
+    fn collapsed_tools_show_missing_tools_and_external_connections_without_paths() {
+        use crate::settings_pages::{AiReadiness, ReadyAgent};
+        let mut ai = AiReadiness::default();
+        let missing = super::tool_summary(&ai);
+        assert!(missing.contains("코드 에이전트, Git, Chrome") && missing.contains("확인 필요") && missing.contains("LLM 미연결 (선택)"));
+        ai.agents.push(ReadyAgent { label: "Codex", version: "1.2.3".into(), is_default: true });
+        ai.git = Some("git version 2.0".into());
+        ai.chrome = Some("/Applications/Google Chrome.app".into());
+        ai.llm = Some(("test".into(), true));
+        let ready = super::tool_summary(&ai);
+        assert!(ready.contains("준비됨") && ready.contains("외부 LLM") && !ready.contains("Applications") && !ready.contains("1.2.3"));
+        ai.llm = Some(("test".into(), false));
+        assert!(super::tool_summary(&ai).contains("로컬·내부망 LLM"));
     }
 
     #[test]

@@ -30,10 +30,12 @@ use feedev_core::{
     review::Session,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
     v_flex,
 };
@@ -66,8 +68,8 @@ const _: () = assert!(PROGRESS_EVERY.as_secs() * 4 <= SERVER_STALE.as_secs() && 
 /// 버전 검사가 떨어졌을 때 로컬·서버가 같은 말로 시작한다(core version::Error::Check, server version_error)
 const CHECK_FAILED: &str = "검사를 통과하지 못해";
 /// 버전 카드의 칸 안내. 고객이 받는 검토 상태에서는 버전 메모가 빠진다(서버 review.rs)
-const VERSION_TITLE_HINT: &str = "고객 화면 버전 고르기에 보입니다";
-const VERSION_NOTE_HINT: &str = "고객 화면에는 보이지 않습니다(버전 기록에는 남음)";
+const VERSION_TITLE_HINT: &str = "고객 공개";
+const VERSION_NOTE_HINT: &str = "고객 비공개 · 버전 기록에 보관";
 /// 에이전트가 처리 결과의 초안을 써 두는 자리(프로젝트 폴더 기준). 버전에는 들어가지 않는다
 const DRAFT_DIR: &str = ".feedev";
 
@@ -468,11 +470,11 @@ pub fn run_kind_label(kind: &str) -> &'static str {
 }
 
 /// 실행 중 안내: 다른 메뉴로 옮겨도 실행이 이어진다(앱 위쪽 띠에 보인다). 프로젝트를 나가거나 로그아웃할 때만 멈춘다
-pub const RUNNING_ELSEWHERE_NOTE: &str = "다른 메뉴로 옮겨도 작업은 이어집니다(위쪽 띠의 [보기]로 돌아옵니다). 프로젝트를 나가거나 로그아웃하면 멈추므로 그 전에 묻습니다.";
+pub const RUNNING_ELSEWHERE_NOTE: &str = "다른 메뉴로 옮겨도 작업은 이어집니다. 프로젝트를 나가거나 로그아웃하면 중지 여부를 묻습니다.";
 
 /// 에이전트가 끝난 뒤 하는 일. 이 컴퓨터 설정의 실행 정책이 '끝난 뒤 자동 검사'를 끄면 검사는 [검사]로 한다(`finish_record`)
 fn after_run_text(auto_check: bool) -> &'static str {
-    if auto_check { "끝나면 검사와 실행 이력을 기록합니다." } else { "끝나면 실행 이력을 기록합니다(이 컴퓨터 설정에서 끝난 뒤 자동 검사를 꺼 두었으니 [검사] 버튼으로 정합성을 확인하십시오)." }
+    if auto_check { "끝나면 검사와 실행 이력을 기록합니다." } else { "자동 검사가 꺼져 있습니다. 완료 후 [검사]를 실행해 주세요." }
 }
 
 /// 밖의 도구로 돌리는 동안의 안내. [밖에서 끝냈음]도 같은 실행 정책을 따른다(`external_done`)
@@ -800,8 +802,12 @@ fn internal_responses_hint(git_pr_path: bool) -> &'static str {
 /// 버전 카드의 안내: 무엇이 고객 화면에 보이는지. 고객이 받는 검토 상태에는 버전의 이름·설명만 있고 메모는 빠진다(서버 review.rs).
 /// 메모도 버전 기록(versions/<버전>/manifest.json)에 남고 같은 내부 표기 검사를 받는다(core version.rs)
 fn version_visibility(customer_versions_unset: bool) -> String {
-    let what = "이름과 설명은 고객 화면의 버전 고르기에 보이고, 메모는 고객 화면에는 보이지 않지만 버전 기록에 남습니다. 셋 다 내부 표기(도구 이름, 작업 방식, PR 번호)를 쓰지 마십시오.";
-    if customer_versions_unset { format!("고객에게 보일 버전을 정하지 않아, 만든 버전은 곧바로 고객에게 보입니다([프로젝트 설정]에서 정합니다). {what}") } else { what.to_string() }
+    let rule = "이름·설명·메모에 도구 이름, 작업 방식, PR 번호를 넣지 마세요.";
+    if customer_versions_unset {
+        format!("새 버전은 고객에게 즉시 공개됩니다. 공개 범위는 [프로젝트 설정]에서 변경하세요. {rule}")
+    } else {
+        rule.to_string()
+    }
 }
 
 /// 버전에 적은 세션 가운데 이 프로젝트의 세션 목록에 없는 것
@@ -849,7 +855,7 @@ impl ReviewerChoice {
     fn display(&self) -> String {
         match self {
             Self::Llm { label, model, external, .. } => format!("{label} ({model} · {})", if *external { "외부" } else { "로컬" }),
-            Self::Cli { label, external, .. } => format!("{label} CLI (읽기 전용 · {})", if *external { "외부" } else { "로컬" }),
+            Self::Cli { label, external, .. } => format!("{label} (읽기 전용 · {})", if *external { "외부" } else { "로컬" }),
         }
     }
     fn is_external(&self) -> bool {
@@ -908,7 +914,8 @@ pub struct WorkView {
     inbox: Vec<InboxItem>,
     files: Vec<FileEntry>,
     selected_files: BTreeSet<String>,
-    show_all_files: bool,
+    /// 참고 자료, 독립 리뷰, 이전 버전과 이력의 펼침 상태
+    expanded: BTreeSet<&'static str>,
     asis_repos: Vec<ProjectRepo>,
     selected_repos: BTreeSet<String>,
     /// 최근 분석 결과로 만든 에이전트 맥락(analysis.md)과, 분석에 쓴 이 컴퓨터의 AS-IS 폴더
@@ -1026,10 +1033,10 @@ impl WorkView {
             notice: None,
             busy: false,
             v_id: cx.new(|cx| InputState::new(window, cx).placeholder("예: v0.2")),
-            v_title: cx.new(|cx| InputState::new(window, cx).placeholder(format!("무엇이 바뀐 버전인지. 예: 1차 협의 반영({VERSION_TITLE_HINT})"))),
+            v_title: cx.new(|cx| InputState::new(window, cx).placeholder("예: 1차 협의 반영")),
             v_based: cx.new(|cx| InputState::new(window, cx).placeholder("기준 버전(없으면 비움)")),
-            v_sessions: cx.new(|cx| InputState::new(window, cx).placeholder("반영한 세션. 쉼표로 이음(없으면 비움)")),
-            v_note: cx.new(|cx| InputState::new(window, cx).placeholder(format!("메모(선택). {VERSION_NOTE_HINT}"))),
+            v_sessions: cx.new(|cx| InputState::new(window, cx).placeholder("여러 세션은 쉼표로 구분")),
+            v_note: cx.new(|cx| InputState::new(window, cx).placeholder("선택 사항")),
             ask_checkout: None,
             model_picker,
             _picker_sub,
@@ -1041,14 +1048,14 @@ impl WorkView {
             inbox: Vec::new(),
             files: Vec::new(),
             selected_files: BTreeSet::new(),
-            show_all_files: false,
+            expanded: BTreeSet::new(),
             asis_repos: Vec::new(),
             selected_repos: BTreeSet::new(),
             analysis_ctx: None,
             as_is_folder,
             use_analysis: true,
             task_session: handed,
-            instruction: cx.new(|cx| TextareaState::new(window, cx).rows(5).placeholder("에이전트에게 시킬 일. 예: 자료실의 요구사항을 바탕으로 로그인 화면과 회원가입 화면의 초안을 만들고, 원본에 요구사항·기능·프로세스를 함께 적는다")),
+            instruction: cx.new(|cx| TextareaState::new(window, cx).rows(5).placeholder("예: 자료실의 요구사항에 맞춰 로그인 화면과 회원가입 흐름을 설계해 줘.")),
             show_prompt: false,
             running: None,
             log: Vec::new(),
@@ -2381,7 +2388,7 @@ impl WorkView {
                     this.external = Some(ExternalRun { kind, run_id, checkpoint_id: prepared.checkpoint.id, folder, started: Instant::now() });
                     this.refresh_local_state();
                     let unrecorded = record_error.map(|err| format!(" {}", record_failed_line(&err, false))).unwrap_or_default();
-                    let done = format!("지시문을 복사했습니다. 체크포인트를 남기고 확정본·참고 자료도 이 폴더에 준비했습니다. 다른 코드 에이전트를 이 폴더에서 띄워 붙여 넣고, 끝나면 [밖에서 끝냈음]을 누르십시오.{unrecorded}");
+                    let done = format!("지시문을 복사하고 참고 자료를 준비했습니다. 이 폴더에서 외부 도구로 작업한 뒤 [밖에서 끝냈음]을 누르세요.{unrecorded}");
                     match warning {
                         // 복사는 했지만, 둔 파일에 걸리는 값이나 검사하지 못한 파일이 있으면 오류 띠로 먼저 알린다
                         Some(warning) => this.fail(format!("{done} 다만 {warning}")),
@@ -3066,13 +3073,17 @@ fn card(title: &str, cx: &App) -> Div {
 }
 
 impl WorkView {
+    fn disclosure(&self, key: &'static str, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Button {
+        ui::disclosure(key, label, self.expanded.contains(key), cx, |view| &mut view.expanded)
+    }
+
     fn design_card(&self, status: &DesignStatus, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let warning = cx.theme().warning;
         let mut b = card("작업본 · 검증", cx);
 
         if let Some(folder) = &status.folder {
-            b = b.child(div().text_sm().text_color(muted).child(format!("서버 폴더: {folder}")));
+            b = b.child(div().text_sm().text_color(muted).child(format!("{} · {folder}", if self.server_folder_mode() { "설계 작업 폴더" } else { "서버 폴더" })));
         }
         if let Some(repo) = &status.design_repo {
             let short = abbrev(&repo.head_commit, 8);
@@ -3095,9 +3106,9 @@ impl WorkView {
                 ws_row = ws_row.child(if has_local { pull } else { pull.primary() });
             }
             if status.design_repo.is_some() && self.can(perm::REPO_SYNC) {
-                ws_row = ws_row.child(Button::new("ws-sync").small().ghost().label("동기화").tooltip("서버가 원격 저장소의 최신을 받습니다(병합된 PR 반영, 원격이 앞서 있는지 확인)").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.sync_design_repo(cx))));
+                ws_row = ws_row.child(Button::new("ws-sync").small().ghost().icon(IconName::RefreshCw).label("동기화").tooltip("서버가 원격 저장소의 최신을 받습니다(병합된 PR 반영, 원격이 앞서 있는지 확인)").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.sync_design_repo(cx))));
             }
-            ws_row = ws_row.child(Button::new("ws-pick").small().ghost().label("로컬 폴더 고르기").disabled(self.busy || self.keeps_running()).on_click(cx.listener(|this, _, window, cx| this.pick_workspace(window, cx))));
+            ws_row = ws_row.child(Button::new("ws-pick").small().ghost().icon(IconName::FolderOpen).label("로컬 폴더 고르기").disabled(self.busy || self.keeps_running()).on_click(cx.listener(|this, _, window, cx| this.pick_workspace(window, cx))));
             b = b.child(ws_row);
             if let Some(changes) = &self.ask_pull {
                 b = b.child(self.pull_confirm(changes, cx));
@@ -3118,9 +3129,9 @@ impl WorkView {
                     }
                     return b;
                 } else if status.source == "git" {
-                    "설계 원본을 Git 저장소에서 받는 프로젝트입니다. [서버에서 작업본 내려받기]로 이 컴퓨터에 작업 공간을 만들거나, 이미 클론한 로컬 폴더를 고르면 여기서 에이전트 실행·검증·리뷰·PR 올리기까지 모두 할 수 있습니다."
+                    "서버에서 작업본을 받거나 복제한 Git 폴더를 선택해 주세요."
                 } else if status.source == "folder" {
-                    "서버가 다른 컴퓨터에 있습니다. 이 컴퓨터에 둔 설계 폴더를 고르면 로컬 검증·에이전트 실행·독립 리뷰를 쓸 수 있습니다."
+                    "검증과 에이전트 실행에 사용할 로컬 설계 폴더를 선택해 주세요."
                 } else {
                     // 설계 원본이 없다: 화면마다 같은 처방(설계 폴더는 이 컴퓨터 서버의 시스템 관리자가 [분석 · 설계]에서 정한다)
                     let hint = crate::app::missing_design_hint(self.api.is_local() && self.system_admin);
@@ -3142,9 +3153,9 @@ impl WorkView {
                 // 기존 코드를 분석한 리빌드 프로젝트는 [분석 · 설계]의 초안을 먼저 권한다(예시 한 벌을 리빌드 초안으로 여기지 않게 [설계 원본 만들기]는 보조로 둔다)
                 let analysed = self.analysis_ctx.is_some() && self.menus.iter().any(|m| m == "analysis");
                 let init = Button::new("init").label("설계 원본 만들기").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.init(window, cx)));
-                b = b.child(note("설계 원본을 만들면 쓰는 규칙(AGENTS.md)과 예시 화면 하나가 든 가장 작은 한 벌이 놓입니다. 그 뒤에 에이전트에게 실제 화면과 문서를 쓰게 합니다.", cx));
+                b = b.child(note("설계 원본 만들기는 작성 규칙(AGENTS.md)과 예시 화면 하나를 생성합니다.", cx));
                 b = if analysed {
-                    b.child(note(format!("이 프로젝트는 기존 코드를 분석했습니다. 먼저 [{}]에서 분석 결과로 리빌드 초안을 쓰십시오. 예시 한 벌은 리빌드 초안이 아닙니다.", crate::app::menu_label("analysis")), cx)).child(
+                    b.child(note(format!("기존 코드를 분석했습니다. [{}]에서 분석 결과로 초안을 저장해 주세요.", crate::app::menu_label("analysis")), cx)).child(
                         ui::row().child(Button::new("init-to-analysis").primary().label(go_label("analysis")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("analysis"))))).child(init.ghost()),
                     )
                 } else {
@@ -3157,24 +3168,43 @@ impl WorkView {
         let same_as = self.effective_same_as(status);
         let versions = self.effective_versions(status);
         let state = match &same_as {
-            Some(v) => format!("버전 {v} 과 같습니다(버전으로 남기지 않은 변경이 없습니다)."),
-            None if versions.is_empty() => "아직 버전이 없습니다. 화면을 확인한 뒤 첫 버전을 만드십시오.".into(),
-            None => "버전으로 남기지 않은 변경이 있습니다.".into(),
+            Some(v) => format!("{v} 이후 변경 없음"),
+            None if versions.is_empty() => "첫 버전 생성 전".into(),
+            None => "버전으로 저장하지 않은 변경 있음".into(),
         };
         b = b.child(div().text_sm().child(state));
         if self.server_folder_mode() && !status.show_work {
-            b = b.child(note("작업본이 [설계 검토]에 보이지 않게 되어 있습니다. [프로젝트 설정]에서 '작업본 보이기'를 켜면 내부용 보기에서 확인할 수 있습니다.", cx));
+            b = b.child(note("작업본은 검토에서 숨겨져 있습니다. 프로젝트 설정에서 내부용으로 표시할 수 있습니다.", cx));
         }
 
-        // 검증 도구 막대: 정적 검사 · 구성도 SVG · 헤드리스 브라우저 검증 · 작업본 HTML
-        let mut toolbar = ui::row()
-            .flex_wrap()
-            .child(Button::new("check").small().label(if self.busy { "하는 중" } else { "검사" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx))))
-            .child(Button::new("gen-figures").small().ghost().label("그림 다시 만들기").disabled(self.busy || self.keeps_running()).on_click(cx.listener(|this, _, _, cx| this.regenerate_figures(cx))));
+        // 자주 쓰는 검사와 부가 작업을 구분한다. 메뉴가 열린 뒤 실행 상태가 바뀐 경우에도 조건을 다시 확인한다.
+        let mut toolbar = ui::row().flex_wrap()
+            .child(Button::new("check").small().icon(IconName::CircleCheck).label("검사").tooltip("작업본 정합성 검사")
+                .disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx))));
+        let figures_disabled = self.busy || self.keeps_running();
         if self.active_folder().is_some() {
+            let view = cx.weak_entity();
+            let export_disabled = self.busy || self.running.is_some();
             toolbar = toolbar
-                .child(Button::new("verify-browser").small().ghost().label("브라우저 검증(Chrome)").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.verify_browser(cx))))
-                .child(Button::new("export-work-html").small().ghost().label("작업본 HTML 내보내기").disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.export_html("work".into(), window, cx))));
+                .child(Button::new("verify-browser").small().ghost().icon(IconName::Globe).label("브라우저 검증").tooltip("Chrome에서 화면 상태와 레이아웃 확인")
+                    .disabled(export_disabled).on_click(cx.listener(|this, _, _, cx| this.verify_browser(cx))))
+                .child(Button::new("work-tools").small().ghost().icon(IconName::Ellipsis).tooltip("그림 다시 만들기 · 작업본 HTML 내보내기")
+                    .accessibility_label("작업본 도구 더 보기").dropdown_menu(move |menu, _, _| {
+                        let figures = view.clone();
+                        let export = view.clone();
+                        menu.item(PopupMenuItem::new("그림 다시 만들기").icon(IconName::RefreshCw).disabled(figures_disabled).on_click(move |_, _, cx| {
+                            let _ = figures.update(cx, |this, cx| {
+                                if !this.busy && !this.keeps_running() { this.regenerate_figures(cx); }
+                            });
+                        })).item(PopupMenuItem::new("작업본 HTML 내보내기").icon(IconName::FileText).disabled(export_disabled).on_click(move |_, window, cx| {
+                            let _ = export.update(cx, |this, cx| {
+                                if !this.busy && this.running.is_none() { this.export_html("work".into(), window, cx); }
+                            });
+                        }))
+                    }));
+        } else {
+            toolbar = toolbar.child(Button::new("gen-figures").small().ghost().icon(IconName::RefreshCw).label("그림 다시 만들기")
+                .disabled(figures_disabled).on_click(cx.listener(|this, _, _, cx| this.regenerate_figures(cx))));
         }
         b = b.child(toolbar);
 
@@ -3192,7 +3222,7 @@ impl WorkView {
                 b = b.child(div().id("check-errors").max_h(px(220.)).overflow_y_scroll().child(list));
                 if self.active_folder().is_some() && self.agent.is_some() {
                     let errors = check.errors.clone();
-                    b = b.child(ui::row().child(Button::new("fix").small().label("오류를 에이전트에게 고치게 하기").disabled(self.keeps_running() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("fix", None, fix_prompt(&errors), cx)))));
+                    b = b.child(ui::row().child(Button::new("fix").small().label("에이전트에게 수정 맡기기").disabled(self.keeps_running() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("fix", None, fix_prompt(&errors), cx)))));
                 }
             }
         }
@@ -3224,7 +3254,7 @@ impl WorkView {
             }
             if !br.passed && br.chrome_found && self.active_folder().is_some() && self.agent.is_some() {
                 let prompt = browser_fix_prompt(br);
-                b = b.child(ui::row().child(Button::new("fix-browser").small().label("브라우저 오류를 에이전트에게 고치게 하기").disabled(self.keeps_running() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("fix", None, prompt.clone(), cx)))));
+                b = b.child(ui::row().child(Button::new("fix-browser").small().label("브라우저 오류 수정 맡기기").disabled(self.keeps_running() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("fix", None, prompt.clone(), cx)))));
             }
         }
 
@@ -3383,20 +3413,44 @@ impl WorkView {
         Some(bx)
     }
 
+    /// 두 곳에서 같은 세션 목록을 쓰되, 지시할 세션과 처리 결과를 쓸 세션은 따로 고른다.
+    fn session_picker(&self, items: &[&InboxItem], for_task: bool, locked: bool, cx: &mut Context<Self>) -> Div {
+        let view = cx.weak_entity();
+        let active = if for_task { self.task_session.clone() } else { self.resp_session.as_ref().map(|s| s.id.clone()) };
+        let name = if for_task { "피드백 반영" } else { "세션 선택" };
+        let label = active.as_ref().map_or_else(|| name.to_string(), |id| format!("{name} · {id}"));
+        let options = items.iter().map(|item| {
+            let status = if item.has_response { "처리 결과 있음" } else { "미처리" };
+            (item.session_id.clone(), format!("{} · {status} · {}", item.session_id, item.title))
+        }).collect::<Vec<_>>();
+        let pending = items.iter().filter(|item| !item.has_response).count();
+        let button = Button::new(if for_task { "task-session" } else { "response-session" }).small().icon(IconName::ChevronsUpDown)
+            .label(label).selected(active.is_some()).disabled(locked || options.is_empty());
+        ui::row().flex_wrap().child(button.dropdown_menu(move |mut menu, _, _| {
+            for (id, label) in &options {
+                let view = view.clone();
+                let target = id.clone();
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(active.as_ref() == Some(id)).on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        if !this.inbox.iter().any(|item| !item.withdrawn && item.session_id == target) { return; }
+                        if for_task {
+                            if this.busy || this.confirming() || this.running.is_some() || this.external.is_some() { return; }
+                            this.task_session = Some(target.clone());
+                            cx.notify();
+                        } else {
+                            this.open_responses(target.clone(), window, cx);
+                        }
+                    });
+                }));
+            }
+            menu.scrollable(true)
+        })).child(note(format!("미처리 {pending}건 · 전체 {}건", items.len()), cx))
+    }
+
     fn agent_card(&self, status: &DesignStatus, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let mut b = card("에이전트에게 맡기기", cx);
-        if self.active_folder().is_none() {
-            return b.child(note("먼저 위 [작업본 · 검증]에서 이 컴퓨터의 설계 작업 폴더를 준비하십시오.", cx));
-        }
-        b = b.child(note(
-            format!(
-                "이 컴퓨터의 코드 에이전트가 작업 폴더에서 일합니다. 에이전트와 모델·추론 강도는 아래 선택기에서 바로 고르고, 이 작업에만 바꾸거나(●) 기본값으로 저장하며, ★ 즐겨찾기는 [순환]으로 차례로 바꿀 수 있습니다. 실행 전 자동으로 체크포인트를 남기고, {} 외부 모델로 나가는 실행은 보내기 전에 한 번 묻습니다.",
-                after_run_text(self.local_snapshot.policy.auto_check_after_work)
-            ),
-            cx,
-        ));
+        let mut b = card("에이전트 작업", cx);
         let running = self.running.is_some() || self.external.is_some();
         // 보내기 전 검사 · 실행 준비 · 확인 창이 답을 기다리는 동안에도 넘길 것(에이전트 · 참고 자료 · 할 일)을 바꾸지 못하게 한다(검사하고 확인한 그대로 보낸다)
         let locked = running || self.busy || self.confirming();
@@ -3422,67 +3476,61 @@ impl WorkView {
             })));
         }
         if self.scanned && self.agent.is_none() {
-            b = b.child(note("설치된 코드 에이전트가 없으면 아래 [지시문 복사]로 다른 도구에 맡길 수 있습니다.", cx));
+            b = b.child(note("사용 가능한 에이전트가 없습니다. [지시문 복사]로 외부 도구에서 작업할 수 있습니다.", cx));
         }
 
-        // 참고 자료 스테이징 (최근 분석 결과 + 자료실 + AS-IS 저장소)
-        let mut ctx_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_sm().text_color(muted).child("참고 자료(.feedev/context/)"));
         if let Some(a) = &self.analysis_ctx {
-            ctx_row = ctx_row.child(Button::new("ctx-analysis").xsmall().label(format!("[분석] 최근 분석 결과 · {}", a.brief)).selected(self.use_analysis).disabled(locked).on_click(cx.listener(|this, _, _, cx| {
-                this.use_analysis = !this.use_analysis;
-                cx.notify();
-            })));
+            b = b.child(ui::row().flex_wrap().child(Checkbox::new("ctx-analysis").small().label(format!("최근 분석 포함 · {}", a.brief))
+                .checked(self.use_analysis).disabled(locked).on_change(cx.listener(|this, checked: &bool, _, cx| {
+                    this.use_analysis = *checked;
+                    cx.notify();
+                }))));
+            if self.use_analysis {
+                b = b.child(note(match &self.as_is_folder {
+                    Some(folder) => format!("분석 요약과 근거 파일 사본을 전달합니다. 원본 폴더 · {}", folder.display()),
+                    None => "연결된 AS-IS 폴더가 없어 분석 요약만 전달합니다.".into(),
+                }, cx));
+            }
         }
-        let limit = if self.show_all_files { usize::MAX } else { 15 };
-        for (ix, f) in self.files.iter().take(limit).enumerate() {
-            let id = f.id.clone();
-            let selected = self.selected_files.contains(&id);
-            ctx_row = ctx_row.child(Button::new(("ctx-file", ix)).xsmall().label(format!("[{}] {}", f.category, f.name)).selected(selected).disabled(locked).on_click(cx.listener(move |this, _, _, cx| {
-                if !this.selected_files.remove(&id) {
-                    this.selected_files.insert(id.clone());
+        // 분석과 달리 체크한 자료만 에이전트에 전달한다. 접은 뒤에도 실제 선택한 파일 이름을 남긴다.
+        if !self.files.is_empty() || !self.asis_repos.is_empty() {
+            let selected = self.files.iter().filter(|f| self.selected_files.contains(&f.id)).map(|f| f.name.as_str())
+                .chain(self.asis_repos.iter().filter(|r| self.selected_repos.contains(&r.id)).map(|r| r.path.as_str())).collect::<Vec<_>>();
+            let mut sources = ui::row().flex_wrap().child(self.disclosure("work-context", "참고 자료", cx).tooltip("자료실 문서와 AS-IS 저장소 선택"));
+            if !selected.is_empty() {
+                sources = sources.child(note(format!("{}개 · {}", selected.len(), selected.join(", ")), cx));
+            }
+            b = b.child(sources);
+            if self.expanded.contains("work-context") {
+                let mut list = v_flex().gap_2();
+                for (ix, f) in self.files.iter().enumerate() {
+                    let id = f.id.clone();
+                    list = list.child(Checkbox::new(("ctx-file", ix)).small().label(format!("[{}] {}", f.category, f.name)).checked(self.selected_files.contains(&id)).disabled(locked).on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        if *checked { this.selected_files.insert(id.clone()); } else { this.selected_files.remove(&id); }
+                        cx.notify();
+                    })));
                 }
-                cx.notify();
-            })));
-        }
-        if self.files.len() > 15 {
-            ctx_row = ctx_row.child(Button::new("ctx-more").xsmall().ghost().label(if self.show_all_files { "줄여 보기".to_string() } else { format!("+{}개 더", self.files.len() - 15) }).on_click(cx.listener(|this, _, _, cx| {
-                this.show_all_files = !this.show_all_files;
-                cx.notify();
-            })));
-        }
-        for (ix, r) in self.asis_repos.iter().enumerate() {
-            let id = r.id.clone();
-            let selected = self.selected_repos.contains(&id);
-            ctx_row = ctx_row.child(Button::new(("ctx-repo", ix)).xsmall().label(format!("[AS-IS] {}", r.path)).selected(selected).disabled(locked).on_click(cx.listener(move |this, _, _, cx| {
-                if !this.selected_repos.remove(&id) {
-                    this.selected_repos.insert(id.clone());
+                for (ix, r) in self.asis_repos.iter().enumerate() {
+                    let id = r.id.clone();
+                    list = list.child(Checkbox::new(("ctx-repo", ix)).small().label(format!("[AS-IS] {} ({})", r.path, r.branch)).checked(self.selected_repos.contains(&id)).disabled(locked).on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        if *checked { this.selected_repos.insert(id.clone()); } else { this.selected_repos.remove(&id); }
+                        cx.notify();
+                    })));
                 }
-                cx.notify();
-            })));
-        }
-        b = b.child(ctx_row);
-        match (&self.analysis_ctx, &self.as_is_folder) {
-            (Some(_), Some(f)) if self.use_analysis => b = b.child(note(format!("분석 요약(.feedev/context/analysis.md)과, 분석에 쓴 AS-IS 폴더 {} 에서 분석이 가리키는 원본 파일의 사본을 함께 넘깁니다(원본은 고치지 않습니다).", f.display()), cx)),
-            (Some(_), None) if self.use_analysis => b = b.child(note("분석 요약(.feedev/context/analysis.md)을 함께 넘깁니다. 이 컴퓨터에 연결한 AS-IS 폴더가 없어 원본 사본은 넘기지 않습니다([분석 · 설계]에서 연결).", cx)),
-            (None, _) => b = b.child(note("아직 분석 기록이 없어 분석 근거(위험 · API · 엔티티)는 넘기지 않습니다. 기존 코드가 있으면 [분석 · 설계]에서 먼저 분석하십시오.", cx)),
-            _ => {}
+                b = b.child(div().id("context-sources").max_h(px(216.)).overflow_y_scroll().child(list));
+            }
         }
 
-        // 무엇을 시킬지
         let waiting: Vec<&InboxItem> = self.inbox.iter().filter(|i| !i.withdrawn).collect();
-        let mut tasks = h_flex().gap_2().flex_wrap().items_center().child(div().text_sm().text_color(muted).child("할 일")).child(Button::new("task-free").small().label("직접 지시").selected(self.task_session.is_none()).disabled(locked).on_click(cx.listener(|this, _, _, cx| {
-            this.task_session = None;
-            cx.notify();
-        })));
-        for (ix, item) in waiting.iter().enumerate() {
-            let id = item.session_id.clone();
-            let label = format!("{} 반영{}", item.session_id, if item.has_response { " (처리 결과 있음)" } else { "" });
-            tasks = tasks.child(Button::new(("task", ix)).small().label(label).selected(self.task_session.as_ref() == Some(&item.session_id)).disabled(locked).on_click(cx.listener(move |this, _, _, cx| {
-                this.task_session = Some(id.clone());
+        if waiting.is_empty() && self.task_session.is_none() {
+            b = b.child(note("직접 지시", cx));
+        } else {
+            let tasks = ui::row().flex_wrap().child(Button::new("task-free").small().label("직접 지시").selected(self.task_session.is_none()).disabled(locked).on_click(cx.listener(|this, _, _, cx| {
+                this.task_session = None;
                 cx.notify();
             })));
+            b = b.child(tasks.child(self.session_picker(&waiting, true, locked, cx)));
         }
-        b = b.child(tasks);
 
         let same_as = self.effective_same_as(status);
         let versions = self.effective_versions(status);
@@ -3493,10 +3541,10 @@ impl WorkView {
                     let base = item.version_id.clone();
                     let exists = versions.iter().any(|v| v.id == base);
                     let state = match &same_as {
-                        Some(v) => format!("작업본은 지금 {v} 과 같습니다."),
+                        Some(v) => format!("작업본은 {v} 기준입니다."),
                         None => "작업본에 버전으로 남기지 않은 변경이 있습니다.".into(),
                     };
-                    b = b.child(note(format!("{state} 이 세션은 {base} 을 보고 나온 피드백입니다. 뒤의 버전에서 이어서 고칠 것이 아니라면 {base} 로 되돌린 뒤 시작하십시오."), cx));
+                    b = b.child(note(format!("{state} 피드백 기준 버전에서 작업하려면 먼저 {base} 버전으로 되돌리세요."), cx));
                     if exists {
                         b = b.child(ui::row().child(Button::new("to-base").xsmall().label(format!("작업본을 {base} 로 되돌리기")).disabled(locked).on_click(cx.listener(move |this, _, _, cx| {
                             this.ask_checkout = Some(base.clone());
@@ -3531,7 +3579,7 @@ impl WorkView {
             }
             (None, None) => {
                 actions = actions
-                    .child(Button::new("run").small().primary().label("실행").disabled(self.agent.is_none() || self.busy || self.confirming()).on_click(cx.listener(|this, _, window, cx| match this.prompt(cx) {
+                    .child(Button::new("run").small().primary().icon(IconName::Play).label("실행").disabled(self.agent.is_none() || self.busy || self.confirming()).on_click(cx.listener(|this, _, window, cx| match this.prompt(cx) {
                         Ok(prompt) => {
                             let kind = if this.task_session.is_some() { "feedback" } else { "instruction" };
                             let sid = this.task_session.clone();
@@ -3544,17 +3592,20 @@ impl WorkView {
                         }
                         Err(err) => this.fail(err),
                     })))
-                    .child(Button::new("toggle-prompt").small().ghost().label(if self.show_prompt { "지시문 접기" } else { "지시문 보기" }).on_click(cx.listener(|this, _, _, cx| {
+                    .child(Button::new("toggle-prompt").small().ghost().icon(if self.show_prompt { IconName::EyeOff } else { IconName::Eye }).label(if self.show_prompt { "지시문 접기" } else { "지시문 보기" }).on_click(cx.listener(|this, _, _, cx| {
                         this.show_prompt = !this.show_prompt;
                         cx.notify();
                     })))
-                    .child(Button::new("copy-prompt").small().ghost().label("지시문 복사").disabled(self.busy || self.confirming()).on_click(cx.listener(|this, _, _, cx| {
+                    .child(Button::new("copy-prompt").small().ghost().icon(IconName::Copy).label("지시문 복사").tooltip("참고 자료를 준비하고 외부 도구 실행 기록 시작").disabled(self.busy || self.confirming()).on_click(cx.listener(|this, _, _, cx| {
                         this.copy_prompt(cx);
                         cx.notify();
                     })));
             }
         }
         b = b.child(actions);
+        if !running && !self.confirming() {
+            b = b.child(note(format!("실행 전 체크포인트를 만들고 외부 전송은 승인을 거칩니다. {}", after_run_text(self.local_snapshot.policy.auto_check_after_work)), cx));
+        }
         if self.show_prompt && !running {
             b = b.child(self.prompt_preview(cx));
         }
@@ -3616,14 +3667,25 @@ impl WorkView {
     fn review_card(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let mut b = card("교차 모델 독립 리뷰 (전송 판정 · 승인 관문)", cx).child(note(
-            "작성 에이전트와 독립된 모델이 AGENTS.md 5절 기준으로 설계 묶음만 검토합니다. data/(세션 기록)와 versions/ 는 묶음에서 제외되며, 외부 전송 전 비밀키·개인정보 스캔과 작업자 승인을 거칩니다.",
-            cx,
-        ));
+        let mut b = v_flex().gap_3().p_4().rounded(cx.theme().radius).border_1().border_color(border);
+        // 진행 중인 검사, 검토 결과와 승인 대기 상태는 항상 노출한다.
+        if !self.review_busy && self.review_scan.is_none() && self.review_result.is_none() {
+            let mut header = ui::row().flex_wrap().child(self.disclosure("work-review", "독립 리뷰", cx));
+            if let Some(choice) = self.selected_reviewer() {
+                header = header.child(note(choice.display(), cx));
+            }
+            b = b.child(header);
+            if !self.expanded.contains("work-review") {
+                return b;
+            }
+        } else {
+            b = b.child(div().font_semibold().child("독립 리뷰"));
+        }
+        b = b.child(note("설계 파일만 검토하며 세션과 버전 기록은 제외합니다. 외부 전송 전에는 민감정보 검사와 승인이 필요합니다.", cx));
 
         // 리뷰어 선택 (교차 계열 권장 그룹 + 동일 계열 그룹)
         if self.reviewers.is_empty() {
-            b = b.child(note(format!("쓸 수 있는 리뷰어가 없습니다. 왼쪽 아래 [사용자 이름 · 설정] → [{LOCAL_LLM_LABEL}] 또는 [{LOCAL_AGENTS_LABEL}]에서 설정하십시오."), cx));
+            b = b.child(note(format!("설정의 [{LOCAL_LLM_LABEL}] 또는 [{LOCAL_AGENTS_LABEL}]에서 리뷰어를 연결해 주세요."), cx));
         } else {
             let mut cross_row = h_flex().gap_1p5().flex_wrap().items_center();
             let mut same_row = h_flex().gap_1p5().flex_wrap().items_center();
@@ -3700,14 +3762,14 @@ impl WorkView {
         if let Some(choice) = &chosen
             && choice.same_family_as(self.agent)
         {
-            b = b.child(note("주의: 작성 에이전트와 같은 공급자 계열입니다. 교차 검증 효과를 높이려면 다른 계열의 모델(예: Codex, Gemini, OpenAI, 로컬 Ollama)을 고르십시오.", cx));
+            b = b.child(note("작성 에이전트와 같은 계열입니다. 교차 검증에는 다른 계열을 권장합니다.", cx));
         }
 
         // 1단계: 전송 판정
         b = b.child(
             ui::row()
                 .child(Button::new("review-scan").small().label(if self.review_busy { "확인 중" } else { "1. 전송 판정 실행" }).disabled(self.review_busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.scan_for_review(cx))))
-                .child(note("전송할 설계 파일 목록, 크기, SHA-256 지문, 비밀키·실제 전화번호·주민번호 패턴을 확인합니다", cx)),
+                .child(note("파일 목록과 SHA-256 지문, 비밀키 및 개인정보를 검사합니다.", cx)),
         );
 
         if let Some(scan) = &self.review_scan {
@@ -3773,7 +3835,7 @@ impl WorkView {
             let mut r_actions = ui::row();
             if !result.findings.is_empty() && self.agent.is_some() {
                 let prompt = instruction_prompt(&review_gate::fix_from_review_prompt(result));
-                r_actions = r_actions.child(Button::new("fix-review").small().primary().label("지적 사항을 작성 에이전트에게 수정 맡기기").disabled(self.running.is_some() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("review-fix", None, prompt.clone(), cx))));
+                r_actions = r_actions.child(Button::new("fix-review").small().primary().label("에이전트에게 수정 맡기기").disabled(self.running.is_some() || self.busy).on_click(cx.listener(move |this, _, _, cx| this.request_start("review-fix", None, prompt.clone(), cx))));
             }
             let md = markdown.clone();
             r_actions = r_actions.child(Button::new("copy-review-md").small().ghost().label("리뷰 리포트 복사").on_click(cx.listener(move |this, _, _, cx| {
@@ -3794,17 +3856,18 @@ impl WorkView {
         let versions = self.effective_versions(status);
         let can_mutate = self.server_folder_mode() || self.local_workspace_mode();
 
-        let mut b = card("버전 · 문서 내보내기", cx).child(note("버전은 한번 만들면 고치지 않습니다. 피드백 세션은 버전을 기준으로 열립니다. 작업본을 [설계 검토]에서 확인한 뒤에 만드십시오.", cx));
+        let mut b = card("버전 · 문서 내보내기", cx);
         if has_design && can_mutate {
             b = b
-                .child(div().text_sm().text_color(cx.theme().warning).child(version_visibility(self.customer_versions_unset == Some(true))))
-                .child(h_flex().gap_3().items_end().child(div().w(px(140.)).child(field("이름", Input::new(&self.v_id), cx))).child(div().flex_1().child(field(&format!("설명 · {VERSION_TITLE_HINT}"), Input::new(&self.v_title), cx))))
+                .child(note("버전은 만든 뒤 수정할 수 없습니다. 설계 검토에서 작업본을 먼저 확인하세요.", cx))
+                .child(div().text_sm().font_medium().text_color(cx.theme().foreground).child(version_visibility(self.customer_versions_unset == Some(true))))
+                .child(h_flex().gap_3().items_end().child(div().w(px(140.)).child(field("이름 · 고객 공개", Input::new(&self.v_id), cx))).child(div().flex_1().child(field(&format!("설명 · {VERSION_TITLE_HINT}"), Input::new(&self.v_title), cx))))
                 .child(
                     h_flex()
                         .gap_3()
                         .items_end()
                         .child(div().w(px(140.)).child(field("기준 버전", Input::new(&self.v_based), cx)))
-                        .child(div().flex_1().child(field("반영한 세션(이 프로젝트의 세션 번호)", Input::new(&self.v_sessions), cx)))
+                        .child(div().flex_1().child(field("반영한 세션 번호", Input::new(&self.v_sessions), cx)))
                         .child(div().flex_1().child(field(&format!("메모 · {VERSION_NOTE_HINT}"), Input::new(&self.v_note), cx))),
                 )
                 .child(ui::row().child(Button::new("snapshot").small().primary().label(if self.local_workspace_mode() { "로컬 버전 만들기" } else { "버전 만들기" }).disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.snapshot(window, cx)))).child(note("검사를 통과해야 만들어집니다", cx)));
@@ -3818,31 +3881,55 @@ impl WorkView {
                 cx.notify();
             })))));
         }
-        for (ix, v) in versions.iter().rev().enumerate() {
+        let limit = if self.expanded.contains("work-versions") { usize::MAX } else { 3 };
+        for (ix, v) in versions.iter().rev().take(limit).enumerate() {
             let id = v.id.clone();
             let based = v.based_on.as_ref().map(|b| format!("기준 {b}")).unwrap_or_else(|| "기준 없음".into());
             let sessions = if v.sessions.is_empty() { String::new() } else { format!(" · 세션 {}", v.sessions.join(", ")) };
-            let mut row = h_flex()
+            let row = h_flex()
                 .gap_2()
-                .items_start()
+                .items_center()
                 .py_2()
                 .border_t_1()
                 .border_color(border)
                 .child(div().w(px(70.)).flex_shrink_0().text_sm().font_semibold().child(v.id.clone()))
                 .child(v_flex().flex_1().min_w_0().child(div().text_sm().child(v.title.clone())).child(div().text_xs().text_color(muted).child(format!("{} · {based}{sessions}", v.created_at.get(..10).unwrap_or(&v.created_at)))))
                 .children((same_as.as_ref() == Some(&v.id)).then(|| chip("작업본과 같음", cx)));
-            if can_mutate {
-                row = row.child(Button::new(("checkout", ix)).xsmall().ghost().label("되돌리기").disabled(self.keeps_running()).on_click(cx.listener(move |this, _, _, cx| {
-                    this.ask_checkout = Some(id.clone());
-                    cx.notify();
-                })));
-            }
-            let export_id = v.id.clone();
-            let html_id = v.id.clone();
-            row = row
-                .child(Button::new(("export", ix)).xsmall().ghost().label("Markdown").disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.export(export_id.clone(), window, cx))))
-                .child(Button::new(("export-html", ix)).xsmall().ghost().label("HTML 한 파일").disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| this.export_html(html_id.clone(), window, cx))));
-            b = b.child(row);
+            let view = cx.weak_entity();
+            let export_disabled = self.busy;
+            let checkout_disabled = self.keeps_running();
+            let actions = Button::new(("version-actions", ix)).small().ghost().icon(IconName::Ellipsis)
+                .accessibility_label(format!("{id} 버전 작업")).tooltip(if can_mutate { "내보내기 · 되돌리기" } else { "내보내기" })
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    for (format, html) in [("Markdown 내보내기", false), ("HTML 한 파일로 내보내기", true)] {
+                        let view = view.clone();
+                        let version = id.clone();
+                        menu = menu.item(PopupMenuItem::new(format).disabled(export_disabled).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if this.busy { return; }
+                                if html { this.export_html(version.clone(), window, cx); } else { this.export(version.clone(), window, cx); }
+                            });
+                        }));
+                    }
+                    if can_mutate {
+                        let view = view.clone();
+                        let version = id.clone();
+                        menu = menu.separator().item(PopupMenuItem::new("작업본 되돌리기…").icon(IconName::Undo).disabled(checkout_disabled).on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if !this.keeps_running() {
+                                    this.ask_checkout = Some(version.clone());
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    menu
+                });
+            b = b.child(row.child(actions));
+        }
+        if versions.len() > 3 {
+            let label = if limit == 3 { format!("이전 버전 {}개 보기", versions.len() - 3) } else { "이전 버전 접기".into() };
+            b = b.child(ui::row().child(self.disclosure("work-versions", label, cx)));
         }
         if versions.is_empty() {
             b = b.child(note("아직 만든 버전이 없습니다", cx));
@@ -3859,7 +3946,7 @@ impl WorkView {
                 })));
             }
             if self.active_folder().is_some() {
-                row = row.child(Switch::new("export-shots").label("HTML에 화면 그림 포함(--shots)").checked(self.export_shots).on_change(cx.listener(|this, v: &bool, _, cx| {
+                row = row.child(Switch::new("export-shots").label("HTML에 화면 이미지 포함").checked(self.export_shots).on_change(cx.listener(|this, v: &bool, _, cx| {
                     this.export_shots = *v;
                     cx.notify();
                 })));
@@ -3873,23 +3960,18 @@ impl WorkView {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let can_save = self.server_folder_mode() || self.local_workspace_mode();
-        let mut b = card("처리 결과", cx).child(note("확정한 세션의 코멘트마다 어떻게 처리했는지 적습니다. 회의용 보기에 그대로 나오므로 내부 표기 없이 적습니다.", cx));
+        let mut b = card("처리 결과", cx);
         let waiting: Vec<&InboxItem> = self.inbox.iter().filter(|i| !i.withdrawn).collect();
         if waiting.is_empty() {
-            return b.child(note("확정해 공유한 세션이 아직 없습니다", cx));
+            return b.child(note("확정된 피드백이 없습니다.", cx));
         }
-        let mut row = h_flex().gap_2().flex_wrap();
-        for (ix, item) in waiting.iter().enumerate() {
-            let id = item.session_id.clone();
-            let label = format!("{}{}", item.session_id, if item.has_response { " · 적음" } else { " · 반영 전" });
-            row = row.child(Button::new(("resp", ix)).small().label(label).selected(self.resp_session.as_ref().map(|s| &s.id) == Some(&item.session_id)).on_click(cx.listener(move |this, _, window, cx| this.open_responses(id.clone(), window, cx))));
-        }
-        b = b.child(row);
+        b = b.child(self.session_picker(&waiting, false, false, cx));
         let Some(session) = &self.resp_session else { return b };
         if !can_save {
             return b.child(note("로컬 작업 공간을 먼저 준비하면 처리 결과를 저장해 PR 로 올릴 수 있습니다.", cx));
         }
         b = b
+            .child(note("처리 결과는 고객에게 보입니다. 내부 표기는 제외해 주세요.", cx))
             .child(div().text_sm().child(format!("{} · {} · 기준 버전 {}", session.id, session.title, session.version_id)))
             .child(h_flex().gap_3().items_end().child(div().flex_1().child(field("작업 요약", Input::new(&self.resp_plan), cx))).child(div().w(px(160.)).child(field("결과 버전", Input::new(&self.resp_version), cx))));
         let mut internal_header = false;
@@ -3972,13 +4054,18 @@ impl WorkView {
     fn history_card(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let mut b = card("실행 · 독립 리뷰 이력", cx);
+        let mut b = v_flex().gap_2().p_4().rounded(cx.theme().radius).border_1().border_color(border);
         if self.runs.is_empty() && self.reviews.is_empty() {
-            return b.child(note("아직 기록된 에이전트 실행이나 독립 리뷰 이력이 없습니다.", cx));
+            return b.child(note("실행 및 리뷰 이력이 없습니다.", cx));
+        }
+        let header = format!("이력 · 실행 {}건 · 독립 리뷰 {}건", self.runs.len(), self.reviews.len());
+        b = b.child(ui::row().child(self.disclosure("work-history", header, cx)));
+        if !self.expanded.contains("work-history") {
+            return b;
         }
         if !self.runs.is_empty() {
-            b = b.child(div().text_sm().font_semibold().child(format!("최근 에이전트 실행 {}건", self.runs.len()))).child(note("줄을 누르면 지시문 · 로그 끝 · 바뀐 파일 · 에이전트가 남긴 말 · 실행 전 승인을 볼 수 있습니다.", cx));
-            for (ix, r) in self.runs.iter().take(10).enumerate() {
+            b = b.child(div().text_sm().font_semibold().child("최근 에이전트 실행"));
+            for (ix, r) in self.runs.iter().enumerate() {
                 let cost = r.cost_usd.map(|c| format!(" · ${c:.2}")).unwrap_or_default();
                 let turns = r.turns.map(|t| format!(" · {t}턴")).unwrap_or_default();
                 let secs = (r.duration_ms as f64) / 1000.0;
@@ -4008,7 +4095,8 @@ impl WorkView {
                         .child(chip(run_kind_label(&r.kind), cx))
                         .children(r.approval.as_ref().filter(|a| a.external).map(|_| chip("외부 승인", cx)))
                         .child(div().flex_1().min_w_0().text_xs().child(format!("{agent} {} · {secs:.0}초{turns}{cost}{check_label} · 변경 {}건", r.model, r.changed_files.len())))
-                        .child(div().text_xs().text_color(muted).child(format!("{} · {} {}", r.user_name, r.created_at.get(..16).unwrap_or(&r.created_at), if open { "▴" } else { "▾" }))),
+                        .child(div().text_xs().text_color(muted).child(format!("{} · {}", r.user_name, r.created_at.get(..16).unwrap_or(&r.created_at))))
+                        .child(if open { IconName::ChevronUp } else { IconName::ChevronDown }),
                 );
                 if open {
                     let mut detail = v_flex().gap_1().p_2().rounded(px(4.)).border_1().border_color(border);
@@ -4044,7 +4132,7 @@ impl WorkView {
         }
         if !self.reviews.is_empty() {
             b = b.child(div().pt_2().text_sm().font_semibold().child(format!("최근 교차 모델 독립 리뷰 {}건", self.reviews.len())));
-            for (ix, rv) in self.reviews.iter().take(10).enumerate() {
+            for (ix, rv) in self.reviews.iter().enumerate() {
                 let md = rv.markdown.clone();
                 let digest = abbrev(&rv.bundle_digest, 10);
                 b = b.child(
@@ -4874,9 +4962,9 @@ mod tests {
 
     #[test]
     fn the_version_card_says_what_customers_see() {
-        assert_eq!((VERSION_TITLE_HINT, VERSION_NOTE_HINT), ("고객 화면 버전 고르기에 보입니다", "고객 화면에는 보이지 않습니다(버전 기록에는 남음)"));
-        assert!(version_visibility(false).contains("메모는 고객 화면에는 보이지 않지만 버전 기록에 남습니다") && !version_visibility(false).contains("곧바로"));
-        assert!(version_visibility(true).starts_with("고객에게 보일 버전을 정하지 않아, 만든 버전은 곧바로 고객에게 보입니다"));
+        assert_eq!((VERSION_TITLE_HINT, VERSION_NOTE_HINT), ("고객 공개", "고객 비공개 · 버전 기록에 보관"));
+        assert!(version_visibility(false).contains("이름·설명·메모") && !version_visibility(false).contains("즉시 공개"));
+        assert!(version_visibility(true).starts_with("새 버전은 고객에게 즉시 공개됩니다. 공개 범위는 [프로젝트 설정]"));
         // 세션 번호는 이 프로젝트의 세션 목록과 견준다
         let asked = vec!["S-20261129-01".to_string(), "S-29991231-99".to_string()];
         assert_eq!(unknown_sessions(&asked, &["S-20261129-01", "S-20261129-02"]), ["S-29991231-99"]);

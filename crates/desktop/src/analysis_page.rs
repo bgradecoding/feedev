@@ -21,9 +21,11 @@ use feedev_core::{
     perm,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     h_flex,
+    menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
     v_flex,
 };
@@ -429,9 +431,9 @@ pub fn running_analysis(server: &str, slug: &str) -> Option<RunningAnalysis> {
 /// [분석 · 설계]에 보일 진행 글. 그동안 분석 실행 단추는 '분석이 도는 중'으로 꺼져 있다
 pub fn running_analysis_text(what: &str, first: bool, minutes: u64) -> String {
     if first {
-        format!("첫 분석이 도는 중입니다 · {what} · {minutes}분째. 새 리빌드 프로젝트를 만들 때 시작한 분석이라 끝나면 결과가 여기에 들어옵니다. 같은 코드를 다시 분석하지 않게 그동안 분석 실행 단추는 꺼 둡니다.")
+        format!("첫 분석이 도는 중입니다 · {what} · {minutes}분째. 완료 전까지 분석 실행 단추는 꺼 둡니다.")
     } else {
-        format!("이 프로젝트의 분석이 도는 중입니다 · {what} · {minutes}분째. 끝나면 결과가 여기에 들어옵니다. 그동안 분석 실행 단추는 꺼 둡니다.")
+        format!("이 프로젝트의 분석이 도는 중입니다 · {what} · {minutes}분째. 완료 전까지 분석 실행 단추는 꺼 둡니다.")
     }
 }
 
@@ -439,7 +441,7 @@ pub fn running_analysis_text(what: &str, first: bool, minutes: u64) -> String {
 /// 그 design/으로는 '첫 설계 초안'(v0.1)을 만들지 않는다. 분석 초안으로 바꾸거나, 직접 쓴 설계면 [설계 작업]에서 버전을 만든다
 pub fn sample_design_note() -> String {
     format!(
-        "지금 design/은 분석 초안에서 나오지 않았습니다([{work}]의 [설계 원본 만들기]로 놓은 예시 한 벌 등). 분석 결과로 초안을 쓰려면 [다음 한 번 기존 design/ 덮어쓰기 허용]을 켜십시오. 직접 쓴 설계를 그대로 검토하려면 [{work}]의 [버전 만들기]로 버전을 만드십시오.",
+        "현재 design/은 분석 초안에서 나오지 않았습니다. 교체하려면 [다음 한 번 기존 design/ 덮어쓰기 허용]을 켜십시오. 기존 설계는 [{work}]의 [버전 만들기]로 검토할 수 있습니다.",
         work = menu_label("work")
     )
 }
@@ -464,7 +466,7 @@ pub fn folders_overlap(a: &Path, b: &Path) -> bool {
 pub fn analysis_block_reason(has_folder: bool, asis_repos: usize, files: usize) -> Option<String> {
     (!has_folder && asis_repos == 0 && files == 0).then(|| {
         format!(
-            "분석할 것이 없습니다. 먼저 [기존 코드(AS-IS) 로컬 폴더 고르기]로 기존 코드 폴더를 고르십시오. [{}]에서 AS-IS 저장소를 넣거나 [{}]에 요구사항 문서를 올려도 됩니다.",
+            "기존 코드 폴더를 고르십시오. [{}]의 AS-IS 코드나 [{}]의 문서도 분석할 수 있습니다.",
             menu_label("repos"),
             menu_label("files")
         )
@@ -918,7 +920,7 @@ pub fn git_carry_note(status: Option<&DesignStatus>) -> Option<String> {
     Some(format!("번호는 서버 사본{at}의 design/을 기준으로 이어받았습니다. 내 작업 공간에서 아직 올리지 않은 편집은 반영하지 않았습니다."))
 }
 
-/// 미리보기를 기다리는 사이 고른 분석이 바뀌지 않았는지. 바뀌었으면 그 미리보기를 보이지 않는다([폴더에 리빌드 초안 생성]은 고른 분석으로 쓴다)
+/// 미리보기를 기다리는 사이 고른 분석이 바뀌지 않았는지. 바뀌었으면 그 미리보기를 보이지 않는다([폴더에 초안 저장]은 고른 분석으로 쓴다)
 pub fn still_selected(reports: &[AnalysisReportRecord], active: usize, report_id: &str) -> bool {
     reports.get(active).is_some_and(|r| r.id == report_id)
 }
@@ -1295,7 +1297,7 @@ pub struct AnalysisView {
     active_report: usize,
     /// 분석 기록마다 이 컴퓨터가 보낸 원천(폴더 · 커밋 · 가지)
     sources: BTreeMap<String, AnalysisSource>,
-    /// 다음 한 번의 [폴더에 리빌드 초안 생성]에 기존 design/을 바꿔도 된다(쓰고 나면 꺼진다)
+    /// 다음 한 번의 [폴더에 초안 저장]에 기존 design/을 바꿔도 된다(쓰고 나면 꺼진다)
     force_overwrite: bool,
     draft: Option<SynthesizedDraft>,
     /// 보이는 초안을 설계 작업 폴더에 썼다(미리보기가 아니다)
@@ -1412,7 +1414,7 @@ impl AnalysisView {
                 cfg.set_as_is_workspace(&this.api.server, &this.slug, Some(path.to_string_lossy().into_owned()));
                 let _ = local_settings::save(&cfg);
                 this.as_is_folder = Some(path.clone());
-                this.notice = Some(format!("기존 코드(AS-IS) 로컬 폴더를 연결했습니다: {}. 분석은 파일을 읽기만 합니다.", path.display()));
+                this.notice = None;
                 cx.notify();
             });
         })
@@ -1424,7 +1426,7 @@ impl AnalysisView {
         cfg.set_as_is_workspace(&self.api.server, &self.slug, None);
         let _ = local_settings::save(&cfg);
         self.as_is_folder = None;
-        self.notice = Some("기존 코드(AS-IS) 로컬 폴더 연결을 해제했습니다.".into());
+        self.notice = Some("기존 코드 폴더 연결을 해제했습니다.".into());
         cx.notify();
     }
 
@@ -1529,30 +1531,6 @@ impl AnalysisView {
         }
     }
 
-    fn stage_hint(&self, stage: Stage) -> String {
-        let source = self.status.as_ref().map(|s| s.source.as_str()).unwrap_or("none");
-        match stage {
-            Stage::Analyze if self.running.is_some() => "다음 할 일: 도는 분석이 끝나기를 기다리십시오. 끝나면 결과가 위 1번에 들어오고, [초안 합성(미리보기)]로 초안을 봅니다.".into(),
-            Stage::Analyze => "다음 할 일: 위 1번에서 기존 코드를 분석하십시오.".into(),
-            Stage::Preview if self.sample_design() => {
-                format!("다음 할 일: 지금 design/은 분석 초안에서 나오지 않았습니다([{}]의 [설계 원본 만들기]로 놓은 예시 한 벌 등). [초안 합성(미리보기)]로 분석 결과의 초안을 먼저 보십시오.", menu_label("work"))
-            }
-            Stage::Preview => "다음 할 일: [초안 합성(미리보기)]로 만들어질 화면·요구사항·인터페이스를 먼저 보십시오.".into(),
-            Stage::Write if self.sample_design() => {
-                "다음 할 일: 미리보기가 맞으면 [다음 한 번 기존 design/ 덮어쓰기 허용]을 켜고 [폴더에 리빌드 초안 생성]으로 지금 design/을 분석 초안으로 바꾸십시오(지금 design/은 지우지 않고 .feedev/checkpoint에 옮겨 둡니다).".into()
-            }
-            Stage::Write => match source {
-                "folder" => "다음 할 일: 미리보기가 맞으면 [폴더에 리빌드 초안 생성]으로 설계 작업 폴더에 쓰십시오.".into(),
-                "git" => format!("다음 할 일: [로컬 폴더에 초안 파일 내보내기]로 내 작업 공간에 쓴 뒤 [{}]에서 병합 요청으로 올리십시오.", menu_label("work")),
-                _ if self.can_set_folder => "다음 할 일: 아래 '초안을 둘 곳'에서 설계 작업 폴더를 정하십시오.".into(),
-                // 이 화면에서 폴더를 정할 수 없다(원격 서버 등): 개요와 같은 처방을 쓴다
-                _ => format!("다음 할 일: {} 그동안 [로컬 폴더에 초안 파일 내보내기]로 이 컴퓨터에 초안 파일을 받아 둘 수 있습니다.", self.design_hint.0),
-            },
-            Stage::Version => "다음 할 일: [초안으로 첫 버전(v0.1) 만들기]로 검토할 첫 버전을 만드십시오.".into(),
-            Stage::Review => format!("다음 할 일: [{}]에서 화면과 문서를 보고 피드백 세션을 여십시오.", menu_label("review")),
-        }
-    }
-
     /// 분석할 것이 없으면 그 까닭(현황을 받기 전에는 묻지 않는다)
     fn analysis_block(&self) -> Option<String> {
         // 이 화면 밖에서 이 프로젝트의 분석이 도는 중이면(마법사의 첫 분석 등) 끝날 때까지 막는다. '분석할 것이 없습니다'는 감춘다
@@ -1567,7 +1545,7 @@ impl AnalysisView {
 
     fn preview_block_reason(&self) -> Option<String> {
         let Some(rep) = self.reports.get(self.active_report) else {
-            return Some("먼저 위 1번에서 기존 코드를 분석하십시오. 분석 없이 만든 초안은 기존 시스템과 상관이 없습니다.".into());
+            return Some("기존 코드나 자료를 먼저 분석해 주세요.".into());
         };
         empty_report_reason(rep)
     }
@@ -1591,7 +1569,7 @@ impl AnalysisView {
         code_folder_signal(&folder).map(|signal| format!("설계 작업 폴더({})가 기존 코드 저장소로 보입니다({signal}). 설계 작업 폴더는 기존 코드와 다른 빈 폴더로 정하십시오. 기존 코드는 위 1번에서 AS-IS 폴더로 연결합니다.", folder.display()))
     }
 
-    /// [폴더에 리빌드 초안 생성]을 막는 까닭과, 그것이 고쳐야 할 문제인지(`true`면 빨간 글)
+    /// [폴더에 초안 저장]을 막는 까닭과, 그것이 고쳐야 할 문제인지(`true`면 빨간 글)
     fn write_block_reason(&self) -> Option<(String, bool)> {
         if let Some(reason) = self.preview_block_reason() {
             return Some((reason, false));
@@ -1603,7 +1581,7 @@ impl AnalysisView {
             if self.sample_design() {
                 return Some((format!("{} 쓰기 전에 바뀔 내용을 먼저 보여 드립니다.", sample_design_note()), false));
             }
-            return Some(("이미 설계 초안(design/)이 있습니다. 다시 만들려면 [다음 한 번 기존 design/ 덮어쓰기 허용]을 켜십시오. 쓰기 전에 바뀔 내용을 먼저 보여 드립니다.".into(), false));
+            return Some(("기존 design/을 덮어쓰기 전에 변경 내용을 확인할 수 있습니다.".into(), false));
         }
         None
     }
@@ -1649,7 +1627,7 @@ impl AnalysisView {
                         if let Some(src) = source {
                             this.sources.insert(rep.id.clone(), src);
                         }
-                        this.notice = Some(format!("분석을 마쳤습니다: {}", rep.summary));
+                        this.notice = Some("분석을 마쳤습니다.".into());
                         this.reports.insert(0, rep);
                         this.active_report = 0;
                         // 앞선 분석으로 만든 초안 미리보기는 지운다
@@ -1692,7 +1670,7 @@ impl AnalysisView {
             match res {
                 Ok(m) => {
                     let place = folder.map(|f| Path::new(&f).join("versions").join(&m.id));
-                    // 다시 받으면 단계가 '검토'로 넘어가 [설계 검토에서 바로 보기]가 주 단추가 된다
+                    // 다시 받으면 단계가 '검토'로 넘어가 [설계 검토]가 주 단추가 된다
                     this.notice = Some(version_created_message(&m.id, place.as_deref()));
                     this.load(cx);
                 }
@@ -1726,10 +1704,10 @@ impl AnalysisView {
             },
             move |this, res, _| {
                 this.busy = false;
-                // 기다리는 사이 다른 분석을 골랐으면 그 분석의 미리보기처럼 보이지 않게 버린다([폴더에 리빌드 초안 생성]은 고른 분석으로 쓴다)
+                // 기다리는 사이 다른 분석을 골랐으면 그 분석의 미리보기처럼 보이지 않게 버린다([폴더에 초안 저장]은 고른 분석으로 쓴다)
                 if !still_selected(&this.reports, this.active_report, &report_id) {
                     if res.is_ok() {
-                        this.notice = Some("미리보기를 만드는 사이 다른 분석을 골라 그 미리보기는 보이지 않습니다. 고른 분석으로 [초안 합성(미리보기)]를 다시 누르십시오.".into());
+                        this.notice = Some("선택한 분석이 바뀌었습니다. [초안 미리보기]를 다시 실행해 주세요.".into());
                     }
                     return;
                 }
@@ -1758,7 +1736,7 @@ impl AnalysisView {
         (self.api.is_local() && st.source == "folder").then(|| st.folder.as_ref().map(PathBuf::from)).flatten()
     }
 
-    /// [폴더에 리빌드 초안 생성]. design/이 이미 있으면 바뀔 내용을 먼저 보이고 확인을 받는다
+    /// [폴더에 초안 저장]. design/이 이미 있으면 바뀔 내용을 먼저 보이고 확인을 받는다
     fn write_draft(&mut self, cx: &mut Context<Self>) {
         if let Some((reason, _)) = self.write_block_reason() {
             self.error = Some(reason);
@@ -1795,7 +1773,7 @@ impl AnalysisView {
                     let next = if had_versions {
                         format!("다음: 바뀐 초안은 아직 버전이 아닙니다. [{}]에서 확인한 뒤 새 버전을 만드십시오", menu_label("work"))
                     } else {
-                        "다음: [초안으로 첫 버전(v0.1) 만들기]로 검토할 첫 버전을 만드십시오".into()
+                        "다음은 첫 버전(v0.1) 만들기입니다".into()
                     };
                     this.notice = Some(draft_written_message(&draft, &folder, &next));
                     this.draft = Some(draft);
@@ -1979,10 +1957,7 @@ impl AnalysisView {
             this.busy = false;
             match res {
                 Ok(bundle) => {
-                    this.notice = Some(format!(
-                        "구현 계약을 뽑았습니다: 인터페이스 {}/{} · 엔티티 {} · 시나리오 {}",
-                        bundle.coverage.interfaces_with_contract, bundle.coverage.interfaces_total, bundle.coverage.entities_total, bundle.coverage.scenarios_total
-                    ));
+                    this.notice = None;
                     this.spec = Some(bundle);
                 }
                 Err(err) => this.error = Some(err),
@@ -1991,6 +1966,10 @@ impl AnalysisView {
     }
 
     // ---- 그리는 도우미 ----
+
+    fn disclosure(&self, key: &'static str, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Button {
+        ui::disclosure(key, label, self.expanded.contains(key), cx, |view| &mut view.expanded)
+    }
 
     /// 펼친 묶음이면 모두, 아니면 `default`개만 보인다
     fn limit(&self, key: &'static str, default: usize) -> usize {
@@ -2004,12 +1983,7 @@ impl AnalysisView {
             return None;
         }
         let label = if open { "접기".to_string() } else { format!("+{}건 · 전체 보기", total - default) };
-        Some(Button::new(key).xsmall().ghost().label(label).on_click(cx.listener(move |this, _, _, cx| {
-            if !this.expanded.remove(key) {
-                this.expanded.insert(key);
-            }
-            cx.notify();
-        })))
+        Some(self.disclosure(key, label, cx).xsmall())
     }
 
     /// 근거 위치. 연결한 기존 코드 폴더 안의 파일이면 눌러서 기본 앱으로 열고, 경로를 복사할 수 있다
@@ -2032,7 +2006,7 @@ impl AnalysisView {
             None => row = row.child(div().text_xs().text_color(muted).child(label.clone())),
         }
         if file.contains('/') || file.contains('.') {
-            row = row.child(Button::new(format!("{prefix}-copy-{ix}")).xsmall().ghost().label("경로 복사").on_click(cx.listener(move |this, _, _, cx| {
+            row = row.child(Button::new(format!("{prefix}-copy-{ix}")).xsmall().ghost().icon(IconName::Copy).accessibility_label(format!("{label} 경로 복사")).tooltip("경로 복사").on_click(cx.listener(move |this, _, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(label.clone()));
                 this.notice = Some(format!("경로를 복사했습니다: {label}"));
                 cx.notify();
@@ -2096,44 +2070,30 @@ impl AnalysisView {
             meta = meta.child(if tests_missing(a) { c.border_color(danger).text_color(danger) } else { c });
         }
 
-        let mut detail = v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(border);
+        let mut detail = v_flex().gap_2().pt_3().border_t_1().border_color(border);
         // 부분 분석은 맨 위에 빨간 줄로 알린다. 결과에 빠진 묶음은 까닭과 예시를, 일부러 뺀 묶음은 참고로 보인다
         if let Some(line) = partial_line(a) {
             detail = detail.child(div().text_sm().font_semibold().text_color(danger).child(line));
             for g in a.skipped.iter().filter(|g| g.affects_result) {
                 detail = detail.child(div().text_xs().text_color(danger).child(format!("· {}", skipped_label(g))));
             }
-            detail = detail.child(note("빠진 파일에 중요한 코드가 있으면 그 폴더를 따로 골라 다시 분석하십시오. 아래 결과에 없다고 기존 시스템에 없다는 뜻은 아닙니다.", cx));
+            detail = detail.child(note("빠진 파일은 해당 폴더를 따로 분석해 주세요.", cx));
         }
         detail = detail.child(div().text_sm().font_semibold().child(rep.summary.clone())).child(div().text_xs().text_color(muted).child(basis.join(" · ")));
         if source.is_some_and(|s| s.dirty) {
-            detail = detail.child(div().text_xs().text_color(danger).child("커밋하지 않은 변경이 있는 상태에서 분석했습니다. 같은 결과를 다시 얻으려면 그 변경도 있어야 합니다."));
-        }
-        detail = detail.child(meta);
-        for g in a.skipped.iter().filter(|g| !g.affects_result) {
-            detail = detail.child(div().text_xs().text_color(muted).child(format!("참고로 뺀 것: {}", skipped_label(g))));
-        }
-        if a.auth_signals.is_empty() || a.integrations.is_empty() {
-            detail = detail.child(note(
-                if none == "감지 못함" {
-                    "'감지 못함'은 읽지 못한 파일이 있어 그 신호를 확인하지 못했다는 뜻입니다. 위의 빠진 파일을 확인하십시오."
-                } else {
-                    "'없음'은 읽은 파일에서 그 신호를 찾지 못했다는 뜻입니다. 분석한 폴더 밖의 설정은 보지 않았습니다."
-                },
-                cx,
-            ));
+            detail = detail.child(div().text_xs().text_color(danger).child("커밋하지 않은 변경도 분석에 포함했습니다."));
         }
         // 지원이 끝난 스택은 까닭과 위치를 함께 보인다
         for (ix, it) in a.stack.iter().enumerate().filter(|(_, it)| it.support == "지원 종료") {
             let why = if it.note.is_empty() { String::new() } else { format!(": {}", it.note) };
-            let mut row = h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(danger).child(format!("{} {}{why}", it.name, it.version)));
+            let mut row = h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(danger).child(format!("지원 종료 · {} {}{why}", it.name, it.version)));
             if !it.file.is_empty() {
                 row = row.child(self.location_el("stack", ix, &it.file, Some(it.line), cx));
             }
             detail = detail.child(row);
         }
         if tests_missing(a) {
-            detail = detail.child(div().text_xs().font_semibold().text_color(danger).child("먼저 레거시 동작을 고정하는 시험이 필요합니다. 다시 만들기 전에 지금 동작을 시험으로 잡아 두십시오."));
+            detail = detail.child(div().text_xs().font_semibold().text_color(danger).child("리빌드 전에 기존 동작을 검증할 테스트가 필요합니다."));
             if !a.empty_test_files.is_empty() {
                 let limit = self.limit("more-empty-tests", 5);
                 detail = detail.child(div().text_xs().text_color(muted).child(format!("시험이 하나도 없는 시험 파일 {}개", a.empty_test_files.len())));
@@ -2148,7 +2108,7 @@ impl AnalysisView {
         if !a.rebuild_risks.is_empty() {
             let [p0, p1, p2] = severity_counts(&a.rebuild_risks);
             let risks = sorted_risks(&a.rebuild_risks);
-            let limit = self.limit("more-risks", 12);
+            let limit = self.limit("more-risks", p0.max(2));
             detail = detail.child(
                 h_flex()
                     .gap_2()
@@ -2178,9 +2138,39 @@ impl AnalysisView {
                         .child(div().text_xs().text_color(muted).child(format!("권고: {}", rk.recommendation))),
                 );
             }
-            detail = detail.children(self.more_toggle("more-risks", risks.len(), 12, cx));
+            detail = detail.children(self.more_toggle("more-risks", risks.len(), p0.max(2), cx));
         }
 
+        // 요약과 위험은 항상 남기고, 근거 파일과 세부 항목만 필요할 때 펼친다.
+        let view = cx.weak_entity();
+        let export = Button::new("report-export").small().ghost().icon(IconName::ChevronDown).label("분석 결과 저장").dropdown_menu(move |mut menu, _, _| {
+            for (label, json) in [("Markdown", false), ("JSON", true)] {
+                let view = view.clone();
+                menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                    let _ = view.update(cx, |this, cx| this.export_report(json, window, cx));
+                }));
+            }
+            menu
+        });
+        detail = detail.child(ui::row().child(self.disclosure("report-detail", "분석 상세 · 근거 파일", cx)).child(export));
+        if !self.expanded.contains("report-detail") {
+            return detail;
+        }
+
+        detail = detail.child(meta);
+        for g in a.skipped.iter().filter(|g| !g.affects_result) {
+            detail = detail.child(div().text_xs().text_color(muted).child(format!("참고로 뺀 것: {}", skipped_label(g))));
+        }
+        if a.auth_signals.is_empty() || a.integrations.is_empty() {
+            detail = detail.child(note(
+                if none == "감지 못함" {
+                    "‘감지 못함’은 일부 파일을 읽지 못한 결과입니다."
+                } else {
+                    "‘없음’은 분석한 파일에서 찾지 못했다는 의미입니다."
+                },
+                cx,
+            ));
+        }
         if !a.domains.is_empty() {
             let limit = self.limit("more-domains", 12);
             detail = detail.child(div().pt_1().text_xs().font_semibold().child(format!("도메인별 리빌드 전략 ({}개 영역)", a.domains.len())));
@@ -2273,20 +2263,11 @@ impl AnalysisView {
             detail = detail.child(div().text_xs().text_color(muted).child(format!("참고: {d}")));
         }
         detail
-            .child(
-                ui::row()
-                    .flex_wrap()
-                    .pt_1()
-                    .child(Button::new("report-md").xsmall().label("Markdown으로 저장").on_click(cx.listener(|this, _, window, cx| this.export_report(false, window, cx))))
-                    .child(Button::new("report-json").xsmall().ghost().label("JSON으로 저장").on_click(cx.listener(|this, _, window, cx| this.export_report(true, window, cx)))),
-            )
-            .child(note(format!("이 분석 결과는 [{}]에서 AI에게 구현을 맡길 때 .feedev/context/analysis.md로 함께 넘길 수 있습니다.", menu_label("develop")), cx))
     }
 
     fn draft_target_el(&self, cx: &mut Context<Self>) -> Div {
-        let border = cx.theme().border;
         let danger = cx.theme().danger;
-        let mut b = v_flex().gap_1().p_3().rounded(px(4.)).border_1().border_color(border).child(div().text_xs().font_semibold().child("초안을 둘 곳"));
+        let mut b = v_flex().gap_2();
         let Some(st) = &self.status else {
             return b.child(note(if self.loaded { "설계 원본 상태를 받지 못했습니다. 화면을 다시 여십시오." } else { "불러오는 중…" }, cx));
         };
@@ -2294,15 +2275,17 @@ impl AnalysisView {
             "folder" => {
                 let folder = st.folder.clone().unwrap_or_default();
                 let place = if self.api.is_local() { "이 컴퓨터" } else { "서버 컴퓨터" };
-                let now = if st.has_design { " 지금 design/이 있습니다." } else { " 아직 design/이 없습니다." };
-                b = b.child(div().text_sm().child(format!("설계 작업 폴더({place}): {folder}"))).child(note(format!("[폴더에 리빌드 초안 생성]은 이 폴더의 design/에 쓰고, 없으면 AGENTS.md·versions/·data/도 만듭니다.{now}"), cx));
+                b = b.child(div().text_sm().child(format!("설계 작업 폴더 · {place} · {folder}")));
+                if !self.reports.is_empty() {
+                    b = b.child(note("초안은 design/에 저장합니다. AGENTS.md, versions/, data/가 없으면 함께 만듭니다.", cx));
+                }
             }
             "git" => {
                 let repo = st.design_repo.as_ref().map(|r| format!("{} ({})", r.path, r.branch)).unwrap_or_else(|| "연결한 Git 설계 저장소".into());
-                b = b.child(div().text_sm().child(format!("Git 설계 저장소: {repo}"))).child(note(format!("서버에 바로 쓰지 않습니다. [초안 합성(미리보기)] 뒤 [로컬 폴더에 초안 파일 내보내기]로 내 작업 공간에 쓰고 [{}]에서 병합 요청으로 올리십시오.", menu_label("work")), cx));
+                b = b.child(div().text_sm().child(format!("설계 저장소 · {repo}"))).child(note(format!("초안을 로컬로 내보낸 뒤 [{}]에서 병합 요청을 올려 주세요.", menu_label("work")), cx));
             }
             _ if self.can_set_folder => {
-                b = b.child(div().text_sm().text_color(danger).child("설계 원본이 아직 없습니다. 아래 [폴더 고르기]나 [앱 폴더 안에 새로 만들기]로 초안을 둘 설계 작업 폴더를 정하십시오."));
+                b = b.child(note("초안을 저장할 빈 폴더를 선택하거나 새로 만드세요.", cx));
             }
             // 이 화면에서 폴더를 정할 수 없다(원격 서버 등): 개요와 같은 처방과 그 메뉴로 가는 단추
             _ => {
@@ -2323,8 +2306,8 @@ impl AnalysisView {
             b = b.child(error_banner(p, cx));
         }
         if self.can_set_folder && st.source != "git" {
-            let label = if st.source == "folder" { "다른 폴더 고르기" } else { "폴더 고르기" };
-            let mut row = ui::row().flex_wrap().child(Button::new("target-pick").xsmall().label(label).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.pick_target_folder(window, cx))));
+            let label = if st.source == "folder" { "폴더 변경" } else { "폴더 고르기" };
+            let mut row = ui::row().flex_wrap().child(Button::new("target-pick").small().ghost().icon(IconName::FolderOpen).label(label).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.pick_target_folder(window, cx))));
             if st.source != "folder" || problem.is_some() {
                 row = row.child(Button::new("target-new").xsmall().label("앱 폴더 안에 새로 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_target_folder(cx))));
             }
@@ -2347,7 +2330,7 @@ impl AnalysisView {
                     )))
                     .child(
                         ui::row()
-                            .child(Button::new("target-confirm").small().danger().label("정말 바꾸기").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_target(next_path.clone(), true, cx))))
+                            .child(Button::new("target-confirm").small().danger().label("설계 폴더 변경").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_target(next_path.clone(), true, cx))))
                             .child(Button::new("target-cancel").small().ghost().label("그만두기").on_click(cx.listener(|this, _, _, cx| {
                                 this.confirm_folder = None;
                                 cx.notify();
@@ -2563,7 +2546,7 @@ impl Render for AnalysisView {
         let danger = cx.theme().danger;
         let stage = self.stage();
         // 화면 제목은 왼쪽 메뉴, 개요의 1단계 카드와 같은 이름이다
-        let mut page = ui::page("analysis", menu_label("analysis"), cx).child(note("개요의 1단계입니다. 아래 차례로 합니다: 1. 기존 코드 분석 → 2. 새 설계 초안과 첫 버전(v0.1) 만들기 → 3. 구현 계약 뽑기.", cx));
+        let mut page = ui::page("analysis", menu_label("analysis"), cx);
         if let Some(err) = &self.error {
             page = page.child(error_banner(err, cx));
         }
@@ -2572,71 +2555,72 @@ impl Render for AnalysisView {
         }
 
         // 카드 1: 기존 코드 · 자료 분석
-        let mut c1 = card("1. 기존 코드(AS-IS)와 자료 분석", cx).child(note(
-            format!("이 컴퓨터의 기존 코드 폴더, [{}]의 AS-IS 저장소, [{}]의 문서를 읽어 API·테이블·화면·외부 연계·리빌드 위험을 뽑습니다. 코드는 읽기만 하고 고치지 않습니다.", menu_label("repos"), menu_label("files")),
-            cx,
-        ));
-        let folder_label = self.as_is_folder.as_ref().map(|p| format!("연결된 기존 코드(AS-IS) 로컬 폴더: {}", p.display())).unwrap_or_else(|| "기존 코드(AS-IS) 로컬 폴더가 아직 지정되지 않았습니다(Git 저장소 없이 이 컴퓨터의 폴더를 바로 분석할 수 있습니다).".into());
-        let mut local_row = ui::row().flex_wrap().child(Button::new("pick-asis-folder").small().label("기존 코드(AS-IS) 로컬 폴더 고르기").on_click(cx.listener(|this, _, window, cx| this.pick_as_is_folder(window, cx))));
-        if self.as_is_folder.is_some() {
-            local_row = local_row.child(Button::new("clear-asis-folder").small().ghost().label("연결 해제").on_click(cx.listener(|this, _, _, cx| this.clear_as_is_folder(cx))));
+        let mut c1 = card("1. 기존 코드 · 자료 분석", cx);
+        let empty = self.as_is_folder.is_none() && self.files.is_empty() && self.asis_repos.is_empty();
+        let pick = Button::new("pick-asis-folder").small().icon(IconName::FolderOpen)
+            .label(if self.as_is_folder.is_some() { "폴더 변경" } else { "기존 코드 폴더 선택" })
+            .tooltip("기존 코드(AS-IS)는 읽기만 합니다")
+            .on_click(cx.listener(|this, _, window, cx| this.pick_as_is_folder(window, cx)));
+        let mut inputs = ui::row().flex_wrap();
+        if let Some(path) = &self.as_is_folder {
+            inputs = inputs.child(div().text_sm().child(format!("AS-IS · {}", path.display())));
         }
-        c1 = c1.child(div().text_sm().text_color(muted).child(folder_label)).child(local_row);
+        inputs = inputs.child(if empty && self.loaded && stage == Stage::Analyze && self.running.is_none() { pick.primary() } else { pick });
+        if self.as_is_folder.is_some() {
+            inputs = inputs.child(Button::new("clear-asis-folder").small().ghost().icon(IconName::Close)
+                .accessibility_label("기존 코드 폴더 연결 해제").tooltip("기존 코드 폴더 연결 해제")
+                .on_click(cx.listener(|this, _, _, cx| this.clear_as_is_folder(cx))));
+        }
+        // 서버에서 선택이 비어 있는 그룹은 전체를 분석한다. 접은 상태에서도 각 그룹의 실제 범위를 보인다.
+        let scope = |name: &str, selected: usize, total: usize| {
+            if selected == 0 { format!("{name} 전체 {total}개") } else { format!("{name} {selected}/{total}개") }
+        };
         if !self.files.is_empty() {
-            let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("자료실"));
-            for (ix, f) in self.files.iter().take(15).enumerate() {
-                let id = f.id.clone();
-                row = row.child(Button::new(("an-file", ix)).xsmall().label(format!("[{}] {}", f.category, f.name)).selected(self.selected_files.contains(&id)).on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.selected_files.remove(&id) {
-                        this.selected_files.insert(id.clone());
-                    }
-                    cx.notify();
-                })));
-            }
-            if self.files.len() > 15 {
-                row = row.child(div().text_xs().text_color(muted).child(format!("외 {}개(고르지 않으면 모두 분석)", self.files.len() - 15)));
-            }
-            c1 = c1.child(row);
+            inputs = inputs.child(self.disclosure("an-files", scope("자료실", self.selected_files.len(), self.files.len()), cx));
         }
         if !self.asis_repos.is_empty() {
-            let mut row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("AS-IS Git 저장소"));
-            for (ix, r) in self.asis_repos.iter().enumerate() {
-                let id = r.id.clone();
-                row = row.child(Button::new(("an-repo", ix)).xsmall().label(format!("{} ({})", r.path, r.branch)).selected(self.selected_repos.contains(&id)).on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.selected_repos.remove(&id) {
-                        this.selected_repos.insert(id.clone());
-                    }
+            inputs = inputs.child(self.disclosure("an-repos", scope("AS-IS 저장소", self.selected_repos.len(), self.asis_repos.len()), cx));
+        }
+        c1 = c1.child(inputs);
+        if !self.files.is_empty() && self.expanded.contains("an-files") {
+            let mut list = v_flex().gap_2().child(note("선택한 문서만 분석합니다. 선택을 모두 해제하면 전체 문서를 분석합니다.", cx));
+            for (ix, f) in self.files.iter().enumerate() {
+                let id = f.id.clone();
+                list = list.child(Checkbox::new(("an-file", ix)).small().label(format!("[{}] {}", f.category, f.name)).checked(self.selected_files.contains(&id)).on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                    if *checked { this.selected_files.insert(id.clone()); } else { this.selected_files.remove(&id); }
                     cx.notify();
                 })));
             }
-            c1 = c1.child(row);
+            c1 = c1.child(div().id("an-file-list").max_h(px(216.)).overflow_y_scroll().child(list));
         }
-        if self.can_work {
-            let block = self.analysis_block();
-            let elsewhere = self.running.is_some() && !self.busy;
-            let label = if self.busy {
-                "분석 중"
-            } else if elsewhere {
-                "분석이 도는 중"
-            } else {
-                "기존 코드 · 문서 정적 분석 실행"
-            };
-            let btn = Button::new("run-analysis").small().label(label).disabled(self.busy || block.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_analysis(cx)));
-            c1 = c1.child(ui::row().flex_wrap().child(if stage == Stage::Analyze && !elsewhere { btn.primary() } else { btn }));
-            match block {
-                // 화면 밖에서 도는 분석은 고칠 문제가 아니다(빨갛게 보이지 않는다)
-                Some(reason) if elsewhere => c1 = c1.child(div().text_sm().font_semibold().child(reason)),
-                Some(reason) if self.loaded => c1 = c1.child(div().text_sm().text_color(danger).child(reason)),
-                Some(reason) => c1 = c1.child(note(reason, cx)),
-                None if !self.files.is_empty() || !self.asis_repos.is_empty() => {
-                    c1 = c1.child(note("자료나 저장소를 고르지 않으면 연결된 자료실 문서와 AS-IS 저장소를 모두 분석합니다. 로컬 폴더는 연결되어 있으면 함께 분석합니다.", cx))
-                }
-                None => {}
+        if !self.asis_repos.is_empty() && self.expanded.contains("an-repos") {
+            let mut list = v_flex().gap_2().child(note("선택한 저장소만 분석합니다. 선택을 모두 해제하면 전체 저장소를 분석합니다.", cx));
+            for (ix, r) in self.asis_repos.iter().enumerate() {
+                let id = r.id.clone();
+                list = list.child(Checkbox::new(("an-repo", ix)).small().label(format!("{} ({})", r.path, r.branch)).checked(self.selected_repos.contains(&id)).on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                    if *checked { this.selected_repos.insert(id.clone()); } else { this.selected_repos.remove(&id); }
+                    cx.notify();
+                })));
             }
+            c1 = c1.child(div().id("an-repo-list").max_h(px(216.)).overflow_y_scroll().child(list));
+        }
+        if self.can_work && self.loaded {
+            let mut actions = ui::row().flex_wrap();
+            if let Some(reason) = self.analysis_block() {
+                actions = actions.child(note(reason, cx));
+            } else {
+                let btn = Button::new("run-analysis").small().icon(IconName::Search).label("분석 실행")
+                    .disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.run_analysis(cx)));
+                actions = actions.child(if stage == Stage::Analyze { btn.primary() } else { btn }).child(note("원본 코드는 변경하지 않습니다.", cx));
+            }
+            c1 = c1.child(actions);
         }
         if self.reports.len() > 1 {
-            let mut rep_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("분석 이력"));
-            for (ix, r) in self.reports.iter().take(8).enumerate() {
+            c1 = c1.child(ui::row().child(self.disclosure("report-history", format!("분석 이력 {}건", self.reports.len()), cx)));
+        }
+        if self.reports.len() > 1 && self.expanded.contains("report-history") {
+            let mut rep_row = v_flex().gap_1().items_start();
+            for (ix, r) in self.reports.iter().enumerate() {
                 let who = if r.user_name.is_empty() { String::new() } else { format!(" · {}", r.user_name) };
                 // 어느 커밋을 분석했는지(서버가 돌려준 원천, 없으면 이 컴퓨터가 기억해 둔 값)
                 let what = report_source(r, &self.sources).map(|s| format!(" · {}{}", source_label(s), if s.dirty { " · 변경 있음" } else { "" })).unwrap_or_default();
@@ -2656,7 +2640,7 @@ impl Render for AnalysisView {
                     cx.notify();
                 })));
             }
-            c1 = c1.child(rep_row);
+            c1 = c1.child(div().id("an-report-list").max_h(px(216.)).overflow_y_scroll().child(rep_row));
         }
         if let Some(rep) = self.reports.get(self.active_report) {
             c1 = c1.child(self.report_el(rep, cx));
@@ -2669,27 +2653,26 @@ impl Render for AnalysisView {
         let is_folder = self.is_folder();
         let has_design = self.has_design();
         let no_versions = self.no_versions();
-        let mut c2 = card("2. 새 설계 초안과 첫 버전(v0.1)", cx).child(note("분석 결과로 설계 원본(design/) 한 벌을 만듭니다: 설계 문서, 화면 시연, 호출 흐름, 구성도. 먼저 [초안 합성(미리보기)]로 무엇이 만들어지는지 보고, 그다음 폴더에 쓰십시오.", cx));
-        if self.loaded {
-            c2 = c2.child(div().text_sm().font_semibold().child(self.stage_hint(stage)));
-        }
-        c2 = c2.child(self.draft_target_el(cx));
+        let mut c2 = card("2. 설계 초안 · 첫 버전", cx).child(self.draft_target_el(cx));
         if self.can_work {
             let preview_block = self.preview_block_reason();
             let write_block = self.write_block_reason();
+            let can_version = is_folder && has_design && no_versions && !self.sample_design();
             let mut row = ui::row().flex_wrap();
-            let preview = Button::new("draft-preview").small().label("초안 합성(미리보기)").disabled(self.busy || preview_block.is_some()).on_click(cx.listener(|this, _, _, cx| this.preview_draft(false, cx)));
-            row = row.child(if stage == Stage::Preview { preview.primary() } else { preview });
-            if is_folder {
-                let write = Button::new("draft-apply-folder").small().label("폴더에 리빌드 초안 생성").disabled(self.busy || write_block.is_some() || self.confirm_force.is_some()).on_click(cx.listener(|this, _, _, cx| this.write_draft(cx)));
-                row = row.child(if stage == Stage::Write { write.primary() } else { write });
+            if preview_block.is_none() {
+                let preview = Button::new("draft-preview").small().icon(IconName::Eye).label("초안 미리보기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.preview_draft(false, cx)));
+                row = row.child(if stage == Stage::Preview { preview.primary() } else { preview });
+                if is_folder {
+                    let write = Button::new("draft-apply-folder").small().label("폴더에 초안 저장").disabled(self.busy || write_block.is_some() || self.confirm_force.is_some()).on_click(cx.listener(|this, _, _, cx| this.write_draft(cx)));
+                    row = row.child(if stage == Stage::Write { write.primary() } else { write });
+                }
             }
             // 예시 한 벌(분석 초안이 아님)로는 '첫 설계 초안'을 만들지 않는다. 먼저 분석 초안을 쓴다
-            if is_folder && has_design && no_versions && !self.sample_design() {
-                let version = Button::new("draft-snapshot-v01").small().label("초안으로 첫 버전(v0.1) 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_initial_version(cx)));
+            if can_version {
+                let version = Button::new("draft-snapshot-v01").small().label("첫 버전(v0.1) 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.create_initial_version(cx)));
                 row = row.child(if stage == Stage::Version { version.primary() } else { version });
             }
-            if is_folder && has_design {
+            if is_folder && has_design && preview_block.is_none() {
                 row = row.child(Switch::new("draft-force").label("다음 한 번 기존 design/ 덮어쓰기 허용").checked(self.force_overwrite).on_change(cx.listener(|this, v: &bool, _, cx| {
                     this.force_overwrite = *v;
                     if !*v {
@@ -2698,32 +2681,35 @@ impl Render for AnalysisView {
                     cx.notify();
                 })));
             }
-            c2 = c2.child(row);
-            if let Some(reason) = &preview_block {
-                if self.loaded {
-                    c2 = c2.child(note(reason.clone(), cx));
+            if preview_block.is_none() || can_version {
+                c2 = c2.child(row);
+            }
+            // 폴더 오류는 저장 위치에 이미 보인다.
+            if let Some(reason) = preview_block {
+                if !self.reports.is_empty() || (!has_design && self.loaded && self.running.is_none()) {
+                    c2 = c2.child(note(reason, cx));
                 }
-            } else if is_folder && let Some((reason, serious)) = &write_block {
-                c2 = c2.child(if *serious { div().text_sm().text_color(danger).child(reason.clone()) } else { note(reason.clone(), cx) });
+            } else if is_folder && let Some((reason, false)) = write_block {
+                c2 = c2.child(note(reason, cx));
             }
         }
         if let Some(diff) = &self.confirm_force {
             c2 = c2.child(self.force_confirm_el(diff, cx));
         }
         if has_design {
-            let review = Button::new("draft-open-review").small().label("설계 검토에서 바로 보기").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review"))));
-            c2 = c2.child(ui::row().flex_wrap().child(if stage == Stage::Review { review.primary() } else { review }).child(Button::new("draft-open-work").small().ghost().label("설계 작업으로 이동").on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("work"))))));
+            let review = Button::new("draft-open-review").small().icon(IconName::ArrowRight).label(menu_label("review")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review"))));
+            c2 = c2.child(ui::row().flex_wrap().child(if stage == Stage::Review { review.primary() } else { review }).child(Button::new("draft-open-work").small().ghost().label(menu_label("work")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("work"))))));
         }
         if let Some(draft) = &self.draft {
             let prompt = draft.ai_prompt.clone();
-            let export = Button::new("draft-export").small().label("로컬 폴더에 초안 파일 내보내기").on_click(cx.listener(|this, _, window, cx| this.export_draft_to_folder(window, cx)));
+            let export = Button::new("draft-export").small().label("초안 내보내기").on_click(cx.listener(|this, _, window, cx| this.export_draft_to_folder(window, cx)));
             c2 = c2.child(self.draft_preview_el(draft, cx)).child(
                 ui::row()
                     .flex_wrap()
                     .child(if stage == Stage::Write && !is_folder { export.primary() } else { export })
-                    .child(Button::new("draft-copy-ai").small().ghost().label("AI 고도화 지시문 복사").on_click(cx.listener(move |this, _, _, cx| {
+                    .child(Button::new("draft-copy-ai").small().ghost().label("AI 지시문 복사").on_click(cx.listener(move |this, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(prompt.clone()));
-                        this.notice = Some(format!("AI 고도화 지시문을 복사했습니다. [{}]의 직접 지시에 붙여 넣어 실행하십시오.", menu_label("work")));
+                        this.notice = Some(format!("AI 지시문을 복사했습니다. [{}]의 직접 지시에 붙여 넣으세요.", menu_label("work")));
                         cx.notify();
                     }))),
             );
@@ -2732,7 +2718,7 @@ impl Render for AnalysisView {
                 c2 = c2.child(
                     ui::row()
                         .flex_wrap()
-                        .child(div().text_sm().text_color(danger).child(format!("이 컴퓨터에 쓸 수 있는 코드 에이전트가 없어 [{}]에서 AI에게 맡길 수 없습니다. 왼쪽 아래 [사용자 이름 · 설정] → [{}]에서 설치를 확인하십시오.", menu_label("work"), crate::app::LOCAL_AGENTS_LABEL)))
+                        .child(div().text_sm().text_color(danger).child(format!("[{}]에서 실행하려면 [{}]에서 에이전트 설치를 확인해 주세요.", menu_label("work"), crate::app::LOCAL_AGENTS_LABEL)))
                         .child(Button::new("draft-open-agents").xsmall().label(format!("{} 열기", crate::app::LOCAL_AGENTS_LABEL)).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("local-agents"))))),
                 );
             }
@@ -2761,30 +2747,46 @@ impl Render for AnalysisView {
         page = page.child(c2);
 
         // 카드 3: 구현 계약
-        let mut c3 = card("3. 구현 계약 뽑기 (OpenAPI 3.1 · DDL · 인수 시나리오 · 권한표)", cx);
-        let mut ver_row = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("대상 버전"));
+        let mut c3 = card("3. 구현 계약", cx);
+        if self.status.is_some() && !has_design && no_versions && self.spec.is_none() && self.pending_export.is_none() {
+            return page.child(c3.child(note("설계 초안을 저장하면 OpenAPI, DDL, 인수 시나리오와 권한표를 만들 수 있습니다.", cx)));
+        }
+        let mut ver_row = ui::row().flex_wrap().child(div().text_sm().text_color(muted).child("대상 버전"));
         let mut versions = vec!["work".to_string()];
         if let Some(st) = &self.status {
-            for v in st.versions.iter().rev().take(10) {
-                versions.push(v.id.clone());
-            }
+            versions.extend(st.versions.iter().rev().map(|v| v.id.clone()));
         }
-        for (ix, v) in versions.into_iter().enumerate() {
-            let selected = self.spec_version == v;
-            let label = if v == "work" { "작업본(design/)".to_string() } else { v.clone() };
-            ver_row = ver_row.child(Button::new(("spec-ver", ix)).xsmall().label(label).selected(selected).on_click(cx.listener(move |this, _, _, cx| {
-                this.spec_version = v.clone();
-                cx.notify();
-            })));
-        }
+        let label = |v: &str| if v == "work" { "작업본".to_string() } else { v.to_string() };
         if !self.loaded {
-            ver_row = ver_row.child(div().text_xs().text_color(muted).child("버전 목록을 불러오는 중…"));
+            ver_row = ver_row.child(note("불러오는 중…", cx));
+        } else if versions.len() == 1 {
+            ver_row = ver_row.child(div().text_sm().child(label(&self.spec_version)));
+        } else {
+            let view = cx.weak_entity();
+            let selected = self.spec_version.clone();
+            let locked = self.busy || self.pending_export.as_ref().is_some_and(|p| p.kind == ExportKind::Spec);
+            ver_row = ver_row.child(Button::new("spec-ver").small().icon(IconName::ChevronsUpDown).label(label(&selected)).disabled(locked)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for v in &versions {
+                        let view = view.clone();
+                        let version = v.clone();
+                        menu = menu.item(PopupMenuItem::new(label(v)).checked(*v == selected).on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |this, cx| {
+                                if !this.busy && this.spec_version != version {
+                                    this.spec_version = version.clone();
+                                    // 다른 버전의 미리보기와 내보내기를 남기지 않는다.
+                                    this.spec = None;
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    menu.scrollable(true)
+                }));
         }
-        c3 = c3.child(ver_row).child(
-            ui::row()
-                .child(Button::new("load-spec").small().primary().label(if self.busy { "생성 중" } else { "구현 계약 뽑기" }).disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.load_spec(cx))))
-                .children(self.spec.is_some().then(|| Button::new("export-spec").small().label("폴더에 내보내기").on_click(cx.listener(|this, _, window, cx| this.export_spec(window, cx))))),
-        );
+        c3 = c3.child(ver_row
+            .child(Button::new("load-spec").small().label("구현 계약 생성").disabled(!self.loaded || self.busy).on_click(cx.listener(|this, _, _, cx| this.load_spec(cx))))
+            .children(self.spec.is_some().then(|| Button::new("export-spec").small().icon(IconName::FolderOpen).label("폴더에 내보내기").on_click(cx.listener(|this, _, window, cx| this.export_spec(window, cx))))));
         c3 = c3.children(self.export_panel(ExportKind::Spec, cx));
         if let Some(spec) = &self.spec {
             let cov = &spec.coverage;

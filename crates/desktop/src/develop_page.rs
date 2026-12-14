@@ -22,10 +22,11 @@ use feedev_core::{
     },
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
     switch::Switch,
     v_flex,
 };
@@ -417,10 +418,10 @@ pub fn parity_label(pct: u32) -> String {
 // ---- 동작 비교(같은 요청을 기존·새 시스템에 나란히 보내 견줌) -----------------------------------------
 
 /// 동작 비교 카드의 제목
-const EQUIVALENCE_TITLE: &str = "4. 동작 비교 · 기존 시스템과 같은 응답인지";
+const EQUIVALENCE_TITLE: &str = "4. 동작 비교";
 
 /// 동작 비교가 무엇을 세는지(이름 대조 이관률과 다르다)
-pub const EQUIVALENCE_BASIS: &str = "같은 요청을 기존 시스템(AS-IS)과 새 시스템(TO-BE)에 나란히 보내 응답(상태·필드·값)을 견준 결과입니다. 'AS-IS 경로·테이블 이관률'은 이름이 같은지만 보고, 이 동작 비교 통과율은 응답이 같은지로 따로 셉니다.";
+pub const EQUIVALENCE_BASIS: &str = "'AS-IS 경로·테이블 이관률'은 이름이 같은지만 확인합니다. 동작 비교는 응답 상태·필드·값의 일치율을 따로 셉니다.";
 
 /// 동작 비교 결과가 있는 API 수(같음 · 다름 · 오류)
 fn equivalence_checked(s: &EquivalenceSummary) -> u32 {
@@ -489,13 +490,13 @@ pub fn equivalence_error_text(err: &str) -> String {
 /// 동작 비교 칸(AS-IS·TO-BE 주소 칸과 [나란히 비교]·[이 버전의 모든 API 비교])까지 가는 길.
 /// 그 칸은 [백엔드 API]에서 API를 열고 실행 탭에서 실호출을 골라야 나온다(설계 검토를 열면 처음에는 계약 Mock 실행이다)
 pub fn compare_path() -> String {
-    format!("[{}] → 위쪽 [내부용] 보기와 [백엔드 API] → API 하나 고르기 → [실행 · Drift 검증] 탭 → [⚡ 로컬 백엔드 실호출]", menu_label("review"))
+    format!("[{}] → [내부용] → [백엔드 API] → API 선택 → [실행] → [실호출]", menu_label("review"))
 }
 
-/// [설계 검토에서 나란히 비교 열기] 옆에 둘 길 안내. 다음 할 일(`equivalence_next_step`)이 이미 길을 알리면(아직 견준 적이 없을 때) 없다
+/// [설계 검토 열기] 옆에 둘 길 안내. 다음 할 일(`equivalence_next_step`)이 이미 길을 알리면(아직 견준 적이 없을 때) 없다
 pub fn compare_path_note(s: Option<&EquivalenceSummary>) -> Option<String> {
     let told = s.is_some_and(|s| equivalence_checked(s) == 0 && s.total > 0);
-    (!told).then(|| format!("동작 비교 칸 가는 길: {}", compare_path()))
+    (!told).then(compare_path)
 }
 
 /// 동작 비교 카드의 다음 할 일. `local_server` 는 이 컴퓨터의 FEEDEV 서버에 붙어 있는지다.
@@ -505,7 +506,7 @@ pub fn equivalence_next_step(s: &EquivalenceSummary, local_server: bool) -> Stri
     let place = if local_server {
         "두 서버 모두 이 컴퓨터에서 떠 있어야 합니다"
     } else {
-        "요청은 FEEDEV 서버가 보내므로 두 주소는 서버 컴퓨터에서 도는 서버(127.0.0.1)여야 하고, 팀 서버에서는 서버 관리자가 실호출을 허용해야 합니다. 막혀 있으면 그 칸에 까닭이 보입니다"
+        "서버 컴퓨터에서 두 시스템을 실행하고 서버 관리자가 실호출을 허용해야 합니다. 차단 사유는 실호출 화면에 표시됩니다"
     };
     let checked = equivalence_checked(s);
     if checked == 0 && s.total == 0 {
@@ -513,7 +514,7 @@ pub fn equivalence_next_step(s: &EquivalenceSummary, local_server: bool) -> Stri
     }
     if checked == 0 {
         return format!(
-            "아직 동작 비교 결과가 없습니다. {}을 차례로 고르면 'AS-IS 주소(기존 시스템)'·'TO-BE 주소(새 시스템)' 칸이 나옵니다. 두 칸에 기존 시스템과 새 시스템의 주소를 적은 뒤 [이 버전의 모든 API 비교]를 누르십시오({place}).",
+            "{}에서 AS-IS와 TO-BE 주소를 입력하고 [이 버전의 모든 API 비교]를 실행하세요. {place}.",
             compare_path()
         );
     }
@@ -574,7 +575,7 @@ fn no_code_repo_error(err: &str) -> bool {
 
 /// 서버에 개발 코드 저장소가 없을 때의 안내. 이 화면의 단추 이름으로 쓴다
 fn no_code_repo_hint() -> String {
-    format!("서버에 연결된 개발 코드 저장소가 없어 [서버 코드 저장소 추적]은 쓸 수 없습니다. [{}]에서 개발 코드 저장소를 연결하거나 [로컬 코드 추적·어긋남 검사]를 쓰십시오.", menu_label("repos"))
+    format!("서버에서 추적하려면 [{}]에서 개발 코드를 연결하세요.", menu_label("repos"))
 }
 
 /// AI 구현 뒤 태스크에 남길 메모. 검증 결과 낱말은 `PipelineOutcome::verify_label` 을 쓴다.
@@ -627,7 +628,7 @@ pub fn task_result(note: &str) -> TaskResult {
     r
 }
 
-/// 태스크 줄의 [검증만 실행]을 그 태스크의 변경을 담지 않은 가지에서 눌렀을 때의 안내
+/// 태스크 [상세]의 [검증만 실행]을 그 태스크의 변경을 담지 않은 가지에서 눌렀을 때의 안내
 pub fn not_included_message(t: &ImplTaskRecord) -> String {
     let branch = if t.branch.is_empty() { String::new() } else { format!("(작업 가지 {})", t.branch) };
     format!("지금 가지에는 {}의 변경{branch}이 없어 검증하지 않았습니다. 그 태스크의 가지로 옮긴(git checkout) 뒤 다시 누르십시오", t.task_key)
@@ -964,6 +965,8 @@ pub struct DevelopView {
     diff_preview: Option<DiffAndTasksResponse>,
     tasks: Vec<ImplTaskRecord>,
     task_filter: Option<&'static str>,
+    task_details: Option<String>,
+    ai_settings_open: bool,
     test_runs: Vec<TestRunRecord>,
     expanded_run: Option<String>,
     /// 맥락 조각을 펼친 태스크
@@ -1167,11 +1170,13 @@ impl DevelopView {
             loaded: false,
             load_seq: 0,
             design_versions: vec!["work".into()],
-            from_ver: cx.new(|cx| InputState::new(window, cx).placeholder("기준 버전(비우면 전체 신규)")),
-            to_ver: cx.new(|cx| InputState::new(window, cx).placeholder("대상 버전(비우면 작업본)").default_value("work")),
+            from_ver: cx.new(|cx| InputState::new(window, cx).placeholder("전체 신규")),
+            to_ver: cx.new(|cx| InputState::new(window, cx).placeholder("작업본 또는 최신 버전").default_value("work")),
             diff_preview: None,
             tasks: Vec::new(),
             task_filter: None,
+            task_details: None,
+            ai_settings_open: false,
             test_runs: Vec::new(),
             expanded_run: None,
             expanded_ctx: None,
@@ -1182,7 +1187,7 @@ impl DevelopView {
             model_picker,
             _picker_sub,
             agent: None,
-            verify_cmd: cx.new(|cx| InputState::new(window, cx).placeholder("예: mvn -q test · gradle test · npm test · cargo test · pytest").default_value(default_cmd)),
+            verify_cmd: cx.new(|cx| InputState::new(window, cx).placeholder("예: npm test").default_value(default_cmd)),
             verify_hint: suggestion.as_ref().map(|(_, why)| why.clone()),
             verify_suggested: suggestion.map(|(cmd, _)| cmd),
             verify_tried: None,
@@ -1271,7 +1276,7 @@ impl DevelopView {
                         if st.has_design {
                             vers.push("work".into());
                         }
-                        for v in st.versions.iter().rev().take(10) {
+                        for v in st.versions.iter().rev() {
                             vers.push(v.id.clone());
                         }
                         if !vers.is_empty() {
@@ -1413,7 +1418,7 @@ impl DevelopView {
             this.busy = false;
             match res {
                 Ok(d) => {
-                    this.notice = Some(format!("설계 차이: 추가 {} · 수정 {} · 삭제 {} → 예상 태스크 {}건", d.diff.added, d.diff.modified, d.diff.removed, d.tasks.len()));
+                    this.notice = None;
                     this.diff_preview = Some(d);
                 }
                 Err(err) => this.error = Some(err),
@@ -1467,7 +1472,7 @@ impl DevelopView {
         });
     }
 
-    /// [검증 명령만 실행]. `task` 를 주면(태스크 줄의 [검증만 실행]) 그 태스크의 설계 번호로 시험 기록을 남긴다.
+    /// [검증 명령만 실행]. `task` 를 주면(태스크 [상세]의 [검증만 실행]) 그 태스크의 설계 번호로 시험 기록을 남긴다.
     /// 추적은 번호를 이은 통과 기록만 '시험으로 확인'으로 세므로, 잇지 않은 기록은 그렇다고 알린다
     fn run_verify_only(&mut self, task: Option<ImplTaskRecord>, cx: &mut Context<Self>) {
         let Some(code_root) = self.code_folder.clone().filter(|p| p.is_dir()) else {
@@ -1517,7 +1522,7 @@ impl DevelopView {
                 );
                 let link = match (&task, &recorded) {
                     (_, Err(err)) => format!(" · 시험 기록을 서버에 남기지 못했습니다: {err}"),
-                    (None, Ok(_)) => " · 어느 태스크에도 잇지 않은 기록이라 추적의 '시험으로 확인'에는 세지 않습니다. 태스크 줄의 [검증만 실행]은 그 태스크의 설계 번호로 남깁니다".to_string(),
+                    (None, Ok(_)) => " · 어느 태스크에도 잇지 않은 기록이라 추적의 '시험으로 확인'에는 세지 않습니다. 태스크 [상세]의 [검증만 실행]은 그 태스크의 설계 번호로 남깁니다".to_string(),
                     (Some(t), Ok(_)) if t.refs.is_empty() => format!(" · {}에 설계 번호가 없어 요구사항에 잇지 못했습니다", t.task_key),
                     (Some(t), Ok(_)) => format!(" · {}의 설계 번호 {}로 남겼습니다", t.task_key, t.refs.join(", ")),
                 };
@@ -1801,7 +1806,7 @@ impl DevelopView {
                     Ok((prompt, note, warning)) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(prompt));
                         let done = format!(
-                            "{key} 구현 지시문을 복사했습니다. 맥락 파일(.feedev/task-context.json{note})을 코드 폴더에 두었습니다. 다른 도구에서 이 코드 폴더를 열고 붙여 넣으십시오. 끝나면 태스크 줄의 [검증만 실행]으로 시험 기록을 남기십시오."
+                            "{key} 구현 지시문을 복사했습니다. 맥락 파일(.feedev/task-context.json{note})을 코드 폴더에 두었습니다. 다른 도구에서 이 코드 폴더를 열고 붙여 넣으십시오. 끝나면 태스크 [상세]의 [검증만 실행]으로 시험 기록을 남기십시오."
                         );
                         match warning {
                             // 복사는 했지만, 둔 파일에 걸리는 값이 있으면 오류 띠로 먼저 알린다
@@ -1977,12 +1982,43 @@ impl DevelopView {
     }
 }
 
+impl DevelopView {
+    /// 직접 입력과 목록 선택을 함께 지원한다. 기준을 비우면 설계 전체가 신규다.
+    fn version_field(&self, target: bool, cx: &App) -> Div {
+        let (id, label, input) = if target { ("dev-to", "대상 버전", &self.to_ver) } else { ("dev-from", "기준 버전", &self.from_ver) };
+        let field_state = input.clone();
+        let mut versions = self.design_versions.clone();
+        if !target {
+            versions.insert(0, String::new());
+        }
+        let button = Button::new(id).xsmall().ghost().icon(IconName::ChevronDown).tooltip(format!("{label} 선택")).accessibility_label(format!("{label} 선택"));
+        let choose = button.dropdown_menu(move |menu, _, cx| {
+            let current = field_state.read(cx).value();
+            let mut menu = menu.scrollable(true);
+            for version in &versions {
+                let value = version.clone();
+                let state = field_state.clone();
+                let name = match version.as_str() {
+                    "" => "전체 신규",
+                    "work" => "작업본 (work)",
+                    other => other,
+                };
+                menu = menu.item(PopupMenuItem::new(name.to_string()).checked(current.trim() == version).on_click(move |_, window, cx| {
+                    state.update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+                }));
+            }
+            menu
+        });
+        div().w(px(188.)).child(field(label, Input::new(input).aria_label(label).suffix(choose), cx))
+    }
+}
+
 impl Render for DevelopView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let danger = cx.theme().danger;
-        let mut page = ui::page("develop", menu_label("develop"), cx).child(note("확정된 설계에서 바뀐 곳으로 구현 태스크를 만들고, AI에게 맡겨 구현·시험하며 설계·코드·시험이 서로 맞는지 확인합니다.", cx));
+        let mut page = ui::page("develop", menu_label("develop"), cx);
         if let Some(err) = &self.error {
             page = page.child(error_banner(err, cx));
         }
@@ -1998,31 +2034,26 @@ impl Render for DevelopView {
         let dialog_open = self.pending_run.is_some() || self.pending_discard.is_some();
 
         // 카드 1: 시맨틱 Diff → 구현 태스크
-        let mut quick_ver = h_flex().gap_1().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("대상 버전 빠른 선택"));
-        for (ix, v) in self.design_versions.iter().enumerate() {
-            let v_clone = v.clone();
-            let label = if v == "work" { "작업본(work)".to_string() } else { v.clone() };
-            quick_ver = quick_ver.child(Button::new(("dev-to-ver", ix)).xsmall().ghost().label(label).on_click(cx.listener(move |this, _, window, cx| {
-                this.to_ver.update(cx, |s, cx| s.set_value(v_clone.clone(), window, cx));
-                cx.notify();
-            })));
-        }
-        let mut c1 = card("1. 바뀐 설계 → 구현 태스크", cx)
-            .child(quick_ver)
-            .child(h_flex().gap_3().items_end().child(div().w(px(180.)).child(field("기준 버전(from)", Input::new(&self.from_ver), cx))).child(div().w(px(180.)).child(field("대상 버전(to)", Input::new(&self.to_ver), cx))))
-            .child(
-                ui::row()
-                    .child(Button::new("diff-preview").small().label("설계 차이 미리보기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.preview_diff(cx))))
-                    .child(Button::new("gen-tasks").small().primary().label("구현 태스크 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.generate_tasks(cx)))),
-            );
+        let mut c1 = card("1. 설계 변경 사항", cx).child(
+            h_flex()
+                .gap_2()
+                .items_end()
+                .flex_wrap()
+                .child(self.version_field(false, cx))
+                .child(self.version_field(true, cx))
+                .child(Button::new("diff-preview").small().label("차이 미리보기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.preview_diff(cx))))
+                .child(Button::new("gen-tasks").small().primary().label("구현 태스크 만들기").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.generate_tasks(cx)))),
+        );
         if let Some(dp) = &self.diff_preview {
             c1 = c1.child(
                 h_flex()
                     .gap_2()
+                    .flex_wrap()
+                    .child(note(pair_label(&dp.diff.from_label, &dp.diff.to_label), cx))
                     .child(chip(format!("추가 {}", dp.diff.added), cx))
                     .child(chip(format!("수정 {}", dp.diff.modified), cx))
                     .child(chip(format!("삭제 {}", dp.diff.removed), cx))
-                    .child(chip(format!("태스크 {}건", dp.tasks.len()), cx)),
+                    .child(chip(format!("예상 태스크 {}건", dp.tasks.len()), cx)),
             );
             for e in dp.diff.entries.iter().take(12) {
                 c1 = c1.child(div().text_xs().child(format!("· [{}] {} {} — {}", e.change, e.id, e.label, e.summary)));
@@ -2031,21 +2062,26 @@ impl Render for DevelopView {
         page = page.child(c1);
 
         // 카드 2: 코드 저장소 · AI 구현 파이프라인
-        let mut c2 = card("2. 코드 폴더 · AI 구현과 검증", cx);
-        let code_label = self.code_folder.as_ref().map(|p| format!("로컬 코드 폴더: {}", p.display())).unwrap_or_else(|| "로컬 코드 폴더가 아직 연결되지 않았습니다.".into());
+        let mut c2 = card("2. 구현과 검증", cx);
+        let code_label = self.code_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "AI 구현과 검증을 시작하려면 코드 폴더를 연결하세요.".into());
         let cmd_now = self.verify_cmd.read(cx).value().trim().to_string();
-        c2 = c2.child(div().text_sm().text_color(muted).child(code_label));
+        // 실행 중이거나 확인 창이 열렸으면 폴더를 바꾸지 않는다.
+        c2 = c2.child(
+            ui::row()
+                .child(Button::new("pick-code").small().icon(IconName::FolderOpen).label("로컬 코드 폴더 고르기").disabled(dialog_open || running.is_some()).on_click(cx.listener(|this, _, window, cx| this.pick_code_folder(window, cx))))
+                .child(div().flex_1().min_w_0().text_sm().text_color(muted).child(code_label)),
+        );
         // 작업 가지로 나눌 수 있는지 미리 보인다
         if let Some(git) = &self.git {
             let mut git_row = h_flex().gap_2().items_center().flex_wrap();
             if !git.repo {
-                git_row = git_row.child(chip("Git 저장소 아님", cx)).child(div().text_xs().text_color(danger).child("태스크마다 작업 가지로 나눌 수 없어 AI가 바꾼 파일을 앱에서 되돌릴 수 없습니다. 먼저 git init 하거나 복사본에서 하십시오."));
+                git_row = git_row.child(chip("Git 저장소 아님", cx)).child(div().text_xs().text_color(danger).child("앱에서 AI 변경을 되돌릴 수 없습니다. 먼저 git init을 실행하거나 복사본을 사용하세요."));
             } else {
                 git_row = git_row.child(chip(format!("Git 가지: {}", git.branch), cx));
                 if git.dirty > 0 {
                     git_row = git_row.child(chip(format!("커밋하지 않은 변경 {}개", git.dirty), cx)).child(div().text_xs().text_color(danger).child(DIRTY_HINT));
                 } else {
-                    git_row = git_row.child(div().text_xs().text_color(muted).child("태스크마다 feedev/task-… 가지를 만들어 그 위에서 일합니다."));
+                    git_row = git_row.child(div().text_xs().text_color(muted).child("태스크마다 feedev/task-… 가지를 만듭니다."));
                 }
             }
             c2 = c2.child(git_row);
@@ -2055,14 +2091,14 @@ impl Render for DevelopView {
                 .gap_2()
                 .items_end()
                 .flex_wrap()
-                // 확인 창이 떠 있는 동안에는 확인한 폴더·명령을 바꾸지 않는다. 이 폴더에서 구현이 도는 동안에도 폴더를 바꾸지 않는다(진행과 [멈추기]를 놓치지 않게)
-                .child(Button::new("pick-code").small().label("로컬 코드 폴더 고르기").disabled(dialog_open || running.is_some()).on_click(cx.listener(|this, _, window, cx| this.pick_code_folder(window, cx))))
-                .child(div().w(px(280.)).child(field("검증 명령(테스트/빌드)", Input::new(&self.verify_cmd).disabled(dialog_open), cx)))
+                .child(div().w(px(320.)).child(field("검증 명령", Input::new(&self.verify_cmd).aria_label("검증 명령").disabled(dialog_open), cx)))
                 .child(
                     Button::new("run-verify-only")
                         .small()
                         .ghost()
+                        .icon(IconName::Play)
                         .label("검증 명령만 실행")
+                        .tooltip("태스크와 연결하지 않고 현재 폴더에서 실행")
                         .disabled(self.busy || self.code_folder.is_none() || running.is_some() || folder_busy.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.run_verify_only(None, cx))),
                 ),
@@ -2072,64 +2108,76 @@ impl Render for DevelopView {
         {
             c2 = c2.child(note(format!("검증 명령 제안: {hint}"), cx));
         }
-        if cmd_now.is_empty() {
-            c2 = c2.child(div().text_xs().text_color(danger).child("검증 명령이 비어 있으면 AI가 만든 코드를 시험하지 않고 '리뷰 대기(검증 안 함)'로 둡니다."));
+        if cmd_now.is_empty() && self.code_folder.is_some() {
+            c2 = c2.child(div().text_xs().text_color(danger).child("검증 명령이 없으면 AI 구현 후 '리뷰 대기(검증 안 함)'로 남습니다."));
         } else {
             match &self.verify_tried {
-                Some((tried, true)) if *tried == cmd_now => c2 = c2.child(note("이 검증 명령이 이 폴더에서 도는 것을 확인했습니다.", cx)),
-                Some((tried, false)) if *tried == cmd_now => c2 = c2.child(div().text_xs().text_color(danger).child("마지막 [검증 명령만 실행]이 실패했습니다. 명령이 맞는지 먼저 확인하십시오(틀린 명령으로 맡기면 AI가 그 오류를 고치려 듭니다).")),
-                _ if self.code_folder.is_some() => c2 = c2.child(note("처음 맡기기 전에 [검증 명령만 실행]으로 이 명령이 이 폴더에서 도는지 확인하십시오. 태스크 줄의 [검증만 실행]은 그 태스크의 설계 번호로 시험 기록을 남깁니다.", cx)),
+                Some((tried, true)) if *tried == cmd_now => c2 = c2.child(note("이 폴더에서 검증 명령 실행을 확인했습니다.", cx)),
+                Some((tried, false)) if *tried == cmd_now => c2 = c2.child(div().text_xs().text_color(danger).child("검증에 실패했습니다. AI가 명령 오류까지 수정하려 할 수 있으니 먼저 명령을 확인하세요.")),
+                _ if self.code_folder.is_some() => c2 = c2.child(note("태스크에 시험 기록을 남기려면 해당 태스크의 [상세]에서 [검증만 실행]을 선택하세요.", cx)),
                 _ => {}
             }
         }
-        // 코딩 에이전트 · 모델 · 추론 강도는 인라인 모델 선택기에서 고른다(에이전트를 찾는 동안에는 선택기가 '탐지 중'을 보인다).
-        // 확인 창이 떠 있는 동안에는 확인한 것을 바꾸지 않게 선택기 대신 고른 것을 보인다
-        if self.pending_run.is_some() {
-            c2 = c2.child(h_flex().gap_2().flex_wrap().items_center().child(div().text_xs().text_color(muted).child("코딩 에이전트")).child(chip(self.model_picker.read(cx).summary(), cx)));
+        let picker = self.model_picker.read(cx);
+        let no_agent = picker.scanned() && picker.selected_agent().is_none();
+        let agent = if !picker.scanned() {
+            "에이전트 확인 중…".into()
+        } else if picker.is_overridden() {
+            format!("{} (이 작업만 적용)", picker.summary())
         } else {
-            c2 = c2.child(self.model_picker.clone());
-        }
-        let no_agent = {
-            let picker = self.model_picker.read(cx);
-            picker.scanned() && picker.selected_agent().is_none()
+            picker.summary()
         };
+        let mut settings = ui::row().flex_wrap().child(
+            Button::new("dev-ai-settings")
+                .small()
+                .ghost()
+                .icon(if self.ai_settings_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                .label("AI 설정")
+                .toggled(self.ai_settings_open)
+                .tooltip("에이전트, 모델, 재시도 설정")
+                .disabled(dialog_open)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_settings_open = !this.ai_settings_open;
+                    cx.notify();
+                })),
+        );
+        if !self.ai_settings_open || dialog_open {
+            settings = settings.child(note(format!("{agent} · 자동 재시도 {}회", self.max_retries), cx));
+        }
         if no_agent {
-            // 실제 메뉴 이름으로 안내하고, 그 화면으로 바로 가는 단추를 둔다
+            settings = settings
+                .child(note("지시문을 복사해 다른 도구에서 실행할 수 있습니다.", cx))
+                .child(Button::new("dev-open-agents").xsmall().label(crate::app::LOCAL_AGENTS_LABEL).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("local-agents")))));
+        }
+        c2 = c2.child(settings);
+        if self.ai_settings_open && !dialog_open {
+            // 선택기 자체는 유지해 다시 펼쳤을 때 검색어와 모델 선택을 보존한다.
+            let mut retry_row = ui::row().child(note("실패 시 자동 재시도", cx));
+            for n in [0usize, 1, 2] {
+                retry_row = retry_row.child(Button::new(("retry", n)).xsmall().label(format!("{n}회")).selected(self.max_retries == n).on_click(cx.listener(move |this, _, _, cx| {
+                    this.max_retries = n;
+                    cx.notify();
+                })));
+            }
+            c2 = c2.child(self.model_picker.clone()).child(retry_row);
+            if self.loaded && self.latest_analysis.is_none() {
+                c2 = c2.child(note(format!("[{}]에서 코드를 분석하면 결과를 AI에 전달할 수 있습니다.", menu_label("analysis")), cx));
+            }
+        }
+        // 외부로 전달할 분석 결과는 설정을 접어도 확인하고 끌 수 있다.
+        if let Some(rep) = &self.latest_analysis {
             c2 = c2.child(
                 ui::row()
                     .flex_wrap()
-                    .child(note("설치된 코딩 에이전트가 없으면 태스크의 [지시문 복사]로 다른 도구에 넘길 수 있습니다.", cx))
-                    .child(Button::new("dev-open-agents").xsmall().label(format!("{} 열기", crate::app::LOCAL_AGENTS_LABEL)).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("local-agents"))))),
+                    .child(Switch::new("dev-pass-analysis").label(PASS_ANALYSIS_LABEL).checked(self.pass_analysis).disabled(dialog_open).on_change(cx.listener(|this, v: &bool, _, cx| {
+                        this.pass_analysis = *v;
+                        cx.notify();
+                    })))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "{} 분석 · AI 구현과 지시문 복사 시 위험·API·테이블·코드 위치를 .feedev/context/analysis.md에 저장합니다. 끄면 지난 요약을 삭제합니다.",
+                        crate::analysis_page::local_time(&rep.created_at)
+                    ))),
             );
-        }
-        let mut retry_row = h_flex().gap_1().items_center().child(div().text_xs().text_color(muted).child("실패 시 자동 재시도"));
-        for n in [0usize, 1, 2] {
-            retry_row = retry_row.child(Button::new(("retry", n)).xsmall().label(format!("{n}회")).selected(self.max_retries == n).disabled(self.pending_run.is_some()).on_click(cx.listener(move |this, _, _, cx| {
-                this.max_retries = n;
-                cx.notify();
-            })));
-        }
-        c2 = c2.child(retry_row);
-        // 분석 결과를 AI 맥락으로 넘긴다
-        match &self.latest_analysis {
-            Some(rep) => {
-                c2 = c2.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .flex_wrap()
-                        .child(Switch::new("dev-pass-analysis").label(PASS_ANALYSIS_LABEL).checked(self.pass_analysis).disabled(dialog_open).on_change(cx.listener(|this, v: &bool, _, cx| {
-                            this.pass_analysis = *v;
-                            cx.notify();
-                        })))
-                        .child(div().text_xs().text_color(muted).child(format!(
-                            "{} 분석 · 위험·API·테이블·기존 코드 위치를 [AI 구현+검증]·[지시문 복사] 때 .feedev/context/analysis.md로 씁니다(끄면 지난 요약을 지웁니다)",
-                            crate::analysis_page::local_time(&rep.created_at)
-                        ))),
-                );
-            }
-            None if self.loaded => c2 = c2.child(note(format!("AI 맥락으로 넘길 분석 결과가 없습니다. [{}]에서 기존 코드를 먼저 분석하면 위험과 API 목록을 함께 넘길 수 있습니다.", menu_label("analysis")), cx)),
-            None => {}
         }
         if let Some(r) = &running {
             // 진행 띠('구현 중 · 경과 · 지금 하는 일 · [멈추기]')와 흐르는 출력
@@ -2137,14 +2185,11 @@ impl Render for DevelopView {
         } else if let Some(other) = &folder_busy {
             c2 = c2.child(div().text_sm().text_color(danger).child(agents::busy_message(other)));
         }
-        if self.code_folder.is_none() {
-            c2 = c2.child(note("로컬 코드 폴더를 고르면 [AI 구현+검증]과 [검증 명령만 실행] 버튼이 활성화되고, [지시문 복사]가 맥락 파일을 그 폴더에 둡니다.", cx));
-        }
 
         if !self.loaded {
             c2 = c2.child(note("구현 태스크를 불러오는 중…", cx));
         } else if self.tasks.is_empty() {
-            c2 = c2.child(note("아직 만든 구현 태스크가 없습니다. 위에서 [구현 태스크 만들기]를 누르십시오.", cx));
+            c2 = c2.child(note("위에서 설계 버전을 선택하고 구현 태스크를 만드세요.", cx));
         } else {
             let mut filter_row = h_flex().gap_1().flex_wrap().items_center().child(
                 Button::new("tf-all").xsmall().label(format!("전체 {}", self.tasks.len())).selected(self.task_filter.is_none()).on_click(cx.listener(|this, _, _, cx| {
@@ -2180,20 +2225,11 @@ impl Render for DevelopView {
                     shown += 1;
                     let task_clone = t.clone();
                     let task_copy = t.clone();
-                    let task_verify = t.clone();
-                    let id_done = t.id.clone();
-                    let id_reset = t.id.clone();
-                    let id_ctx = t.id.clone();
                     let unmet = unmet_deps(t, &group);
-                    let deps = if t.depends_on.is_empty() {
-                        String::new()
-                    } else if unmet.is_empty() {
-                        format!(" · 선행 완료({})", t.depends_on.join(", "))
-                    } else {
-                        format!(" · 선행 대기({})", unmet.join(", "))
-                    };
                     let is_running_here = running_task.as_deref() == Some(t.id.as_str());
                     let ctx_open = self.expanded_ctx.as_deref() == Some(t.id.as_str());
+                    let details_open = self.task_details.as_deref() == Some(t.id.as_str());
+                    let id_details = t.id.clone();
                     // 같은 폴더에서 다른 실행이 돌거나 이 태스크가 진행 중이면 맡기지 않는다
                     let cannot_run = self.busy || dialog_open || running.is_some() || folder_busy.is_some() || t.status == "running" || self.code_folder.is_none() || self.agent.is_none();
                     let folder_taken = running.is_some() || folder_busy.is_some();
@@ -2207,34 +2243,62 @@ impl Render for DevelopView {
                                 .gap_2()
                                 .items_center()
                                 .flex_wrap()
-                                .child(chip(t.task_key.clone(), cx))
-                                .child(chip(layer_label(&t.layer).to_string(), cx))
+                                .child(div().text_xs().text_color(muted).child(format!("{} · {}", t.task_key, layer_label(&t.layer))))
                                 .child(chip(status_label(&t.status).to_string(), cx))
                                 .child(div().flex_1().min_w_0().text_sm().font_semibold().child(t.title.clone()))
                                 .child(
                                     Button::new(("run-task", ix))
                                         .xsmall()
-                                        .primary()
-                                        .label(if is_running_here { "도는 중" } else { "AI 구현+검증" })
+                                        .icon(IconName::Play)
+                                        .label(if is_running_here { "실행 중" } else { "AI 구현+검증" })
                                         .disabled(cannot_run)
                                         .on_click(cx.listener(move |this, _, _, cx| this.request_task_ai(task_clone.clone(), cx))),
                                 )
-                                .child(Button::new(("copy-task", ix)).xsmall().ghost().label("지시문 복사").disabled(self.busy || folder_taken).on_click(cx.listener(move |this, _, _, cx| this.copy_task_prompt(task_copy.clone(), cx))))
-                                .children((t.status != "running" && self.code_folder.is_some()).then(|| {
-                                    Button::new(("verify-task", ix)).xsmall().ghost().label("검증만 실행").disabled(self.busy || folder_taken).on_click(cx.listener(move |this, _, _, cx| this.run_verify_only(Some(task_verify.clone()), cx)))
-                                }))
-                                .child(Button::new(("ctx-task", ix)).xsmall().ghost().label(if ctx_open { "맥락 접기" } else { "맥락 보기" }).on_click(cx.listener(move |this, _, _, cx| {
-                                    this.expanded_ctx = if ctx_open { None } else { Some(id_ctx.clone()) };
-                                    cx.notify();
-                                })))
-                                // 도는 동안 누른 '완료'는 끝난 파이프라인이 결과로 덮어쓰므로 [완료 표시]를 두지 않는다
-                                .children(can_mark_done(&t.status, is_running_here).then(|| {
-                                    Button::new(("done-task", ix)).xsmall().ghost().label("완료 표시").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_done.clone(), "done", cx)))
-                                }))
-                                .children((t.status != "todo" && !is_running_here).then(|| Button::new(("reset-task", ix)).xsmall().ghost().label("대기 복원").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_reset.clone(), "todo", cx))))),
-                        )
-                        .children((!t.description.is_empty()).then(|| div().text_xs().child(t.description.clone())))
-                        .child(div().text_xs().text_color(muted).child(format!("설계 번호: {}{deps}", t.refs.join(", "))));
+                                .child(Button::new(("copy-task", ix)).small().ghost().icon(IconName::Copy).accessibility_label("지시문 복사").tooltip("지시문 복사").disabled(self.busy || folder_taken).on_click(cx.listener(move |this, _, _, cx| this.copy_task_prompt(task_copy.clone(), cx))))
+                                .child(
+                                    Button::new(("task-details", ix))
+                                        .small()
+                                        .ghost()
+                                        .icon(if details_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                                        .label("상세")
+                                        .toggled(details_open)
+                                        .accessibility_label(format!("{} 상세", t.task_key))
+                                        .tooltip("설계 번호, 검증, 맥락과 상태 변경")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.task_details = (!details_open).then(|| id_details.clone());
+                                            cx.notify();
+                                        })),
+                                ),
+                        );
+                    if !unmet.is_empty() {
+                        row = row.child(div().text_xs().text_color(warning).child(format!("선행 대기 · {}", unmet.join(", "))));
+                    }
+                    if details_open {
+                        let task_verify = t.clone();
+                        let id_done = t.id.clone();
+                        let id_reset = t.id.clone();
+                        let id_ctx = t.id.clone();
+                        let deps = if !t.depends_on.is_empty() && unmet.is_empty() { format!(" · 선행 완료({})", t.depends_on.join(", ")) } else { String::new() };
+                        row = row
+                            .children((!t.description.is_empty()).then(|| div().text_sm().child(t.description.clone())))
+                            .child(div().text_xs().text_color(muted).child(format!("설계 번호: {}{deps}", t.refs.join(", "))))
+                            .child(
+                                ui::row()
+                                    .flex_wrap()
+                                    .children((t.status != "running" && self.code_folder.is_some()).then(|| {
+                                        Button::new(("verify-task", ix)).xsmall().label("검증만 실행").disabled(self.busy || folder_taken).on_click(cx.listener(move |this, _, _, cx| this.run_verify_only(Some(task_verify.clone()), cx)))
+                                    }))
+                                    .child(Button::new(("ctx-task", ix)).xsmall().ghost().label(if ctx_open { "맥락 접기" } else { "맥락 보기" }).on_click(cx.listener(move |this, _, _, cx| {
+                                        this.expanded_ctx = if ctx_open { None } else { Some(id_ctx.clone()) };
+                                        cx.notify();
+                                    })))
+                                    // 도는 동안 누른 '완료'는 끝난 파이프라인이 결과로 덮어쓰므로 [완료 표시]를 두지 않는다
+                                    .children(can_mark_done(&t.status, is_running_here).then(|| {
+                                        Button::new(("done-task", ix)).xsmall().ghost().icon(IconName::Check).label("완료 표시").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_done.clone(), "done", cx)))
+                                    }))
+                                    .children((t.status != "todo" && !is_running_here).then(|| Button::new(("reset-task", ix)).xsmall().ghost().label("대기 복원").disabled(self.busy).on_click(cx.listener(move |this, _, _, cx| this.set_task_status(id_reset.clone(), "todo", cx))))),
+                            );
+                    }
                     // 서버가 붙인 '[갱신 필요]'는 따로 강조한다(다시 만든 설계와 내용이 달라졌다)
                     let (stale, run_note) = split_stale(&t.note);
                     if let Some(stale) = stale {
@@ -2280,9 +2344,9 @@ impl Render for DevelopView {
                         }
                     }
                     if t.status == "running" && !is_running_here {
-                        row = row.child(div().text_xs().text_color(danger).child("이 컴퓨터에서 도는 작업이 없습니다. 앱이 꺼졌거나 다른 컴퓨터에서 맡긴 작업이면 [대기 복원]으로 되돌린 뒤 다시 맡기십시오."));
+                        row = row.child(div().text_xs().text_color(danger).child("이 컴퓨터에서 실행 중인 작업이 없습니다. 다른 컴퓨터에서도 종료됐다면 [상세]에서 [대기 복원]을 선택하세요."));
                     }
-                    if ctx_open {
+                    if details_open && ctx_open {
                         let text = serde_json::to_string_pretty(&t.context_slice).unwrap_or_default();
                         let total = text.lines().count();
                         let mut lines: Vec<String> = text.lines().take(80).map(str::to_string).collect();
@@ -2312,15 +2376,18 @@ impl Render for DevelopView {
 
         // 카드 3: 양방향 추적성 · 어긋남 · 시험 결과서
         let no_code_repo = self.code_repos == Some(0);
-        let mut c3 = card("3. 설계 ↔ 코드 ↔ 시험 추적 · 어긋남(Drift) · 인계 문서", cx).child(
+        let mut c3 = card("3. 설계·코드·시험 추적", cx).child(
             ui::row()
                 .flex_wrap()
-                .child(Button::new("trace-local").small().primary().label("로컬 코드 추적·어긋남 검사").disabled(self.busy || self.code_folder.is_none()).on_click(cx.listener(|this, _, _, cx| this.run_trace(true, cx))))
+                .child(Button::new("trace-local").small().label("로컬 코드 추적·어긋남 검사").disabled(self.busy || self.code_folder.is_none()).on_click(cx.listener(|this, _, _, cx| this.run_trace(true, cx))))
                 .child(Button::new("trace-server").small().label("서버 코드 저장소 추적").disabled(self.busy || no_code_repo).on_click(cx.listener(|this, _, _, cx| this.run_trace(false, cx))))
                 .children(self.trace_report.is_some().then(|| Button::new("export-handover").small().ghost().label("시험 결과서·추적표 저장(.md)").on_click(cx.listener(|this, _, window, cx| this.export_handover(window, cx))))),
         );
-        if no_code_repo {
-            c3 = c3.child(note(no_code_repo_hint(), cx));
+        match (self.code_folder.is_none(), no_code_repo) {
+            (true, true) => c3 = c3.child(note(format!("위에서 로컬 코드 폴더를 고르거나 [{}]에서 개발 코드를 연결하세요.", menu_label("repos")), cx)),
+            (true, false) => c3 = c3.child(note("로컬에서 추적하려면 위에서 로컬 코드 폴더를 고르세요.", cx)),
+            (false, true) => c3 = c3.child(note(no_code_repo_hint(), cx)),
+            _ => {}
         }
         if let Some(rep) = &self.trace_report {
             let mut summary_chips = h_flex()
@@ -2340,7 +2407,7 @@ impl Render for DevelopView {
             {
                 summary_chips = summary_chips.child(chip(rate, cx));
             }
-            c3 = c3.child(summary_chips).child(note("'시험으로 확인'은 요구사항에 이어진 코드·시험 파일과 통과한 시험 기록으로 셉니다. 기존 시스템과 같은 동작인지는 아래 '4. 동작 비교'에서 따로 셉니다.", cx));
+            c3 = c3.child(summary_chips).child(note("'시험으로 확인'은 요구사항에 이어진 코드·시험 파일과 통과한 시험 기록으로 셉니다. 기존 시스템과의 응답 일치율은 동작 비교에서 확인하세요.", cx));
             if let Some(p) = &rep.as_is_parity {
                 let mut parity_box = v_flex()
                     .gap_1()
@@ -2350,7 +2417,6 @@ impl Render for DevelopView {
                     .border_color(border)
                     .child(div().text_xs().font_semibold().child(format!("기존 코드(AS-IS) → 새 코드 {}", parity_label(p.parity_pct))))
                     .child(div().text_xs().text_color(muted).child(parity_basis(p)))
-                    .child(div().text_xs().text_color(muted).child("응답이 같은지는 아래 '4. 동작 비교'에서 같은 요청을 기존·새 시스템에 보내 따로 셉니다."))
                     .child(
                         h_flex()
                             .gap_2()
@@ -2456,10 +2522,10 @@ impl DevelopView {
         v_flex().gap_2().p_3().rounded(px(4.)).border_1().border_color(edge).child(head).child(note(STOP_HINT, cx)).child(note(RUN_REPO_HINT, cx)).child(body)
     }
 
-    /// 4. 동작 비교: '같음 n · 다름 m · 오류 k / 전체 API t · 최근 {시각}', 다른 API 목록, 다음 할 일, [설계 검토에서 나란히 비교 열기]
+    /// 4. 동작 비교: '같음 n · 다름 m · 오류 k / 전체 API t · 최근 {시각}', 다른 API 목록, 다음 할 일, [설계 검토 열기]
     fn equivalence_card(&self, cx: &mut Context<Self>) -> Div {
         let (danger, warning) = (cx.theme().danger, cx.theme().warning);
-        let mut c4 = card(EQUIVALENCE_TITLE, cx).child(note(EQUIVALENCE_BASIS, cx));
+        let mut c4 = card(EQUIVALENCE_TITLE, cx);
         match &self.equivalence {
             None => c4 = c4.child(note("동작 비교 결과를 확인하는 중…", cx)),
             Some(Err(err)) => c4 = c4.child(note(equivalence_error_text(err), cx)),
@@ -2470,7 +2536,7 @@ impl DevelopView {
                     if let Some(rate) = equivalence_pass_label(s) {
                         chips = chips.child(chip(rate, cx));
                     }
-                    c4 = c4.child(chips);
+                    c4 = c4.child(chips).child(note(EQUIVALENCE_BASIS, cx));
                     for (verdict, title, color) in [
                         ("different", "기존 시스템과 다른 API", danger),
                         ("error", "견주지 못한 API(오류)", warning),
@@ -2501,7 +2567,7 @@ impl DevelopView {
         c4.child(
             ui::row()
                 .flex_wrap()
-                .child(Button::new("dev-open-compare").small().label(format!("{}에서 나란히 비교 열기", menu_label("review"))).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review")))))
+                .child(Button::new("dev-open-compare").small().label(format!("{} 열기", menu_label("review"))).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review")))))
                 .children(path.map(|p| note(p, cx))),
         )
     }
@@ -2759,7 +2825,7 @@ mod tests {
         assert!(no_code_repo_error("추적할 개발 코드 저장소가 없습니다. [저장소]에서 개발 코드 저장소를 연결하거나 [로컬 코드 추적]을 쓰십시오") && !no_code_repo_error("서버에 붙지 못했습니다"));
         // 409 안내는 이 화면의 단추 이름과 실제 메뉴 이름으로 쓴다
         let hint = no_code_repo_hint();
-        assert!(hint.contains("[서버 코드 저장소 추적]") && hint.contains("[로컬 코드 추적·어긋남 검사]") && hint.contains("[저장소]") && !hint.contains("[로컬 코드 추적]"), "{hint}");
+        assert!(hint.contains("[저장소]") && hint.contains("개발 코드를 연결"), "{hint}");
         // 목록은 마지막으로 보낸 요청의 응답만 쓴다(늦게 온 앞선 응답이 새 목록을 덮지 않게)
         assert!(latest_load(3, 3) && !latest_load(3, 2));
         let p = AsIsParityReport {
@@ -2818,7 +2884,7 @@ mod tests {
         assert_eq!(failed_run_update(&t, "x", true).branch.as_deref(), Some(""));
         // 긴 오류는 글자 단위로 자른다(한글 경계에서 깨지지 않는다)
         assert_eq!(error_note(&"가".repeat(500), None).chars().count(), "실행 오류: ".chars().count() + 300);
-        // 태스크 줄의 [검증만 실행]을 다른 가지에서 누르면: 가지 이름이 없을 때 빈 괄호를 붙이지 않는다
+        // 태스크 [상세]의 [검증만 실행]을 다른 가지에서 누르면: 가지 이름이 없을 때 빈 괄호를 붙이지 않는다
         let mut v = task("T-1", "", "work", "review", &[]);
         assert_eq!(not_included_message(&v), "지금 가지에는 T-1의 변경이 없어 검증하지 않았습니다. 그 태스크의 가지로 옮긴(git checkout) 뒤 다시 누르십시오");
         v.branch = "feedev/task-t-1".into();
@@ -3146,16 +3212,16 @@ mod tests {
         let empty = EquivalenceSummary { total: 7, ..Default::default() };
         assert_eq!(equivalence_counts(&empty), "같음 0 · 다름 0 · 오류 0 / 전체 API 7");
         let first = equivalence_next_step(&empty, true);
-        assert!(first.contains("[이 버전의 모든 API 비교]") && first.contains("'AS-IS 주소(기존 시스템)'·'TO-BE 주소(새 시스템)' 칸") && first.contains("이 컴퓨터에서 떠 있어야"), "{first}");
+        assert!(first.contains("[이 버전의 모든 API 비교]") && first.contains("AS-IS와 TO-BE 주소") && first.contains("이 컴퓨터에서 떠 있어야"), "{first}");
         // 비교 칸까지 가는 길을 빠짐없이 알린다: 설계 검토를 열면 처음에는 계약 Mock 실행이라, API를 골라 실행 탭에서 실호출을 골라야 주소 칸이 나온다
         assert!(first.contains(&compare_path()) && !first.contains("실행 칸"), "{first}");
         let path = compare_path();
-        let steps = [format!("[{}]", crate::app::menu_label("review")), "[내부용] 보기".into(), "[백엔드 API]".into(), "API 하나 고르기".into(), "[실행 · Drift 검증] 탭".into(), "[⚡ 로컬 백엔드 실호출]".into()];
+        let steps = [format!("[{}]", crate::app::menu_label("review")), "[내부용]".into(), "[백엔드 API]".into(), "API 선택".into(), "[실행]".into(), "[실호출]".into()];
         let at: Vec<usize> = steps.iter().map(|s| path.find(s.as_str()).unwrap_or_else(|| panic!("'{s}' 없음: {path}"))).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "차례대로: {path}");
-        // [설계 검토에서 나란히 비교 열기]는 설계 검토를 열기만 하므로 옆에 같은 길을 둔다. 다음 할 일이 이미 길을 알리면(처음) 두지 않는다
+        // [설계 검토 열기]는 설계 검토를 열기만 하므로 옆에 같은 길을 둔다. 다음 할 일이 이미 길을 알리면(처음) 두지 않는다
         assert_eq!(compare_path_note(Some(&empty)), None);
-        assert_eq!(compare_path_note(Some(&s)).as_deref(), Some(format!("동작 비교 칸 가는 길: {path}").as_str()));
+        assert_eq!(compare_path_note(Some(&s)).as_deref(), Some(path.as_str()));
         assert!(compare_path_note(None).is_some() && compare_path_note(Some(&EquivalenceSummary::default())).is_some());
         // 팀 서버(원격)면 비교 요청이 서버 컴퓨터에서 나간다는 것과 막혔을 때 어디서 까닭을 보는지 알린다
         let remote = equivalence_next_step(&empty, false);

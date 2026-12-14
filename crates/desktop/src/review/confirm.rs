@@ -4,14 +4,14 @@
 use gpui_kit::component::{input::Input, switch::Switch};
 
 use super::*;
-use crate::ui::{chip, error_banner};
+use crate::ui::error_banner;
 
 impl ReviewView {
     pub(super) fn review_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let Some(s) = &self.session else {
-            return div().flex_1().p_6().child(note("세션을 고르면 검토할 수 있습니다", cx)).into_any_element();
+            return div().flex_1().p_6().child(note("검토할 세션을 선택하세요.", cx)).into_any_element();
         };
         let open = s.status == "open";
         let included = s.comments.iter().filter(|c| c.include).count();
@@ -26,9 +26,9 @@ impl ReviewView {
                         let version = r.get("resultVersion").and_then(|p| p.as_str()).filter(|p| !p.is_empty()).map(|v| format!(" · 결과 버전 {v}")).unwrap_or_default();
                         format!("반영 작업: {plan}{version}")
                     }
-                    None => "반영 작업을 시작하기 전이라면 [공유 취소]로 되돌릴 수 있습니다.".into(),
+                    None => "반영을 시작하기 전까지 공유를 취소할 수 있습니다.".into(),
                 };
-                format!("{at}에 확정해 공유한 세션입니다. 공유한 내용은 고칠 수 없습니다. {work}")
+                format!("{at} 공유 완료 · 읽기 전용. {work}")
             }
             "discarded" => {
                 if s.discard_reason.is_empty() {
@@ -37,31 +37,28 @@ impl ReviewView {
                     format!("폐기한 세션입니다. 사유: {}", s.discard_reason)
                 }
             }
-            _ => "회의에서 적은 코멘트를 검토합니다. 내용을 고치거나 공유에서 뺀 뒤 [피드백 확정 및 공유]를 누르면 이 버전 기준의 확정본이 작업자에게 전달됩니다. 그 전에는 전달되지 않습니다.".into(),
+            _ => "공유할 코멘트를 확인하세요. 확정하면 작업자에게 전달됩니다.".into(),
         };
 
         let mut body = v_flex().gap_3().p_4();
-        body = body
-            .child(v_flex().gap_1().child(div().text_lg().font_semibold().child(format!("{} · {}", s.id, s.title))).child(div().text_sm().text_color(muted).child(format!("기준 버전 {} · 회의 일자 {} · 참석 {attendees} · 검토·확정 담당 {}", s.version_id, s.date, s.owner))))
-            .child(div().px_3().py_2().rounded(px(4.)).border_1().border_color(if s.status == "shared" { cx.theme().success } else { border }).text_sm().child(banner));
+        body = body.child(
+            v_flex().gap_1()
+                .child(div().text_lg().font_semibold().child(s.title.clone()))
+                .child(div().text_xs().text_color(muted).child(format!("{} · {} · {} · 참석 {attendees} · 담당 {}", s.id, s.version_id, s.date, s.owner)))
+                .child(div().text_sm().child(banner)),
+        );
         // 확정·공유한 뒤의 다음 단계: [설계 작업]에서 이 세션을 에이전트에게 맡긴다 → 화면 확인 뒤 새 버전 → 처리 결과
         if s.status == "shared" {
-            let mut next = v_flex()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded(px(4.))
-                .border_1()
-                .border_color(border)
-                .child(div().text_sm().font_semibold().child(if self.just_shared.as_deref() == Some(s.id.as_str()) { "확정해 공유했습니다. 다음 단계" } else { "다음 단계" }))
-                .child(div().text_sm().child(format!("1) [설계 작업]에서 {} 를 에이전트에게 맡겨 설계에 반영 → 2) [설계 검토]에서 작업본을 확인한 뒤 새 버전 만들기 → 3) 코멘트마다 처리 결과 적기(고객에게 보입니다)", s.id)));
             if self.can(perm::DESIGN_WORK) {
                 let id = s.id.clone();
-                next = next.child(ui::row().child(Button::new("go-work").small().primary().label(format!("[설계 작업]에서 {} 맡기기", s.id)).on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx)))));
+                body = body.child(
+                    ui::row().flex_wrap()
+                        .child(Button::new("go-work").small().primary().label("설계 작업에서 반영하기").on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx))))
+                        .child(note("반영 후 새 버전과 처리 결과를 남기세요. 고객에게도 보입니다.", cx)),
+                );
             } else {
-                next = next.child(note("반영은 설계 작업 권한이 있는 담당자가 합니다.", cx));
+                body = body.child(note("설계 작업 담당자가 반영합니다.", cx));
             }
-            body = body.child(next);
         }
         if let Some(err) = &self.error {
             body = body.child(error_banner(err, cx));
@@ -80,76 +77,78 @@ impl ReviewView {
         let (count_line, empty_text) = review_counts(self.internal_view, &s.comments);
         if rows.is_empty() {
             body = body.child(note(empty_text, cx));
-        } else {
-            let head = |label: &'static str, w: f32| div().w(px(w)).flex_shrink_0().text_xs().text_color(muted).child(label);
-            body = body.child(h_flex().gap_3().px_2().pb_1().border_b_1().border_color(border).child(head("공유", 56.)).child(head("번호", 96.)).child(head("대상", 210.)).child(head("종류 · 발언", 180.)).child(div().flex_1().text_xs().text_color(muted).child("내용")).child(head("", 150.)));
         }
+        // 양옆 패널이 열린 좁은 창에서도 본문이 읽히도록 대상과 코멘트에 가로폭을 모두 준다.
         for (ix, c) in rows.into_iter().enumerate() {
             let author = c.author.as_ref().and_then(|a| a.name.clone()).unwrap_or_default();
             let (target_id, target_rest) = target_line(&c.target, None);
-            let (id_inc, id_del, for_edit) = (c.id.clone(), c.id.clone(), c.clone());
+            let id_inc = c.id.clone();
             let editable = self.can_edit(c);
             let armed = editable && self.delete_armed.as_deref() == Some(c.id.as_str());
-            // [삭제]를 한 번 누르면 '한 번 더 눌러 지우기'로 길어지므로 자리를 넉넉히 둔다
-            let mut actions = v_flex().w(px(150.)).flex_shrink_0().gap_1();
+            let expanded = editable && self.review_meta.as_deref() == Some(c.id.as_str());
+            let mut meta = h_flex().gap_2().items_center().flex_wrap()
+                .child(div().text_xs().font_semibold().child(c.id.clone()))
+                .children((!author.is_empty()).then(|| div().text_xs().text_color(muted).child(author)))
+                .children(c.internal.then(|| kind_badge("내부", cx)))
+                .children((!c.include).then(|| kind_badge("공유 제외", cx)));
             if editable {
-                actions = actions.child(
-                    h_flex().gap_1().child(Button::new(("rv-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx)))).child({
-                        let del = Button::new(("rv-del", ix)).xsmall().label(self.delete_label(&c.id)).tooltip("지운 코멘트는 되돌릴 수 없습니다").on_click(cx.listener(move |this, _, _, cx| this.delete(id_del.clone(), cx)));
-                        if armed { del.danger() } else { del.ghost() }
-                    }),
+                let id = c.id.clone();
+                meta = meta.child(
+                    disclosure(("rv-meta", ix), expanded)
+                        .label(format!("{} · {}", c.kind, c.speaker))
+                        .tooltip(if self.internal_permission() { "종류 및 발언자 변경" } else { "종류 변경" })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.review_meta = (!expanded).then(|| id.clone());
+                            cx.notify();
+                        })),
                 );
-                // 한 번 누른 뒤: 웹의 확인 창과 같은 경고(5초 안에 한 번 더 누르면 지운다)
+            } else {
+                meta = meta.child(kind_badge(&c.kind, cx)).child(div().text_xs().text_color(muted).child(c.speaker.clone()));
+            }
+            meta = meta.child(div().flex_1()).child(
+                Switch::new(("rv-inc", ix))
+                    .small()
+                    .label("공유")
+                    .accessibility_label(format!("{} 공유 대상", c.id))
+                    .checked(c.include)
+                    .disabled(!(open && self.can(perm::COMMENT_MODERATE)))
+                    .on_change(cx.listener(move |this, value: &bool, _, cx| this.set_include(id_inc.clone(), *value, cx))),
+            );
+            let mut row = v_flex().gap_1().py_3().border_t_1().border_color(border).child(meta);
+            if expanded {
+                let mut choices = ui::row().flex_wrap()
+                    .child(ButtonGroup::new(("rv-kinds", ix)).xsmall().children(KINDS.iter().enumerate().map(|(ki, k)| {
+                        let id = c.id.clone();
+                        let value = (*k).to_string();
+                        Button::new(("rv-k", ix * 10 + ki)).label(*k).selected(c.kind == *k).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(id.clone(), Some(value.clone()), None, cx)))
+                    })));
+                // 발언자는 내부용 보기 권한이 있는 사람만 바꾼다.
+                if self.internal_permission() {
+                    choices = choices.child(ButtonGroup::new(("rv-speakers", ix)).xsmall().children(SPEAKERS.iter().enumerate().map(|(si, sp)| {
+                        let id = c.id.clone();
+                        let value = (*sp).to_string();
+                        Button::new(("rv-sp", ix * 10 + si)).label(*sp).selected(c.speaker == *sp).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(id.clone(), None, Some(value.clone()), cx)))
+                    })));
+                }
+                row = row.child(choices);
+            }
+            row = row
+                .child(div().text_xs().text_color(muted).child(format!("{target_id} · {target_rest}")))
+                .child(div().text_sm().child(c.text.clone()));
+            if editable {
+                let for_edit = c.clone();
+                let id = c.id.clone();
+                let del = Button::new(("rv-del", ix)).xsmall().label(self.delete_label(&c.id)).tooltip("지운 코멘트는 되돌릴 수 없습니다").on_click(cx.listener(move |this, _, _, cx| this.delete(id.clone(), cx)));
+                row = row.child(
+                    h_flex().gap_1().flex_wrap()
+                        .child(Button::new(("rv-edit", ix)).xsmall().ghost().label("수정").on_click(cx.listener(move |this, _, window, cx| this.edit(&for_edit, window, cx))))
+                        .child(if armed { del.danger() } else { del.ghost() }),
+                );
                 if armed {
-                    actions = actions.child(div().text_xs().text_color(cx.theme().danger).child(delete_warning(&c.id)));
+                    row = row.child(div().text_xs().text_color(cx.theme().danger).child(delete_warning(&c.id)));
                 }
             }
-            // 발언자는 내부용 보기 권한이 있는 사람만 바꾼다(없는 사람의 코멘트는 서버가 늘 '고객'으로 적는다)
-            let kind_speaker = if editable {
-                let id_k = c.id.clone();
-                let id_sp = c.id.clone();
-                let speakers = if self.internal_permission() {
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(SPEAKERS.iter().enumerate().map(|(si, sp)| {
-                            let cid = id_sp.clone();
-                            let val = (*sp).to_string();
-                            Button::new(("rv-sp", ix * 10 + si)).xsmall().label(*sp).selected(c.speaker == *sp).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), None, Some(val.clone()), cx)))
-                        }))
-                        .into_any_element()
-                } else {
-                    chip(c.speaker.clone(), cx).into_any_element()
-                };
-                v_flex()
-                    .w(px(180.))
-                    .flex_shrink_0()
-                    .gap_1()
-                    .child(h_flex().gap_1().flex_wrap().children(KINDS.iter().enumerate().map(|(ki, k)| {
-                        let cid = id_k.clone();
-                        let val = (*k).to_string();
-                        Button::new(("rv-k", ix * 10 + ki)).xsmall().label(*k).selected(c.kind == *k).on_click(cx.listener(move |this, _, _, cx| this.set_comment_meta(cid.clone(), Some(val.clone()), None, cx)))
-                    })))
-                    .child(speakers)
-            } else {
-                v_flex().w(px(180.)).flex_shrink_0().gap_1().child(kind_badge(&c.kind, cx)).child(chip(c.speaker.clone(), cx))
-            };
-            body = body.child(
-                h_flex()
-                    .gap_3()
-                    .px_2()
-                    .py_2()
-                    .items_start()
-                    .border_b_1()
-                    .border_color(border)
-                    .when(!c.include, |d| d.opacity(0.55))
-                    .child(div().w(px(56.)).flex_shrink_0().child(Switch::new(("rv-inc", ix)).checked(c.include).disabled(!(open && self.can(perm::COMMENT_MODERATE))).on_change(cx.listener(move |this, value: &bool, _, cx| this.set_include(id_inc.clone(), *value, cx)))))
-                    .child(v_flex().w(px(96.)).flex_shrink_0().gap_1().child(div().text_xs().font_semibold().child(c.id.clone())).children((!author.is_empty()).then(|| div().text_xs().text_color(muted).child(author))).children(c.internal.then(|| kind_badge("내부", cx))))
-                    .child(v_flex().w(px(210.)).flex_shrink_0().child(div().text_xs().text_color(muted).child(target_id)).child(div().text_xs().child(target_rest)))
-                    .child(kind_speaker)
-                    .child(div().flex_1().min_w_0().text_sm().child(c.text.clone()))
-                    .child(actions),
-            );
+            body = body.child(row);
         }
 
         body = body.child(div().text_sm().text_color(muted).child(count_line));
@@ -218,7 +217,7 @@ impl ReviewView {
             }
             b = b.child(actions);
             if published.is_none() {
-                b = b.child(note("저장소의 새 가지에 세션 기록과 확정본을 올리고 병합 요청을 만듭니다. 합치는 것은 호스트에서 사람이 승인합니다.", cx));
+                b = b.child(note("세션 기록과 확정본으로 병합 요청을 만듭니다. 저장소에서 승인해야 병합됩니다.", cx));
             }
         }
         b

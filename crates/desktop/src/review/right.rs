@@ -64,7 +64,7 @@ impl ReviewView {
         let border = cx.theme().border;
         let total = self.comments().count();
         let tab = |id: &'static str, label: String, which: RightTab, cx: &mut Context<Self>| {
-            Button::new(id).small().label(label).selected(self.right_tab == which).on_click(cx.listener(move |this, _, _, cx| {
+            Button::new(id).label(label).selected(self.right_tab == which).on_click(cx.listener(move |this, _, _, cx| {
                 this.right_tab = which;
                 cx.notify();
             }))
@@ -81,15 +81,12 @@ impl ReviewView {
             .border_l_1()
             .border_color(border)
             .child(
-                h_flex()
-                    .gap_1()
-                    .px_2()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(tab("right-comments", if total > 0 { format!("코멘트 {total}") } else { "코멘트".into() }, RightTab::Comments, cx))
-                    .child(tab("right-flow", "호출 흐름".into(), RightTab::Flow, cx))
-                    .child(tab("right-items", "화면 항목".into(), RightTab::Items, cx)),
+                div().px_2().py_2().border_b_1().border_color(border).child(
+                    ButtonGroup::new("review-details").small().ghost()
+                        .child(tab("right-comments", if total > 0 { format!("코멘트 {total}") } else { "코멘트".into() }, RightTab::Comments, cx))
+                        .child(tab("right-flow", "호출 흐름".into(), RightTab::Flow, cx))
+                        .child(tab("right-items", "화면 항목".into(), RightTab::Items, cx)),
+                ),
             )
             .child(div().id("right-pane").flex_1().min_h_0().overflow_y_scroll().child(pane))
     }
@@ -97,7 +94,12 @@ impl ReviewView {
     /// 그 항목에 코멘트를 다는 단추. 코멘트를 달 수 있을 때만 있다
     fn comment_button(&self, id: impl Into<ElementId>, label: &'static str, target: Target, cx: &mut Context<Self>) -> Option<Button> {
         self.can_comment().then(|| {
-            Button::new(id).xsmall().ghost().label(label).tooltip("이 항목에 코멘트").on_click(cx.listener(move |this, _, window, cx| {
+            let button = if label == "코멘트" {
+                icon_button(id, IconName::Plus, "이 항목에 코멘트").xsmall().accessibility_label(format!("{} 코멘트 추가", target.label))
+            } else {
+                Button::new(id).xsmall().ghost().icon(IconName::Plus).label(label)
+            };
+            button.on_click(cx.listener(move |this, _, window, cx| {
                 this.pick_target(target.clone(), None, window, cx);
             }))
         })
@@ -126,8 +128,8 @@ impl ReviewView {
         if let Some(session) = self.session.as_ref().filter(|s| s.status == "open" && !self.session_on_version() && self.can_write_comments()) {
             let id = session.id.clone();
             return card()
-                .child(div().text_sm().child(format!("기준 {} 코멘트 · 지금 보는 {} 와 기준 버전이 달라 읽기만 합니다.", session.version_id, self.version.clone().unwrap_or_default())))
-                .child(ui::row().child(Button::new("back-to-session-version").xsmall().label(format!("{} 로 돌아가 코멘트 달기", session.version_id)).on_click(cx.listener(move |this, _, _, cx| this.select_session(Some(id.clone()), cx)))));
+                .child(div().text_sm().child(format!("{} 세션입니다. 현재 버전에서는 읽기만 할 수 있습니다.", session.version_id)))
+                .child(ui::row().child(Button::new("back-to-session-version").xsmall().label(format!("{}에서 코멘트 달기", session.version_id)).on_click(cx.listener(move |this, _, _, cx| this.select_session(Some(id.clone()), cx)))));
         }
         // 코멘트를 달 수 없으면 할 일을 보인다(웹 검토 화면의 안내와 같은 문구)
         if let Some(hint) = self.comment_hint() {
@@ -136,7 +138,7 @@ impl ReviewView {
                 && self.can(perm::DESIGN_WORK)
             {
                 let id = session.id.clone();
-                b = b.child(ui::row().child(Button::new("next-work").xsmall().primary().label(format!("다음: [{}]에서 {} 맡기기", menu_label("work"), session.id)).on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx)))));
+                b = b.child(ui::row().child(Button::new("next-work").xsmall().primary().label(format!("{}에서 반영하기", menu_label("work"))).on_click(cx.listener(move |this, _, _, cx| this.go_work_with(id.clone(), cx)))));
             }
             return b;
         }
@@ -144,16 +146,18 @@ impl ReviewView {
             let mut row = h_flex().gap_2().flex_wrap();
             if self.showing_screen()
                 && let Some(t) = self.target_screen() {
-                    row = row.children(self.comment_button("comment-screen", "이 화면 전체에 코멘트", t, cx));
+                    row = row.children(self.comment_button("comment-screen", "화면 전체", t, cx));
                 }
             let general = self.target_of("general", "GENERAL", "화면에 속하지 않는 의견", "");
             row = row.children(self.comment_button("comment-general", "전체 의견", general, cx));
-            return card().child(div().text_sm().text_color(muted).child("코멘트 모드에서 화면 요소나 문서의 행을 누르거나, 프로세스 · 호출 흐름 · 화면 항목의 [코멘트]를 누르십시오.")).child(row);
+            return card()
+                .when(self.mode == ReviewMode::Demo, |el| el.child(div().text_sm().text_color(muted).child("코멘트 모드(2)에서 대상을 선택하세요.")))
+                .child(row);
         };
 
         let choice = |prefix: &'static str, options: &[&'static str], current: usize, set: fn(&mut Self, usize), cx: &mut Context<Self>| {
-            h_flex().gap_1().flex_wrap().children(options.iter().enumerate().map(|(ix, label)| {
-                Button::new((prefix, ix)).xsmall().label(*label).selected(ix == current).on_click(cx.listener(move |this, _, _, cx| {
+            ButtonGroup::new(prefix).xsmall().children(options.iter().enumerate().map(|(ix, label)| {
+                Button::new((prefix, ix)).label(*label).selected(ix == current).on_click(cx.listener(move |this, _, _, cx| {
                     set(this, ix);
                     cx.notify();
                 }))
@@ -183,13 +187,16 @@ impl ReviewView {
                     .child(Button::new("take-pending-target").xsmall().label("고치던 글 버리고 옮기기").on_click(cx.listener(|this, _, window, cx| this.take_pending_target(window, cx))))
             }))
             .children(about.map(|a| div().text_xs().text_color(muted).child(a)))
-            .child(choice("kind", KINDS, self.kind, |this, ix| this.kind = ix, cx))
-            // 발언자는 내부용 보기 권한이 있는 사람만 고른다(없는 사람의 코멘트는 서버가 늘 '고객'으로 적는다. 웹과 같다)
-            .children(self.internal_permission().then(|| choice("speaker", SPEAKERS, self.speaker, |this, ix| this.speaker = ix, cx)))
+            .child(Textarea::new(&self.text))
+            .child(ui::row().flex_wrap()
+                .child(choice("kind", KINDS, self.kind, |this, ix| this.kind = ix, cx))
+                // 내부용 보기 권한이 없으면 발언자는 늘 고객이다.
+                .children(self.internal_permission().then(|| choice("speaker", SPEAKERS, self.speaker, |this, ix| this.speaker = ix, cx))))
             // API·필드·데이터 모델 빠른 문구. 웹 검토 화면과 같은 목록(core)을 쓴다
-            .children(is_api_target.then(|| {
+            .children((is_api_target && self.show_presets).then(|| {
                 h_flex().gap_1().flex_wrap().children(API_COMMENT_PRESETS.iter().enumerate().map(|(ix, preset)| {
                     Button::new(("api-preset", ix)).xsmall().ghost().label(preset.label).on_click(cx.listener(move |this, _, window, cx| {
+                        this.show_presets = false;
                         this.kind = KINDS.iter().position(|k| *k == preset.kind).unwrap_or(0);
                         // 빠른 문구는 우리 쪽이 쓰는 글이다(내부용 보기 권한이 있는 사람)
                         this.speaker = this.speaker_default();
@@ -200,21 +207,23 @@ impl ReviewView {
                         cx.notify();
                     }))
                 }))
-            }))
-            .child(Textarea::new(&self.text));
+            }));
         // 내부 메모 표시도 발언자 고르기와 같은 기준(내부용 보기 권한)으로 둔다. 보낼 때도 이 권한이 있을 때만 싣는다
         if self.internal_permission() {
-            b = b.child(Switch::new("internal").label("내부 메모(회의용 보기에서 숨김)").checked(self.internal).on_change(cx.listener(|this, value: &bool, _, cx| {
+            b = b.child(Switch::new("internal").label("내부 메모 · 회의용에서 숨김").checked(self.internal).on_change(cx.listener(|this, value: &bool, _, cx| {
                 this.internal = *value;
                 cx.notify();
             })));
         }
         b.children(self.error.as_ref().map(|e| error_banner(e, cx))).child(
             ui::row()
-                .child(Button::new("submit-comment").small().primary().label(if self.editing.is_some() { "저장" } else { "등록" }).tooltip("⌘+Enter 로 바로 등록").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
+                .child(Button::new("submit-comment").small().primary().label(if self.editing.is_some() { "저장" } else { "등록" }).tooltip("⌘ Enter").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))))
                 .child(Button::new("cancel-comment").small().ghost().label("취소").on_click(cx.listener(|this, _, window, cx| this.cancel_draft(window, cx))))
                 .child(div().flex_1())
-                .child(div().text_xs().text_color(muted).child("⌘+Enter")),
+                .children(is_api_target.then(|| disclosure("api-presets", self.show_presets).label("빠른 문구").on_click(cx.listener(|this, _, _, cx| {
+                    this.show_presets = !this.show_presets;
+                    cx.notify();
+                })))),
         )
     }
 
@@ -277,7 +286,7 @@ impl ReviewView {
                     Button::new(("c-basis", ix))
                         .xsmall()
                         .label("근거로 계약 편집")
-                        .tooltip("작업본의 백엔드 API 에서 이 코멘트를 근거로 계약을 고칩니다(반영하면 근거가 계약에 남습니다)")
+                        .tooltip("작업본 계약을 고치고 이 코멘트를 근거로 기록합니다.")
                         .on_click(cx.listener(move |this, _, _, cx| this.edit_contract_with(&for_basis, cx))),
                 ),
             );
@@ -311,6 +320,10 @@ impl ReviewView {
                 pane = pane.child(div().p_3().child(error_banner(err, cx)));
             }
         pane = pane.child(self.composer(cx));
+        // 읽을 세션이 없을 때는 위의 안내만 남긴다.
+        if self.session.is_none() {
+            return pane;
+        }
         let screen = self.screen.clone().unwrap_or_default();
         let kind_filter = self.comment_kind_filter.map(|ix| KINDS[ix]);
         let list: Vec<&Comment> = self
@@ -318,43 +331,44 @@ impl ReviewView {
             .filter(|c| self.all_screens || c.target.screen == screen)
             .filter(|c| kind_filter.is_none_or(|k| c.kind == k))
             .collect();
-        pane = pane.child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .px_3()
-                .pt_3()
-                .pb_1()
-                .child(div().text_xs().text_color(muted).child(format!("{}건", list.len())))
-                .child(div().flex_1())
-                .child(Button::new("scope-screen").xsmall().label("이 화면").selected(!self.all_screens).on_click(cx.listener(|this, _, _, cx| {
-                    this.all_screens = false;
-                    cx.notify();
-                })))
-                .child(Button::new("scope-all").xsmall().label("전체").selected(self.all_screens).on_click(cx.listener(|this, _, _, cx| {
-                    this.all_screens = true;
-                    cx.notify();
-                }))),
-        );
-        let mut filter_row = h_flex().gap_1().flex_wrap().px_3().pb_2().child(
-            Button::new("kf-all").xsmall().ghost().label("전체").selected(self.comment_kind_filter.is_none()).on_click(cx.listener(|this, _, _, cx| {
-                this.comment_kind_filter = None;
-                cx.notify();
-            })),
-        );
-        for (ix, k) in KINDS.iter().enumerate() {
-            filter_row = filter_row.child(Button::new(("kf", ix)).xsmall().ghost().label(*k).selected(self.comment_kind_filter == Some(ix)).on_click(cx.listener(move |this, _, _, cx| {
-                this.comment_kind_filter = if this.comment_kind_filter == Some(ix) { None } else { Some(ix) };
-                cx.notify();
-            })));
+        if self.comments().next().is_some() {
+            pane = pane.child(
+                ui::row().px_3().py_2().flex_wrap()
+                    .child(ButtonGroup::new("comment-scope").xsmall()
+                        .child(Button::new("scope-screen").label("이 화면").selected(!self.all_screens).on_click(cx.listener(|this, _, _, cx| {
+                            this.all_screens = false;
+                            cx.notify();
+                        })))
+                        .child(Button::new("scope-all").label("전체").selected(self.all_screens).on_click(cx.listener(|this, _, _, cx| {
+                            this.all_screens = true;
+                            cx.notify();
+                        }))))
+                    .child(div().text_xs().text_color(muted).child(format!("{}건", list.len())))
+                    .child(div().flex_1())
+                    .child(disclosure("comment-kind-filter", self.show_kind_filter).label(kind_filter.unwrap_or("모든 종류")).tooltip("코멘트 종류 필터").on_click(cx.listener(|this, _, _, cx| {
+                        this.show_kind_filter = !this.show_kind_filter;
+                        cx.notify();
+                    }))),
+            );
+            if self.show_kind_filter {
+                let kinds = std::iter::once(None).chain((0..KINDS.len()).map(Some));
+                pane = pane.child(h_flex().gap_1().flex_wrap().px_3().pb_2().children(kinds.enumerate().map(|(ix, kind)| {
+                    let label = kind.map(|i| KINDS[i]).unwrap_or("모든 종류");
+                    Button::new(("kf", ix)).xsmall().ghost().label(label).selected(self.comment_kind_filter == kind).on_click(cx.listener(move |this, _, _, cx| {
+                        this.comment_kind_filter = kind;
+                        this.show_kind_filter = false;
+                        cx.notify();
+                    }))
+                })));
+            }
         }
-        pane = pane.child(filter_row);
         if list.is_empty() {
-            let text = match (&self.session, self.all_screens, self.comment_kind_filter) {
-                (None, _, _) => "세션을 고르면 코멘트가 보입니다.",
-                (Some(_), _, Some(_)) => "고른 종류의 코멘트가 없습니다.",
-                (Some(_), false, None) => "이 화면에는 아직 코멘트가 없습니다.",
-                (Some(_), true, None) => "아직 코멘트가 없습니다.",
+            let text = if self.comments().next().is_none() {
+                "아직 코멘트가 없습니다."
+            } else if kind_filter.is_some() {
+                "선택한 종류의 코멘트가 없습니다."
+            } else {
+                "이 화면에는 코멘트가 없습니다."
             };
             pane = pane.child(div().p_3().child(note(text, cx)));
         }
@@ -374,8 +388,8 @@ impl ReviewView {
         let border = cx.theme().border;
         let accent = cx.theme().accent;
         let mut pane = v_flex()
-            .child(div().p_3().child(note("화면 동작에 맞춰 설계 기준의 호출 순서를 표시합니다. 실제 서버 실행 기록이 아닙니다.", cx)))
-            .child(div().px_3().child(Switch::new("follow-flow").label("동작이 일어나면 이 탭으로 이동").checked(self.follow_flow).on_change(cx.listener(|this, value: &bool, _, cx| {
+            .child(div().p_3().child(note("설계상 호출 순서입니다. 실제 서버 기록과 다를 수 있습니다.", cx)))
+            .child(div().px_3().child(Switch::new("follow-flow").label("화면 조작 시 자동으로 열기").checked(self.follow_flow).on_change(cx.listener(|this, value: &bool, _, cx| {
                 this.follow_flow = *value;
                 cx.notify();
             }))));
@@ -465,7 +479,7 @@ impl ReviewView {
 
         match current {
             Some(a) => pane = pane.child(self.action_card(a, cx)),
-            None => pane = pane.child(div().p_3().child(note("화면에서 서버를 부르는 동작이 일어나면 여기에 그 호출 순서가 보입니다", cx))),
+            None => pane = pane.child(div().p_3().child(note("화면에서 서버 호출이 필요한 동작을 실행하세요.", cx))),
         }
 
         // 앞선 동작
@@ -504,7 +518,7 @@ impl ReviewView {
                 .gap_2()
                 .items_center()
                 .child(div().flex_1().min_w_0().text_sm().font_semibold().child(a.label.clone()))
-                .child(Button::new("replay-flow").xsmall().ghost().label("다시 재생").on_click(cx.listener(|this, _, _, cx| this.replay_flow(cx)))),
+                .child(icon_button("replay-flow", IconName::RotateCw, "다시 재생").xsmall().on_click(cx.listener(|this, _, _, cx| this.replay_flow(cx)))),
         );
         if !a.trigger.is_empty() {
             card = card.child(div().text_xs().text_color(muted).child(a.trigger.clone()));
@@ -585,12 +599,9 @@ impl ReviewView {
     fn items_pane(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
-        let (Some(model), Some(screen)) = (&self.model, self.current_screen()) else {
-            return v_flex().child(div().p_3().child(note("화면을 고르면 그 화면의 항목이 보입니다", cx)));
+        let (Some(model), Some(screen)) = (&self.model, self.current_screen().filter(|_| self.showing_screen())) else {
+            return v_flex().child(div().p_3().child(note("왼쪽에서 화면을 선택하세요.", cx)));
         };
-        if !self.showing_screen() {
-            return v_flex().child(div().p_3().child(note("문서나 시스템 단계를 보는 중입니다. 화면을 고르면 그 화면의 항목이 보입니다", cx)));
-        }
         let mut pane = v_flex();
 
         // 화면
@@ -604,11 +615,14 @@ impl ReviewView {
         if !screen.as_is_source.is_empty() && self.internal_view {
             head = head.child(h_flex().gap_1().items_center().child(tone_badge("AS-IS", Tone::Indigo, cx)).child(div().text_xs().text_color(muted).child(screen.as_is_source.clone())));
         }
-        head = head.child(h_flex().gap_1().flex_wrap().children(screen.states.iter().enumerate().map(|(ix, st)| {
-            let id = st.id.clone();
-            let current = self.screen_state == st.id || (self.screen_state.is_empty() && ix == 0);
-            Button::new(("state", ix)).xsmall().label(st.label.clone()).selected(current).on_click(cx.listener(move |this, _, _, cx| this.set_screen_state(id.clone(), cx)))
-        })));
+        // 미리보기의 상태 선택과 중복하지 않는다. 검토표를 열어 미리보기가 가려진 경우에만 여기서 바꾼다.
+        if self.reviewing && screen.states.len() > 1 {
+            head = head.child(h_flex().gap_1().flex_wrap().children(screen.states.iter().enumerate().map(|(ix, st)| {
+                let id = st.id.clone();
+                let current = self.screen_state == st.id || (self.screen_state.is_empty() && ix == 0);
+                Button::new(("state", ix)).xsmall().label(st.label.clone()).selected(current).on_click(cx.listener(move |this, _, _, cx| this.set_screen_state(id.clone(), cx)))
+            })));
+        }
         pane = pane.child(head).child(section_title(format!("화면 항목 {}개", screen.elements.len()), cx));
 
         let screen_id = screen.id.clone();
@@ -638,7 +652,7 @@ impl ReviewView {
             if !e.action.is_empty() {
                 let act_id = e.action.clone();
                 let sc_id = screen_id.clone();
-                links = links.child(Button::new(("e-act", ix)).xsmall().ghost().label(format!("▶ {}", e.action)).tooltip("호출 흐름 그림으로 보기").on_click(cx.listener(move |this, _, _, cx| this.play(act_id.clone(), sc_id.clone(), true, cx))));
+                links = links.child(Button::new(("e-act", ix)).xsmall().ghost().icon(IconName::Play).label(e.action.clone()).tooltip("호출 흐름 보기").on_click(cx.listener(move |this, _, _, cx| this.play(act_id.clone(), sc_id.clone(), true, cx))));
             }
             links = links.children(e.rules.iter().map(|id| {
                 let status = model.rules.iter().find(|r| &r.id == id).map(|r| r.status.as_str()).unwrap_or("");

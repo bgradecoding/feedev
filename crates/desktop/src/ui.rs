@@ -1,6 +1,8 @@
 //! 화면들이 함께 쓰는 조각.
 
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use std::collections::BTreeSet;
+
+use gpui_kit::component::{ActiveTheme as _, IconName, button::{Button, ButtonVariants as _}, h_flex, v_flex};
 use gpui_kit::*;
 #[allow(unused_imports)]
 use gpui_kit::component::{Sizable as _, StyledExt as _};
@@ -46,6 +48,19 @@ pub fn error_banner(message: &str, cx: &App) -> Div {
 
 pub fn note(message: impl Into<SharedString>, cx: &App) -> Div {
     div().text_sm().text_color(cx.theme().muted_foreground).child(message.into())
+}
+
+/// 섹션 제목과 현재 펼침 상태를 읽어 주는 단추. 열린 섹션은 각 화면의 집합에 보관한다.
+pub fn disclosure<V: 'static>(key: &'static str, label: impl Into<SharedString>, open: bool, cx: &Context<V>, sections: fn(&mut V) -> &mut BTreeSet<&'static str>) -> Button {
+    let label = label.into();
+    let (icon, state) = if open { (IconName::ChevronDown, "펼쳐짐") } else { (IconName::ChevronRight, "접힘") };
+    Button::new(key).small().ghost().icon(icon).accessibility_label(format!("{label}, {state}")).label(label).on_click(cx.listener(move |this, _, _, cx| {
+        let expanded = sections(this);
+        if !expanded.remove(key) {
+            expanded.insert(key);
+        }
+        cx.notify();
+    }))
 }
 
 /// 작은 표식(역할, 상태)

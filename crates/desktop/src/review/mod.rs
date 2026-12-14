@@ -21,8 +21,8 @@ use feedev_core::{
     review::{Action, Comment, CommentInput, KINDS, Model, NewSession, ReviewState, SPEAKERS, Screen, Session, Step, TARGET_TYPES, Target, target_label},
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _,
+    button::{Button, ButtonGroup, ButtonVariants as _},
     h_flex,
     input::{InputEvent, InputState, TextareaState},
     v_flex,
@@ -103,9 +103,9 @@ fn toast_duration(text: &str) -> Duration {
 /// 백엔드 모드 단추의 설명과 안내 띠. 회의용 보기에서는 도구 이름(X-Ray · 매트릭스 · 인스펙터)을 쓰지 않는다
 fn backend_texts(internal_view: bool) -> (&'static str, &'static str) {
     if internal_view {
-        ("백엔드 API · 데이터 확인과 계약 편집 ( 3 또는 B )", "백엔드 API 보기(내부용) · 화면 요소를 누르면 연동 API 와 데이터를 열고, 필드·테이블 행의 [코멘트]로 의견을 남깁니다")
+        ("API 확인 및 계약 편집 (3 또는 B)", "화면 요소를 눌러 연결된 API와 데이터를 확인하세요.")
     } else {
-        ("백엔드 API 보기 · 화면 요소를 누르면 연동 API 를 엽니다 ( 3 또는 B )", "백엔드 API 보기 · 화면 요소를 누르면 연동 API 를 엽니다. 필드나 행의 [코멘트]로 의견을 남깁니다")
+        ("백엔드 API 보기 (3 또는 B)", "백엔드 API 보기 · 화면 요소를 눌러 연결된 API를 확인하세요.")
     }
 }
 
@@ -162,37 +162,37 @@ struct CommentFacts<'a> {
 
 /// 버전·세션을 고르는 곳. 데스크톱은 왼쪽 패널이다(웹 검토 화면은 위쪽 막대라 '위의'라고 쓴다)
 const PICKERS_AT: &str = "왼쪽";
-const ASK_OWNER: &str = "담당자에게 세션을 열어 달라고 요청하십시오";
+const ASK_OWNER: &str = "담당자에게 새 세션을 요청하세요";
 /// 다른 버전의 진행 중 세션을 읽기 전용으로 둔 때(데스크톱에만 있는 경우: 버전을 바꿔도 세션을 닫지 않는다)
-const OTHER_VERSION_HINT: &str = "다른 버전의 세션이라 읽기만 합니다. 세션을 다시 고르면 그 버전으로 옮겨 코멘트를 달 수 있습니다.";
+const OTHER_VERSION_HINT: &str = "다른 버전의 세션입니다. 코멘트를 남기려면 세션을 다시 고르세요.";
 
 /// 코멘트를 달 수 없을 때 할 일. 웹 검토 화면(`shell/shell.js` 의 `commentHint`)과 같은 문구·차례를 쓴다. 달 수 있으면 None
 fn comment_hint(f: &CommentFacts) -> Option<String> {
     if !f.can_write {
-        return Some("이 프로젝트에서는 코멘트를 달 권한이 없습니다. 필요하면 프로젝트 관리자에게 요청하십시오.".into());
+        return Some("관리자에게 코멘트 권한을 요청하세요.".into());
     }
     if !f.has_versions {
-        return Some(if f.internal { "설계 버전이 없어 코멘트를 달 수 없습니다. 버전을 먼저 만드십시오." } else { "아직 공유된 설계가 없어 코멘트를 달 수 없습니다." }.into());
+        return Some(if f.internal { "코멘트를 남기려면 설계 버전을 먼저 만드세요." } else { "설계가 공유되면 코멘트를 남길 수 있습니다." }.into());
     }
     match f.session {
         Some((status @ ("shared" | "discarded"), here)) => {
             // 다른 버전(작업본 등)을 보며 읽는 중이면 기준 버전을 적고, 작업본으로는 세션을 열 수 없으니 고정 버전부터 고르라고 알린다(웹과 같은 글)
             let base = if here || f.session_version.is_empty() { String::new() } else { format!("(기준 {})", f.session_version) };
             let what = if status == "shared" { format!("확정해 공유한 세션{base}입니다") } else { format!("폐기한 세션{base}입니다") };
-            let next = if f.work_version { format!("{PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오") } else { "[새 세션]으로 다음 세션을 여십시오".to_string() };
-            return Some(if f.owner { format!("{what}. 코멘트는 읽기만 할 수 있습니다. 더 받을 의견이 있으면 {next}.") } else { format!("{what}. 코멘트는 읽기만 할 수 있습니다. 더 남길 의견이 있으면 {ASK_OWNER}.") });
+            let next = if f.work_version { format!("{PICKERS_AT} [버전]에서 고정된 버전을 고른 뒤 [새 세션]을 여세요") } else { "[새 세션]을 여세요".to_string() };
+            return Some(if f.owner { format!("{what}. 읽기 전용입니다. {next}.") } else { format!("{what}. 읽기 전용입니다. {ASK_OWNER}.") });
         }
         Some(("open", true)) => return None,
         Some(("open", false)) => return Some(OTHER_VERSION_HINT.into()),
         _ => {}
     }
     if f.work_version {
-        return Some(format!("작업본에는 피드백 세션을 열 수 없습니다. {PICKERS_AT} [버전]에서 고정된 버전을 고르십시오."));
+        return Some(format!("작업본에서는 세션을 열 수 없습니다. {PICKERS_AT} [버전]에서 고정된 버전을 고르세요."));
     }
     if f.open_here {
-        return Some(format!("{PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르면 코멘트를 달 수 있습니다."));
+        return Some(format!("{PICKERS_AT} [피드백 세션]에서 진행 중인 세션을 고르세요."));
     }
-    Some(if f.owner { "진행 중인 피드백 세션이 없습니다. [새 세션]으로 시작하면 코멘트를 달 수 있습니다.".to_string() } else { format!("진행 중인 피드백 세션이 없습니다. 코멘트를 남기려면 {ASK_OWNER}.") })
+    Some(if f.owner { "코멘트를 남기려면 [새 세션]을 여세요.".to_string() } else { format!("진행 중인 세션이 없습니다. {ASK_OWNER}.") })
 }
 
 /// 이 보기에서 보이는 코멘트인지. 회의용 보기(고객과 함께 보는 화면)에서는 내부 메모와, 고객에게 공유하지 않기로 한 코멘트(공유 제외)를 뺀다.
@@ -491,6 +491,11 @@ pub struct ReviewView {
     show_right: bool,
     /// 가운데에 검토·확정 표를 보이는 중(웹뷰는 감춘다)
     reviewing: bool,
+    // 웹뷰가 펼침 목록을 가리므로 선택지는 도구 모음이나 코멘트 바로 아래에 펼친다.
+    show_states: bool,
+    review_meta: Option<String>,
+    show_presets: bool,
+    show_kind_filter: bool,
     // 코멘트 쓰기
     target: Option<Target>,
     editing: Option<Editing>,
@@ -618,6 +623,10 @@ impl ReviewView {
             show_left: true,
             show_right: true,
             reviewing: false,
+            show_states: false,
+            review_meta: None,
+            show_presets: false,
+            show_kind_filter: false,
             target: None,
             editing: None,
             stale_edit: false,
@@ -625,7 +634,7 @@ impl ReviewView {
             kind: 0,
             speaker: default_speaker_index(internal_view),
             internal: false,
-            text: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("회의에서 나온 말이나 합의한 내용. 실제 개인정보는 적지 않습니다 (⌘+Enter 등록)")),
+            text: cx.new(|cx| TextareaState::new(window, cx).rows(4).placeholder("의견이나 합의한 내용 (개인정보 제외)")),
             focus: None,
             all_screens: false,
             comment_kind_filter: None,
@@ -860,6 +869,7 @@ impl ReviewView {
                 // 원본에 있는 번호만 받는다
                 let model = self.model.as_ref();
                 self.screen = v.screen.filter(|id| model.is_some_and(|m| m.screens.iter().any(|s| &s.id == id))).or(self.screen.take());
+                self.show_states = false;
                 self.doc = v.doc.filter(|id| self.docs.iter().any(|d| &d.id == id));
                 self.step = v.step.filter(|id| self.find_step(id).is_some());
                 let known = self.current_screen().is_some_and(|s| s.states.iter().any(|st| st.id == v.state));
@@ -1023,6 +1033,8 @@ impl ReviewView {
         self.focus = None;
         let Some(id) = id else {
             self.session = None;
+            // [세션 없이 보기]로 옮기면 검토표와 그 닫기 단추도 함께 사라진다.
+            self.set_reviewing(false, cx);
             if self.mode == ReviewMode::Comment {
                 self.mode = ReviewMode::Demo;
             }
@@ -1129,6 +1141,7 @@ impl ReviewView {
         if self.current_screen().is_some_and(|s| s.states.iter().any(|st| st.id == state)) {
             self.page(json!({ "type": "state", "state": state }), cx);
             self.screen_state = state;
+            self.show_states = false;
             cx.notify();
         }
     }
@@ -1166,6 +1179,7 @@ impl ReviewView {
             return;
         }
         self.reviewing = on;
+        self.review_meta = None;
         self.confirm = None;
         self.webview.update(cx, |view, _| if on { view.hide() } else { view.show() });
         cx.notify();
@@ -1255,6 +1269,9 @@ impl ReviewView {
 
     /// `leave_session` 의 본체: 알림 글을 띄우지 않고 돌려준다(뒤에 다른 알림을 띄우는 곳에서 이 알림을 마지막에 띄운다)
     fn leave_session_quietly(&mut self, cx: &App) -> Option<String> {
+        self.review_meta = None;
+        self.show_kind_filter = false;
+        self.show_presets = false;
         let text = self.text.read(cx).value().to_string();
         let draft = (text.as_str(), self.kind, self.speaker, self.internal);
         stop_writing(&mut self.target, &mut self.editing, &mut self.stale_edit, &mut self.pending_target, self.session.as_ref(), draft)
@@ -1318,6 +1335,7 @@ impl ReviewView {
         self.right_tab = RightTab::Comments;
         self.show_right = true;
         self.page(json!({ "type": "select", "id": target.id }), cx);
+        self.show_presets = false;
         self.target = Some(target);
         cx.notify();
         true
@@ -1378,6 +1396,7 @@ impl ReviewView {
         self.editing = Some(Editing { comment: comment.id.clone(), session });
         self.stale_edit = false;
         self.pending_target = None;
+        self.show_presets = false;
         self.target = Some(comment.target.clone());
         self.focus = Some(comment.target.id.clone());
         self.kind = KINDS.iter().position(|k| *k == comment.kind).unwrap_or(0);
@@ -1820,113 +1839,106 @@ impl ReviewView {
         let muted = cx.theme().muted_foreground;
         let has_version = self.version.is_some();
 
+        let left = if self.show_left { (IconName::PanelLeftClose, "왼쪽 패널 접기 ([)") } else { (IconName::PanelLeftOpen, "왼쪽 패널 열기 ([)") };
+        let right = if self.show_right { (IconName::PanelRightClose, "오른쪽 패널 접기 (])") } else { (IconName::PanelRightOpen, "오른쪽 패널 열기 (])") };
         let mut bar = h_flex()
             .gap_2()
+            .flex_wrap()
             .items_center()
-            .px_3()
-            .py_2()
+            .px_2()
+            .py_1p5()
             .border_b_1()
             .border_color(border)
-            .child(Button::new("toggle-left").small().ghost().label("◧").tooltip("왼쪽 패널 접기·펴기 ( [ )").on_click(cx.listener(|this, _, window, cx| this.on_key("[", window, cx))))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(Button::new("mode-demo").small().label("시연").tooltip("화면을 실제처럼 조작 ( 1 )").selected(self.mode == ReviewMode::Demo).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Demo, cx))))
-                    .child(Button::new("mode-comment").small().label("코멘트").tooltip("화면 요소를 골라 코멘트 ( 2 )").selected(self.mode == ReviewMode::Comment).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Comment, cx))))
-                    .child(Button::new("mode-backend").small().label("백엔드 API").tooltip(backend_texts(self.internal_view).0).selected(self.mode == ReviewMode::Backend).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Backend, cx)))),
+            .child(icon_button("toggle-left", left.0, left.1).on_click(cx.listener(|this, _, window, cx| this.on_key("[", window, cx))));
+        if has_version && !self.reviewing {
+            bar = bar.child(
+                ButtonGroup::new("review-mode").small().ghost()
+                    .child(Button::new("mode-demo").label("시연").tooltip("화면 조작 (1)").selected(self.mode == ReviewMode::Demo).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Demo, cx))))
+                    .child(Button::new("mode-comment").label("코멘트").tooltip("코멘트 작성 (2)").selected(self.mode == ReviewMode::Comment).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Comment, cx))))
+                    .child(Button::new("mode-backend").label("백엔드 API").tooltip(backend_texts(self.internal_view).0).selected(self.mode == ReviewMode::Backend).on_click(cx.listener(|this, _, _, cx| this.set_mode(ReviewMode::Backend, cx)))),
             );
+        }
+        bar = bar.child(div().flex_1());
         if self.can(perm::DESIGN_INTERNAL) {
             bar = bar.child(
-                h_flex()
-                    .gap_1()
-                    .child(Button::new("view-external").small().label("회의용").selected(!self.internal_view).on_click(cx.listener(|this, _, _, cx| if this.internal_view { this.toggle_internal_view(cx) })))
-                    .child(Button::new("view-internal").small().label("내부용").selected(self.internal_view).on_click(cx.listener(|this, _, _, cx| if !this.internal_view { this.toggle_internal_view(cx) }))),
-            );
-        }
-        if self.showing_screen() && !self.reviewing && self.widths().len() > 1 {
-            bar = bar.child(
-                h_flex()
-                    .gap_1()
-                    .child(Button::new("width-phone").small().label("휴대폰").selected(self.phone).on_click(cx.listener(|this, _, _, cx| this.set_width(true, cx))))
-                    .child(Button::new("width-pc").small().label("PC").selected(!self.phone).on_click(cx.listener(|this, _, _, cx| this.set_width(false, cx)))),
-            );
-        }
-        if !self.show_left
-            && let Some(ver) = &self.version {
-                let ctx = match &self.session {
-                    Some(s) => format!("{ver} · {} ({}건)", s.id, self.comments().count()),
-                    None => ver.clone(),
-                };
-                bar = bar.child(tone_badge(ctx, Tone::Slate, cx));
-            }
-        bar = bar.child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(if self.reviewing { "검토 · 확정".to_string() } else { self.title() }));
-        let toast_color = |kind: ToastKind, cx: &App| match kind {
-            ToastKind::Success => cx.theme().success,
-            ToastKind::Warn => cx.theme().warning,
-            ToastKind::Error => cx.theme().danger,
-            ToastKind::Info => cx.theme().foreground,
-        };
-        if let Some((toast, kind)) = &self.toast {
-            // 긴 알림은 잘라 보이고, 누르면 띠 아래에 다 펼친다
-            bar = bar.child(
-                div()
-                    .id("center-toast")
-                    .max_w(px(560.))
-                    .truncate()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_semibold()
-                    .text_color(toast_color(*kind, cx))
-                    .child(toast.clone())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toast_open = !this.toast_open;
-                        cx.notify();
-                    })),
+                ButtonGroup::new("review-audience").small()
+                    .child(Button::new("view-external").label("회의용").tooltip("내부 메모와 공유 제외 코멘트 숨기기").selected(!self.internal_view).on_click(cx.listener(|this, _, _, cx| if this.internal_view { this.toggle_internal_view(cx) })))
+                    .child(Button::new("view-internal").label("내부용").tooltip("내부 메모와 공유 제외 코멘트 표시").selected(self.internal_view).on_click(cx.listener(|this, _, _, cx| if !this.internal_view { this.toggle_internal_view(cx) }))),
             );
         }
         if self.can(perm::SESSION_MANAGE) && self.session.is_some() {
-            bar = bar.child(Button::new("toggle-review").small().primary().label(if self.reviewing { "화면으로 돌아가기" } else { "검토 · 확정" }).on_click(cx.listener(|this, _, _, cx| {
-                let on = !this.reviewing;
-                this.set_reviewing(on, cx);
-            })));
+            bar = bar.child(Button::new("toggle-review").small().primary().label(if self.reviewing { "화면으로" } else { "검토 · 확정" }).on_click(cx.listener(|this, _, _, cx| this.set_reviewing(!this.reviewing, cx))));
         }
-        bar = bar.child(Button::new("toggle-right").small().ghost().label("◨").tooltip("오른쪽 패널 접기·펴기 ( ] )").on_click(cx.listener(|this, _, window, cx| this.on_key("]", window, cx))));
+        bar = bar.child(icon_button("toggle-right", right.0, right.1).on_click(cx.listener(|this, _, window, cx| this.on_key("]", window, cx))));
 
-        // 화면 시연 중 상태가 2개 이상이면 가운데 띠 바로 아래에 상태 전환 띠를 둔다(브라우저 검토 화면의 '상태' 고르기와 대응)
-        let state_bar = (self.showing_screen() && !self.reviewing)
-            .then(|| self.current_screen())
-            .flatten()
-            .filter(|sc| sc.states.len() > 1)
-            .map(|sc| {
-                let states = sc.states.clone();
-                let as_is = sc.as_is_source.clone();
-                let mut row = h_flex().gap_1().flex_wrap().items_center().px_3().py_1().border_b_1().border_color(border).child(div().text_xs().text_color(muted).child("상태"));
-                for (ix, st) in states.into_iter().enumerate() {
-                    let id = st.id.clone();
-                    let current = self.screen_state == st.id || (self.screen_state.is_empty() && ix == 0);
-                    row = row.child(Button::new(("stage-state", ix)).xsmall().label(st.label).selected(current).on_click(cx.listener(move |this, _, _, cx| this.set_screen_state(id.clone(), cx))));
+        // 제목과 미리보기 설정을 한 줄에 둔다. 화면 폭이 좁아져도 작업 전환과 패널 단추에 제목이 가려지지 않는다.
+        let preview = (has_version && !self.reviewing).then(|| {
+            let mut row = h_flex().gap_2().items_center().px_3().py_1();
+            if !self.show_left && let Some(ver) = &self.version {
+                let context = self.session.as_ref().map(|s| format!("{ver} · {} ({}건)", s.id, self.comments().count())).unwrap_or_else(|| ver.clone());
+                row = row.child(div().max_w(relative(0.4)).truncate().text_xs().text_color(muted).child(context));
+            }
+            row = row.child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(self.title()));
+            let mut preview = v_flex().border_b_1().border_color(border);
+            if self.showing_screen() && self.widths().len() > 1 {
+                let (label, hint) = if self.phone { ("휴대폰", "PC 화면으로 전환") } else { ("PC", "휴대폰 화면으로 전환") };
+                row = row.child(Button::new("switch-width").xsmall().ghost().icon(IconName::Replace).label(label).accessibility_label(format!("{label} · {hint}")).tooltip(hint).on_click(cx.listener(|this, _, _, cx| this.set_width(!this.phone, cx))));
+            }
+            if self.showing_screen() && let Some(sc) = self.current_screen().filter(|sc| sc.states.len() > 1) {
+                let current = sc.states.iter().position(|st| st.id == self.screen_state).unwrap_or(0);
+                let state = &sc.states[current];
+                row = row.child(disclosure("toggle-states", self.show_states).label(format!("상태 · {}", state.label)).tooltip("화면 상태 변경").on_click(cx.listener(|this, _, _, cx| {
+                    this.show_states = !this.show_states;
+                    cx.notify();
+                })));
+                preview = preview.child(row);
+                if self.show_states {
+                    let mut states = h_flex().gap_1().flex_wrap().items_center().px_3().pb_1();
+                    for (ix, st) in sc.states.iter().enumerate() {
+                        let id = st.id.clone();
+                        states = states.child(Button::new(("stage-state", ix)).xsmall().ghost().label(st.label.clone()).selected(ix == current).toggled(ix == current).on_click(cx.listener(move |this, _, _, cx| this.set_screen_state(id.clone(), cx))));
+                    }
+                    preview = preview.child(states);
+                    if !sc.as_is_source.is_empty() && self.internal_view {
+                        preview = preview.child(div().px_3().pb_1().text_xs().text_color(muted).child(format!("AS-IS · {}", sc.as_is_source)));
+                    }
                 }
-                // 기존 코드의 경로는 내부용 보기에서만 보인다(회의용 보기에 내부 표기가 나오지 않게)
-                if !as_is.is_empty() && self.internal_view {
-                    row = row.child(div().flex_1()).child(tone_badge(format!("AS-IS {as_is}"), Tone::Indigo, cx));
-                }
-                row
-            });
-        let toast_full = self.toast.as_ref().filter(|_| self.toast_open).map(|(text, kind)| div().px_3().py_1().border_b_1().border_color(border).text_xs().text_color(toast_color(*kind, cx)).child(text.clone()));
+            } else {
+                preview = preview.child(row);
+            }
+            preview
+        });
+
+        // 알림이 모드 전환 단추를 밀어내지 않도록 따로 표시한다. 펼치면 자동으로 닫히지 않는다.
+        let toast = self.toast.as_ref().map(|(text, kind)| {
+            let color = match kind {
+                ToastKind::Success => cx.theme().success,
+                ToastKind::Warn => cx.theme().warning,
+                ToastKind::Error => cx.theme().danger,
+                ToastKind::Info => cx.theme().foreground,
+            };
+            div().id("center-toast").px_3().py_1().cursor_pointer().text_xs().text_color(color)
+                .when(!self.toast_open, |el| el.truncate())
+                .child(text.clone())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.toast_open {
+                        this.toast = None;
+                    }
+                    this.toast_open = !this.toast_open;
+                    cx.notify();
+                }))
+        });
 
         let hint = match self.mode {
-            ReviewMode::Demo => None,
-            ReviewMode::Comment => {
-                let text = if self.step.is_some() {
-                    "코멘트 모드: [이 단계에 코멘트]나 처리 흐름 단계의 [코멘트]를 누르면 그 항목에 코멘트가 붙습니다"
-                } else if self.doc.is_some() {
-                    "코멘트 모드: 표의 행이나 문단을 누르면 그 항목에 코멘트가 붙습니다"
-                } else {
-                    "코멘트 모드: 화면 요소를 누르면 그 요소에, 빈 곳을 누르면 화면 전체에 코멘트가 붙습니다"
-                };
-                Some(div().px_3().py_1().child(note(text, cx)))
-            }
-            ReviewMode::Backend => Some(div().px_3().py_1().child(tone_badge(backend_texts(self.internal_view).1, Tone::Green, cx))),
+            ReviewMode::Comment if self.target.is_none() => Some(if self.step.is_some() {
+                "의견을 남길 단계의 코멘트 버튼을 누르세요."
+            } else if self.doc.is_some() {
+                "의견을 남길 행이나 문단을 누르세요."
+            } else {
+                "요소를 누르거나 빈 곳을 눌러 화면 전체에 의견을 남기세요."
+            }),
+            ReviewMode::Backend if self.showing_screen() => Some(backend_texts(self.internal_view).1),
+            _ => None,
         };
 
         let body = if self.reviewing {
@@ -1960,8 +1972,18 @@ impl ReviewView {
         } else {
             div().flex_1().min_h_0().child(self.webview.clone()).into_any_element()
         };
-        v_flex().flex_1().min_w_0().h_full().child(bar).children(toast_full).children(state_bar).children(if self.reviewing { None } else { hint }).child(body)
+        v_flex().flex_1().min_w_0().h_full().child(bar).children(preview).children(toast)
+            .children(hint.filter(|_| has_version && !self.reviewing && self.toast.is_none()).map(|t| div().px_3().py_1().text_xs().text_color(muted).child(t)))
+            .child(body)
     }
+}
+
+fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
+    Button::new(id).small().ghost().icon(icon).accessibility_label(label).tooltip(label)
+}
+
+fn disclosure(id: impl Into<ElementId>, open: bool) -> Button {
+    Button::new(id).xsmall().ghost().icon(if open { IconName::ChevronUp } else { IconName::ChevronDown }).toggled(open)
 }
 
 #[derive(Clone, Copy)]
@@ -2222,34 +2244,34 @@ mod tests {
         assert_eq!(comment_hint(&facts(true, Some(("open", true)), false)), None);
         // 차례: 권한 → 버전 → 확정·폐기 → (다른 버전의 세션) → 작업본 → 진행 중 세션 고르기 → 세션 없음
         let no_permission = comment_hint(&facts(false, Some(("open", true)), true)).unwrap();
-        assert_eq!(no_permission, "이 프로젝트에서는 코멘트를 달 권한이 없습니다. 필요하면 프로젝트 관리자에게 요청하십시오.");
+        assert_eq!(no_permission, "관리자에게 코멘트 권한을 요청하세요.");
         let no_versions = |internal: bool| comment_hint(&CommentFacts { has_versions: false, internal, ..facts(true, None, false) }).unwrap();
-        assert_eq!((no_versions(true).as_str(), no_versions(false).as_str()), ("설계 버전이 없어 코멘트를 달 수 없습니다. 버전을 먼저 만드십시오.", "아직 공유된 설계가 없어 코멘트를 달 수 없습니다."));
+        assert_eq!((no_versions(true).as_str(), no_versions(false).as_str()), ("코멘트를 남기려면 설계 버전을 먼저 만드세요.", "설계가 공유되면 코멘트를 남길 수 있습니다."));
         let shared_owner = comment_hint(&facts(true, Some(("shared", true)), true)).unwrap();
         let shared_member = comment_hint(&facts(true, Some(("shared", true)), false)).unwrap();
         let discarded = comment_hint(&facts(true, Some(("discarded", true)), false)).unwrap();
-        assert_eq!(shared_owner, "확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다. 더 받을 의견이 있으면 [새 세션]으로 다음 세션을 여십시오.");
-        assert_eq!(shared_member, "확정해 공유한 세션입니다. 코멘트는 읽기만 할 수 있습니다. 더 남길 의견이 있으면 담당자에게 세션을 열어 달라고 요청하십시오.");
-        assert!(discarded.starts_with("폐기한 세션입니다. 코멘트는 읽기만 할 수 있습니다."));
+        assert_eq!(shared_owner, "확정해 공유한 세션입니다. 읽기 전용입니다. [새 세션]을 여세요.");
+        assert_eq!(shared_member, "확정해 공유한 세션입니다. 읽기 전용입니다. 담당자에게 새 세션을 요청하세요.");
+        assert!(discarded.starts_with("폐기한 세션입니다. 읽기 전용입니다."));
         // 작업본을 보며 다른 버전의 확정 세션을 읽기 전용으로 보는 중: 기준 버전을 적고, 작업본으로는 세션을 열 수 없으니 고정 버전부터 고르라고 알린다(웹과 같은 글)
         let on_work = comment_hint(&CommentFacts { work_version: true, ..facts(true, Some(("shared", false)), true) }).unwrap();
-        assert_eq!(on_work, "확정해 공유한 세션(기준 v0.2)입니다. 코멘트는 읽기만 할 수 있습니다. 더 받을 의견이 있으면 왼쪽 [버전]에서 고정된 버전을 고른 뒤 [새 세션]으로 다음 세션을 여십시오.");
+        assert_eq!(on_work, "확정해 공유한 세션(기준 v0.2)입니다. 읽기 전용입니다. 왼쪽 [버전]에서 고정된 버전을 고른 뒤 [새 세션]을 여세요.");
         let member_elsewhere = comment_hint(&facts(true, Some(("shared", false)), false)).unwrap();
-        assert_eq!(member_elsewhere, "확정해 공유한 세션(기준 v0.2)입니다. 코멘트는 읽기만 할 수 있습니다. 더 남길 의견이 있으면 담당자에게 세션을 열어 달라고 요청하십시오.");
+        assert_eq!(member_elsewhere, "확정해 공유한 세션(기준 v0.2)입니다. 읽기 전용입니다. 담당자에게 새 세션을 요청하세요.");
         assert_eq!(comment_hint(&facts(true, Some(("open", false)), true)).as_deref(), Some(OTHER_VERSION_HINT));
         let work = comment_hint(&CommentFacts { work_version: true, ..facts(true, None, true) }).unwrap();
         let pick = comment_hint(&CommentFacts { open_here: true, ..facts(true, None, true) }).unwrap();
         let none_owner = comment_hint(&facts(true, None, true)).unwrap();
         let none_member = comment_hint(&facts(true, None, false)).unwrap();
-        assert_eq!(none_owner, "진행 중인 피드백 세션이 없습니다. [새 세션]으로 시작하면 코멘트를 달 수 있습니다.");
-        assert_eq!(none_member, "진행 중인 피드백 세션이 없습니다. 코멘트를 남기려면 담당자에게 세션을 열어 달라고 요청하십시오.");
+        assert_eq!(none_owner, "코멘트를 남기려면 [새 세션]을 여세요.");
+        assert_eq!(none_member, "진행 중인 세션이 없습니다. 담당자에게 새 세션을 요청하세요.");
         let Some(js) = web_file("shell.js") else { return };
         // 웹의 문구와 글자 그대로 견준다(웹은 위쪽 막대라 '위의', 템플릿의 ASK_OWNER 는 풀어서)
         // 웹은 다음 할 일(${next})을 작업본인지에 따라 고른다. 고정 버전을 보는 경우의 문구로 풀어 견준다
         let web = js
-            .replace("${ASK_OWNER}", "담당자에게 세션을 열어 달라고 요청하십시오")
+            .replace("${ASK_OWNER}", "담당자에게 새 세션을 요청하세요")
             .replace("${what}", "확정해 공유한 세션입니다")
-            .replace("${next}", "[새 세션]으로 다음 세션을 여십시오")
+            .replace("${next}", "[새 세션]을 여세요")
             .replace("${PICKERS_AT}", "위의");
         for text in [&no_permission, &no_versions(true), &no_versions(false), &shared_owner, &shared_member, &none_owner, &none_member] {
             assert!(web.contains(text.as_str()), "shell.js commentHint 에 없는 문구: {text}");
@@ -2261,7 +2283,7 @@ mod tests {
         assert!(js.contains("`폐기한 세션${base}입니다`"), "shell.js 의 폐기 세션 문구가 다름");
         // 다른 버전의 세션이면 기준 버전을 적고, 작업본에서는 고정 버전부터 고르라고 한다
         assert!(js.contains("`(기준 ${S.session.versionId})`") && js.contains("`확정해 공유한 세션${base}입니다`"), "shell.js 의 기준 버전 표기가 다름");
-        let work_next = on_work.split("더 받을 의견이 있으면 ").nth(1).unwrap().trim_end_matches('.').replace("왼쪽 [", "위의 [");
+        let work_next = on_work.split("읽기 전용입니다. ").nth(1).unwrap().trim_end_matches('.').replace("왼쪽 [", "위의 [");
         assert!(web.contains(&format!("`{work_next}`")), "shell.js commentHint 에 없는 문구: {work_next}");
     }
 
