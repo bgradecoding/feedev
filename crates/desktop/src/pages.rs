@@ -626,6 +626,11 @@ pub struct FeedbackView {
 
 impl EventEmitter<OpenMenu> for FeedbackView {}
 
+/// 확정된 피드백이 있으면 마지막 항목을 열고, 빈 목록은 선택 없이 표시한다.
+fn initial_feedback_index(item_count: usize) -> Option<usize> {
+    item_count.checked_sub(1)
+}
+
 /// 서버가 확정된 피드백을 줄 수 없다고 답했을 때(409) 보일 처방과 갈 메뉴. 설계 원본이 아예 없으면 개요와 같은 처방(`none_hint`: 원격 서버의 관리자는
 /// [저장소] · [프로젝트 설정])을 쓰고, Git 설계 저장소를 아직 받지 못했으면 [저장소]로 보낸다. 갈 메뉴는 이 사람의 메뉴에 있는 것만 둔다. 다른 오류면 `None`
 pub fn feedback_block(err: &str, can_set_folder_here: bool, none_hint: &(String, Vec<&'static str>), menu: &[String]) -> Option<(String, Vec<&'static str>)> {
@@ -647,7 +652,7 @@ impl FeedbackView {
             this.loaded = true;
             match res {
                 Ok(items) => {
-                    this.open = (!items.is_empty()).then_some(items.len() - 1);
+                    this.open = initial_feedback_index(items.len());
                     this.items = items;
                 }
                 // 설계 원본이 없거나 설계 저장소가 준비되지 않았으면, 서버 문구 대신 같은 처방과 갈 메뉴를 보인다
@@ -1215,7 +1220,7 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
-    use super::{ProjectTextField, blocker_from_error, code_folder_signal, customer_text_problem, design_folder_problem, feedback_block, feedback_blocker, lost_permissions, password_change_problem, project_text_field};
+    use super::{ProjectTextField, blocker_from_error, code_folder_signal, customer_text_problem, design_folder_problem, feedback_block, feedback_blocker, initial_feedback_index, lost_permissions, password_change_problem, project_text_field};
 
     /// 처음 비밀번호를 바꿀 때: 서버와 같은 10자 규칙, 두 번 적은 값, 받은 비밀번호와 다른 새 비밀번호
     #[test]
@@ -1318,6 +1323,13 @@ mod tests {
         assert!(hint.contains("[저장소]") && go == "repos", "Git 설계 저장소 문제는 [분석 · 설계]가 아니라 [저장소]로 보낸다: {hint}");
         assert_eq!(blocker_from_error("설계 원본 저장소에 design/·versions/가 없습니다. [저장소]의 경고를 확인하십시오", true).map(|b| b.1), Some("repos"));
         assert!(blocker_from_error("권한이 없습니다", true).is_none());
+    }
+
+    #[test]
+    fn feedback_opens_the_last_item_only_when_available() {
+        assert_eq!(initial_feedback_index(0), None);
+        assert_eq!(initial_feedback_index(1), Some(0));
+        assert_eq!(initial_feedback_index(3), Some(2));
     }
 
     /// desktop-shell-3 · journey-5: [확정된 피드백]은 열 때마다 서버에 묻고(앱이 든 프로젝트 정보는 그 사이 바뀌었을 수 있다), 막히면 개요와 같은 처방을 보인다
