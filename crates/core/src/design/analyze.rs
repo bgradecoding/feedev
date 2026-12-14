@@ -307,7 +307,10 @@ static RE_REACT_ROUTE: LazyLock<Regex> = LazyLock::new(|| re(r#"<Route[^>]*\bpat
 
 // 데이터 모델 정규식 (SQL, Prisma, Drizzle, TypeORM, Mongoose, SQLAlchemy, SQLModel, Django, GORM)
 static RE_SQL_TABLE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?i)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`\[]?[a-zA-Z_][a-zA-Z0-9_]*["`\]]?\.)?["`\[]?([a-zA-Z_][a-zA-Z0-9_]*)["`\]]?\s*\(([^;]{1,2000})\)"#)
+    re(r#"(?i)create\s+table\s+(?:if\s+not\s+exists\s+)?(?:["`\[]?[a-zA-Z_][a-zA-Z0-9_]*["`\]]?\.)?["`\[]?([a-zA-Z_][a-zA-Z0-9_]*)["`\]]?\s*\("#)
+});
+static RE_SQL_DDL_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"(?s)--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|"(?:""|[^"])*"|\x60[^\x60]*\x60|\[[^\]]*\]|[a-zA-Z_][a-zA-Z0-9_]*|\S"#)
 });
 static RE_PRISMA_MODEL: LazyLock<Regex> = LazyLock::new(|| re(r#"model\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([^}]{1,2000})\}"#));
 /// Prisma `datasource db { provider = "mysql" url = env("DATABASE_URL") }`(generator 블록의 provider 는 DB 가 아니다)
@@ -2636,6 +2639,38 @@ fn jpa_entity(rep: &mut AsIsReport, c: &mut Collect, rel: &str, text: &str) {
     }
 }
 
+/// CREATE TABLE 의 여는 괄호 다음부터 읽는다. 최상위 쉼표로만 컬럼을 구분한다.
+/// 닫는 괄호를 확인할 수 없는 구문과 컬럼이 없는 테이블을 구별한다.
+fn sql_ddl_columns(body: &str) -> Option<Vec<String>> {
+    let mut depth = 0usize;
+    let mut first = true;
+    let mut cols = Vec::new();
+    let mut seen = BTreeSet::new();
+    for m in RE_SQL_DDL_TOKEN.find_iter(body) {
+        let token = m.as_str();
+        match token {
+            t if t.starts_with("--") || t.starts_with("/*") => continue,
+            ";" => return None,
+            ")" if depth == 0 => return Some(cols),
+            ")" => depth -= 1,
+            "(" => depth += 1,
+            "," if depth == 0 => first = true,
+            _ if first && depth == 0 => {
+                first = false;
+                if matches!(token.to_ascii_uppercase().as_str(), "CONSTRAINT" | "CHECK" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "KEY" | "INDEX" | "LIKE" | "EXCLUDE" | "FULLTEXT" | "SPATIAL") {
+                    continue;
+                }
+                let name = token.trim_matches(['"', '`', '[', ']']).to_ascii_lowercase();
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && seen.insert(name.clone()) {
+                    cols.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// SQL 문(매퍼 XML · @Select 등)에서 테이블을 읽어 엔티티로 넣는다
 fn sql_tables_into(rep: &mut AsIsReport, c: &mut Collect, rel: &str, sql: &str) {
     let mut insert_cols: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3231,6 +3266,11 @@ fn analyze_file(rep: &mut AsIsReport, c: &mut Collect, rel: &str, full: &Path) {
         if matches!(ext.as_str(), "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") {
             for cap in RE_JS_ROUTE.captures_iter(line) {
                 let rest = &line[cap.get(0).map(|x| x.end()).unwrap_or(0)..];
+                // 라우트 등록에는 경로 뒤에 핸들러가 필요하다. 동적 URL 이나 경로만 받는 클라이언트 호출은 제외한다.
+                let has_arg = rest.trim_start().starts_with(',') || (rest.trim().is_empty() && all_lines.get(idx + 1).is_some_and(|l| l.trim_start().starts_with(',')));
+                if !has_arg || cap[2].contains("${") {
+                    continue;
+                }
                 push_ep(&cap[1], &cap[2], trailing_handler(rest), BTreeMap::new());
             }
             if !nest_prefix.is_empty() {
@@ -3334,18 +3374,7 @@ fn analyze_file(rep: &mut AsIsReport, c: &mut Collect, rel: &str, full: &Path) {
             if !is_valid_sql_table_ident(&table) {
                 continue;
             }
-            let cols: Vec<String> = cap[2]
-                .lines()
-                .filter_map(|l| {
-                    let t = l.trim().trim_end_matches(',');
-                    let up = t.to_ascii_uppercase();
-                    if t.is_empty() || t.starts_with("--") || up.starts_with("PRIMARY ") || up.starts_with("FOREIGN ") || up.starts_with("UNIQUE ") || up.starts_with("CONSTRAINT ") || up.starts_with("CHECK ") {
-                        return None;
-                    }
-                    let col = t.split_whitespace().next()?.trim_matches(['"', '`', '[', ']']);
-                    if col.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') && !col.is_empty() { Some(col.to_ascii_lowercase()) } else { None }
-                })
-                .collect();
+            let Some(cols) = sql_ddl_columns(&scan_text[cap.get(0).expect("전체 일치").end()..]) else { continue };
             if c.seen_ent.insert(table.clone()) {
                 rep.entities.push(DiscoveredEntity { name: entity_name_of(&table), table, file: rel.clone(), columns: cols });
             } else if !cols.is_empty()
@@ -5955,20 +5984,22 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         }
     };
     let mut ent_json = Vec::new();
-    const MAX_DRAFT_ENTITIES: usize = 40;
-    if as_is.entities.len() > MAX_DRAFT_ENTITIES {
-        warnings.push(format!("기존 테이블 {}건 가운데 앞의 {MAX_DRAFT_ENTITIES}건만 초안의 엔티티로 옮겼습니다", as_is.entities.len()));
+    const MAX_DRAFT_ENTITIES: usize = 100;
+    let empty_tables: Vec<_> = as_is.entities.iter().filter(|e| e.columns.is_empty()).map(|e| e.table.as_str()).collect();
+    if !empty_tables.is_empty() {
+        let names = empty_tables.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        warnings.push(format!("컬럼을 확인할 수 없는 테이블 {}개를 초안에서 제외했습니다 ({names})", empty_tables.len()));
     }
-    for e in as_is.entities.iter().take(MAX_DRAFT_ENTITIES) {
-        let cols: Vec<Value> = if e.columns.is_empty() {
-            vec![json!({ "name": "id", "type": "uuid", "pk": true, "desc": "식별자" })]
-        } else {
-            e.columns
-                .iter()
-                .enumerate()
-                .map(|(ci, c)| json!({ "name": c, "type": infer_col_type(ci, c), "pk": ci == 0 || c == "id", "desc": sanitize_public(c) }))
-                .collect()
-        };
+    let usable = as_is.entities.len() - empty_tables.len();
+    if usable > MAX_DRAFT_ENTITIES {
+        warnings.push(format!("기존 테이블 {usable}건 가운데 앞의 {MAX_DRAFT_ENTITIES}건만 초안의 엔티티로 옮겼습니다"));
+    }
+    for e in as_is.entities.iter().filter(|e| !e.columns.is_empty()).take(MAX_DRAFT_ENTITIES) {
+        let cols: Vec<Value> = e.columns
+            .iter()
+            .enumerate()
+            .map(|(ci, c)| json!({ "name": c, "type": infer_col_type(ci, c), "pk": ci == 0 || c == "id", "desc": sanitize_public(c) }))
+            .collect();
         let label = kr_label(&e.table).unwrap_or_else(|| sanitize_public(&e.table));
         ent_json.push(json!({
             "id": book.assign("ENT-AN", &format!("ent:{}", e.table.to_ascii_lowercase())),
@@ -7632,6 +7663,57 @@ type ArticleModel struct {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn combined_sources_keep_route_declarations_and_ignore_client_calls() {
+        let dir = temp_dir("combined-sources");
+        write_tree(&dir, &[
+            ("backend/openapi.yaml", "openapi: 3.1.0\npaths:\n  /tasks/{id}:\n    delete:\n      summary: 작업 삭제\n".into()),
+            ("backend/routes.ts", "api.post('/tasks', createTask);\nrouter.get(`/list`, async () => []);\napp.get('/health',\n  health);".into()),
+            ("web/requests.ts", r#"
+                await api.delete('/me/session').catch(onError);
+                api.post(`/tasks/${segment(id)}/cancel`, { idempotencyKey });
+                api.delete(`${base(id)}/files/${key}`, options);
+            "#.into()),
+        ]);
+        let report = analyze_codebase(&dir);
+        let routes: BTreeSet<_> = report.endpoints.iter().map(|ep| (ep.method.as_str(), ep.path.as_str())).collect();
+        assert_eq!(routes, BTreeSet::from([("DELETE", "/tasks/{id}"), ("POST", "/tasks"), ("GET", "/list"), ("GET", "/health")]));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn combined_sources_read_sql_column_lists_and_preserve_tables_beyond_forty() {
+        let dir = temp_dir("combined-sql");
+        let mut sql = String::from(r#"
+            CREATE TABLE audit.locks ();
+            CREATE TABLE app.records (
+                id uuid, amount numeric(10, 2), -- comma, )
+                title text DEFAULT 'a,b);c',
+                /* field, ( */ owner_id uuid
+                  REFERENCES app.owners (id),
+                CONSTRAINT amounts CHECK (amount > 0
+                  AND title <> 'a''b'),
+                PRIMARY KEY (id, owner_id)
+            );
+        "#);
+        for i in 1..=44 {
+            sql.push_str(&format!("CREATE TABLE app.items_{i} (id uuid);\n"));
+        }
+        write_tree(&dir, &[("db/initial.sql", sql)]);
+        let report = analyze_codebase(&dir);
+        assert_eq!(report.entities.len(), 46);
+        let table = |name: &str| report.entities.iter().find(|item| item.table == name).unwrap();
+        assert!(table("locks").columns.is_empty());
+        assert_eq!(table("records").columns, ["id", "amount", "title", "owner_id"]);
+        let draft = synthesize_rebuild_design("테이블 확인", &report, &DocExtractResult::default());
+        let model = draft_model(&draft);
+        let entities = list(&model, "entities");
+        assert_eq!(entities.len(), 45);
+        assert!(entities.iter().all(|item| item["table"] != "locks"));
+        assert!(draft.warnings.iter().any(|w| w.contains("locks")));
+        let _ = fs::remove_dir_all(dir);
     }
 
     /// 점검에서 쓴 레거시 주문 관리 시스템(Spring Boot 2.3 · Java 8 · MariaDB · Thymeleaf)을 줄인 것
