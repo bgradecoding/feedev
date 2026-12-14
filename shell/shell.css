@@ -1001,6 +1001,7 @@ textarea {
 
 /* 대화상자 */
 dialog {
+  background: var(--panel);
   border: 0;
   border-radius: 12px;
   padding: 0;
@@ -1082,7 +1083,7 @@ dialog.wide {
 .rv-table th {
   position: sticky;
   top: 0;
-  background: #fff;
+  background: var(--panel);
   text-align: left;
   font-size: 12px;
   color: var(--muted);
@@ -1541,6 +1542,9 @@ html.is-backend {
 html.is-backend .top {
   border-bottom: 1px solid #164429;
   box-shadow: 0 2px 18px rgba(0, 230, 118, 0.08);
+}
+html.is-backend dialog {
+  color-scheme: dark;
 }
 html.is-backend .top-brand strong {
   color: #00ff88;
