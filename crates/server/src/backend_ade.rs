@@ -296,6 +296,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
 
     let mut path_params = Map::new();
     let mut query_params = Map::new();
+    let mut req_headers = Map::new();
     // 경로 번호의 예시 타입을 정할 연결 엔티티의 컬럼(같은 이름의 컬럼, 없으면 기본 키)
     let key_cols: Vec<&Value> = linked_entity_ids.first().and_then(|eid| entities.iter().find(|e| s(e, "id") == eid)).map(|e| list(e, "columns").iter().collect()).unwrap_or_default();
     if let Some(c) = contract {
@@ -304,15 +305,17 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
             if pname.is_empty() {
                 continue;
             }
-            let path_param = s(p, "in") == "path";
+            let location = param_in(p);
             let val = p.get("example").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| {
-                if path_param { path_param_sample(pname, s(p, "type"), i, &key_cols) } else { sample_value_for_field(pname, s(p, "type"), i) }
+                if location == "path" { path_param_sample(pname, s(p, "type"), i, &key_cols) } else { sample_value_for_field(pname, s(p, "type"), i) }
             });
-            if path_param {
-                path_params.insert(pname.to_string(), val);
-            } else {
-                query_params.insert(pname.to_string(), val);
-            }
+            match location {
+                "path" => path_params.insert(pname.to_string(), val),
+                // 머리글은 URL과 요청 이력에 노출하지 않는다. 인증은 접근 기준으로만 정한다.
+                "header" if pname.eq_ignore_ascii_case("authorization") => continue,
+                "header" => req_headers.insert(pname.to_ascii_lowercase(), val),
+                _ => query_params.insert(pname.to_string(), val),
+            };
         }
     }
     for seg in path.split('/') {
@@ -325,7 +328,6 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         }
     }
 
-    let mut req_headers = Map::new();
     req_headers.insert("accept".into(), json!("application/json"));
     if !public {
         req_headers.insert("authorization".into(), json!("Bearer <session-jwt-token>"));
@@ -4888,6 +4890,20 @@ mod tests {
     /// 폴더에 남은 옆 파일(`*.tmp`) 이름
     fn leftover_tmp(dir: &FsPath) -> Vec<String> {
         fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".tmp")).collect()
+    }
+
+    #[test]
+    fn sample_keeps_contract_headers_out_of_the_query() {
+        let iface = json!({"method":"GET","path":"/terms","contract":{"auth":"public","params":[
+            {"in":"header","name":"X-Auto-Poll","example":"true"},
+            {"in":"header","name":"Authorization","example":"placeholder"},
+            {"in":"query","name":"page","example":1}
+        ]}});
+        let sample = build_interface_samples(&iface, &[], &[]);
+        let request = &sample["request"];
+        assert_eq!(request["queryParams"], json!({"page":1}));
+        assert_eq!(request["headers"]["x-auto-poll"], "true");
+        assert!(request["headers"].get("authorization").is_none());
     }
 
     #[test]

@@ -100,6 +100,7 @@ export function createBackendController(ctx) {
     authHeader: '',
     pathParams: {},
     queryParams: {},
+    headerParams: {},
     reqBodyText: '',
     reqBodyForIf: '',
     simBusy: false,
@@ -611,6 +612,7 @@ export function createBackendController(ctx) {
     B.reqBodyForIf = bundleFresh() ? iid : '';
     B.pathParams = {};
     B.queryParams = {};
+    B.headerParams = {};
     B.extraQuery = [];
     B.expectError = '';
     for (const [k, v] of Object.entries(samp?.pathParams ?? {})) B.pathParams[k] = String(v ?? '');
@@ -651,6 +653,16 @@ export function createBackendController(ctx) {
     if (live) for (const row of B.extraQuery) if (row.name.trim()) q[row.name.trim()] = row.value;
     return q;
   };
+  // 예시 머리글은 자동 전송하지 않는다. 사용자가 입력한 현재 API의 허용 머리글만 쓴다.
+  const headerFields = (itf) => (itf.contract?.params ?? []).filter((p) => p.in === 'header' && /^(?:accept-language|x-[a-z0-9-]+)$/i.test(p.name));
+  const runHeaders = (itf) => {
+    const headers = {};
+    for (const { name } of headerFields(itf)) {
+      const value = B.headerParams[name]?.trim();
+      if (value) headers[name] = value;
+    }
+    return headers;
+  };
   // 셸 작은따옴표 안에 넣을 글
   const shq = (text) => String(text).replaceAll("'", "'\\''");
   // cURL 명령: 실행 탭의 주소·경로값·쿼리·인증·본문을 그대로 채운다(본문이 있으면 Content-Type 도)
@@ -662,6 +674,7 @@ export function createBackendController(ctx) {
     const base = (B.baseUrl.trim() || 'http://127.0.0.1:18080').replace(/\/+$/, '');
     const url = `${base}${fillPath(itf.path, B.pathParams)}${qs ? `?${qs}` : ''}`;
     const parts = [`curl -X ${itf.method.toUpperCase()} '${shq(url)}'`, `-H 'Accept: application/json'`];
+    for (const [name, value] of Object.entries(runHeaders(itf))) parts.push(`-H '${shq(`${name}: ${value}`)}'`);
     if (B.authHeader.trim()) parts.push(`-H '${shq(`Authorization: ${B.authHeader.trim()}`)}'`);
     if (['POST', 'PUT', 'PATCH'].includes(itf.method.toUpperCase()) && B.reqBodyText.trim()) {
       let body = B.reqBodyText.trim();
@@ -809,7 +822,7 @@ export function createBackendController(ctx) {
     const iid = itf.id;
     const sentKey = bundleKey();
     try {
-      const headers = {};
+      const headers = live ? runHeaders(itf) : {};
       if (B.authHeader.trim()) headers.authorization = B.authHeader.trim();
       const res = await api('POST', '/api/backend/simulate', {
         version: S.versionId,
@@ -965,7 +978,7 @@ export function createBackendController(ctx) {
     B.cmpBusy = all ? 'all' : 'one';
     renderInspector();
     try {
-      const headers = {};
+      const headers = all ? {} : runHeaders(itf);
       if (B.authHeader.trim()) headers.authorization = B.authHeader.trim();
       const res = await api('POST', '/api/backend/equivalence', {
         version: S.versionId,
@@ -2093,6 +2106,18 @@ export function createBackendController(ctx) {
               { class: 'row' },
               h('span', { class: 'meta bx-label' }, 'Authorization'),
               h('input', { type: 'password', autocomplete: 'off', style: 'flex:1', placeholder: 'Bearer … 또는 Token …', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: (e) => (B.authHeader = e.target.value) }),
+            ),
+            ...headerFields(itf).map(({ name, required }) =>
+              h(
+                'div',
+                { class: 'row' },
+                h('span', { class: 'meta bx-label' }, name),
+                h('input', {
+                  style: 'flex:1', autocomplete: 'off', placeholder: required ? '필수 머리글' : '선택 · 빈 값은 보내지 않음',
+                  'aria-label': `${name} 머리글`, 'data-fk': `rn-header-${name}`,
+                  value: B.headerParams[name] ?? '', oninput: (e) => (B.headerParams[name] = e.target.value),
+                }),
+              ),
             ),
             // 서버는 Authorization·Accept·X-* 머리글만 넘긴다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없다는 것을 미리 알린다
             h('div', { class: 'meta', 'data-fk': 'rn-cookie-note' }, '쿠키(Cookie) 머리글은 보내지 않습니다. 인증에는 Authorization을 사용하세요.'),
