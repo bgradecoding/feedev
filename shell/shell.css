@@ -1,5 +1,6 @@
 /* 설계 검토 화면(바깥 틀). 제품 화면과 구분되도록 무채색 틀과 주황 표식을 쓴다. */
-:root {
+:root,
+html.is-backend[data-theme='light'] :is(.left, .right, .stage-bar, .doc, .empty-card) {
   --bg: #e9edf1;
   --panel: #ffffff;
   --panel-2: #f6f8fa;
@@ -7,10 +8,11 @@
   --line-2: #e8ecf0;
   --ink: #18222d;
   --ink-2: #44525f;
-  --muted: #66747f;
+  --muted: #596975;
   --top: #1c2632;
   --top-2: #2a3644;
   --accent: #c2410c;
+  --on-accent: #fff;
   --accent-bg: #fff3ea;
   --accent-line: #f3c6a8;
   --blue: #1d5fbf;
@@ -23,6 +25,58 @@
   --danger-bg: #ffecec;
   --font: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', '맑은 고딕', 'Noto Sans KR', sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101215;
+  --panel: #1b1e22;
+  --panel-2: #25292e;
+  --line: #41474e;
+  --line-2: #30363c;
+  --ink: #f1f4f6;
+  --ink-2: #cbd2d9;
+  --muted: #a7b1bc;
+  --top: #111417;
+  --top-2: #22272d;
+  --accent: #ffa36b;
+  --on-accent: #291507;
+  --accent-bg: #39271e;
+  --accent-line: #915337;
+  --blue: #89beff;
+  --blue-bg: #162f4d;
+  --good: #72d9b5;
+  --good-bg: #16392f;
+  --warn: #ffce76;
+  --warn-bg: #3f3017;
+  --danger: #ff969e;
+  --danger-bg: #46242b;
+}
+/* 검토 도구의 테마가 설계 원본 iframe의 색상 선택에 영향을 주지 않게 한다. */
+.frame iframe {
+  color-scheme: light;
+}
+
+/* 브라우저가 직전 화면을 유지한 채 단추 중심부터 새 색상으로 그린 화면을 드러낸다. */
+html.changing-theme :is(body, .top, .left, .right, .stage, .stage-bar, .frame, .card, .doc, .d-node, .step) {
+  transition: none;
+}
+::view-transition {
+  pointer-events: none;
+}
+::view-transition-group(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-new(root) {
+    animation: reveal-theme 1s cubic-bezier(0.4, 0, 0.6, 1) both;
+  }
+}
+@keyframes reveal-theme {
+  from { clip-path: circle(0px at var(--theme-origin)); }
+  to { clip-path: circle(var(--theme-radius) at var(--theme-origin)); }
 }
 * {
   box-sizing: border-box;
@@ -70,11 +124,13 @@ p {
   outline-offset: 1px;
 }
 
-/* 머리글 */
+/* 머리글. 한 줄에 다 들어가지 않으면(1024 폭의 담당자 보기 등) 줄을 바꾼다. 오른쪽 묶음(모드·보기·[검토 · 확정])은
+   묶음째 아랫줄 오른쪽으로 내려가 잘리거나 가로로 밀리지 않는다. 다 들어가면 지금처럼 한 줄이다 */
 .top {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px 8px;
   padding: 8px 12px;
   background: var(--top);
   color: #e6ebf0;
@@ -82,6 +138,13 @@ p {
   width: 100%;
   overflow-x: auto;
   scrollbar-width: thin;
+}
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: none;
 }
 .top-brand {
   display: flex;
@@ -151,7 +214,7 @@ p {
 .tb.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .tb:disabled {
   opacity: 0.45;
@@ -169,7 +232,7 @@ dialog .tb.primary,
 .right .tb.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .tb.danger {
   color: var(--danger) !important;
@@ -179,9 +242,58 @@ dialog .tb.primary,
   background: transparent !important;
   color: var(--ink-2);
 }
-.tb.icon {
-  padding: 0 8px;
-  font-size: 15px;
+.ui-icon {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vertical-align: middle;
+  pointer-events: none;
+}
+.tb .ui-icon {
+  margin: -2px 5px 0 0;
+}
+.tb.icon,
+.tb.mini.icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex-shrink: 0;
+}
+.tb.icon .ui-icon {
+  margin: -2px 0 0;
+}
+#btn-theme {
+  border-radius: 50%;
+  height: 30px;
+  width: 30px;
+}
+#btn-theme[aria-pressed='true'] {
+  color: #ffe1a4;
+  background: #383227;
+  border-color: #726044;
+}
+#btn-theme[aria-pressed='true'] .moon,
+#btn-theme:not([aria-pressed='true']) .sun {
+  display: none;
+}
+.tb:enabled:hover,
+.seg button:enabled:hover,
+.bx-tabs button:hover {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+.seg button:focus-visible {
+  outline-offset: -2px;
+}
+.top .tb:focus-visible,
+.top .seg button:focus-visible {
+  outline-color: #69c8ff;
+}
+:disabled {
+  cursor: not-allowed;
 }
 .tb.mini {
   height: 24px;
@@ -242,6 +354,10 @@ dialog .tb.primary,
   background: var(--top);
   color: #fff;
 }
+html[data-theme='dark'] .seg.small button[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--bg);
+}
 
 /* 본문 3단 */
 .body {
@@ -251,13 +367,15 @@ dialog .tb.primary,
   min-height: 0;
   overflow: hidden;
   display: grid;
-  grid-template-columns: 268px minmax(0, 1fr) 388px;
+  --left-width: clamp(216px, 19vw, 268px);
+  --right-width: clamp(286px, 27vw, 388px);
+  grid-template-columns: var(--left-width) minmax(0, 1fr) var(--right-width);
 }
 .body.no-left {
-  grid-template-columns: 0 minmax(0, 1fr) 388px;
+  grid-template-columns: 0 minmax(0, 1fr) var(--right-width);
 }
 .body.no-right {
-  grid-template-columns: 268px minmax(0, 1fr) 0;
+  grid-template-columns: var(--left-width) minmax(0, 1fr) 0;
 }
 .body.no-left.no-right {
   grid-template-columns: 0 minmax(0, 1fr) 0;
@@ -457,7 +575,7 @@ dialog .tb.primary,
   padding: 0 5px;
   border-radius: 9px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 11px;
   font-weight: 800;
   text-align: center;
@@ -469,14 +587,36 @@ dialog .tb.primary,
   font-weight: 500;
 }
 
-/* 가운데: 화면 */
+/* 가운데: 화면 + 매트릭스 백엔드 인스펙터 분할 */
 .stage {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
+}
+.stage-split {
+  container-type: inline-size;
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.stage-primary {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  transition: flex 0.44s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease;
 }
 .stage-bar {
+  position: relative;
+  z-index: 5;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -488,8 +628,26 @@ dialog .tb.primary,
 }
 .stage-bar .hint {
   font-size: 12px;
-  color: var(--accent);
-  font-weight: 600;
+  color: var(--ink-2);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 안내문이 길어도 화면 폭 단추(PC·휴대폰)와 양쪽 패널 단추(◧ ◨)는 줄지 않는다.
+   모자란 폭은 안내문이 먼저 말줄임으로 내주고(flex-shrink 가 커서 먼저 줄어든다), 그래도 모자라면 화면 제목이 말줄임으로 줄어든다(전체 이름은 툴팁) */
+.stage-bar #width-seg,
+.stage-bar #toggle-left,
+.stage-bar #toggle-right,
+.stage-bar #screen-id {
+  flex-shrink: 0;
+}
+.stage-bar .hint {
+  flex-shrink: 1000;
+}
+.stage-bar #screen-title {
+  min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -554,7 +712,7 @@ dialog .tb.primary,
   padding: 2px 8px;
   border-radius: 4px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
@@ -575,7 +733,7 @@ dialog .tb.primary,
   border: 2px solid #fff;
   border-radius: 50% 50% 50% 4px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 12px;
   font-weight: 800;
   display: grid;
@@ -585,6 +743,7 @@ dialog .tb.primary,
 }
 .pin.is-selected {
   background: var(--top);
+  color: #fff;
 }
 
 /* 오른쪽: 코멘트 */
@@ -618,7 +777,8 @@ dialog .tb.primary,
 .target {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 3px 6px;
   padding: 0;
   border: 0;
   background: none;
@@ -629,6 +789,7 @@ dialog .tb.primary,
 .target .mono {
   color: var(--accent);
   font-weight: 700;
+  white-space: nowrap;
 }
 button.target:hover {
   text-decoration: underline;
@@ -673,6 +834,25 @@ button.target:hover {
   border-color: #f3c3c8;
   color: var(--danger);
 }
+html[data-theme='dark'] .actor:is(.환자, .사용자, .고객) {
+  background: var(--good-bg);
+  color: var(--good);
+}
+html[data-theme='dark'] :is(.actor.의료진, .actor.개발자, .actor.담당자, .chip.as-is) {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+html[data-theme='dark'] .actor:is(.관리자, .운영자) {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+html[data-theme='dark'] .actor.시스템 {
+  background: var(--panel-2);
+  color: var(--ink-2);
+}
+html[data-theme='dark'] :is(.actor, .chip, .banner) {
+  border-color: color-mix(in srgb, currentColor 32%, transparent);
+}
 .text {
   white-space: pre-wrap;
   word-break: break-word;
@@ -697,36 +877,27 @@ dialog input,
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   padding: 7px 9px;
 }
 textarea {
   min-height: 78px;
   resize: vertical;
 }
-.pick {
-  display: inline-flex;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  overflow: hidden;
-  background: #fff;
-}
-.pick button {
-  height: 26px;
-  padding: 0 9px;
-  border: 0;
-  border-right: 1px solid var(--line-2);
-  background: none;
+.comment-choice {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 6px;
+  white-space: nowrap;
   font-size: 12px;
-  font-weight: 600;
   color: var(--ink-2);
 }
-.pick button:last-child {
-  border-right: 0;
-}
-.pick button[aria-pressed='true'] {
-  background: var(--top);
-  color: #fff;
+.composer select {
+  min-width: 0;
+  color: var(--ink);
+  font-size: 13px;
+  padding: 5px 6px;
 }
 .pane-bar {
   display: flex;
@@ -767,7 +938,7 @@ textarea {
   padding: 5px 6px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   text-align: center;
   font-size: 11px;
   font-weight: 700;
@@ -784,10 +955,10 @@ textarea {
 .d-node.on {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .d-node.on small {
-  color: #ffe1cf;
+  color: inherit;
 }
 .d-node.done {
   background: var(--accent-bg);
@@ -922,6 +1093,7 @@ textarea {
 
 /* 대화상자 */
 dialog {
+  background: var(--panel);
   border: 0;
   border-radius: 12px;
   padding: 0;
@@ -1003,7 +1175,7 @@ dialog.wide {
 .rv-table th {
   position: sticky;
   top: 0;
-  background: #fff;
+  background: var(--panel);
   text-align: left;
   font-size: 12px;
   color: var(--muted);
@@ -1025,7 +1197,7 @@ dialog.wide {
 .rv-table select {
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   height: 28px;
   min-width: 82px;
   white-space: nowrap;
@@ -1056,6 +1228,10 @@ dialog.wide {
   left: 50%;
   bottom: 24px;
   transform: translateX(-50%);
+  /* 긴 안내도 화면 폭 안에서 줄바꿈해 다 보이게 */
+  width: max-content;
+  max-width: min(720px, calc(100vw - 32px));
+  line-height: 1.45;
   padding: 10px 16px;
   border-radius: 8px;
   background: var(--top);
@@ -1063,6 +1239,8 @@ dialog.wide {
   font-weight: 600;
   box-shadow: 0 10px 30px rgba(24, 34, 45, 0.35);
   z-index: 50;
+  /* 알림에는 누를 것이 없다. 아래 칸(빠른 반영 칸의 설명·조건 칸 등)을 누르는 손길을 가로채지 않게 지나가게 한다 */
+  pointer-events: none;
 }
 
 /* ---- 문서 보기: 설계 원본에서 뽑은 문서를 표로 보이고 행마다 코멘트를 단다 ---- */
@@ -1075,6 +1253,36 @@ dialog.wide {
 .doc-area[hidden],
 .stage-area[hidden] {
   display: none;
+}
+/* 볼 설계 버전이 없을 때(또는 검토 기록을 읽지 못했을 때) 가운데에 남는 안내. 사라지는 알림 대신 무엇이 없고 누가 무엇을 하면 되는지 적는다 */
+.empty-stage {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 56px 16px 40px;
+}
+.empty-card {
+  width: 100%;
+  max-width: 520px;
+  display: grid;
+  gap: 10px;
+  padding: 22px 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--ink-2);
+}
+.empty-card h2 {
+  margin: 0;
+  font-size: 17px;
+  color: var(--ink);
+}
+.empty-card p {
+  font-size: 13.5px;
+  line-height: 1.6;
 }
 .doc {
   max-width: 1180px;
@@ -1309,6 +1517,49 @@ h3.prose-heading {
   min-width: 110px;
   max-width: 196px;
 }
+/* 1280 폭 이하: 제품 설명 글과 선택 칸을 조금 줄여 한 줄에 들어가는 때를 늘린다(그래도 넘치면 오른쪽 묶음이 아랫줄로 내려간다) */
+@media (max-width: 1280px) {
+  .top-brand {
+    max-width: 170px;
+  }
+  .top-field select {
+    max-width: 160px;
+  }
+}
+
+/* 좁은 창은 양쪽 패널을 무대 위에서 번갈아 연다. 패널 전환 단추는 항상 남긴다. */
+@media (max-width: 980px) {
+  html:not(.embed) .body {
+    position: relative;
+    display: flex;
+  }
+  .stage {
+    width: 100%;
+  }
+  .body > :is(.left, .right) {
+    position: absolute;
+    top: 43px;
+    bottom: 0;
+    z-index: 6;
+    max-width: 100%;
+  }
+  .body > .left { left: 0; width: 280px; }
+  .body > .right { right: 0; width: 360px; }
+  .no-left .left, .no-right .right { display: none; }
+  .top-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+}
+@media (max-width: 600px) {
+  .top { padding: 6px 8px; }
+  .top-actions { margin-left: 0; }
+  .top .seg button { padding-inline: 7px; }
+  .stage-bar { gap: 4px; padding-inline: 4px; }
+  .stage-bar #screen-id, .stage-bar .hint { display: none; }
+  .stage-bar .top-field select { min-width: 0; max-width: 86px; }
+  .stage-bar .seg button { padding-inline: 6px; }
+}
 
 /* ---- 데스크톱 앱에 끼워 넣었을 때(?embed): 가운데 영역만 보인다. 양옆과 위쪽, 가운데 위의 띠는 앱이 그린다 ---- */
 html.embed .top,
@@ -1321,4 +1572,841 @@ html.embed .body,
 html.embed .body.no-left,
 html.embed .body.no-right {
   grid-template-columns: minmax(0, 1fr);
+}
+
+/* ============================================================================
+   매트릭스 백엔드 · API X-Ray 모드 (자연스러운 상태 전환 애니메이션 & 인스펙터 UI)
+   ============================================================================ */
+body,
+.top,
+.left,
+.right,
+.stage,
+.stage-bar,
+.frame,
+.card,
+.doc {
+  transition:
+    background-color 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 0.42s cubic-bezier(0.22, 1, 0.36, 1),
+    color 0.32s ease,
+    box-shadow 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.frame-box,
+.frame {
+  transition:
+    width 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    height 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    transform 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.42s ease,
+    background-color 0.42s ease;
+}
+
+.mode-seg .mode-backend-btn[aria-pressed='true'] {
+  background: #00e676;
+  color: #02140a;
+  box-shadow: 0 0 14px rgba(0, 230, 118, 0.55);
+}
+
+html.is-backend {
+  --bg: #030b06;
+  --panel: #0a1713;
+  --panel-2: #10241d;
+  --line: #254337;
+  --line-2: #1c3229;
+  --ink: #dcffe8;
+  --ink-2: #bad9c9;
+  --muted: #8cb59d;
+  --top: #06120e;
+  --top-2: #142821;
+  --accent: #00e676;
+  --on-accent: #02140a;
+  --accent-bg: rgba(0, 230, 118, 0.12);
+  --accent-line: rgba(0, 230, 118, 0.46);
+  --blue: #22d3ee;
+  --blue-bg: rgba(34, 211, 238, 0.12);
+  --good: #00e676;
+  --good-bg: rgba(0, 230, 118, 0.14);
+  --warn: #fbbf24;
+  --warn-bg: rgba(251, 191, 36, 0.14);
+  --danger: #fb7185;
+  --danger-bg: rgba(251, 113, 133, 0.14);
+}
+/* API 검사기와 X-Ray 무대는 고유의 매트릭스 배색을 유지하고, 바깥 검토 패널은 선택한 모드를 따른다. */
+html.is-backend[data-theme='light'] :is(.left, .right, .stage-bar, .doc, .empty-card) {
+  --accent: #08734a;
+  --accent-bg: #e3f7ec;
+  --accent-line: #8bd2b0;
+  color: var(--ink);
+}
+html.is-backend .top {
+  border-bottom: 1px solid #164429;
+  box-shadow: 0 2px 18px rgba(0, 230, 118, 0.08);
+}
+html.is-backend dialog {
+  color-scheme: dark;
+}
+html.is-backend .top-brand strong {
+  color: #00ff88;
+}
+html.is-backend[data-theme='dark'] .stage-bar {
+  background: #05140c;
+  border-bottom-color: #164429;
+}
+html.is-backend[data-theme='dark'] .top-field.dark {
+  color: #8ce2b1;
+}
+html.is-backend[data-theme='dark'] .top-field.dark select {
+  background: #041009;
+  border-color: #1c5334;
+  color: var(--ink);
+}
+html.is-backend .seg.small {
+  border-color: #1c5334;
+  background: #041009;
+}
+html.is-backend .seg.small button {
+  color: #92e6b5;
+}
+html.is-backend .tb.primary,
+html.is-backend dialog .tb.primary,
+html.is-backend .right .tb.primary {
+  background: #00d96f;
+  border-color: #00ff88;
+  color: #02140a;
+  font-weight: 800;
+}
+html.is-backend[data-theme='dark'] textarea,
+html.is-backend .backend-inspector textarea,
+html.is-backend dialog textarea,
+html.is-backend dialog input,
+html.is-backend[data-theme='dark'] .composer select,
+html.is-backend .rv-table select {
+  background: #041009;
+  border-color: #1a4d30;
+  color: var(--ink);
+}
+html.is-backend .seg.small button[aria-pressed='true'] {
+  background: #00e676;
+  color: #02140a;
+}
+html.is-backend[data-theme='dark'] .d-node {
+  background: #06150c;
+  border-color: #19482d;
+}
+html.is-backend .d-node.on {
+  background: #00e676;
+  border-color: #00ff88;
+  color: #02140a;
+  box-shadow: 0 0 14px rgba(0, 230, 118, 0.5);
+}
+html.is-backend .d-node.on small {
+  color: #052e16;
+}
+html.is-backend .frame {
+  background: #05110a;
+  box-shadow:
+    0 0 0 2px rgba(0, 230, 118, 0.65),
+    0 0 36px rgba(0, 230, 118, 0.2),
+    0 18px 46px rgba(0, 0, 0, 0.6);
+}
+html.is-backend .frame.phone {
+  box-shadow:
+    0 0 0 8px #071e12,
+    0 0 0 10px rgba(0, 230, 118, 0.6),
+    0 0 42px rgba(0, 230, 118, 0.22);
+}
+html.is-backend .pin {
+  border-color: #031209;
+  background: #00e676;
+  color: #02140a;
+  box-shadow: 0 0 12px rgba(0, 230, 118, 0.65);
+}
+html.is-backend .pin.is-selected {
+  background: #22d3ee;
+  color: #02140a;
+}
+html.is-backend .count {
+  background: #00d96f;
+  color: #02140a;
+}
+
+/* 매트릭스 배경 그리드 · 디지털 레인 · 레이저 스캔빔 */
+.matrix-rain {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition: opacity 0.5s ease;
+}
+html.is-backend .matrix-rain {
+  opacity: 1;
+}
+.matrix-crt-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+  transition: opacity 0.45s ease;
+  background-image:
+    radial-gradient(rgba(0, 230, 118, 0.11) 1px, transparent 1px),
+    repeating-linear-gradient(0deg, rgba(0, 0, 0, 0.22) 0px, rgba(0, 0, 0, 0.22) 1px, transparent 1px, transparent 3px);
+  background-size: 22px 22px, 100% 3px;
+}
+html.is-backend .matrix-crt-grid {
+  opacity: 1;
+}
+.matrix-scanbeam {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -12px;
+  height: 3px;
+  pointer-events: none;
+  z-index: 30;
+  opacity: 0;
+  background: linear-gradient(90deg, transparent 0%, #00e676 20%, #a7ffeb 50%, #00e676 80%, transparent 100%);
+  box-shadow:
+    0 0 18px 4px rgba(0, 230, 118, 0.7),
+    0 12px 34px 8px rgba(0, 230, 118, 0.28);
+}
+html.anim-enter-backend .matrix-scanbeam {
+  animation: matrix-scan-down 0.58s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+html.anim-exit-backend .matrix-scanbeam {
+  background: linear-gradient(90deg, transparent 0%, #fb923c 25%, #ffffff 50%, #fb923c 75%, transparent 100%);
+  box-shadow: 0 0 16px 3px rgba(251, 146, 60, 0.55);
+  animation: matrix-scan-up 0.44s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes matrix-scan-down {
+  0% {
+    top: -2%;
+    opacity: 0.95;
+  }
+  80% {
+    opacity: 0.9;
+  }
+  100% {
+    top: 102%;
+    opacity: 0;
+  }
+}
+@keyframes matrix-scan-up {
+  0% {
+    top: 102%;
+    opacity: 0.85;
+  }
+  100% {
+    top: -3%;
+    opacity: 0;
+  }
+}
+
+/* 화면 위 X-Ray 와이어프레임 & API 배지 */
+.xray-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+.xray-regions {
+  overflow: hidden;
+  transform-origin: top left;
+  border-radius: 10px;
+}
+.frame.phone + .xray-layer .xray-regions { border-radius: 28px; }
+.xray-onload {
+  position: absolute;
+  left: 50%;
+  top: calc(100% + 14px);
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: max(100%, 148px);
+  pointer-events: auto;
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid #00ff88;
+  background: rgba(2, 16, 9, 0.94);
+  color: #dcffe8;
+  font: 700 11.5px/1.2 var(--mono);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65), 0 0 14px rgba(0, 230, 118, 0.38);
+  transform-origin: bottom right;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+}
+.xray-onload:hover,
+.xray-onload.is-active {
+  border-color: #67e8f9;
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.65);
+}
+.xray-box {
+  position: absolute;
+  border: 1.5px dashed rgba(0, 230, 118, 0.72);
+  background: rgba(0, 230, 118, 0.06);
+  border-radius: 6px;
+  pointer-events: none;
+  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.xray-box.is-active {
+  border-style: solid;
+  border-width: 2px;
+  border-color: #22d3ee;
+  background: rgba(34, 211, 238, 0.14);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.45);
+}
+.xray-pill {
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  transform-origin: bottom left;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid #00e676;
+  background: rgba(3, 18, 10, 0.94);
+  color: #dcffe8;
+  font: 700 11px/1.25 var(--mono);
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+}
+.xray-pill:hover,
+.xray-box.is-active .xray-pill {
+  background: #00e676;
+  color: #02140a;
+  border-color: #a7ffeb;
+}
+
+/* 매트릭스 백엔드 API · 데이터 인스펙터 패널 */
+.backend-inspector {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateX(28px);
+  border-left: 0 solid var(--line);
+  background: var(--panel);
+  color-scheme: dark;
+  scrollbar-color: var(--line) transparent;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  transition:
+    width 0.44s cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 0.34s ease,
+    transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
+    border-left-width 0.2s ease;
+}
+html.is-backend .backend-inspector {
+  width: clamp(390px, 49%, 640px);
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateX(0);
+  border-left-width: 1px;
+}
+html.is-backend .stage-split.is-expanded .stage-primary {
+  flex: 0 0 0;
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+html.is-backend .stage-split.is-expanded .backend-inspector {
+  width: 100%;
+  border-left-width: 0;
+}
+
+.bx-head,
+.bx-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+.bx-head {
+  padding-bottom: 0;
+}
+.bx-title {
+  font-size: 14px;
+  font-weight: 700;
+}
+.bx-toolbar {
+  border-bottom: 1px solid var(--line);
+}
+.bx-toolbar .seg button {
+  padding-inline: 7px;
+}
+.backend-inspector input,
+.backend-inspector select {
+  min-width: 0;
+  max-width: 100%;
+}
+.backend-inspector :is(input, textarea)::placeholder {
+  color: #86a794;
+}
+.backend-inspector .tb:not(.primary) {
+  border-color: var(--line);
+  color: var(--ink-2);
+}
+.backend-inspector .tb.icon {
+  background: transparent;
+  border-color: transparent;
+}
+.backend-inspector .tb.icon:hover,
+.backend-inspector .tb.icon:focus-visible {
+  background: var(--panel-2);
+  color: var(--ink);
+}
+.bx-table [data-fk^='remove-']:hover {
+  color: var(--danger);
+}
+.bx-search {
+  flex: 1 1 92px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #030c07;
+  color: var(--ink);
+  font-size: 12px;
+}
+.bx-api-strip {
+  max-height: min(24vh, 164px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+.bx-api-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 6px;
+}
+.bx-api-card:hover {
+  background: var(--panel-2);
+}
+.bx-api-card.is-active {
+  background: var(--accent-bg);
+}
+.bx-api-card.is-active .bx-path {
+  color: var(--accent);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.bx-access {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.bx-access .ui-icon {
+  width: 12px;
+  height: 12px;
+}
+/* 카드 고르기 단추(메서드 · 경로 · 이름). 키보드로 고를 수 있게 단추로 두되 모양은 카드 내용 그대로 */
+.bx-api-pick {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  align-self: stretch;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.bx-api-pick:focus-visible {
+  outline: 2px solid #22d3ee;
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+.bx-api-info {
+  display: block;
+  min-width: 0;
+}
+.bx-api-info .bx-path {
+  display: block;
+}
+.m-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 50px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font: 800 10.5px/1.3 var(--mono);
+  letter-spacing: 0.03em;
+  border: 1px solid currentColor;
+}
+.m-badge.GET {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.13);
+}
+.m-badge.POST {
+  color: #22d3ee;
+  background: rgba(34, 211, 238, 0.13);
+}
+.m-badge.PUT,
+.m-badge.PATCH {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.13);
+}
+.m-badge.DELETE {
+  color: #fb7185;
+  background: rgba(251, 113, 133, 0.13);
+}
+.bx-path {
+  font: 700 12px/1.3 var(--mono);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bx-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.bx-tabs {
+  display: flex;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+  background: #05130b;
+  flex-shrink: 0;
+}
+.bx-tabs button {
+  flex: 1 auto;
+  height: 34px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: none;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 0 6px;
+}
+.bx-tabs button[aria-pressed='true'] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+  background: rgba(0, 230, 118, 0.06);
+}
+.bx-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bx-context {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.bx-scenario {
+  font-size: 13px;
+  font-weight: 600;
+}
+.bx-body > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+.bx-body .sec,
+.bx-scenario {
+  margin: 0;
+}
+.bx-body .row + .bx-code,
+.bx-body .sec + .bx-table {
+  margin-top: 6px;
+}
+.bx-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #17442a;
+  background: #020a05;
+  color: #a7f3d0;
+  font: 12px/1.55 var(--mono);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.bx-table th,
+.bx-table td {
+  padding: 6px 5px;
+  border-bottom: 1px solid var(--line-2);
+  text-align: left;
+  vertical-align: top;
+}
+.bx-table th {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(0, 230, 118, 0.04);
+}
+.bx-table tr:hover td {
+  background: rgba(0, 230, 118, 0.07);
+}
+.bx-table tr.is-focused td {
+  background: rgba(34, 211, 238, 0.14);
+}
+/* 기본 폭 인스펙터(390px)에서도 [코멘트]·[편집]·[×] 가 칸 안에 들어오고 설명이 읽히게: 단추는 세로로 쌓고, 긴 이름·타입·코드는 줄을 바꾼다.
+   줄은 낱말 경계(backend-mode.js 가 넣는 wbr: camelCase 대문자 앞, 밑줄·점·/·<·>·쉼표 뒤)에서만 바꾼다.
+   한 낱말도 칸에 들어가지 않아 표가 인스펙터를 넘을 때만 그 칸(bx-squeeze, fitTables)에서 아무 데서나 끊는다 */
+.bx-table td.mono,
+.bx-table td.bx-type {
+  overflow-wrap: break-word;
+}
+.bx-table td.bx-squeeze {
+  overflow-wrap: anywhere;
+}
+.bx-table td.mono > .bx-word {
+  display: block;
+}
+.bx-table td.mono > .chip {
+  display: inline-block;
+  margin-bottom: 2px;
+}
+.bx-table .bx-req {
+  white-space: nowrap;
+}
+.bx-table .bx-desc {
+  min-width: 96px;
+  overflow-wrap: anywhere;
+}
+.bx-table .bx-act {
+  width: 1%;
+  text-align: right;
+}
+.bx-table td.bx-act > button {
+  display: block;
+  width: 100%;
+  margin: 0 0 3px !important;
+  white-space: nowrap;
+}
+.bx-table td.bx-act > button:last-child {
+  margin-bottom: 0 !important;
+}
+.bx-form {
+  display: grid;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+/* 반영 칸 안의 거부 까닭(알림이 사라진 뒤에도 고치는 동안 보인다) */
+.bx-form-note {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--warn);
+  border-left: 3px solid var(--warn);
+  padding: 2px 0 2px 8px;
+  overflow-wrap: anywhere;
+}
+.bx-form input,
+.bx-form select,
+.bx-form textarea {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #020a05;
+  color: var(--ink);
+  font-size: 12px;
+}
+.bx-form textarea {
+  height: auto;
+  min-height: 68px;
+  padding: 6px 8px;
+  font-family: var(--mono);
+}
+/* 인스펙터의 펼침 목록은 .bx-form 밖(반영할 확정 세션, 확인할 것 등)이어도 입력 칸과 같은 어두운 색을 쓴다(흰 바탕에 밝은 글자가 되어 읽히지 않는 일이 없게).
+   펼친 선택지도 같은 색으로 둔다(운영체제가 그리는 목록은 따르지 않을 수 있다) */
+#backend-inspector select {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #020a05;
+  color: var(--ink);
+  font-size: 12px;
+}
+#backend-inspector select option {
+  background: #020a05;
+  color: var(--ink);
+}
+/* 한 줄에서 남는 폭을 채우는 펼침 목록(긴 세션 이름은 칸 안에서 줄인다) */
+#backend-inspector select.bx-grow {
+  flex: 1;
+  min-width: 0;
+  max-width: 100%;
+}
+.bx-drift {
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid #1b5e38;
+  background: rgba(0, 230, 118, 0.09);
+  font-size: 12px;
+  display: grid;
+  gap: 5px;
+}
+.bx-drift.warn {
+  border-color: rgba(251, 191, 36, 0.55);
+  background: rgba(251, 191, 36, 0.1);
+}
+.bx-drift.fail {
+  border-color: rgba(251, 113, 133, 0.55);
+  background: rgba(251, 113, 133, 0.1);
+}
+/* 실행 칸의 이름표(AS-IS 주소·TO-BE 주소·값 비교에서 뺄 칸). 좁은 폭에서는 줄을 바꿔 입력 칸이 밀리지 않게 */
+.bx-label {
+  flex: 0 0 auto;
+  min-width: 105px;
+}
+/* 동작 비교(AS-IS ↔ TO-BE): 왼쪽은 기존 응답, 오른쪽은 새 응답. 다른 칸의 줄은 노란 띠로 강조한다 */
+.cmp-result {
+  display: grid;
+  gap: 6px;
+}
+.cmp-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.cmp-side {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  align-content: start;
+}
+.cmp-side > .row strong {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.bx-code.cmp-code {
+  max-height: 340px;
+  overflow: auto;
+  white-space: pre;
+  word-break: normal;
+}
+.cmp-line {
+  display: block;
+  min-width: max-content;
+}
+.cmp-hit {
+  background: rgba(251, 191, 36, 0.2);
+  color: #fde68a;
+  box-shadow: inset 3px 0 0 #fbbf24;
+}
+.chip.cmp-same {
+  border-color: #1b5e38;
+  color: #00ff88;
+}
+.chip.cmp-different,
+.chip.cmp-skipped {
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fbbf24;
+}
+.chip.cmp-error {
+  border-color: rgba(251, 113, 133, 0.6);
+  color: #fb7185;
+}
+/* 같지만 성공(2xx)이 아닌 결과(로그인으로 보낸 3xx, 같은 오류): 같음과 나눠 보인다(통과율에 넣지 않음) */
+.chip.cmp-unconfirmed {
+  border-color: rgba(251, 191, 36, 0.6);
+  border-style: dashed;
+  color: #fbbf24;
+}
+.chip.cmp-status.cmp-hit {
+  border-color: #fbbf24;
+}
+.cmp-diffs {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+.cmp-diffs th,
+.cmp-diffs td {
+  padding: 4px 5px;
+  border-bottom: 1px solid var(--line-2);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.cmp-diffs th {
+  color: var(--muted);
+  font-weight: 800;
+}
+.cmp-list > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+.cmp-list > .row {
+  margin-top: 3px;
+}
+/* 양옆 패널을 연 작은 웹뷰에서도 시연 화면과 검사기를 모두 사용할 수 있게 한다. */
+@container (max-width: 535px) {
+  html.is-backend .stage-primary {
+    position: absolute;
+    inset: 0 0 66%;
+  }
+  html.is-backend .backend-inspector {
+    width: 100%;
+    margin-top: auto;
+    height: 66%;
+    border-left-width: 0;
+    border-top: 1px solid var(--line);
+  }
+  html.is-backend .stage-split.is-expanded .backend-inspector {
+    height: 100%;
+  }
+  .bx-api-strip { max-height: min(13vh, 110px); }
+  .bx-tabs button { padding-inline: 4px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body,
+  .top,
+  .left,
+  .right,
+  .stage,
+  .frame,
+  .frame-box,
+  .backend-inspector {
+    transition: none !important;
+  }
+  .matrix-scanbeam,
+  .matrix-rain {
+    animation: none !important;
+  }
 }

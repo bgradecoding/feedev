@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 548" width="1000" height="548" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="데이터 구성도">
+<title>데이터 구성도</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="548" fill="#ffffff"/>
+<rect x="20" y="14" width="306" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">기관</text>
+<rect x="40" y="40" width="266" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="173" y="60.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">참여 의료기관</text>
+<text x="173" y="75.5" text-anchor="middle" font-size="11" fill="#5f6d79">이름, 지역, 참여 상태</text>
+<rect x="40" y="100" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="103" y="127.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">기관 진료과목</text>
+<rect x="180" y="100" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="243" y="120.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">기관별 예약 조건</text>
+<text x="243" y="135.5" text-anchor="middle" font-size="11" fill="#5f6d79">버전 관리</text>
+<rect x="346" y="14" width="306" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="358" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">사용자</text>
+<rect x="366" y="40" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="429" y="67.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">환자 회원</text>
+<rect x="366" y="100" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="429" y="127.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">약관 동의 기록</text>
+<rect x="506" y="40" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="569" y="67.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">의료진·관리자</text>
+<rect x="506" y="100" width="126" height="46" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="569" y="120.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">의료진 소속</text>
+<text x="569" y="135.5" text-anchor="middle" font-size="11" fill="#5f6d79">기관, 진료과목</text>
+<polyline points="429,86 429,100" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="569,86 569,100" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="672" y="14" width="308" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="684" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">감사</text>
+<rect x="692" y="40" width="268" height="46" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="826" y="60.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">감사 기록</text>
+<text x="826" y="75.5" text-anchor="middle" font-size="11" fill="#5f6d79">추가만 가능. 앞 기록과 이어 저장</text>
+<rect x="692" y="100" width="126" height="46" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="755" y="127.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">접속 기록</text>
+<rect x="834" y="100" width="126" height="46" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="897" y="127.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">내보내기 요청</text>
+<rect x="20" y="196" width="306" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="214" font-size="11.5" font-weight="600" fill="#5f6d79">예약</text>
+<rect x="40" y="222" width="126" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="103" y="242.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">예약 신청</text>
+<text x="103" y="257.5" text-anchor="middle" font-size="11" fill="#5f6d79">상태, 응답 기한</text>
+<rect x="180" y="222" width="126" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="243" y="242.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">희망 일시</text>
+<text x="243" y="257.5" text-anchor="middle" font-size="11" fill="#5f6d79">1개 이상</text>
+<rect x="40" y="282" width="266" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="173" y="302.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">확정 예약</text>
+<text x="173" y="317.5" text-anchor="middle" font-size="11" fill="#5f6d79">진료 일시. 같은 시간대 중복 확정 방지</text>
+<polyline points="166,245 180,245" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="103,268 103,282" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="346" y="196" width="634" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="358" y="214" font-size="11.5" font-weight="600" fill="#5f6d79">진료</text>
+<rect x="366" y="222" width="150" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="441" y="242.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료</text>
+<text x="441" y="257.5" text-anchor="middle" font-size="11" fill="#5f6d79">시작, 종료, 진료 방식</text>
+<rect x="366" y="282" width="150" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="441" y="302.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">화상 세션</text>
+<text x="441" y="317.5" text-anchor="middle" font-size="11" fill="#5f6d79">화상 회의 식별값(ARN)</text>
+<rect x="536" y="222" width="130" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="601" y="249.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">문진 답</text>
+<rect x="686" y="222" width="130" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="751" y="249.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">채팅 메시지</text>
+<rect x="836" y="222" width="124" height="46" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="898" y="242.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">첨부 파일 정보</text>
+<text x="898" y="257.5" text-anchor="middle" font-size="11" fill="#5f6d79">파일은 S3에 저장</text>
+<polyline points="441,268 441,282" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="173,164 173,196" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="499,164 499,180 250,180 250,196" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="306,305 336,305 336,245 366,245" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="20" y="378" width="470" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="396" font-size="11.5" font-weight="600" fill="#5f6d79">진료기록과 처방</text>
+<rect x="40" y="404" width="200" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="140" y="424.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료기록</text>
+<text x="140" y="439.5" text-anchor="middle" font-size="11" fill="#5f6d79">작성 중, 확정, 삭제 표시</text>
+<rect x="40" y="464" width="200" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="140" y="491.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료기록 변경 이력</text>
+<rect x="270" y="404" width="200" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="370" y="424.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">처방</text>
+<text x="370" y="439.5" text-anchor="middle" font-size="11" fill="#5f6d79">작성 중, 발행, 취소</text>
+<rect x="270" y="464" width="200" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="370" y="491.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">처방 출력 이력</text>
+<polyline points="140,450 140,464" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="370,450 370,464" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="510" y="378" width="250" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="522" y="396" font-size="11.5" font-weight="600" fill="#5f6d79">결제</text>
+<rect x="530" y="404" width="210" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="635" y="424.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">결제 요청</text>
+<text x="635" y="439.5" text-anchor="middle" font-size="11" fill="#5f6d79">금액, 상태</text>
+<rect x="530" y="464" width="210" height="46" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="635" y="491.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">결제 시도와 결과</text>
+<polyline points="635,450 635,464" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="780" y="378" width="200" height="150" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="792" y="396" font-size="11.5" font-weight="600" fill="#5f6d79">알림</text>
+<rect x="800" y="404" width="160" height="46" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="880" y="424.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">메일 발송 대기</text>
+<text x="880" y="439.5" text-anchor="middle" font-size="11" fill="#5f6d79">종류, 발송 상태</text>
+<polyline points="441,346 441,378" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="635,346 635,378" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="495.5" y="355" width="85" height="15" fill="#ffffff"/><text x="538" y="366" text-anchor="middle" font-size="11" fill="#5f6d79">진료 1건마다</text>
+</svg>

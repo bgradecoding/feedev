@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>기관별 예약 조건</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-330">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div><h1>기관별 예약 조건</h1><p class="page-desc">의료기관마다 예약 신청을 받는 조건을 정합니다.</p></div>
+            </div>
+            <div class="alert good" id="saved" role="status" hidden><span class="alert-icon" aria-hidden="true">✓</span><div><strong>예약 조건을 저장했습니다. 지금부터 들어오는 신청에 적용됩니다.</strong></div></div>
+            <div class="detail-grid">
+              <section class="panel" aria-label="예약 조건">
+                <div class="panel-body stack">
+                  <label class="field" data-rid="UI-AD-330-01"><span class="label">의료기관</span><select class="select" id="inst"></select></label>
+                  <div class="stack" id="fields" data-rid="UI-AD-330-02"></div>
+                  <div class="notice" data-rid="UI-AD-330-03"><strong>바꾼 조건은 저장한 뒤 들어오는 신청부터 적용됩니다</strong><span>이미 접수된 신청과 확정된 예약은 접수 때의 조건을 따릅니다.</span></div>
+                  <p class="field-error" id="range-error" role="alert" hidden></p>
+                  <div class="row">
+                    <button type="button" class="btn primary" id="save" data-rid="UI-AD-330-04">저장</button>
+                    <button type="button" class="btn" id="reset" data-rid="UI-AD-330-06">기본값 넣기</button>
+                  </div>
+                </div>
+              </section>
+              <section class="panel" aria-labelledby="log-title">
+                <div class="panel-head"><div><h2 id="log-title">변경 이력</h2><p>이 기관의 예약 조건을 바꾼 기록입니다.</p></div></div>
+                <div class="panel-body"><ul class="list" id="log" data-rid="UI-AD-330-05"></ul></div>
+              </section>
+            </div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>기관별 예약 조건</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>기관별 예약 조건</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>예약 조건을 저장하지 못했습니다</h2><p>바꾸기 전의 조건이 그대로 적용됩니다. 잠시 뒤에 다시 저장하십시오.</p><button type="button" class="btn primary" data-state-link="normal">돌아가기</button></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('rules');
+      const $ = (id) => document.getElementById(id);
+      const sel = $('inst');
+      sel.innerHTML = Demo.allInstitutions().map((i) => `<option value="${i.id}">${Demo.esc(i.name)}${i.status === 'active' ? '' : ' (참여 중지)'}</option>`).join('');
+      sel.value = Demo.state().admin.openInst;
+
+      const fill = (values) => {
+        $('fields').innerHTML = Demo.RULE_FIELDS.map(
+          ([key, label, unit, min, max, help]) =>
+            `<div class="field"><label class="label" for="r-${key}">${label}</label><div class="unit-input"><input class="input" type="number" id="r-${key}" min="${min}" max="${max}" step="1" value="${values[key]}" inputmode="numeric" aria-describedby="h-${key}" /><span>${unit}</span><span class="small muted">${min}~${max}${unit}</span></div><span class="hint" id="h-${key}">${help}</span></div>`,
+        ).join('');
+      };
+      const renderLog = () => {
+        const list = Demo.state().admin.ruleLog.filter((l) => l.institutionId === sel.value);
+        $('log').innerHTML = list.length ? list.map((l) => `<li class="list-item"><span class="li-main"><span class="li-title">${Demo.esc(l.at)}</span><span class="li-meta">${Demo.esc(l.by)} 관리자가 변경</span></span></li>`).join('') : '<li class="list-item"><span class="li-main"><span class="li-meta">기본값을 쓰고 있습니다. 바꾼 기록이 없습니다.</span></span></li>';
+      };
+      const load = () => {
+        fill(Demo.rulesFor(sel.value));
+        renderLog();
+        $('saved').hidden = true;
+        $('range-error').hidden = true;
+        Demo.emit('ACT-AD-13');
+      };
+      sel.addEventListener('change', () => {
+        Demo.state().admin.openInst = sel.value;
+        Demo.save();
+        load();
+      });
+      $('reset').addEventListener('click', () => fill(Demo.BASE_RULES));
+      $('save').addEventListener('click', () => {
+        const values = {};
+        const bad = [];
+        for (const [key, label, unit, min, max] of Demo.RULE_FIELDS) {
+          const input = $(`r-${key}`);
+          const n = Number(input.value);
+          const ok = input.value !== '' && Number.isInteger(n) && n >= min && n <= max;
+          input.setAttribute('aria-invalid', String(!ok));
+          if (!ok) bad.push(`${label}(${min}~${max}${unit})`);
+          values[key] = n;
+        }
+        // 최대 예약 기간은 최소 예약 기간보다 길어야 신청할 수 있는 날짜가 생긴다.
+        if (!bad.length && values.maxDays <= values.minDays) bad.push('최대 예약 기간은 최소 예약 기간보다 길어야 함');
+        $('range-error').hidden = bad.length === 0;
+        $('range-error').textContent = bad.length ? `범위를 확인하십시오: ${bad.join(', ')}` : '';
+        if (bad.length) return;
+        Demo.emit('ACT-AD-14');
+        Demo.saveRules(sel.value, values);
+        renderLog();
+        $('saved').hidden = false;
+      });
+      load();
+    </script>
+  </body>
+</html>

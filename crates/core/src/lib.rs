@@ -93,20 +93,41 @@ struct MenuDef {
     stage: &'static str,
 }
 
+/// 리빌드 단계 묶음의 제목. 개요 다음에 1~4단계를 차례대로 둔다
+const STEP_SECTION: &str = "리빌드 단계";
+/// 1단계(분석 · 설계)를 볼 수 없는 사람(고객 등)의 묶음 제목. 설계 검토 하나만 보이는데 '리빌드 단계'로 묶으면 어색하다
+const PLAIN_SECTION: &str = "프로젝트";
+
+/// 2단계의 설계 검토와 설계 작업은 탭마다 권한이 달라 각각의 메뉴 id를 유지한다.
+/// 리빌드 단계 아래에 보조 묶음과 관리 묶음을 둔다.
 const PROJECT_MENU: &[MenuDef] = &[
-    MenuDef { id: "overview", label: "개요", section: "프로젝트", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
-    MenuDef { id: "review", label: "설계 검토", section: "설계", any_of: &[perm::PROJECT_VIEW], stage: "ready" },
-    MenuDef { id: "feedback", label: "확정된 피드백", section: "설계", any_of: &[perm::FEEDBACK_READ], stage: "ready" },
-    MenuDef { id: "work", label: "설계 작업", section: "설계", any_of: &[perm::DESIGN_WORK], stage: "ready" },
-    MenuDef { id: "files", label: "자료실", section: "설계", any_of: &[perm::FILES_READ], stage: "ready" },
-    MenuDef { id: "repos", label: "저장소", section: "개발", any_of: &[perm::REPO_VIEW], stage: "ready" },
-    MenuDef { id: "analysis", label: "분석 · 설계", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
-    MenuDef { id: "develop", label: "구현 · 추적", section: "개발", any_of: &[perm::DESIGN_WORK], stage: "ready" },
-    MenuDef { id: "infra", label: "인프라", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
-    MenuDef { id: "devenv", label: "개발환경", section: "개발", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "overview", label: "개요", section: STEP_SECTION, any_of: &[perm::PROJECT_VIEW], stage: "ready" },
+    MenuDef { id: "analysis", label: "분석 · 설계", section: STEP_SECTION, any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "review", label: "설계 검토", section: STEP_SECTION, any_of: &[perm::PROJECT_VIEW], stage: "ready" },
+    MenuDef { id: "work", label: "설계 작업", section: STEP_SECTION, any_of: &[perm::DESIGN_WORK], stage: "ready" },
+    MenuDef { id: "develop", label: "구현 · 추적", section: STEP_SECTION, any_of: &[perm::DESIGN_WORK], stage: "ready" },
+    MenuDef { id: "infra", label: "인프라 · 배포 준비", section: STEP_SECTION, any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
+    MenuDef { id: "feedback", label: "확정된 피드백", section: "보조", any_of: &[perm::FEEDBACK_READ], stage: "ready" },
+    MenuDef { id: "files", label: "자료실", section: "보조", any_of: &[perm::FILES_READ], stage: "ready" },
+    MenuDef { id: "repos", label: "저장소", section: "보조", any_of: &[perm::REPO_VIEW], stage: "ready" },
+    MenuDef { id: "devenv", label: "개발환경", section: "보조", any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
     MenuDef { id: "members", label: "구성원", section: "관리", any_of: &[perm::MEMBER_MANAGE], stage: "ready" },
     MenuDef { id: "settings", label: "프로젝트 설정", section: "관리", any_of: &[perm::PROJECT_SETTINGS], stage: "ready" },
 ];
+
+/// 단계별 대표 메뉴. 배열의 순서대로 번호를 붙인다.
+pub const REBUILD_STEPS: [&str; 4] = ["analysis", "review", "develop", "infra"];
+
+/// 그 메뉴가 몇 번째 리빌드 단계인지. 단계 메뉴가 아니면(개요·보조·관리) 없다
+pub fn rebuild_step(menu_id: &str) -> Option<u8> {
+    let menu_id = if menu_id == "work" { "review" } else { menu_id };
+    REBUILD_STEPS.iter().position(|id| *id == menu_id).map(|ix| ix as u8 + 1)
+}
+
+/// 이 메뉴에서 단계 번호를 보일지. 1단계(분석 · 설계)가 보이는 사람에게만 보인다(고객에게 '2 설계 검토' 하나만 보이면 어색하다)
+pub fn shows_step_numbers(menu: &[MenuItem]) -> bool {
+    menu.iter().any(|m| m.id == REBUILD_STEPS[0])
+}
 
 const GLOBAL_MENU: &[MenuDef] = &[
     MenuDef { id: "projects", label: "프로젝트", section: "", any_of: &[], stage: "ready" },
@@ -121,9 +142,15 @@ fn menu_of(defs: &[MenuDef], permissions: &[String]) -> Vec<MenuItem> {
         .collect()
 }
 
-/// 프로젝트 안에서 보이는 메뉴
+/// 프로젝트 안에서 보이는 메뉴. 1단계를 볼 수 없는 사람(고객 등)에게는 단계 묶음 대신 '프로젝트'로 묶는다
 pub fn project_menu(permissions: &[String]) -> Vec<MenuItem> {
-    menu_of(PROJECT_MENU, permissions)
+    let mut menu = menu_of(PROJECT_MENU, permissions);
+    if !shows_step_numbers(&menu) {
+        for m in menu.iter_mut().filter(|m| m.section == STEP_SECTION) {
+            m.section = PLAIN_SECTION.into();
+        }
+    }
+    menu
 }
 
 /// 프로젝트 밖(로그인 직후)에서 보이는 메뉴
@@ -177,6 +204,18 @@ pub struct ProjectSummary {
     pub role_name: String,
 }
 
+/// 시스템 관리자가 설계 작업 폴더로 기존 프로젝트를 찾을 때 쓰는 정보
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFolder {
+    pub slug: String,
+    pub name: String,
+    pub root_path: String,
+    pub archived: bool,
+    /// 이 프로젝트에서 내부용 보기 권한이 없으면 건수도 보이지 않는다
+    pub analysis_count: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Me {
@@ -184,6 +223,9 @@ pub struct Me {
     pub system_permissions: Vec<String>,
     pub menu: Vec<MenuItem>,
     pub projects: Vec<ProjectSummary>,
+    /// 시스템 관리자가 만들어 준 처음 비밀번호(또는 관리자가 바꿔 준 비밀번호)로 로그인했다. 앱은 비밀번호를 먼저 바꾸게 한다
+    #[serde(default)]
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -529,6 +571,10 @@ pub struct CheckoutRequest {
     pub force: bool,
 }
 
+pub use design::source::{
+    DesignSourceFile, DesignSourceFileEntry, DesignSourceList, WriteDesignSourceFile,
+};
+
 // ---- 저장소 묶음 · 작업 PR · 실행 이력 · 독립 리뷰 --------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -572,6 +618,82 @@ pub struct SubmitWorkFile {
     pub content_base64: Option<String>,
 }
 
+/// 인프라 파일을 개발 코드 저장소에 PR로 올린 기록 한 건
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InfraSubmission {
+    /// 인프라를 만든 기준 설계 버전(예: v0.2, work)
+    #[serde(default)]
+    pub version: String,
+    /// 올린 인프라 파일 묶음의 내용 해시
+    #[serde(default)]
+    pub tree_hash: String,
+    /// 올린 인프라 파일들의 내용 해시(infra_pr_path로 고른 파일). 같은 내용인지 판정할 때 쓴다
+    #[serde(default)]
+    pub content_hash: String,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub change_url: String,
+    #[serde(default)]
+    pub change_number: String,
+    /// 가지는 올렸지만 PR을 만들지 못한 까닭 등(없으면 빈 글)
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub submitted_by: String,
+    #[serde(default)]
+    pub submitted_at: String,
+}
+
+/// 인프라 파일을 개발 코드 저장소에 PR로 올리는 요청
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitInfraPr {
+    /// 인프라를 만들 기준 설계 버전(비우면 작업본)
+    #[serde(default)]
+    pub version: String,
+    /// 올릴 개발 코드 저장소(비우면 프로젝트의 첫 개발 코드 저장소)
+    #[serde(default)]
+    pub repo_id: String,
+    /// 데스크톱이 화면에 보인 묶음의 해시. 서버가 다시 만든 묶음과 다르면 409로 막는다(비우면 검사하지 않음)
+    #[serde(default)]
+    pub tree_hash: String,
+}
+
+/// 개요 4단계 '인프라 · 배포 준비'에 보일 요약
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct InfraReadiness {
+    /// 요약을 만든 기준 설계 버전(설계 원본이 없으면 빈 글)
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub tree_hash: String,
+    /// 지금 기준으로 만들면 올라갈 인프라 파일들의 내용 해시. 마지막 PR의 content_hash와 견준다
+    #[serde(default)]
+    pub content_hash: String,
+    /// 인프라 감사 결과 등급별 수: [P0, P1, P2]
+    #[serde(default)]
+    pub audit_counts: [u32; 3],
+    /// 옮길 운영 의존성 가운데 새 인프라에 대응이 빠진 것(사람이 읽을 이름)
+    #[serde(default)]
+    pub missing_ops: Vec<String>,
+    /// 로컬 AWS 확인 상태: "passed" | "failed" | "not_run"
+    #[serde(default)]
+    pub local_smoke: String,
+    /// 개발 코드 저장소가 연결되어 있는지(없으면 PR을 올릴 수 없다)
+    #[serde(default)]
+    pub code_repo_ready: bool,
+    /// 마지막으로 올린 인프라 PR
+    #[serde(default)]
+    pub last_pr: Option<InfraSubmission>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitWorkPr {
@@ -587,6 +709,9 @@ pub struct SubmitWorkPr {
     /// 이 작업에서 새로 만든 버전(있으면 검증 후 함께 올린다)
     #[serde(default)]
     pub version_id: String,
+    /// 작업 공간을 받은 때의 기준 가지 머리 커밋. 서버는 그 뒤 원격에서 바뀐 파일이 제출 파일과 겹치면 막는다(비어 있으면 검사하지 않음)
+    #[serde(default)]
+    pub base_commit: String,
     pub files: Vec<SubmitWorkFile>,
 }
 
@@ -608,6 +733,13 @@ pub struct WorkSubmission {
     pub change_url: String,
     pub change_number: String,
     pub error: String,
+    /// 이번에 한 일. `created`: 새 가지와 병합 요청을 만듦, `updated`: 이 도구가 올린 가지를 새 내용으로 바꿈(열린 병합 요청이 따라감),
+    /// `same`: 같은 내용을 이미 올려 앞 결과를 돌려줌, `partial`: 가지는 올렸지만 병합 요청을 만들지 못함(같은 내용으로 다시 올리면 요청만 다시 만든다)
+    #[serde(default)]
+    pub outcome: String,
+    /// 다음에 할 일. 화면에 그대로 보인다
+    #[serde(default)]
+    pub next_step: String,
 }
 
 /// 에이전트 실행 이력(DB 영속화)
@@ -615,7 +747,7 @@ pub struct WorkSubmission {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRun {
     pub id: String,
-    /// `feedback` · `instruction` · `fix` · `review-fix`
+    /// `feedback` · `instruction` · `fix` · `review-fix` · `code-task`
     pub kind: String,
     #[serde(default)]
     pub session_id: String,
@@ -627,7 +759,7 @@ pub struct AgentRun {
     #[serde(default)]
     pub branch: String,
     pub prompt: String,
-    /// `running` · `succeeded` · `failed` · `stopped`
+    /// `running` · `succeeded` · `failed` · `stopped` · `interrupted`(응답에서만: `running` 인데 15분 넘게 갱신이 없음)
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -649,6 +781,12 @@ pub struct AgentRun {
     pub created_at: String,
     #[serde(default)]
     pub finished_at: Option<String>,
+    /// 에이전트가 마지막에 남긴 답(한 일·확인하지 못한 것)
+    #[serde(default)]
+    pub summary: String,
+    /// 실행 전에 받은 작업자 승인(외부 모델로 보낼 때). 받지 않았으면 없다
+    #[serde(default)]
+    pub approval: Option<RunApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -663,12 +801,36 @@ pub struct CreateAgentRun {
     #[serde(default)]
     pub branch: String,
     pub prompt: String,
+    /// 실행 전 확인 창에서 받은 승인. 보내지 않아도 된다
+    #[serde(default)]
+    pub approval: Option<RunApproval>,
+}
+
+/// 에이전트에게 맡기기 전에 받은 작업자 승인(누가·언제·어디로). 실행 기록에 남긴다
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunApproval {
+    /// 승인한 사람. 서버는 로그인한 사람의 이름으로 적는다
+    #[serde(default)]
+    pub approved_by: String,
+    /// 승인한 때(RFC 3339). 비우면 서버가 받은 때
+    #[serde(default)]
+    pub approved_at: String,
+    /// 보낼 곳(공급자). 예: anthropic, openai, google, local
+    #[serde(default)]
+    pub provider: String,
+    /// 이 컴퓨터 밖의 모델 서비스로 나가는지
+    #[serde(default)]
+    pub external: bool,
+    /// 확인 창에 보인 내용(보낼 맥락 요약, 승인 문구)
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FinishAgentRun {
-    /// `succeeded` · `failed` · `stopped`
+    /// `succeeded` · `failed` · `stopped`. `running` 이면 끝내지 않고 갱신한 때(와 로그 끝)만 남긴다(오래 도는 실행이 끊김으로 보이지 않게)
     pub status: String,
     #[serde(default)]
     pub exit_code: Option<i32>,
@@ -690,6 +852,9 @@ pub struct FinishAgentRun {
     pub changed_files: Vec<String>,
     #[serde(default)]
     pub log_tail: String,
+    /// 에이전트가 마지막에 남긴 답(한 일·확인하지 못한 것). 보내지 않아도 된다
+    #[serde(default)]
+    pub summary: String,
 }
 
 /// 교차 모델 독립 리뷰 기록(DB 영속화)
@@ -738,7 +903,10 @@ pub struct CreateDesignReview {
 
 pub const RESPONSE_STATUSES: &[&str] = &["반영", "보류", "범위 검토"];
 
-/// 코멘트 한 건의 처리 결과. 회의용 보기에 그대로 나온다
+/// 코멘트 한 건의 처리 결과. 고객에게 보이는 코멘트의 처리 결과는 회의용 보기와 고객 화면에 그대로 나오므로
+/// 서버가 글을 받을 때 내부 표기를 검사한다. 내부 메모(`internal: true`) 코멘트의 처리 결과는 고객이 받는 세션 응답에서 빼고
+/// 작업 요약(`plan`)도 남은 것으로 다시 센다. 그래서 글을 비워도 되고 검사하지 않는다.
+/// 다만 Git 설계 저장소에 PR 로 올릴 때(`data/responses/<세션>.json`)는 모든 항목에 글이 있어야 하고 파일 전체가 내부 표기 검사를 받는다
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ResponseItem {
     /// `반영` · `보류` · `범위 검토`
@@ -795,6 +963,25 @@ pub struct RunAnalysisRequest {
     /// 원격 서버 사용 시 데스크톱 앱이 로컬 기존 코드 폴더를 직접 정적 분석해 보낸 결과
     #[serde(default)]
     pub client_as_is: Option<design::analyze::AsIsReport>,
+    /// 데스크톱 앱이 로컬 AS-IS 폴더를 분석했을 때의 원천(폴더 이름·git 머리·가지·커밋하지 않은 변경 여부)
+    #[serde(default)]
+    pub client_source: Option<AnalysisSource>,
+}
+
+/// 분석한 레거시 원천. 분석 기록과 초안 출처에 남긴다
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisSource {
+    /// 폴더 이름(전체 경로가 아님)
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// 분석할 때 커밋하지 않은 변경이 있었는지
+    #[serde(default)]
+    pub dirty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -806,6 +993,9 @@ pub struct AnalysisReportRecord {
     pub extracted: design::analyze::DocExtractResult,
     pub user_name: String,
     pub created_at: String,
+    /// 분석한 레거시 원천(폴더 이름·커밋·가지·커밋하지 않은 변경). 모르면 null
+    #[serde(default)]
+    pub source: Option<AnalysisSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -877,6 +1067,53 @@ pub struct UpdateImplTask {
     pub note: Option<String>,
 }
 
+/// 같은 요청을 AS-IS·TO-BE 두 서버에 보내 견준 결과 한 건(API 단위 최근 결과)
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EquivalenceItem {
+    /// 설계 인터페이스 번호(예: IF-AN-01)
+    #[serde(default)]
+    pub interface_id: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub path: String,
+    /// "same" | "different" | "error"
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub as_is_status: Option<u16>,
+    #[serde(default)]
+    pub to_be_status: Option<u16>,
+    /// 다른 점 한 줄 요약(같으면 빈 글)
+    #[serde(default)]
+    pub diff_summary: String,
+    #[serde(default)]
+    pub checked_at: String,
+}
+
+/// 동작 비교(같은 요청 나란히 보내기) 요약. 이름 대조 이관률과 따로 센다
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct EquivalenceSummary {
+    /// 비교한 설계 버전(가장 최근 결과의 버전)
+    #[serde(default)]
+    pub version: String,
+    /// 그 버전 설계의 API 수(비교 대상 전체)
+    #[serde(default)]
+    pub total: u32,
+    #[serde(default)]
+    pub same: u32,
+    #[serde(default)]
+    pub different: u32,
+    #[serde(default)]
+    pub errors: u32,
+    #[serde(default)]
+    pub last_checked_at: String,
+    #[serde(default)]
+    pub items: Vec<EquivalenceItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TestRunRecord {
@@ -920,4 +1157,57 @@ pub struct RunTraceRequest {
     /// 지정하지 않으면 연결된 `code` 저장소 중 첫 준비된 저장소 사용
     #[serde(default)]
     pub repo_id: String,
+}
+
+// ---- 서버와 앱이 함께 지키는 한도 ---------------------------------------------------
+
+/// 끝나지 않은 실행이 이만큼(분) 소식이 없으면 서버가 실행 기록 응답에서 끊김(`interrupted`)으로 보인다.
+/// 앱은 실행 중에 이보다 자주 진행 소식(`PATCH runs/{id}`, `status: running`)을 보낸다
+pub const RUN_STALE_MINUTES: i32 = 15;
+/// 실행 기록에 남기는 에이전트의 마지막 답(`summary`)의 최대 글자 수. 넘는 부분은 서버가 잘라 저장한다
+pub const RUN_SUMMARY_MAX: usize = 8_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_and_work_share_a_step_but_have_separate_permissions() {
+        assert_eq!(REBUILD_STEPS, ["analysis", "review", "develop", "infra"]);
+        assert_eq!(REBUILD_STEPS.map(rebuild_step), [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(rebuild_step("work"), Some(2));
+        assert_eq!(rebuild_step("overview"), None);
+        assert_eq!(rebuild_step("feedback"), None);
+
+        let tabs = |permission: &str| {
+            project_menu(&[permission.to_string()]).into_iter().filter(|m| rebuild_step(&m.id) == Some(2)).map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(perm::PROJECT_VIEW), ["review"]);
+        assert_eq!(tabs(perm::DESIGN_WORK), ["work"]);
+    }
+
+    #[test]
+    fn workflow_menus_preserve_role_boundaries_and_pipeline_order() {
+        let roles = builtin_roles();
+        let perms = |id: &str| roles.iter().find(|r| r.id == id).unwrap().permissions.clone();
+        let ids = |items: Vec<MenuItem>| items.into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        // 고객은 개요와 설계 검토만 본다
+        assert_eq!(ids(project_menu(&perms("customer"))), vec!["overview", "review"]);
+
+        // 개발자는 2단계의 두 탭을 모두 보고 관리 메뉴는 보지 않는다
+        let dev_menu = project_menu(&perms("developer"));
+        let dev_ids = ids(dev_menu.clone());
+        assert_eq!(&dev_ids[..6], &["overview", "analysis", "review", "work", "develop", "infra"]);
+        assert!(!dev_ids.contains(&"members".to_string()) && !dev_ids.contains(&"settings".to_string()));
+        assert!(dev_menu.iter().all(|m| !m.section.is_empty()));
+
+        // 관리자는 관리 묶음까지 모두 본다
+        let admin_ids = ids(project_menu(&perms("admin")));
+        assert!(admin_ids.contains(&"members".to_string()) && admin_ids.contains(&"settings".to_string()));
+
+        // 시스템 메뉴 순서 보존
+        assert_eq!(ids(global_menu(&[])), vec!["projects"]);
+        assert_eq!(ids(global_menu(&[sysperm::USERS.into(), sysperm::GIT_HOSTS.into()])), vec!["projects", "users", "git-hosts"]);
+    }
 }

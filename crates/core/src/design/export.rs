@@ -46,7 +46,8 @@ fn file_name(doc: &Doc) -> String {
 /// 설계 폴더(`design/` 또는 `versions/<버전>/`)의 문서를 Markdown 으로 만든다. `internal` 이면 내부 메모를 붙인다(밖으로 내보내지 않는다)
 pub fn markdown(base: &Path, internal: bool) -> Result<Exported, String> {
     let raw: Value = fs::read_to_string(base.join("model.json")).map_err(|_| "원본(model.json)을 찾지 못했습니다".to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| format!("원본을 읽지 못했습니다: {e}")))?;
-    let model = if internal { raw } else { check::strip_internal(&raw) };
+    // 회의용은 내부 메모와 함께, 예전 초안이 보이는 칸에 남긴 기존 코드 경로도 뺀다(회의용 보기와 같은 원본)
+    let model = if internal { raw } else { check::strip_legacy_paths(check::strip_internal(&raw)) };
     let model_docs = docs::build_docs(&model);
 
     // 글 문서를 읽는다. 원본에서 뽑는 문서와 번호가 같은 글은 그 문서에 합쳐진다(글의 '@표' 자리에 뽑은 표가 들어간다)

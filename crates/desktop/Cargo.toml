@@ -24,3 +24,12 @@ sha2 = "0.10"
 ureq = { version = "2", features = ["json"] }
 getrandom = "0.4.3"
 keyring = "4.2.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"
+scopeguard = "1.2"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSWorkspace", "NSView", "NSWindow", "objc2-quartz-core"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["objc2"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["CGGeometry", "CGImage", "CGPath", "CGWindow", "CGColor"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["CAAnimation", "CALayer", "CAMediaTiming", "CAMediaTimingFunction", "CAShapeLayer", "CATransaction", "objc2-core-graphics"] }

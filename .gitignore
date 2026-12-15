@@ -8,3 +8,5 @@ dist/
 __pycache__/
 *.pyc
 .DS_Store
+# 예시 폴더를 직접 연결해 만든 로컬 피드백과 회의 기록
+/examples/isos/data/

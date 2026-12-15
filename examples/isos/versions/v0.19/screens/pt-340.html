@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>진료실</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-340">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <main class="p-main" id="main" tabindex="-1">
+        <h1 class="sr-only">진료실</h1>
+
+        <!-- 통화 화면을 쓰는 상태는 아래 스크립트의 callView 가 같은 틀로 채운다 -->
+        <section class="state" data-state="normal" aria-label="화상 진료 중"><div class="visit" data-call="normal"></div></section>
+        <section class="state" data-state="waiting" aria-label="의료진 입장 전" hidden><div class="visit" data-call="waiting"></div></section>
+        <section class="state" data-state="audio" aria-label="음성 진료 중" hidden><div class="visit" data-call="audio"></div></section>
+        <section class="state" data-state="chat" aria-label="채팅" hidden><div class="visit" data-call="normal" data-panel="chat"></div></section>
+        <section class="state" data-state="files" aria-label="파일" hidden><div class="visit" data-call="normal" data-panel="files"></div></section>
+        <section class="state" data-state="reconnect" aria-label="다시 연결 중" hidden><div class="visit" data-call="reconnect"></div></section>
+        <section class="state" data-state="camera" aria-label="카메라 꺼짐" hidden><div class="visit" data-call="camera"></div></section>
+
+        <section class="state" data-state="failed" aria-label="다시 연결 실패" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2 data-focus tabindex="-1">연결이 끊겼어요</h2>
+              <p>자동으로 다시 연결하지 못했어요. 인터넷 연결을 확인하고 다시 입장해 주세요. 진료는 끝나지 않았어요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="rejoin" data-rid="UI-PT-340-13">다시 입장</button></div>
+        </section>
+
+        <section class="state" data-state="ended" aria-label="진료 종료" hidden>
+          <div class="p-body">
+            <div class="hero stack-sm" data-rid="UI-PT-340-17">
+              <span class="badge">진료 종료</span>
+              <h2 class="p-title" data-focus tabindex="-1">의료진이 진료를 마쳤어요</h2>
+              <p>진료실 연결을 끊었어요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-350.html">진료 후 안내 보기</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="연결 중" hidden>
+          <div class="call">
+            <div class="call-top"><span data-bind="who"></span><span class="badge outline">연결 중</span></div>
+            <div class="video" aria-busy="true">
+              <div>
+                <span class="video-symbol" aria-hidden="true">↻</span>
+                <h2>진료실에 연결하고 있어요</h2>
+                <p>카메라와 마이크 허용 창이 뜨면 [허용]을 눌러 주세요.</p>
+                <p class="sr-only" role="status">진료실에 연결하는 중입니다</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="연결 실패" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>진료실에 연결하지 못했어요</h2>
+              <p>잠시 뒤 다시 연결해 주세요. 계속 안 되면 대기실로 돌아가 기다려 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta">
+            <button type="button" class="btn primary lg block" data-state-link="auto">다시 연결</button>
+            <a class="btn block" href="pt-330.html">대기실로 돌아가기</a>
+          </div>
+        </section>
+
+        <section class="state" data-state="denied" aria-label="입장 불가" hidden>
+          <div class="p-body">
+            <div class="state-box denied">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>이 진료실에 들어갈 수 없어요</h2>
+              <p>입장할 수 있는 시각이 아니거나, 취소됐거나 이미 끝난 진료예요. 내 예약에서 확인해 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-250.html">내 예약 보기</a></div>
+        </section>
+        <div class="toast demo-toast" role="status"></div>
+      </main>
+    </div>
+
+    <div class="dialog-backdrop" id="leave-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="leave-title">
+        <div class="dialog-head"><h2 id="leave-title">진료실에서 나갈까요?</h2></div>
+        <p class="small">나가도 진료는 끝나지 않아요. 진료 시간 안에는 대기실에서 다시 들어올 수 있어요.</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close>계속 진료</button>
+          <a class="btn danger primary" href="pt-330.html">나가기</a>
+        </div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      const v = Demo.visit();
+      const r = Demo.visitRequest();
+      const d = Demo.describe(r);
+      const who = `<strong>${Demo.esc(d.doctor.name)} 의사</strong> · ${Demo.esc(d.department.name)}`;
+      for (const el of document.querySelectorAll('[data-bind="who"]')) el.innerHTML = who;
+
+      // 상태별로 달라지는 부분: 진료 상태 배지, 연결 상태, 영상 자리의 안내, 영상 위 띠.
+      const KINDS = {
+        normal: { badge: '<span class="badge good">● 화상 진료 중</span>', conn: '연결 좋음', video: `<span class="video-symbol" aria-hidden="true">${Demo.esc(d.doctor.name[0])}</span><p>${Demo.esc(d.doctor.name)} 의사</p>` },
+        waiting: { badge: '<span class="badge info">의료진 입장 전</span>', conn: '연결 좋음', video: '<span class="video-symbol" aria-hidden="true">◷</span><h2 data-rid="UI-PT-340-16">의료진이 곧 들어와요</h2><p>화면을 켜 둔 채로 잠시 기다려 주세요.</p><p class="sr-only" role="status">진료실에 연결됐습니다. 의료진을 기다리고 있습니다.</p>' },
+        audio: { badge: '<span class="badge good" data-rid="UI-PT-340-15">● 음성 진료 중</span>', conn: '연결 좋음', video: `<span class="video-symbol" aria-hidden="true">♪</span><h2>음성으로 진료하고 있어요</h2><p>의료진이 음성 진료로 바꿨어요. 영상은 보내지 않아요.</p>` },
+        reconnect: { badge: '<span class="badge warn">다시 연결 중</span>', conn: '연결 끊김', video: '<span class="video-symbol" aria-hidden="true">↻</span><h2>다시 연결하고 있어요</h2><p>화면을 그대로 두고 잠시 기다려 주세요.</p>', banner: `<div class="call-banner" role="status" data-rid="UI-PT-340-12">연결이 끊겨 다시 연결하고 있어요 (2 / ${Demo.rules.retry})</div>` },
+        camera: { badge: '<span class="badge good">● 화상 진료 중</span>', conn: '연결 좋음', video: `<span class="video-symbol" aria-hidden="true">${Demo.esc(d.doctor.name[0])}</span><p>${Demo.esc(d.doctor.name)} 의사</p>`, banner: '<div class="call-banner" role="alert" data-rid="UI-PT-340-14"><span>내 카메라가 꺼졌어요</span><button type="button" class="btn small" data-camera-on>카메라 다시 켜기</button></div>' },
+      };
+      const callView = (kind) => {
+        const k = KINDS[kind];
+        const self = kind === 'audio' ? '' : `<span class="video-self" data-rid="UI-PT-340-03" aria-hidden="true">${kind === 'camera' ? '꺼짐' : '나'}</span>`;
+        return `<div class="call">
+            <div class="call-top" data-rid="UI-PT-340-01"><span>${who}</span><span class="row">${k.badge}<span class="badge outline" data-rid="UI-PT-340-04">${k.conn}</span><span class="num" aria-label="진료 시간 8분 12초">08:12</span></span></div>
+            ${k.banner ?? ''}
+            <div class="video" role="group" aria-label="의료진 영상" data-rid="UI-PT-340-02"><div>${k.video}</div>${self}</div>
+            <div class="call-controls" role="toolbar" aria-label="통화 조작" data-pick="multi" data-rid="UI-PT-340-05">
+              <span class="call-btn-label"><button type="button" class="call-btn" aria-pressed="false" aria-label="마이크 끄기">🎙</button><span aria-hidden="true">마이크</span></span>
+              <span class="call-btn-label"><button type="button" class="call-btn" aria-pressed="false" aria-label="카메라 끄기">◉</button><span aria-hidden="true">카메라</span></span>
+              <span class="call-btn-label"><button type="button" class="call-btn" data-panel-open="chat" aria-label="채팅 열기">✉</button><span aria-hidden="true">채팅 <b data-chat-count></b></span></span>
+              <span class="call-btn-label"><button type="button" class="call-btn" data-panel-open="files" aria-label="파일 열기">▤</button><span aria-hidden="true">파일 <b data-file-count></b></span></span>
+              <span class="call-btn-label"><button type="button" class="call-btn end" data-open="leave-dialog" data-rid="UI-PT-340-06" aria-label="진료실 나가기">✕</button><span aria-hidden="true">나가기</span></span>
+            </div>
+          </div>
+          <aside class="visit-side" aria-label="채팅과 파일">
+            <div class="visit-side-head">
+              <div class="segmented" role="group" aria-label="옆 칸 내용"><button type="button" data-panel-open="chat">채팅</button><button type="button" data-panel-open="files">파일</button></div>
+              <span class="spacer"></span>
+              <button type="button" class="btn small" data-panel-close>영상으로</button>
+            </div>
+            <div class="visit-side-body" data-side-body></div>
+            <div class="visit-side-foot" data-side-foot></div>
+          </aside>`;
+      };
+
+      const chatBody = () =>
+        `<div class="chat-log" role="log" aria-label="채팅 기록" data-rid="UI-PT-340-07">${
+          v.chat.length ? v.chat.map((m) => `<div class="msg${m.by === 'patient' ? ' me' : ''}">${Demo.esc(m.text)}<span class="msg-meta">${m.by === 'patient' ? '나' : '의료진'} · ${m.at}</span></div>`).join('') : '<p class="msg sys">아직 주고받은 메시지가 없어요.</p>'
+        }</div>`;
+      // 메시지는 진료 중에만 보낼 수 있다. 의료진이 진료를 시작하기 전(의료진 입장 전 상태)과 진료가 끝난 뒤에는 입력 칸 대신 이유를 보인다.
+      const chatFoot = (kind) =>
+        kind === 'waiting'
+          ? '<p class="disabled-reason">진료가 시작되면 메시지를 보낼 수 있어요.</p>'
+          : v.ended
+          ? '<p class="disabled-reason">진료가 끝나 메시지를 보낼 수 없어요.</p>'
+          : `<div class="chat-input" data-rid="UI-PT-340-08"><textarea class="textarea" rows="2" aria-label="메시지 입력" placeholder="메시지 입력" data-count-bytes="${Demo.rules.chatBytes}"></textarea><button type="button" class="btn primary" data-send>보내기</button><span class="counter">0 / ${Demo.rules.chatBytes.toLocaleString('ko-KR')}바이트</span></div><p class="field-error" data-chat-error role="alert" hidden></p>`;
+      const filesBody = () =>
+        `<ul class="file-list" aria-label="이 진료의 파일" data-rid="UI-PT-340-09">${
+          v.files.length
+            ? v.files.map((f) => `<li class="file-item"><span class="file-icon" aria-hidden="true">${Demo.fileKind(f.name)}</span><span class="li-main"><span class="li-title">${Demo.esc(f.name)}</span><span class="li-meta">${f.by === 'patient' ? '내가 올림' : '의료진이 올림'}${f.source === 'questionnaire' ? ' · 문진' : ''} · ${f.size}</span></span><button type="button" class="btn small" data-download="${f.id}" data-rid="UI-PT-340-10" aria-label="${Demo.esc(f.name)} 받기">받기</button></li>`).join('')
+            : '<li class="small muted">아직 주고받은 파일이 없어요.</li>'
+        }</ul>`;
+      const filesFoot = () => {
+        const room = Demo.fileRoom('patient');
+        return `<div class="row"><button type="button" class="btn" data-add-file data-rid="UI-PT-340-11"${room < 1 || v.ended ? ' disabled' : ''}>＋ 파일 올리기</button><span class="small muted">올린 파일 ${Demo.filesOf('patient').length}개 · ${Demo.rules.files.patient}개까지</span></div><p class="hint">${Demo.rules.files.types} · 파일 하나에 ${Demo.rules.files.maxMB}MB까지</p>${v.ended ? '<p class="disabled-reason">진료가 끝나 파일을 올릴 수 없어요.</p>' : room < 1 ? '<p class="disabled-reason">이 진료에 올릴 수 있는 파일 수를 모두 썼어요.</p>' : ''}`;
+      };
+
+      let panel = 'chat'; // 옆 칸에 보이는 내용(PC 폭에서는 늘 보인다)
+      const loaded = { chat: false, files: false };
+      const renderSide = () => {
+        for (const side of document.querySelectorAll('.visit-side')) {
+          side.querySelector('[data-side-body]').innerHTML = panel === 'chat' ? chatBody() : filesBody();
+          side.querySelector('[data-side-foot]').innerHTML = panel === 'chat' ? chatFoot(side.closest('.visit')?.dataset.call) : filesFoot();
+          for (const b of side.querySelectorAll('.segmented [data-panel-open]')) b.setAttribute('aria-pressed', String(b.dataset.panelOpen === panel));
+        }
+        for (const el of document.querySelectorAll('[data-chat-count]')) el.textContent = v.chat.length || '';
+        for (const el of document.querySelectorAll('[data-file-count]')) el.textContent = v.files.length || '';
+      };
+      const openPanel = (name) => {
+        panel = name;
+        // 처음 열 때 기록과 목록을 서버에서 받아 온다.
+        if (!loaded[name]) {
+          if (name === 'chat') Demo.emit('ACT-VS-11');
+          else Demo.emit('ACT-VS-12');
+        }
+        loaded[name] = true;
+        renderSide();
+      };
+
+      for (const el of document.querySelectorAll('[data-call]')) el.innerHTML = callView(el.dataset.call);
+      renderSide();
+
+      document.addEventListener('click', (e) => {
+        const t = e.target;
+        const open = t.closest('[data-panel-open]');
+        if (open) {
+          openPanel(open.dataset.panelOpen);
+          // 화상 진료 중에는 채팅·파일 상태로 바꾼다. 음성 진료, 다시 연결 중, 카메라 꺼짐에서는 그 상태를 유지한 채 옆 칸을 연다(휴대폰 폭에서는 옆 칸이 화면을 채운다).
+          const state = document.querySelector('.state:not([hidden])');
+          if (['normal', 'chat', 'files'].includes(state?.dataset.state)) Demo.show(open.dataset.panelOpen);
+          else state?.querySelector('.visit')?.setAttribute('data-panel', open.dataset.panelOpen);
+          return;
+        }
+        if (t.closest('[data-panel-close]')) {
+          // 채팅·파일 상태에서는 화상 진료 상태로 돌아가고, 그 밖의 상태에서는 옆 칸만 닫아 그 상태로 돌아간다.
+          const state = document.querySelector('.state:not([hidden])');
+          if (['chat', 'files'].includes(state?.dataset.state)) return Demo.show('normal');
+          state?.querySelector('.visit')?.removeAttribute('data-panel');
+          return;
+        }
+        if (t.closest('[data-camera-on]')) return Demo.show(Demo.currentState() ?? 'normal');
+        if (t.closest('[data-send]')) {
+          const side = t.closest('.visit-side');
+          const box = side.querySelector('textarea');
+          const error = side.querySelector('[data-chat-error]');
+          const text = box.value.trim();
+          const over = Demo.bytes(text) > Demo.rules.chatBytes;
+          error.hidden = !!text && !over;
+          error.textContent = over ? '한 번에 보낼 수 있는 길이를 넘었어요. 나눠서 보내 주세요.' : '보낼 내용을 적어 주세요.';
+          if (!text || over) return box.focus();
+          Demo.sendChat('patient', text);
+          Demo.emit('ACT-VS-10');
+          renderSide();
+          return;
+        }
+        if (t.closest('[data-add-file]')) {
+          // 시연에서는 파일 선택 창을 열지 않고 예시 파일을 하나 더한다.
+          if (!Demo.addFile('patient', 'visit')) return;
+          Demo.emit('ACT-VS-02');
+          renderSide();
+          return;
+        }
+        if (t.closest('[data-download]')) {
+          Demo.emit('ACT-VS-13');
+          Demo.notice('시연에서는 파일을 받지 않아요.\n실제 화면에서는 파일이 새 창으로 열려요.');
+        }
+      });
+      document.getElementById('rejoin').addEventListener('click', () => {
+        Demo.emit('ACT-VS-06');
+        // 다시 들어온 뒤에는 처음 들어올 때와 같은 판단을 한다(시작 전이면 대기, 음성 진료면 음성, 끝났으면 종료).
+        Demo.show(Demo.currentState() ?? 'normal');
+      });
+
+      // 주소에 상태가 따로 없으면 진료 진행에 맞는 상태를 보인다.
+      // 취소된 예약에는 들어갈 수 없다.
+      Demo.autoState(() => (r.status === 'cancelled' ? 'denied' : v.ended ? 'ended' : !v.started ? 'waiting' : v.mode === 'audio' ? 'audio' : null));
+      // 검토 화면에서 상태를 직접 고르거나 주소로 들어왔을 때도 옆 칸 내용을 맞춘다.
+      const syncPanel = () => {
+        const name = location.hash.slice(1);
+        if (name === 'chat' || name === 'files') openPanel(name);
+      };
+      window.addEventListener('hashchange', syncPanel);
+      syncPanel();
+      Demo.emit('ACT-VS-06');
+    </script>
+  </body>
+</html>

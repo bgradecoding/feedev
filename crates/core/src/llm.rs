@@ -231,6 +231,125 @@ pub struct ModelInfo {
     pub context: Option<u64>,
 }
 
+/// 모델 성능·속도 등급(모델 선택기 배지 표시용)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelTier {
+    /// 빠른 응답·경량 작업 (Flash / Haiku / Mini)
+    Fast,
+    /// 속도·품질 균형 기본형 (Sonnet / Pro / Standard)
+    Balanced,
+    /// 심층 추론·대규모 설계 (Opus / o3 / Max)
+    Deep,
+}
+
+impl ModelTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fast => "빠름",
+            Self::Balanced => "균형",
+            Self::Deep => "심층",
+        }
+    }
+}
+
+/// 추론(생각하기) 강도 설정 — Zed / Antigravity 스타일 모델 선택기에서 세션별·기본값으로 고른다
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReasoningEffort {
+    #[default]
+    Default,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const ALL: &[Self] = &[Self::Default, Self::Low, Self::Medium, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "기본",
+            Self::Low => "낮음",
+            Self::Medium => "보통",
+            Self::High => "높음",
+        }
+    }
+
+    pub fn wire_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+        }
+    }
+}
+
+/// 모델 불러오기 전에도 바로 고를 수 있는 공급자별 추천 카탈로그
+#[derive(Debug, Clone, Copy)]
+pub struct KnownModel {
+    pub preset: &'static str,
+    pub id: &'static str,
+    pub label: &'static str,
+    pub tier: ModelTier,
+    pub context: u64,
+    pub reasoning: bool,
+    pub summary: &'static str,
+}
+
+pub const KNOWN_MODELS: &[KnownModel] = &[
+    // Anthropic
+    KnownModel { preset: "anthropic", id: "claude-opus-5-5", label: "Claude Opus 5.5", tier: ModelTier::Deep, context: 1_000_000, reasoning: true, summary: "대규모 아키텍처·정밀 교차 리뷰" },
+    KnownModel { preset: "anthropic", id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", tier: ModelTier::Balanced, context: 1_000_000, reasoning: true, summary: "설계·코드 구현 표준 모델" },
+    KnownModel { preset: "anthropic", id: "claude-haiku-5-5", label: "Claude Haiku 5.5", tier: ModelTier::Fast, context: 200_000, reasoning: false, summary: "빠른 정합성 수정·경량 질의" },
+    // OpenAI
+    KnownModel { preset: "openai", id: "gpt-5.4", label: "GPT-5.4", tier: ModelTier::Balanced, context: 400_000, reasoning: true, summary: "범용 설계·풀스택 코딩 균형" },
+    KnownModel { preset: "openai", id: "o3", label: "OpenAI o3", tier: ModelTier::Deep, context: 200_000, reasoning: true, summary: "복합 요구사항·계약 불일치 심층 추론" },
+    KnownModel { preset: "openai", id: "o4-mini", label: "OpenAI o4-mini", tier: ModelTier::Fast, context: 200_000, reasoning: true, summary: "빠른 추론·단위 검증" },
+    // Google Gemini
+    KnownModel { preset: "gemini", id: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro", tier: ModelTier::Deep, context: 1_000_000, reasoning: true, summary: "1M 컨텍스트 전체 저장소 분석·리뷰" },
+    KnownModel { preset: "gemini", id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", tier: ModelTier::Balanced, context: 1_000_000, reasoning: true, summary: "대용량 문서·설계 정합성 검토" },
+    KnownModel { preset: "gemini", id: "gemini-2.5-flash", label: "Gemini 2.5 Flash", tier: ModelTier::Fast, context: 1_000_000, reasoning: true, summary: "초고속 응답·반복 점검" },
+    // OpenRouter
+    KnownModel { preset: "openrouter", id: "anthropic/claude-sonnet-5-5", label: "Claude Sonnet 5.5 (OR)", tier: ModelTier::Balanced, context: 1_000_000, reasoning: true, summary: "OpenRouter 경유 Claude 표준" },
+    KnownModel { preset: "openrouter", id: "openai/o3", label: "OpenAI o3 (OR)", tier: ModelTier::Deep, context: 200_000, reasoning: true, summary: "OpenRouter 경유 심층 추론" },
+    KnownModel { preset: "openrouter", id: "google/gemini-2.5-pro", label: "Gemini 2.5 Pro (OR)", tier: ModelTier::Balanced, context: 1_000_000, reasoning: true, summary: "OpenRouter 경유 대용량 컨텍스트" },
+    KnownModel { preset: "openrouter", id: "deepseek/deepseek-r1", label: "DeepSeek R1 (OR)", tier: ModelTier::Deep, context: 128_000, reasoning: true, summary: "교차 계열 독립 검증용 추론 모델" },
+    // Ollama (Local)
+    KnownModel { preset: "ollama", id: "qwen3-coder:30b", label: "Qwen3 Coder 30B", tier: ModelTier::Deep, context: 128_000, reasoning: true, summary: "로컬 고성능 코드·설계 에이전트" },
+    KnownModel { preset: "ollama", id: "qwen2.5-coder:14b", label: "Qwen2.5 Coder 14B", tier: ModelTier::Balanced, context: 65_536, reasoning: false, summary: "중급 메모리 Mac 권장 로컬 모델" },
+    KnownModel { preset: "ollama", id: "deepseek-r1:14b", label: "DeepSeek R1 14B", tier: ModelTier::Balanced, context: 65_536, reasoning: true, summary: "외부 유출 없는 로컬 독립 리뷰" },
+    KnownModel { preset: "ollama", id: "llama3.2:latest", label: "Llama 3.2", tier: ModelTier::Fast, context: 128_000, reasoning: false, summary: "가벼운 로컬 연결 확인·요약" },
+    // LM Studio (Local)
+    KnownModel { preset: "lmstudio", id: "qwen2.5-coder-14b-instruct", label: "Qwen2.5 Coder 14B", tier: ModelTier::Balanced, context: 65_536, reasoning: false, summary: "LM Studio 로컬 코딩 표준" },
+    KnownModel { preset: "lmstudio", id: "deepseek-r1-distill-qwen-14b", label: "DeepSeek R1 Distill 14B", tier: ModelTier::Balanced, context: 65_536, reasoning: true, summary: "LM Studio 로컬 추론·독립 리뷰" },
+];
+
+pub fn known_models_for(preset_id: &str) -> Vec<&'static KnownModel> {
+    KNOWN_MODELS.iter().filter(|m| m.preset == preset_id).collect()
+}
+
+pub fn known_model(model_id: &str) -> Option<&'static KnownModel> {
+    let norm = model_id.trim();
+    KNOWN_MODELS.iter().find(|m| m.id.eq_ignore_ascii_case(norm))
+}
+
+/// 토큰 한도를 `200K`, `1M` 처럼 짧고 읽기 쉬운 배지 글자로 바꾼다
+pub fn format_context(tokens: u64) -> String {
+    if tokens == 0 {
+        String::new()
+    } else if tokens >= 1_000_000 && tokens.is_multiple_of(1_000_000) {
+        format!("{}M", tokens / 1_000_000)
+    } else if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}K", tokens / 1_000)
+    } else {
+        format!("{tokens}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatReply {
     pub text: String,
@@ -606,5 +725,23 @@ mod tests {
         // Gemini의 호환 주소는 오류를 목록에 싸서 준다(실제 응답에서 확인)
         let gemini = json!([{ "error": { "code": 400, "message": "Please pass a valid API key", "status": "INVALID_ARGUMENT" } }]);
         assert_eq!(describe_error(400, &gemini), "공급자가 요청을 받지 않았습니다 (Please pass a valid API key)");
+    }
+
+    #[test]
+    fn curated_catalog_and_context_badges_are_consistent() {
+        assert!(!known_models_for("anthropic").is_empty());
+        assert!(!known_models_for("openai").is_empty());
+        assert!(!known_models_for("gemini").is_empty());
+        assert!(!known_models_for("ollama").is_empty());
+        for km in KNOWN_MODELS {
+            assert!(preset(km.preset).is_some(), "unknown preset {}", km.preset);
+            assert!(!km.id.is_empty() && !km.label.is_empty() && km.context > 0);
+        }
+        assert_eq!(known_model("claude-opus-5-5").unwrap().tier, ModelTier::Deep);
+        assert_eq!(format_context(1_000_000), "1M");
+        assert_eq!(format_context(200_000), "200K");
+        assert_eq!(format_context(65_536), "65K");
+        assert_eq!(ReasoningEffort::High.wire_value(), Some("high"));
+        assert_eq!(ReasoningEffort::Default.wire_value(), None);
     }
 }

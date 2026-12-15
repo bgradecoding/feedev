@@ -3,6 +3,7 @@
 
 mod api;
 mod aws_emulator;
+mod backend_ade;
 mod design;
 mod error;
 mod gitapi;
@@ -76,6 +77,9 @@ enum Command {
         /// https 뒤에 둘 때 켠다
         #[arg(long, env = "FEEDEV_COOKIE_SECURE")]
         cookie_secure: bool,
+        /// 서버가 다른 컴퓨터에서도 접속되게 떠 있을 때(공유 서버)도 '로컬 백엔드 실호출'을 허용한다. 호출은 서버 컴퓨터의 127.0.0.1 로 간다
+        #[arg(long, env = "FEEDEV_ALLOW_LIVE_BACKEND")]
+        allow_live_backend: bool,
         /// DB가 없으면 만든다(데스크톱 앱이 이 컴퓨터에 서버를 띄울 때)
         #[arg(long)]
         create_db: bool,
@@ -85,6 +89,10 @@ enum Command {
         /// 첫 관리자 계정을 앱에서 만들 수 있게 하는 표. 서버를 띄운 앱만 안다
         #[arg(long, env = "FEEDEV_SETUP_TOKEN", hide_env_values = true)]
         setup_token: Option<String>,
+        /// 폴더 없이 만든 프로젝트에 자료 폴더 안의 설계 작업 폴더(<자료 폴더>/projects/<주소>)를 만들어 준다(데스크톱 앱이 이 컴퓨터에 서버를 띄울 때).
+        /// 환경 변수는 1·true·yes·on 을 켜짐으로 읽는다
+        #[arg(long, env = "FEEDEV_AUTO_PROJECT_FOLDERS", value_parser = clap::builder::BoolishValueParser::new())]
+        auto_project_folders: bool,
     },
     /// 계정을 만든다. 비밀번호는 FEEDEV_PASSWORD 로 주거나, 주지 않으면 만들어서 한 번 보여 준다
     UserAdd {
@@ -157,22 +165,42 @@ async fn create_database(url: &str) -> Result<()> {
     if name.is_empty() || name.len() > 60 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') {
         bail!("DB 이름은 영문 소문자, 숫자, 밑줄만 씁니다: {name}");
     }
-    let mut admin = options.database("postgres").connect().await.context("PostgreSQL 에 붙지 못했습니다. PostgreSQL 이 떠 있는지 확인하십시오")?;
+    let mut admin = options.database("postgres").connect().await.with_context(|| db_hint(url))?;
     sqlx::query(&format!("create database \"{name}\"")).execute(&mut admin).await.with_context(|| format!("DB {name} 을 만들지 못했습니다"))?;
     println!("DB를 만들었습니다: {name}");
     Ok(())
 }
 
+/// DB에 붙지 못했을 때 할 일. 데스크톱 앱이 이 줄을 그대로 보인다(DB 주소의 계정·비밀번호는 싣지 않는다)
+fn db_hint(url: &str) -> String {
+    use sqlx::postgres::PgConnectOptions;
+    use std::str::FromStr;
+    let place = PgConnectOptions::from_str(url).map(|o| format!("({}:{}/{})", o.get_host(), o.get_port(), o.get_database().unwrap_or(""))).unwrap_or_default();
+    format!(
+        "DB에 붙지 못했습니다{place}. PostgreSQL 이 떠 있는지 확인하십시오(예: brew services start postgresql@14). DB 주소는 데스크톱 앱에서는 FEEDEV_DATABASE_URL, 서버를 직접 띄울 때는 --database-url(또는 DATABASE_URL)로 정합니다"
+    )
+}
+
 async fn connect(url: &str, create_db: bool) -> Result<sqlx::PgPool> {
-    let pool = || PgPoolOptions::new().max_connections(10).connect(url);
-    let db = match pool().await {
-        // 3D000: 그런 DB가 없다
-        Err(sqlx::Error::Database(err)) if create_db && err.code().as_deref() == Some("3D000") => {
-            create_database(url).await?;
-            pool().await.with_context(|| "DB에 붙지 못했습니다. DATABASE_URL 을 확인하십시오")?
+    use sqlx::{ConnectOptions, Connection};
+    use std::str::FromStr;
+    let options = sqlx::postgres::PgConnectOptions::from_str(url).context("DB 주소 형식이 맞지 않습니다. FEEDEV_DATABASE_URL(또는 --database-url)을 postgres://localhost/feedev 꼴로 적으십시오")?;
+    // 먼저 한 번만 붙어 본다. 풀은 붙지 못하면 30초 동안 거듭 붙어 보므로, PostgreSQL 이 꺼져 있을 때 그만큼 기다리게 된다
+    match tokio::time::timeout(std::time::Duration::from_secs(10), options.connect()).await {
+        Ok(Ok(conn)) => {
+            let _ = conn.close().await;
         }
-        other => other.with_context(|| "DB에 붙지 못했습니다. PostgreSQL 이 떠 있는지, DATABASE_URL 이 맞는지 확인하십시오")?,
-    };
+        // 3D000: 그런 DB가 없다
+        Ok(Err(sqlx::Error::Database(err))) if err.code().as_deref() == Some("3D000") => {
+            if !create_db {
+                bail!("DB {} 이(가) 없습니다. createdb {0} 으로 만들거나 DB 주소(FEEDEV_DATABASE_URL 또는 --database-url)를 확인하십시오", options.get_database().unwrap_or(""));
+            }
+            create_database(url).await?;
+        }
+        Ok(Err(err)) => return Err(anyhow::Error::new(err).context(db_hint(url))),
+        Err(_) => bail!("{}. 10초 안에 답이 없었습니다", db_hint(url)),
+    }
+    let db = PgPoolOptions::new().max_connections(10).connect(url).await.with_context(|| db_hint(url))?;
     sqlx::migrate!("./migrations").run(&db).await.context("DB 구조를 맞추지 못했습니다")?;
     // 기본 역할은 코드가 원본이다. 시작할 때마다 DB에 맞춘다
     for role in feedev_core::builtin_roles() {
@@ -188,6 +216,18 @@ async fn connect(url: &str, create_db: bool) -> Result<sqlx::PgPool> {
     Ok(db)
 }
 
+/// 분석 결과를 받는 길의 본문 한도. 데스크톱 앱이 큰 레거시를 이 컴퓨터에서 분석해 결과를 통째로 보낸다
+const ANALYSIS_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// 본문이 한도를 넘으면 영어 글(length limit exceeded)로 413 이 나간다. 분석 결과를 보내는 길에서는 할 일을 알리는 글로 바꾼다
+async fn analysis_too_large(res: axum::response::Response) -> axum::response::Response {
+    use axum::{http::StatusCode, response::IntoResponse};
+    if res.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        return error::AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "보낼 분석 결과가 너무 큽니다(최대 16MB). 하위 폴더로 나눠 분석하십시오.").into_response();
+    }
+    res
+}
+
 fn router(state: Arc<AppState>) -> Router {
     let review = Router::new()
         .route("/", get(web::shell))
@@ -196,6 +236,10 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/state", get(web::state))
         .route("/api/versions/{version}/model", get(web::model))
         .route("/api/versions/{version}/prose", get(web::prose))
+        .route("/api/versions/{version}/backend", get(backend_ade::version_backend))
+        .route("/api/backend/contract", patch(backend_ade::patch_contract))
+        .route("/api/backend/simulate", post(backend_ade::simulate_api))
+        .route("/api/backend/equivalence", get(backend_ade::saved_comparisons).post(backend_ade::compare_api).delete(backend_ade::delete_comparisons))
         .route("/api/meeting-session", post(web::meeting_session))
         .route("/api/sessions", post(web::create_session))
         .route("/api/sessions/{id}", get(web::session))
@@ -218,6 +262,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/users", get(api::users).post(api::create_user))
         .route("/api/users/{id}", patch(api::update_user))
         .route("/api/projects", post(api::create_project))
+        .route("/api/project-folders", get(api::project_folders))
         .route("/api/projects/{slug}", get(api::project).patch(api::update_project))
         .route("/api/projects/{slug}/members", get(api::members).post(api::set_member))
         .route("/api/projects/{slug}/members/{user_id}", delete(api::remove_member))
@@ -229,17 +274,25 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/design/versions", post(design::snapshot))
         .route("/api/projects/{slug}/design/checkout", post(design::checkout))
         .route("/api/projects/{slug}/design/verify", get(design::verify))
+        .route("/api/projects/{slug}/design/files", get(design::list_source_files))
+        .route(
+            "/api/projects/{slug}/design/file",
+            get(design::read_source_file)
+                .put(design::write_source_file)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/projects/{slug}/design/submit-pr", post(design::submit_pr).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/projects/{slug}/design/pr", post(design::create_pr))
         .route("/api/projects/{slug}/runs", get(runs::list_runs).post(runs::create_run))
-        .route("/api/projects/{slug}/runs/{id}", patch(runs::finish_run))
+        .route("/api/projects/{slug}/runs/{id}", get(runs::get_run).patch(runs::finish_run))
         .route("/api/projects/{slug}/reviews", get(runs::list_reviews).post(runs::create_review).layer(DefaultBodyLimit::max(2 * 1024 * 1024)))
-        .route("/api/projects/{slug}/analysis", get(pipeline::list_analysis).post(pipeline::run_analysis))
+        .route("/api/projects/{slug}/analysis", get(pipeline::list_analysis).post(pipeline::run_analysis).layer(DefaultBodyLimit::max(ANALYSIS_BODY_LIMIT)).layer(middleware::map_response(analysis_too_large)))
         .route("/api/projects/{slug}/analysis/draft", post(pipeline::apply_draft))
         .route("/api/projects/{slug}/design/diff", get(pipeline::design_diff))
         .route("/api/projects/{slug}/tasks", get(pipeline::list_tasks).post(pipeline::generate_tasks))
         .route("/api/projects/{slug}/tasks/{id}", patch(pipeline::update_task))
         .route("/api/projects/{slug}/test-runs", get(pipeline::list_test_runs).post(pipeline::create_test_run))
+        .route("/api/projects/{slug}/equivalence", get(backend_ade::equivalence_summary))
         .route("/api/projects/{slug}/trace", post(pipeline::run_trace))
         .route("/api/projects/{slug}/versions/{version}/model", get(pipeline::version_model))
         .route("/api/projects/{slug}/versions/{version}/spec", get(pipeline::version_spec))
@@ -249,6 +302,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/infra/local/destroy", post(pipeline::local_aws_destroy))
         .route("/api/projects/{slug}/infra/local/inspect", get(pipeline::local_aws_inspect))
         .route("/api/projects/{slug}/infra/local/test-event", post(pipeline::local_aws_test_event))
+        .route("/api/projects/{slug}/infra/readiness", get(pipeline::infra_readiness))
+        .route("/api/projects/{slug}/infra/pr", post(pipeline::submit_infra_pr))
+        .route("/api/projects/{slug}/infra/submissions", get(pipeline::infra_submissions))
         .route("/api/projects/{slug}/versions/{version}/devenv", get(pipeline::version_devenv))
         .route("/api/projects/{slug}/versions/{version}/docs", get(design::export_docs))
         .route("/api/projects/{slug}/versions/{version}/docs/html", get(design::export_html))
@@ -297,7 +353,8 @@ async fn main() -> Result<()> {
 
     match command {
         Command::Design { .. } | Command::AwsEmulator { .. } => unreachable!("위에서 끝났다"),
-        Command::Serve { bind, shell_dir, storage, data_dir, secret_key, s3_bucket, s3_prefix, s3_endpoint, cookie_secure, create_db: _, exit_with_parent, setup_token } => {
+        Command::Serve { bind, shell_dir, storage, data_dir, secret_key, s3_bucket, s3_prefix, s3_endpoint, cookie_secure, allow_live_backend, create_db: _, exit_with_parent, setup_token, auto_project_folders } => {
+            api::set_auto_project_folders(auto_project_folders);
             // 서버를 띄운 프로그램(데스크톱 앱)이 끝나면 따라 끝난다. 앱이 갑자기 죽어도 서버가 혼자 남지 않게
             #[cfg(unix)]
             if exit_with_parent {
@@ -322,6 +379,15 @@ async fn main() -> Result<()> {
             let secrets = SecretBox::load(&data_dir, secret_key)?;
             let git = Git::new(&data_dir)?;
             gitapi::clear_stale_syncs(&db).await?;
+            // 가리는 규칙이 넓어지기 전에 저장한 동작 비교 결과를 지금 규칙으로 다시 가려 써 둔다(한 번. 읽을 때도 가리므로 뜨는 것을 기다리게 하지 않는다)
+            let rehide = db.clone();
+            tokio::spawn(async move {
+                match backend_ade::rehide_saved_secrets(&rehide).await {
+                    Ok(0) => {}
+                    Ok(count) => println!("동작 비교 결과 {count}건의 비밀값을 지금 규칙으로 다시 가렸습니다"),
+                    Err(err) => println!("주의: 저장한 동작 비교 결과의 비밀값을 다시 가리지 못했습니다: {}", err.message),
+                }
+            });
             let storage = match storage.as_str() {
                 "local" => Storage::local(data_dir.join("files"))?,
                 "s3" => Storage::s3(s3_bucket, s3_prefix, s3_endpoint).await?,
@@ -333,7 +399,7 @@ async fn main() -> Result<()> {
                 println!("계정이 없습니다. 먼저 시스템 관리자를 만드십시오: feedev-server user-add --email … --name … --system-admin");
             }
             let setup_token = setup_token.filter(|t| t.len() >= 20);
-            let state = Arc::new(AppState::new(db, Config { shell_dir, cookie_secure, data_dir, setup_token }, storage, secrets, git, HostClient::new()?));
+            let state = Arc::new(AppState::new(db, Config { shell_dir, cookie_secure, data_dir, setup_token, bind, allow_live_backend }, storage, secrets, git, HostClient::new()?));
             let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("{bind} 에서 들을 수 없습니다"))?;
             println!("FEEDEV 서버: http://{bind}");
             // git 이 있는지는 뒤에서 알아본다. 처음 부를 때 오래 걸리는 컴퓨터가 있어 서버가 뜨는 것을 기다리게 하지 않는다
@@ -349,10 +415,12 @@ async fn main() -> Result<()> {
         Command::UserAdd { email, name, password, system_admin } => {
             let generated = password.is_none();
             let password = password.unwrap_or_else(|| state::new_token()[..20].to_string());
-            let user = api::insert_user(&db, &CreateUser { email, name, password: password.clone(), system_admin }).await.map_err(|e| anyhow::anyhow!(e.message))?;
+            // 만들어 보여 준 처음 비밀번호는 그 사람이 처음 로그인할 때 앱이 바꾸게 한다. FEEDEV_PASSWORD 로 정해 준 비밀번호는 그대로 쓴다
+            let user = api::insert_user(&db, &CreateUser { email, name, password: password.clone(), system_admin }, generated).await.map_err(|e| anyhow::anyhow!(e.message))?;
             println!("계정을 만들었습니다: {} ({}){}", user.email, user.name, if system_admin { " · 시스템 관리자" } else { "" });
             if generated {
                 println!("처음 비밀번호(지금 한 번만 보입니다): {password}");
+                println!("처음 로그인하면 앱이 새 비밀번호로 바꾸게 합니다");
             }
         }
         Command::ProjectAdd { slug, name, root, description } => {
@@ -360,6 +428,9 @@ async fn main() -> Result<()> {
                 bail!("프로젝트 주소는 영문 소문자로 시작하고 소문자·숫자·붙임표만 씁니다");
             }
             let root = root.map(|r| r.canonicalize().with_context(|| format!("폴더가 없습니다: {}", r.display()))).transpose()?;
+            if let Some(signal) = root.as_deref().and_then(feedev_core::design::code_folder_signal) {
+                println!("주의: {}", api::code_folder_message(&signal));
+            }
             sqlx::query("insert into projects (id, slug, name, description, root_path) values ($1, $2, $3, $4, $5)").bind(uuid::Uuid::new_v4()).bind(&slug).bind(&name).bind(&description).bind(root.as_ref().map(|r| r.to_string_lossy().into_owned())).execute(&db).await.context("프로젝트를 등록하지 못했습니다(주소가 이미 있는지 확인하십시오)")?;
             match root {
                 Some(root) => println!("프로젝트를 등록했습니다: {slug} → {}", root.display()),

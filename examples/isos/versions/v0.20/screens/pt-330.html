@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>대기실</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-330">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-320.html" aria-label="장치 점검으로">‹</a></div>
+        <h1 class="appbar-title">대기실</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="의료진 입장 전">
+          <div class="p-body">
+            <div class="p-progress">
+              <span>진료 준비 3 / 3 · 대기실</span>
+              <div class="p-progress-bar" aria-hidden="true"><i style="--v: 100%"></i></div>
+            </div>
+            <div class="hero stack-sm" data-rid="UI-PT-330-01">
+              <strong data-bind="doctor"></strong>
+              <span class="small muted" data-bind="where"></span>
+              <span data-bind="when"></span>
+            </div>
+            <div class="info-box stack-sm" data-rid="UI-PT-330-02">
+              <span class="badge info">의료진 입장 전</span>
+              <p role="status">의료진이 들어오면 이 화면에서 알려 드려요. 먼저 들어가서 기다려도 돼요.</p>
+              <p class="xsmall muted">10초마다 자동으로 확인해요.</p>
+            </div>
+            <p class="small" data-rid="UI-PT-330-03">진료실에는 진료 시작 10분 전부터 들어갈 수 있어요. <span data-bind="open"></span></p>
+            <div class="card row-between" data-rid="UI-PT-330-04">
+              <span><strong>문진</strong> <span class="badge" id="q-badge"></span></span>
+              <a class="btn small" href="pt-310.html" id="q-link"></a>
+            </div>
+            <div class="notice" data-rid="UI-PT-330-05">
+              <strong>진료 중에는 이렇게 해 주세요</strong>
+              <span>화면을 끄거나 다른 앱으로 가지 마세요. 영상이 멈출 수 있어요.</span>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-340.html" data-rid="UI-PT-330-06">진료실 입장</a></div>
+        </section>
+
+        <section class="state" data-state="ready" aria-label="의료진 입장" hidden>
+          <div class="p-body">
+            <div class="hero stack-sm">
+              <span class="badge good">의료진 입장</span>
+              <h2 class="p-title" data-focus tabindex="-1">의료진이 진료실에 들어왔어요</h2>
+              <p data-bind="doctor"></p>
+            </div>
+            <p class="sr-only" role="status">의료진이 진료실에 들어왔습니다. 진료실에 입장해 주세요.</p>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-340.html">진료실 입장</a></div>
+        </section>
+
+        <section class="state" data-state="early" aria-label="입장 시각 전" hidden>
+          <div class="p-body">
+            <div class="hero stack-sm">
+              <span class="badge">입장 시각 전</span>
+              <h2 class="p-title" data-focus tabindex="-1">아직 들어갈 수 없어요</h2>
+              <p>진료실에는 진료 시작 10분 전부터 들어갈 수 있어요. <span data-bind="open"></span></p>
+            </div>
+          </div>
+          <div class="bottom-cta">
+            <button type="button" class="btn primary lg block" disabled aria-describedby="early-why">진료실 입장</button>
+            <p class="disabled-reason" id="early-why">입장할 수 있는 시각이 되면 버튼이 켜져요.</p>
+          </div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true">
+            <span class="sr-only" role="status">진료 정보를 불러오는 중입니다</span>
+            <div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div>
+          </div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>진료 정보를 불러오지 못했어요</h2>
+              <p>인터넷 연결을 확인하고 다시 시도해 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="auto">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      const v = Demo.visit();
+      const r = Demo.visitRequest();
+      const d = Demo.describe(r);
+      const [hh, mm] = r.confirmed.time.split(':').map(Number);
+      const openAt = new Date(2026, 0, 1, hh, mm - Demo.rules.joinMinutes);
+      const bind = {
+        doctor: `${d.doctor.name} 의사 · ${d.department.name}`,
+        where: d.institution.name,
+        when: `진료 ${Demo.fmtOption(r.confirmed)}`,
+        open: `오늘은 ${Demo.fmtTime(`${openAt.getHours()}:${String(openAt.getMinutes()).padStart(2, '0')}`)}부터예요.`,
+      };
+      for (const el of document.querySelectorAll('[data-bind]')) el.textContent = bind[el.dataset.bind];
+      const done = v.questionnaire.submitted;
+      const badge = document.getElementById('q-badge');
+      badge.textContent = done ? '제출 완료' : '아직 제출 전';
+      badge.classList.add(done ? 'good' : 'warn');
+      document.getElementById('q-link').textContent = done ? '문진 보기' : '문진 작성';
+      // 의료진이 이미 들어와 있으면 입장 안내부터 보인다(주소에 상태가 따로 없을 때).
+      // 그 사이 예약이 취소됐으면 대기실에 머물지 않고 내 예약으로 보낸다.
+      Demo.autoState(() => {
+        if (r.status === 'cancelled') {
+          location.replace('pt-250.html');
+          return null;
+        }
+        return v.staffJoined && !v.ended ? 'ready' : null;
+      });
+      Demo.emit('ACT-VS-05');
+    </script>
+  </body>
+</html>

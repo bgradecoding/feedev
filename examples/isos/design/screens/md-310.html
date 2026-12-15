@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>환자 기록</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-MD-310">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head"><div><h1>환자 기록</h1><p class="page-desc" data-rid="UI-MD-310-05">내가 진료한 환자의 지난 진료입니다. 이 화면을 조회한 사실은 감사 기록에 남습니다.</p></div></div>
+            <div class="detail-grid">
+              <section class="panel" aria-label="환자 목록">
+                <div class="panel-body stack-sm">
+                  <label class="field" data-rid="UI-MD-310-01"><span class="label">환자 검색</span><input class="input" type="search" id="q" placeholder="이름" autocomplete="off" /></label>
+                  <ul class="list" id="patients" data-rid="UI-MD-310-02"></ul>
+                  <div class="state-box empty" id="none" hidden><span class="sb-icon" aria-hidden="true"><span class="ic ic-search"></span></span><h2>찾는 환자가 없습니다</h2><p>내가 진료한 환자만 나옵니다.</p></div>
+                </div>
+              </section>
+              <section class="panel" aria-labelledby="visits-title">
+                <div class="panel-head"><div><h2 id="visits-title">진료 이력</h2><p id="visits-who">환자를 고르십시오.</p></div></div>
+                <div class="panel-body"><ul class="list" id="visits" data-rid="UI-MD-310-03"></ul></div>
+              </section>
+            </div>
+            <div class="toast demo-toast" role="status"></div>
+          </section>
+
+          <section class="state" data-state="empty" aria-label="진료한 환자 없음" hidden>
+            <div class="page-head"><div><h1>환자 기록</h1></div></div>
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true"><span class="ic ic-inbox"></span></span><h2>아직 진료한 환자가 없습니다</h2><p>진료를 마치면 이 화면에서 지난 진료를 볼 수 있습니다.</p></div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>환자 기록</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>환자 기록</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>환자 기록을 불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="normal">다시 시도</button></div>
+          </section>
+          <section class="state" data-state="denied" aria-label="권한 없음" hidden>
+            <div class="page-head"><div><h1>환자 기록</h1></div></div>
+            <div class="state-box denied" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-lock"></span></span><h2>이 화면을 볼 권한이 없습니다</h2><p>소속 기관에서 본인이 진료한 환자의 기록만 볼 수 있습니다.</p></div>
+          </section>
+        </main>
+      </div>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountStaffShell('records');
+      const $ = (id) => document.getElementById(id);
+      const v = Demo.visit();
+      const r = Demo.visitRequest();
+      // 예시: 이 의료진이 진료한 환자와 지난 진료. 오늘 진료는 끝난 뒤에 이력에 더해진다.
+      const PATIENTS = [
+        { name: r.patient.name, meta: `${r.patient.age}세 · ${r.patient.sex}`, visits: [...(v.ended ? [{ when: Demo.fmtOption(r.confirmed), mode: v.mode === 'audio' ? '음성' : '화상', record: { final: '기록 확정', draft: '기록 작성 중', deleted: '기록 삭제 표시' }[Demo.after().record?.status] ?? '기록 없음', today: true }] : []), { when: '11월 12일 (목) 오후 3:00', mode: '화상', record: '기록 확정' }] },
+        { name: '오시험', meta: '61세 · 남', visits: [{ when: '12월 1일 (화) 오전 10:00', mode: '화상', record: '기록 확정' }] },
+        { name: '송예시', meta: '52세 · 여', visits: [{ when: '11월 20일 (금) 오전 11:30', mode: '음성', record: '기록 확정' }] },
+      ];
+      let picked = null;
+      const renderPatients = () => {
+        const key = $('q').value.trim();
+        const hit = PATIENTS.filter((p) => p.name.includes(key));
+        $('patients').innerHTML = hit.map((p) => `<li class="list-item"><span class="who"><span class="avatar" aria-hidden="true">${Demo.esc(p.name[0])}</span><span><span class="li-title">${Demo.esc(p.name)}</span><span class="li-meta">${p.meta} · 진료 ${p.visits.length}건</span></span></span><button type="button" class="btn small" data-pick="${Demo.esc(p.name)}" aria-pressed="${picked === p.name}">이력 보기</button></li>`).join('');
+        $('none').hidden = hit.length > 0;
+      };
+      const renderVisits = () => {
+        const p = PATIENTS.find((x) => x.name === picked);
+        $('visits-who').textContent = p ? `${p.name} · ${p.meta}` : '환자를 고르십시오.';
+        $('visits').innerHTML = p ? p.visits.map((x) => `<li class="list-item"><span class="li-main"><span class="li-title">${x.when}</span><span class="li-meta">${x.mode} 진료 · ${x.record}</span></span>${x.today ? '<a class="btn small" href="md-220.html" data-rid="UI-MD-310-04">기록 보기</a>' : '<button type="button" class="btn small" data-old>기록 보기</button>'}</li>`).join('') : '';
+      };
+      $('q').addEventListener('input', renderPatients);
+      $('patients').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-pick]');
+        if (!b) return;
+        picked = b.dataset.pick;
+        Demo.emit('ACT-CL-11');
+        renderPatients();
+        renderVisits();
+      });
+      $('visits').addEventListener('click', (e) => {
+        if (e.target.closest('[data-old]')) Demo.notice('시연에서는 오늘 진료의 기록만 열립니다.');
+      });
+      picked = PATIENTS[0].name;
+      renderPatients();
+      renderVisits();
+      Demo.emit('ACT-CL-11');
+    </script>
+  </body>
+</html>

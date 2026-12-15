@@ -1,0 +1,9 @@
+{
+  "id": "v0.8",
+  "title": "계약 체결 내용 반영",
+  "createdAt": "2026-11-18T10:18:10.008Z",
+  "basedOn": "v0.7",
+  "sessions": [],
+  "note": "리마인더 규칙을 계약 사항과 확인할 값으로 나눔",
+  "treeHash": "cd0f2b5e094ab3f025372ba4260d9ee1f8c7596c88b5fe3ee914d696e12445c0"
+}

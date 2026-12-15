@@ -414,7 +414,8 @@ fn shot_html(shots: Option<&HashMap<String, Vec<u8>>>, screen: &str, title: &str
 pub fn render_folder(base: &Path, label: &str, date: &str, internal: bool, shots: Option<&HashMap<String, Vec<u8>>>) -> Result<String, String> {
     let raw: Value = fs::read_to_string(base.join("model.json")).map_err(|_| "원본(model.json)을 찾지 못했습니다".to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| format!("원본을 읽지 못했습니다: {e}")))?;
     let project = raw.pointer("/meta/project").and_then(Value::as_str).unwrap_or("").to_string();
-    let model = if internal { raw } else { check::strip_internal(&raw) };
+    // 회의용은 내부 메모와 함께, 예전 초안이 보이는 칸에 남긴 기존 코드 경로도 뺀다(회의용 보기와 같은 원본)
+    let model = if internal { raw } else { check::strip_legacy_paths(check::strip_internal(&raw)) };
     let model_docs = docs::build_docs(&model);
 
     let mut names: Vec<String> = fs::read_dir(base.join("docs")).map(|entries| entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|f| prose::prose_no(f).is_some()).collect()).unwrap_or_default();
@@ -690,6 +691,42 @@ mod tests {
         let int = render_folder(&dir, "v0.1", "2026-11-23", true, Some(&shots)).unwrap();
         assert!(int.contains("비밀 메모") && int.contains("내부 전용 글") && int.contains("내부 열람용"));
         assert!(int.contains("data:image/png;base64,"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 예전 초안으로 이미 만든 버전은 요구사항 출처에 기존 코드 파일 경로를 적었다. 회의용으로 내보내는 문서(HTML·Markdown)에는
+    /// 그 경로 대신 '기존 시스템'이 나오고, 내부용 내보내기에는 경로가 남는다(회의용 보기와 같은 거르기)
+    #[test]
+    fn meeting_exports_of_old_drafts_show_no_legacy_code_paths() {
+        let dir = std::env::temp_dir().join(format!("feedev-html-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        let model = json!({
+            "meta": { "project": "주문 관리 리빌드" },
+            "apps": [{ "id": "web", "label": "사용자", "widths": ["pc"] }],
+            "requirements": [
+                { "id": "RQ-AN-01", "text": "주문 목록 조회", "source": "src/main/java/com/acme/order/web/OrderController.java" },
+                { "id": "RQ-AN-02", "text": "주문 취소", "source": "계약 2조" }
+            ],
+            "functions": [{ "id": "FN-AN-01", "name": "주문 목록", "actor": "사용자", "requirements": ["RQ-AN-01", "RQ-AN-02"] }],
+            "interfaces": [{ "id": "IF-AN-01", "name": "주문 목록", "method": "GET", "path": "/api/orders", "service": "api", "function": "FN-AN-01",
+                "asIs": { "method": "GET", "path": "/api/orders", "file": "src/main/java/com/acme/order/web/OrderController.java", "disposition": "현행 유지" } }],
+            "screens": [{ "id": "UI-AN-010", "app": "web", "title": "주문 목록", "desc": "주문을 보는 화면", "asIsSource": "src/main/resources/templates/order-list.html", "states": [{ "id": "normal", "label": "기본" }],
+                "elements": [{ "id": "UI-AN-010-01", "label": "목록", "type": "목록", "desc": "주문을 나열함", "function": "FN-AN-01" }] }]
+        });
+        fs::write(dir.join("model.json"), serde_json::to_string(&model).unwrap()).unwrap();
+        fs::write(dir.join("docs/02-요구사항-정의서.md"), "# 요구사항 정의서\n\n## 1. 개요\n\n- 기능 요구사항 목록임\n\n## 2. 요구사항 목록\n\n@표 requirements\n").unwrap();
+
+        // HTML 은 긴 경로를 줄 바꿀 수 있게 '/' 뒤에 <wbr> 를 넣는다. 글자만 보려고 뺀다
+        let page = render_folder(&dir, "v0.1", "2026-11-30", false, None).unwrap().replace("<wbr>", "");
+        let md = crate::design::export::markdown(&dir, false).unwrap();
+        let md_text: String = md.files.iter().map(|f| f.text.as_str()).collect();
+        for out in [&page, &md_text] {
+            assert!(!out.contains("src/main") && !out.contains(".java") && !out.contains("templates/"), "회의용 내보내기에 기존 코드 경로");
+            assert!(out.contains("기존 시스템") && out.contains("계약 2조"), "출처 칸이 비거나 자료 출처가 사라짐");
+        }
+        let int = render_folder(&dir, "v0.1", "2026-11-30", true, None).unwrap().replace("<wbr>", "");
+        assert!(int.contains("src/main/java/com/acme/order/web/OrderController.java"), "내부용 내보내기에는 출처 경로가 남아야 함");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

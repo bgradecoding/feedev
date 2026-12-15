@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>회원가입</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-020">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-010.html" aria-label="처음으로">‹</a></div>
+        <h1 class="appbar-title">회원가입</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="약관 동의">
+          <div class="p-body">
+            <div class="p-progress" data-rid="UI-PT-020-01"><span>회원가입 1 / 3 · 약관 동의</span><div class="p-progress-bar" aria-hidden="true"><i style="--v: 33%"></i></div></div>
+            <h2 class="p-title">약관을 확인해 주세요</h2>
+            <div class="stack-sm" id="consents" data-rid="UI-PT-020-02"></div>
+            <p class="field-error" id="consent-error" role="alert" hidden>필수 항목에 모두 동의해야 가입할 수 있어요.</p>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="agree" data-rid="UI-PT-020-03">다음</button></div>
+        </section>
+
+        <section class="state" data-state="form" aria-label="정보 입력" hidden>
+          <div class="p-body">
+            <div class="p-progress"><span>회원가입 2 / 3 · 정보 입력</span><div class="p-progress-bar" aria-hidden="true"><i style="--v: 66%"></i></div></div>
+            <h2 class="p-title" data-focus tabindex="-1">가입 정보를 입력해 주세요</h2>
+            <div class="stack" data-rid="UI-PT-020-04">
+              <label class="field"><span class="label">이름<span class="req" aria-hidden="true">*</span></span><input class="input" id="f-name" autocomplete="name" maxlength="20" /></label>
+              <label class="field"><span class="label">생년월일<span class="req" aria-hidden="true">*</span></span><input class="input" type="date" id="f-birth" autocomplete="bday" max="2026-12-01" /></label>
+              <fieldset class="fieldset"><legend>성별<span class="req" aria-hidden="true">*</span></legend><div class="row"><label class="check"><input type="radio" name="sex" value="여" /><span>여</span></label><label class="check"><input type="radio" name="sex" value="남" /><span>남</span></label></div></fieldset>
+              <label class="field"><span class="label">휴대폰 번호<span class="req" aria-hidden="true">*</span></span><input class="input" type="tel" id="f-phone" autocomplete="tel" inputmode="numeric" placeholder="010-0000-0000" maxlength="13" /></label>
+              <label class="field"><span class="label">이메일<span class="req" aria-hidden="true">*</span></span><input class="input" type="email" id="f-email" autocomplete="email" maxlength="80" aria-describedby="email-hint" /><span class="hint" id="email-hint">로그인 아이디로 쓰고, 예약 안내를 이 주소로 보내요.</span></label>
+              <label class="field" data-rid="UI-PT-020-05"><span class="label">비밀번호<span class="req" aria-hidden="true">*</span></span><input class="input" type="password" id="f-pw" autocomplete="new-password" maxlength="64" aria-describedby="pw-hint" /><span class="hint" id="pw-hint">10자 이상, 영문·숫자·기호 중 두 가지 이상</span></label>
+            </div>
+            <p class="field-error" id="form-error" role="alert" hidden></p>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="to-verify" data-rid="UI-PT-020-06">확인 번호 받기</button></div>
+        </section>
+
+        <section class="state" data-state="verify" aria-label="이메일 확인" hidden>
+          <div class="p-body">
+            <div class="p-progress"><span>회원가입 3 / 3 · 이메일 확인</span><div class="p-progress-bar" aria-hidden="true"><i style="--v: 100%"></i></div></div>
+            <h2 class="p-title" data-focus tabindex="-1">메일로 받은 번호를 입력해 주세요</h2>
+            <p class="p-lead"><b id="sent-to"></b> 주소로 확인 번호 6자리를 보냈어요.</p>
+            <label class="field" data-rid="UI-PT-020-07"><span class="label">확인 번호</span><input class="input code" id="f-code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" aria-describedby="code-error" /></label>
+            <p class="field-error" id="code-error" role="alert" hidden>확인 번호 6자리를 입력해 주세요.</p>
+            <button type="button" class="link-btn" id="resend">번호 다시 받기</button>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="finish" data-rid="UI-PT-020-08">가입 완료</button></div>
+          <div class="toast demo-toast" role="status"></div>
+        </section>
+
+        <section class="state" data-state="done" aria-label="가입 완료" hidden>
+          <div class="p-body">
+            <div class="hero stack-sm" data-rid="UI-PT-020-09">
+              <span class="badge good">가입 완료</span>
+              <h2 class="p-title" data-focus tabindex="-1">가입을 마쳤어요</h2>
+              <p>이제 진료 예약을 신청할 수 있어요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-100.html">시작하기</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="처리 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">처리하는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>가입을 마치지 못했어요</h2><p>입력한 내용은 그대로 있어요. 인터넷 연결을 확인하고 다시 시도해 주세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="form">돌아가기</button></div>
+        </section>
+      </main>
+    </div>
+
+    <div class="dialog-backdrop" id="terms-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="terms-title">
+        <div class="dialog-head"><h2 id="terms-title"></h2></div>
+        <p class="small">이 자리에 문안 전문이 표시돼요. 시연에는 문안을 넣지 않았어요.</p>
+        <div class="dialog-actions"><button type="button" class="btn primary" data-close data-focus>닫기</button></div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav(null, true);
+      const $ = (id) => document.getElementById(id);
+      // [번호, 이름, 필수 여부]. 문안은 발주처가 제공한다. 미리 선택해 두지 않는다.
+      const TERMS = [['t1', '서비스 이용약관', true], ['t2', '개인정보 수집·이용 동의', true], ['t3', '민감정보(건강 정보) 수집·이용 동의', true], ['t4', '안내 메일 수신 동의', false]];
+      $('consents').innerHTML =
+        '<label class="check"><input type="checkbox" id="all" /><span><strong>모두 동의</strong></span></label><div class="divider"></div>' +
+        TERMS.map(([id, name, need]) => `<div class="consent-row"><label class="check"><input type="checkbox" data-term="${id}"${need ? ' data-need' : ''} /><span>${name} <span class="small muted">(${need ? '필수' : '선택'})</span></span></label><button type="button" class="link-btn" data-view="${name}" data-open="terms-dialog">보기</button></div>`).join('');
+      const boxes = () => [...document.querySelectorAll('[data-term]')];
+      $('all').addEventListener('change', (e) => boxes().forEach((b) => (b.checked = e.target.checked)));
+      $('consents').addEventListener('change', (e) => {
+        if (e.target.dataset.term) $('all').checked = boxes().every((b) => b.checked);
+      });
+      $('consents').addEventListener('click', (e) => {
+        const v = e.target.closest('[data-view]');
+        if (v) $('terms-title').textContent = v.dataset.view;
+      });
+      $('agree').addEventListener('click', () => {
+        const ok = boxes().filter((b) => 'need' in b.dataset).every((b) => b.checked);
+        $('consent-error').hidden = ok;
+        if (!ok) return;
+        Demo.show('form');
+      });
+      $('to-verify').addEventListener('click', () => {
+        const sex = document.querySelector('input[name="sex"]:checked');
+        const pw = $('f-pw').value;
+        const kinds = [/[A-Za-z]/, /\d/, /[^A-Za-z\d]/].filter((r) => r.test(pw)).length;
+        const problems = [];
+        if (!$('f-name').value.trim()) problems.push('이름을 입력해 주세요.');
+        if (!$('f-birth').value) problems.push('생년월일을 골라 주세요.');
+        if (!sex) problems.push('성별을 골라 주세요.');
+        if (!/^010-?\d{4}-?\d{4}$/.test($('f-phone').value.trim())) problems.push('휴대폰 번호를 확인해 주세요.');
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test($('f-email').value.trim())) problems.push('이메일 형식을 확인해 주세요.');
+        if (pw.length < 10 || kinds < 2) problems.push('비밀번호는 10자 이상, 영문·숫자·기호 중 두 가지 이상이어야 해요.');
+        $('form-error').hidden = problems.length === 0;
+        $('form-error').textContent = problems.join(' ');
+        if (problems.length) return;
+        $('sent-to').textContent = $('f-email').value.trim();
+        Demo.show('verify');
+      });
+      $('resend').addEventListener('click', () => Demo.notice('시연에서는 메일을 보내지 않아요.\n실제 화면에서는 확인 번호를 다시 보내요.'));
+      $('finish').addEventListener('click', () => {
+        const ok = /^\d{6}$/.test($('f-code').value.trim());
+        $('code-error').hidden = ok;
+        if (!ok) return $('f-code').focus();
+        Demo.emit('ACT-MB-02');
+        Demo.show('done');
+      });
+      Demo.emit('ACT-MB-01');
+    </script>
+  </body>
+</html>

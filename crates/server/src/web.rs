@@ -65,15 +65,27 @@ fn serve(base: &FsPath, rel: &str) -> AppResult<Response> {
         .into_response())
 }
 
+/// 설계 원본을 읽을 수 없을 때 알릴 글. Git 설계 저장소는 아직 받아 오지 못했는지, 받아 왔지만 design/·versions/ 가 없는지
+/// (`unready`, 예: 기존 코드 저장소를 설계 원본으로 넣음. 저장소 줄에 까닭과 할 일이 남아 있다) 나눈다.
+/// [저장소] 메뉴가 없는 사람(`can_see_repos` 아님, 예: 고객)에게는 그 메뉴와 폴더 이름 대신 관리자에게 확인을 요청하라고 알린다
+pub fn no_design_text(design_source: &str, unready: bool, can_see_repos: bool) -> &'static str {
+    match design_source {
+        "git" if !can_see_repos => "설계 저장소가 아직 준비되지 않았습니다. 관리자에게 설계 저장소 확인을 요청하십시오",
+        "git" if unready => "설계 원본 저장소에 design/·versions/가 없습니다. [저장소]의 경고를 확인하십시오",
+        "git" => "설계 저장소를 아직 받아 오지 못했습니다. [저장소] 메뉴에서 동기화 상태를 확인하십시오",
+        _ => crate::api::no_design_message(),
+    }
+}
+
+/// 이 프로젝트의 설계 원본이 없을 때의 409(검토 화면, 설계 문서, 작업본 확인이 같은 글을 쓴다)
+pub fn no_design_conflict(ctx: &ProjectCtx) -> AppError {
+    AppError::conflict(no_design_text(ctx.design_source, ctx.unready_design.is_some(), ctx.can(perm::REPO_VIEW)))
+}
+
 /// 이 사람의 권한으로 이 프로젝트의 검토 기록을 다루는 손잡이. 설계 원본이 아직 없으면 그 까닭을 답한다.
 pub fn rv_of(ctx: &ProjectCtx, user: &AuthUser) -> AppResult<Rv> {
     ctx.require(perm::PROJECT_VIEW, "프로젝트 보기")?;
-    let design = ctx.design.clone().ok_or_else(|| {
-        AppError::conflict(match ctx.design_source {
-            "git" => "설계 저장소를 아직 받아 오지 못했습니다. [저장소] 메뉴에서 동기화 상태를 확인하십시오",
-            _ => "이 프로젝트에는 아직 설계 원본이 없습니다. 관리자가 [저장소] 메뉴에서 설계 저장소를 연결해야 합니다",
-        })
-    })?;
+    let design = ctx.design.clone().ok_or_else(|| no_design_conflict(ctx))?;
     Ok(Rv {
         internal: ctx.can(perm::DESIGN_INTERNAL),
         manage: ctx.can(perm::SESSION_MANAGE),
@@ -147,8 +159,22 @@ pub async fn shell(State(state): State<Shared>, Path(slug): Path<String>, req: R
     if !opened.ends_with('/') {
         return Ok(Redirect::permanent(&format!("/p/{slug}/")).into_response()); // 화면이 옆 파일을 상대 주소로 부른다
     }
+    // 처음 비밀번호(관리자가 정해 준 비밀번호)로 브라우저에서 로그인한 사람이 쿠키로 이 주소를 바로 열면, 로그인 화면의 비밀번호 바꾸기로 보낸다.
+    // 바꾸면 그 화면이 이 주소로 돌려보낸다. 데스크톱 앱(웹뷰 표·앱 로그인)은 앱이 먼저 바꾸게 하므로 그대로 연다
+    if crate::state::valid_slug(&slug) && must_change_password_in_browser(&state, &user).await? {
+        return Ok(Redirect::to(&format!("/?next=/p/{slug}/")).into_response());
+    }
     viewer(&state, &user, &slug).await?;
     serve(&state.cfg.shell_dir, "index.html")
+}
+
+/// 이 로그인이 브라우저 로그인(`client = 'web'`)이고 그 사람이 아직 처음 비밀번호를 쓰는지
+async fn must_change_password_in_browser(state: &Shared, user: &AuthUser) -> AppResult<bool> {
+    let flagged: Option<bool> = sqlx::query_scalar("select u.must_change_password and s.client = 'web' from auth_sessions s join users u on u.id = s.user_id where s.token_hash = $1")
+        .bind(&user.token_hash)
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(flagged.unwrap_or(false))
 }
 
 pub async fn shell_asset(State(state): State<Shared>, user: AuthUser, Path((slug, path)): Path<(String, String)>) -> AppResult<Response> {
@@ -254,8 +280,14 @@ pub async fn update_comment(State(state): State<Shared>, user: AuthUser, Path((s
     Ok(Json(locked!(state, user, slug, |rv, _pid| rv.update_comment(&id, &cid, &body)?)))
 }
 
+/// 코멘트 삭제는 세션 기록(log)에 남고(`Rv::delete_comment`), 서버의 감사 기록에도 남긴다(누가 어느 세션의 몇 번을 지웠는지. 글은 남기지 않는다)
 pub async fn delete_comment(State(state): State<Shared>, user: AuthUser, Path((slug, id, cid)): Path<(String, String, String)>) -> AppResult<Json<Value>> {
-    Ok(Json(locked!(state, user, slug, |rv, _pid| rv.delete_comment(&id, &cid)?)))
+    let out = locked!(state, user, slug, |rv, pid| {
+        let out = rv.delete_comment(&id, &cid)?;
+        state.audit(Some(user.id), Some(pid), "comment.delete", serde_json::json!({ "session": id, "comment": cid })).await;
+        out
+    });
+    Ok(Json(out))
 }
 
 pub async fn session_action(State(state): State<Shared>, user: AuthUser, Path((slug, id, action)): Path<(String, String, String)>, body: Option<Json<Value>>) -> AppResult<Json<Value>> {
@@ -304,4 +336,25 @@ pub async fn same_origin(req: Request, next: Next) -> Response {
         }
     }
     next.run(req).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 설계 원본이 없을 때의 안내. Git 설계 저장소는 받아 오지 못한 때와 design/·versions/ 가 없는 때를 나누고,
+    /// [저장소] 메뉴가 없는 사람(고객)에게는 그 메뉴와 폴더 이름을 보이지 않는다. 폴더·연결 없음은 화면마다 같은 안내다
+    #[test]
+    fn missing_design_text_follows_the_source_and_what_the_viewer_can_open() {
+        let unready = no_design_text("git", true, true);
+        assert!(unready.contains("design/·versions/가 없습니다") && unready.contains("[저장소]의 경고") && !unready.contains("받아 오지 못했습니다"), "{unready}");
+        assert!(no_design_text("git", false, true).contains("받아 오지 못했습니다"));
+        for unready in [true, false] {
+            let customer = no_design_text("git", unready, false);
+            assert!(customer.contains("관리자에게") && customer.contains("저장소") && !customer.contains("[저장소]") && !customer.contains("design/"), "{customer}");
+        }
+        for (source, can_see_repos) in [("none", false), ("none", true), ("folder", true)] {
+            assert_eq!(no_design_text(source, false, can_see_repos), crate::api::no_design_message());
+        }
+    }
 }

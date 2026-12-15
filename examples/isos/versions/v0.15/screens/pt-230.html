@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>희망 일시 입력</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-230">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-220.html" aria-label="뒤로">‹</a></div>
+        <h1 class="appbar-title">진료 예약</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <div class="p-progress">
+              <span>예약 신청 3 / 4 · 희망 일시</span>
+              <div class="p-progress-bar" aria-hidden="true"><i style="--v: 75%"></i></div>
+            </div>
+            <h2 class="p-title">진료받고 싶은 일시를 알려 주세요</h2>
+            <div class="info-box stack-sm" data-rid="UI-PT-230-01">
+              <strong>희망 일시를 <span id="max-n"></span>개까지 낼 수 있어요</strong>
+              <span class="small">의료진이 이 중 하나로 확정해요. <span id="start-d"></span>부터 <span id="max-d"></span>일 안의 일시를 고를 수 있어요.</span>
+            </div>
+
+            <div class="field" data-rid="UI-PT-230-02">
+              <span class="label" id="date-label">날짜</span>
+              <div class="date-strip" id="dates" role="group" aria-labelledby="date-label"></div>
+              <ul class="disabled-reason" id="date-reason"><li id="date-why"></li></ul>
+            </div>
+
+            <div class="field" data-rid="UI-PT-230-03">
+              <span class="label" id="time-label">시각 <span class="muted">(30분 단위)</span></span>
+              <div class="slot-grid" id="slots" role="group" aria-labelledby="time-label"></div>
+            </div>
+
+            <div class="stack-sm">
+              <button type="button" class="btn soft block" id="add" data-rid="UI-PT-230-04" disabled>이 일시 추가</button>
+              <p class="hint" id="add-hint" role="status"></p>
+            </div>
+
+            <section class="card stack-sm" data-rid="UI-PT-230-05" aria-labelledby="picked-title">
+              <h2 class="strong" id="picked-title">고른 희망 일시</h2>
+              <ol class="option-list" id="picked"></ol>
+              <p class="small muted" id="picked-empty">아직 고른 일시가 없어요.</p>
+            </section>
+          </div>
+          <div class="bottom-cta">
+            <button type="button" class="btn primary lg block" id="next" data-rid="UI-PT-230-06" disabled>다음 · 신청 내용 확인</button>
+          </div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true">
+            <span class="sr-only" role="status">예약 조건을 불러오는 중입니다</span>
+            <div class="skeleton" aria-hidden="true"><span class="sk short"></span><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div>
+          </div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>예약 조건을 불러오지 못했어요</h2>
+              <p>인터넷 연결을 확인하고 다시 시도해 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('book');
+      const draft = Demo.state().draft;
+      const rules = Demo.rules;
+      const today = Demo.NOW.slice(0, 10);
+      let date = null;
+      let time = null;
+      const $ = (id) => document.getElementById(id);
+      $('max-n').textContent = rules.maxOptions;
+      $('max-d').textContent = rules.maxDays;
+
+      // 신청할 수 있는 날짜는 기관의 최소·최대 예약 기간으로 정해진다. 최대 기간 밖의 날짜는 보이지 않는다.
+      const startText = rules.minDays === 0 ? '오늘' : rules.minDays === 1 ? '내일' : `${rules.minDays}일 뒤`;
+      $('start-d').textContent = startText;
+      $('date-reason').hidden = rules.minDays === 0;
+      $('date-why').textContent = `${startText}부터 고를 수 있어요. 그 전 날짜는 신청할 수 없어요.`;
+      const days = Array.from({ length: rules.maxDays + 1 }, (_, i) => Demo.addDays(today, i));
+      const times = [];
+      for (let m = rules.firstMinute; m <= rules.lastMinute; m += rules.slotMinutes) times.push(`${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`);
+
+      const render = () => {
+        $('dates').innerHTML = days
+          .map((d, i) => {
+            const label = Demo.fmtDate(d);
+            const off = i < rules.minDays;
+            return `<button type="button" class="date-chip" data-date="${d}" aria-pressed="${date === d}" aria-label="${label}${off ? ' 신청 불가' : ''}"${off ? ' disabled' : ''}><small aria-hidden="true">${label.slice(-2, -1)}</small><span aria-hidden="true">${Number(d.slice(8))}</span></button>`;
+          })
+          .join('');
+        $('slots').innerHTML = times.map((t) => `<button type="button" class="slot" data-time="${t}" aria-pressed="${time === t}"${date ? '' : ' disabled'}>${Demo.fmtTime(t).replace(/^오[전후] /, '')}</button>`).join('');
+        const full = draft.options.length >= rules.maxOptions;
+        const dup = draft.options.some((o) => o.date === date && o.time === time);
+        $('add').disabled = !date || !time || full || dup;
+        $('add-hint').textContent = full ? `희망 일시는 ${rules.maxOptions}개까지 낼 수 있어요. 바꾸려면 아래에서 하나를 지워 주세요.` : dup ? '이미 고른 일시예요.' : date && time ? `${Demo.fmtDate(date)} ${Demo.fmtTime(time)}` : '날짜와 시각을 고른 뒤 추가해 주세요.';
+        $('picked').innerHTML = draft.options
+          .map((o, i) => `<li class="option-item"><span class="option-rank" aria-hidden="true">${i + 1}</span><strong>${Demo.fmtOption(o)}</strong><button type="button" class="btn small" data-remove="${i}" aria-label="${Demo.fmtOption(o)} 지우기">지우기</button></li>`)
+          .join('');
+        $('picked-empty').hidden = draft.options.length > 0;
+        $('next').disabled = draft.options.length === 0;
+      };
+      $('dates').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-date]');
+        if (!b || b.disabled) return;
+        date = b.dataset.date;
+        render();
+      });
+      $('slots').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-time]');
+        if (!b || b.disabled) return;
+        time = b.dataset.time;
+        render();
+      });
+      $('add').addEventListener('click', () => {
+        draft.options.push({ date, time });
+        time = null;
+        Demo.save();
+        render();
+      });
+      $('picked').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-remove]');
+        if (!b) return;
+        draft.options.splice(Number(b.dataset.remove), 1);
+        Demo.save();
+        render();
+      });
+      $('next').addEventListener('click', () => {
+        location.href = 'pt-240.html';
+      });
+      render();
+      Demo.emit('ACT-BK-03');
+    </script>
+  </body>
+</html>

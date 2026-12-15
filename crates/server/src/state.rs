@@ -1,6 +1,6 @@
 //! 서버 상태, 로그인 확인, 프로젝트 접근 확인.
 
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, net::SocketAddr, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::{SaltString, rand_core::OsRng}};
 use axum::{extract::FromRequestParts, http::{header, request::Parts}};
@@ -24,6 +24,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// 처음 설정(첫 관리자 계정 만들기)을 앱에서 할 수 있게 하는 표. 데스크톱 앱이 이 컴퓨터에 서버를 띄울 때만 준다
     pub setup_token: Option<String>,
+    /// 서버가 듣는 주소. 이 컴퓨터에서만 접속되는지 보고, 로컬 백엔드 실호출이 서버 자신의 포트로 가지 않게 막는다
+    pub bind: SocketAddr,
+    /// 서버가 다른 컴퓨터에서도 접속되게 떠 있을 때(공유 서버)도 '로컬 백엔드 실호출'을 허용한다. 호출은 서버 컴퓨터의 127.0.0.1 로 간다
+    pub allow_live_backend: bool,
 }
 
 pub struct AppState {
@@ -205,6 +209,9 @@ pub struct ProjectCtx {
     pub summary: ProjectSummary,
     /// 지금 읽을 수 있는 설계 원본. 저장소를 아직 받지 못했거나 연결하지 않았으면 없다
     pub design: Option<DesignSource>,
+    /// 받아 왔지만 `design/` 도 `versions/` 도 없어 준비되지 않은 설계 저장소(예: 기존 코드 저장소를 '설계 원본'으로 넣음).
+    /// 검토에는 쓰지 않고, 빈 설계 저장소에 첫 설계를 병합 요청으로 올릴 때만 쓴다
+    pub unready_design: Option<DesignSource>,
     /// `git` · `folder` · `none`
     pub design_source: &'static str,
     /// 서버 컴퓨터의 폴더로 등록한 프로젝트의 그 폴더
@@ -238,38 +245,60 @@ pub async fn project_ctx(state: &AppState, user: &AuthUser, slug: &str) -> AppRe
     .ok_or_else(missing)?;
     let role_id: Option<String> = row.get("role_id");
     // 시스템 관리자는 구성원이 아닌 프로젝트도 관리자 권한으로 본다
-    let (role_id, role_name, permissions) = match role_id {
+    let (role_id, role_name, mut permissions) = match role_id {
         Some(id) => (id, row.get::<String, _>("role_name"), row.get::<Vec<String>, _>("permissions")),
         None if user.system_admin => ("admin".to_string(), "관리자".to_string(), perm::ALL.iter().map(|p| p.to_string()).collect()),
         None => return Err(missing()),
     };
+    // 시스템 관리자는 이 프로젝트의 역할과 상관없이 구성원과 설정을 관리한다(자기 역할을 낮춘 뒤에도 앱에서 되돌릴 수 있게).
+    // 볼 수 있는 것(내부용 보기 등)은 역할을 따른다. 고객 역할로 회의용 화면을 미리 볼 수 있게
+    if user.system_admin {
+        for manage in [perm::MEMBER_MANAGE, perm::PROJECT_SETTINGS] {
+            if !feedev_core::has(&permissions, manage) {
+                permissions.push(manage.to_string());
+            }
+        }
+    }
     let id: Uuid = row.get("id");
     let settings: ProjectSettings = serde_json::from_value(row.get("settings")).unwrap_or_default();
     let folder: Option<String> = row.get::<Option<String>, _>("root_path").filter(|f| !f.is_empty());
-    // 설계 저장소를 연결했으면 그쪽이 원본이다. 받아 오기 전에는 원본이 없는 것으로 본다(폴더와 섞어 읽지 않는다)
-    let (design, design_source) = match (row.get::<Option<Uuid>, _>("design_repo"), &folder) {
+    // 설계 저장소를 연결했으면 그쪽이 원본이다. 받아 오기 전에는 원본이 없는 것으로 본다(폴더와 섞어 읽지 않는다).
+    // 받아 왔어도 design/ 도 versions/ 도 없으면 설계 원본이 아니므로 준비됨으로 보지 않는다(저장소 줄에 경고가 남는다)
+    let (design, unready_design, design_source) = match (row.get::<Option<Uuid>, _>("design_repo"), &folder) {
         (Some(repo), _) => {
             let dir = state.repo_dir(id, repo);
             let subdir: String = row.get::<Option<String>, _>("design_subdir").unwrap_or_default();
             let root = if subdir.is_empty() { dir.clone() } else { dir.join(subdir) };
-            let ready = dir.join(".git").exists() && root.is_dir();
-            (ready.then(|| DesignSource { repo_data: Some(root.join("data")), root, store: state.review_dir(id), repo: Some(repo) }), "git")
+            let synced = dir.join(".git").exists();
+            let ready = synced && is_design_tree(&root);
+            let source = DesignSource { repo_data: Some(root.join("data")), root, store: state.review_dir(id), repo: Some(repo) };
+            match (ready, synced) {
+                (true, _) => (Some(source), None, "git"),
+                (false, true) => (None, Some(source), "git"),
+                (false, false) => (None, None, "git"),
+            }
         }
         (None, Some(folder)) => {
             let root = PathBuf::from(folder);
-            (Some(DesignSource { store: root.join("data"), root, repo_data: None, repo: None }), "folder")
+            (Some(DesignSource { store: root.join("data"), root, repo_data: None, repo: None }), None, "folder")
         }
-        (None, None) => (None, "none"),
+        (None, None) => (None, None, "none"),
     };
     Ok(ProjectCtx {
         id,
         summary: ProjectSummary { id: id.to_string(), slug: row.get("slug"), name: row.get("name"), description: row.get("description"), archived: row.get("archived"), role_id, role_name },
         design,
+        unready_design,
         design_source,
         folder,
         settings,
         permissions,
     })
+}
+
+/// 설계 원본으로 읽을 수 있는 폴더인지: `design/`(작업본)이나 `versions/`(고정 버전)가 있어야 한다
+pub fn is_design_tree(root: &Path) -> bool {
+    root.join("design").is_dir() || root.join("versions").is_dir()
 }
 
 pub fn valid_slug(slug: &str) -> bool {

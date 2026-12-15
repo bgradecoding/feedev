@@ -1,0 +1,172 @@
+/* 시연 화면의 실제 크기는 고정하고, 검토 공간에 맞춰 좌우 또는 아래에 검사 결과를 둔다. */
+#btn-design-lint {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-inline: 9px;
+  color: var(--blue);
+}
+#btn-design-lint:hover, #btn-design-lint[aria-expanded='true'] { background: var(--blue-bg); }
+.lint-btn {
+  flex: none;
+  border-radius: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font: 600 12px/18px var(--font);
+}
+.lint-btn:hover:not(:disabled) { background: var(--blue-bg); color: var(--blue); }
+.lint-btn:disabled { opacity: .55; cursor: default; }
+.lint-save {
+  background: var(--blue);
+  border-color: transparent;
+  color: var(--panel);
+}
+.is-lint {
+  --scan: #168dd4;
+  --rail-width: clamp(176px, 23cqw, 224px);
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--rail-width) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'head head' 'list stage' 'foot foot';
+  background: var(--panel-2);
+  font-size: 13px;
+}
+html[data-theme='dark'] .is-lint { --scan: #5fbdfa; }
+.lint-head, .lint-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--panel);
+  z-index: 2;
+  min-width: 0;
+}
+.lint-head { grid-area: head; position: relative; }
+.lint-count, .lint-group small { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.lint-progress { position: absolute; inset: auto 0 0; background: var(--line-2); height: 3px; }
+.lint-progress span { width: 0; display: block; height: 100%; border-radius: 0 2px 2px 0; background: var(--scan); transition: width .42s ease; }
+.lint-foot { grid-area: foot; border-top: 1px solid var(--line); }
+.lint-detail { flex: 1; min-width: 0; max-height: 98px; overflow: auto; overflow-wrap: anywhere; }
+.lint-detail strong { display: block; margin-bottom: 2px; }
+.lint-detail span { color: var(--ink-2); font-size: 12px; }
+.is-lint .stage-area { grid-area: stage; align-items: center; padding: 10px; min-width: 0; overflow: hidden; }
+.is-lint .frame-box, .is-lint .frame { transition: none; }
+.is-lint .frame { pointer-events: none; }
+.is-lint #pins { visibility: hidden; }
+.lint-lists, .lint-rail { grid-area: list; min-width: 0; min-height: 0; overflow: auto; padding: 12px; scrollbar-width: thin; }
+.lint-rail { display: contents; }
+.lint-group {
+  display: block;
+  margin-block: 10px;
+  padding: 9px 6px 6px;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  box-shadow: 0 4px 18px rgb(22 40 64 / .055);
+}
+.lint-group h3, .lint-row, .lint-row button { display: flex; align-items: center; gap: 5px; }
+.lint-group h3 { padding: 0 5px 6px; color: var(--muted); font-size: 11px; font-weight: 600; }
+.lint-group h3 small { margin-left: auto; font-size: 10px; font-weight: 500; }
+.lint-row { padding-inline: 4px; border-radius: 5px; }
+.lint-row input { margin: 0; width: 14px; height: 14px; flex-shrink: 0; cursor: pointer; accent-color: var(--scan); }
+.lint-row input:disabled { cursor: default; }
+.lint-row input:disabled:checked {
+  appearance: none;
+  background: var(--scan);
+  border-radius: 4px;
+}
+.lint-row input:disabled:checked::after {
+  content: '';
+  display: block;
+  height: 7px;
+  width: 3px;
+  transform: translate(5px, 2px) rotate(44deg);
+  border: solid white;
+  border-width: 0 2px 2px 0;
+}
+.lint-row button {
+  border: 0;
+  padding: 7px 0;
+  flex: 1;
+  min-width: 0;
+  justify-content: space-between;
+  text-align: left;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.3;
+  font-weight: 600;
+}
+.lint-row button:disabled { color: inherit; cursor: default; opacity: 1; }
+.lint-row button small { font-size: 11px; font-weight: 500; text-align: right; }
+.lint-row.needs-review small { color: var(--warn); }
+.lint-row.is-current, .lint-row:hover, .lint-row:focus-within { background: var(--blue-bg); }
+.lint-row.is-current small { color: var(--blue); }
+.lint-overlay { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.lint-overlay svg { width: 100%; height: 100%; }
+.lint-overlay path { fill: none; stroke: var(--scan); stroke-width: 1; stroke-opacity: .72; }
+.lint-mark {
+  position: absolute;
+  border: 1.5px solid var(--scan);
+  background: rgb(0 158 240 / .07);
+  border-radius: 4px;
+  box-shadow: 0 0 0 2px rgb(254 255 255 / .6);
+}
+.lint-overlay[data-kind='spacing'] .lint-mark {
+  background: repeating-linear-gradient(135deg, rgb(44 163 231 / .13) 0 2px, transparent 2px 5px);
+}
+.lint-sweep {
+  z-index: 3;
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  width: 100%;
+  height: 18%;
+  opacity: 0;
+  border-bottom: 2px solid var(--scan);
+  background: linear-gradient(transparent, rgb(0 160 247 / .2));
+  filter: drop-shadow(0 2px 3px rgb(0 168 255 / .35));
+}
+@container (min-width: 680px) {
+  .is-lint.lint-phone {
+    grid-template-columns: var(--rail-width) minmax(0, 1fr) var(--rail-width);
+    grid-template-areas: 'head head head' 'list stage end' 'foot foot foot';
+  }
+  .lint-phone .lint-lists { display: contents; }
+  .lint-phone .lint-rail { display: block; padding-block: clamp(6px, 5vh, 55px); }
+  .lint-phone .lint-rail:last-child { grid-area: end; }
+}
+@container (max-width: 529px) {
+  .is-lint {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) min(21vh, 138px) auto;
+    grid-template-areas: 'head' 'stage' 'list' 'foot';
+  }
+  .lint-lists { display: flex; gap: 10px; padding: 6px 10px; }
+  .lint-group { margin: 0; min-width: 177px; flex: 1; overflow-y: auto; }
+  .lint-head, .lint-foot { padding: 7px 8px; gap: 4px; flex-wrap: wrap; }
+  .lint-detail { flex-basis: 100%; }
+  .lint-btn { padding: 4px 7px; }
+}
+.is-lint.lint-clean {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'head' 'stage' 'foot';
+}
+.lint-clean .lint-lists { display: none; }
+@media (min-width: 981px) and (max-width: 1200px), (max-width: 555px) {
+  .stage-bar:has(#btn-design-lint:not([hidden])) #screen-id { display: none; }
+}
+@media (min-width: 981px) and (max-width: 1100px), (max-width: 475px) {
+  #btn-design-lint span { display: none; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lint-group, .lint-row { animation: lint-enter .32s cubic-bezier(.25,.8,.2,1) both; }
+  @keyframes lint-enter { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lint-progress span { transition: none; }
+}

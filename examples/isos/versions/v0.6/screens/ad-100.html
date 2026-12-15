@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>처리할 일</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-100">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div><h1>처리할 일</h1><p class="page-desc">관리자가 확인하거나 조치할 항목입니다.</p></div>
+              <div class="page-actions row" data-rid="UI-AD-100-03"><a class="btn" href="ad-310.html">기관 등록</a><a class="btn primary" href="ad-220.html">의료진 등록</a></div>
+            </div>
+            <div class="stat-grid" id="stats" data-rid="UI-AD-100-01"></div>
+            <section class="panel" aria-labelledby="task-title" style="margin-top: 16px">
+              <div class="panel-head"><div><h2 id="task-title">확인할 항목</h2></div></div>
+              <div class="panel-body"><ul class="list" id="tasks" data-rid="UI-AD-100-02"></ul></div>
+            </section>
+          </section>
+
+          <section class="state" data-state="empty" aria-label="처리할 일 없음" hidden>
+            <div class="page-head"><div><h1>처리할 일</h1></div></div>
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true">✓</span><h2>지금 처리할 일이 없습니다</h2><p>추가 인증 미등록, 정지 계정, 설정이 끝나지 않은 기관이 생기면 이 화면에 표시됩니다.</p></div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>처리할 일</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>처리할 일</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="normal">다시 시도</button></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('tasks');
+      const accounts = [...Demo.users('staff').map((u) => ({ ...u, kind: '의료진' })), ...Demo.users('admin').map((u) => ({ ...u, kind: '관리자' }))];
+      const everyone = [...accounts, ...Demo.users('patient').map((u) => ({ ...u, kind: '환자' }))];
+      const noMfa = accounts.filter((u) => !u.mfa && u.status === 'active');
+      const suspended = everyone.filter((u) => u.status === 'suspended');
+      const unfinished = Demo.allInstitutions().filter((i) => i.status === 'active' && (i.departments.length === 0 || Demo.allDoctors().every((d) => d.institutionId !== i.id)));
+      const stat = (label, n, hint) => `<div class="stat"><span class="stat-label">${label}</span><strong class="stat-value">${n}</strong><span class="stat-hint">${hint}</span></div>`;
+      document.getElementById('stats').innerHTML = stat('추가 인증 미등록', noMfa.length, '의료진·관리자 계정') + stat('정지 계정', suspended.length, '환자·의료진·관리자') + stat('설정이 끝나지 않은 기관', unfinished.length, '진료과목이나 의료진이 없는 기관');
+      const row = (title, meta, href, label) => `<li class="list-item"><span class="li-main"><span class="li-title">${Demo.esc(title)}</span><span class="li-meta">${Demo.esc(meta)}</span></span><a class="btn small" href="${href}">${label}</a></li>`;
+      const tasks = [
+        ...noMfa.map((u) => row(`${u.name} · 추가 인증 미등록`, `${u.kind} · 로그인하면 등록 안내가 표시됩니다`, 'ad-210.html', '사용자 보기')),
+        ...suspended.map((u) => row(`${u.name} · 정지 계정`, `${u.kind} · 정지를 풀려면 사용자 목록에서 처리합니다`, 'ad-210.html', '사용자 보기')),
+        ...unfinished.map((i) => row(`${i.name} · 설정 미완료`, '진료과목과 의료진을 등록해야 환자가 예약을 신청할 수 있습니다', 'ad-310.html', '기관 보기')),
+      ];
+      document.getElementById('tasks').innerHTML = tasks.join('');
+      Demo.autoState(() => (tasks.length ? null : 'empty'));
+      Demo.emit('ACT-AD-01');
+    </script>
+  </body>
+</html>

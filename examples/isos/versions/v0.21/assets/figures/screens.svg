@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 710" width="1000" height="710" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="화면 구성도">
+<title>화면 구성도</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="710" fill="#ffffff"/>
+<rect x="20" y="14" width="308" height="682" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">환자 화면 20개</text>
+<rect x="34" y="44" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="61.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-210 참여 의료기관 선택</text>
+<rect x="34" y="76" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="93.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-220 진료과목·의료진 선택</text>
+<rect x="34" y="108" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="125.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-230 희망 일시 입력</text>
+<rect x="34" y="140" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="157.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-240 신청 내용 확인</text>
+<rect x="34" y="172" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="189.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-250 내 예약</text>
+<rect x="34" y="204" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="221.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-310 문진 작성</text>
+<rect x="34" y="236" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="253.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-320 장치 점검</text>
+<rect x="34" y="268" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="285.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-330 대기실</text>
+<rect x="34" y="300" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="317.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-340 진료실</text>
+<rect x="34" y="332" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="349.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-350 진료 종료 안내</text>
+<rect x="34" y="364" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="381.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-010 서비스 소개</text>
+<rect x="34" y="396" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="413.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-020 회원가입</text>
+<rect x="34" y="428" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="445.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-030 로그인</text>
+<rect x="34" y="460" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="477.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-040 비밀번호 재설정</text>
+<rect x="34" y="492" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="509.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-100 홈</text>
+<rect x="34" y="524" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="541.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-610 내 정보</text>
+<rect x="34" y="556" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="573.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-620 설정·탈퇴</text>
+<rect x="34" y="588" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="605.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-410 결제</text>
+<rect x="34" y="620" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="637.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-420 결제 완료</text>
+<rect x="34" y="652" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="174" y="669.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-PT-510 진료 이력</text>
+<rect x="340" y="14" width="308" height="682" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="352" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">의료진 화면 11개</text>
+<rect x="354" y="44" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="61.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-110 예약 현황판</text>
+<rect x="354" y="76" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="93.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-120 신청 상세 (확정·거절)</text>
+<rect x="354" y="108" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="125.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-130 예약 상세</text>
+<rect x="354" y="140" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="157.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-210 진료실</text>
+<rect x="354" y="172" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="189.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-010 로그인·추가 인증</text>
+<rect x="354" y="204" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="221.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-020 비밀번호 재설정</text>
+<rect x="354" y="236" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="253.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-220 진료기록</text>
+<rect x="354" y="268" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="285.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-230 처방 작성</text>
+<rect x="354" y="300" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="317.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-240 처방 출력</text>
+<rect x="354" y="332" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="349.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-250 결제 요청</text>
+<rect x="354" y="364" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="494" y="381.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-MD-310 환자 기록</text>
+<rect x="660" y="14" width="308" height="682" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="672" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">관리자 화면 11개</text>
+<rect x="674" y="44" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="61.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-010 로그인·추가 인증</text>
+<rect x="674" y="76" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="93.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-020 비밀번호 재설정</text>
+<rect x="674" y="108" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="125.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-100 처리할 일</text>
+<rect x="674" y="140" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="157.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-210 사용자</text>
+<rect x="674" y="172" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="189.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-220 의료진 등록</text>
+<rect x="674" y="204" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="221.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-310 참여 의료기관</text>
+<rect x="674" y="236" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="253.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-320 의료기관 상세</text>
+<rect x="674" y="268" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="285.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-330 기관별 예약 조건</text>
+<rect x="674" y="300" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="317.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-410 역할·권한</text>
+<rect x="674" y="332" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="349.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-510 감사 기록</text>
+<rect x="674" y="364" width="280" height="26" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="814" y="381.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">UI-AD-520 접속 기록</text>
+</svg>

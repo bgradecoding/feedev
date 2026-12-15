@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 580" width="1000" height="580" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="상태 전이">
+<title>상태 전이</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="580" fill="#ffffff"/>
+<rect x="20" y="14" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">예약 신청</text>
+<rect x="38" y="48" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="100" y="74.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">확정 대기</text>
+<rect x="192" y="48" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="254" y="74.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">확정</text>
+<polyline points="162,70 192,70" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="38" y="120" width="124" height="44" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="100" y="139.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">거절, 만료, 취소</text>
+<text x="100" y="154.5" text-anchor="middle" font-size="11" fill="#5f6d79">확정 전</text>
+<polyline points="100,92 100,120" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="192" y="120" width="124" height="44" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="254" y="139.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">취소</text>
+<text x="254" y="154.5" text-anchor="middle" font-size="11" fill="#5f6d79">확정 뒤</text>
+<polyline points="254,92 254,120" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="510" y="14" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="522" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">진료</text>
+<rect x="528" y="48" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="590" y="74.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료 시작 전</text>
+<rect x="682" y="48" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="744" y="74.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료 중</text>
+<polyline points="652,70 682,70" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="836" y="48" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="898" y="74.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">진료 종료</text>
+<polyline points="806,70 836,70" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="528" y="120" width="124" height="44" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="590" y="139.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">미진행</text>
+<text x="590" y="154.5" text-anchor="middle" font-size="11" fill="#5f6d79">시작하지 않고 지남</text>
+<polyline points="590,92 590,120" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="20" y="200" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="218" font-size="11.5" font-weight="600" fill="#5f6d79">진료기록</text>
+<rect x="38" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="100" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">작성 중</text>
+<rect x="192" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="254" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">확정</text>
+<polyline points="162,256 192,256" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="346" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="408" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">삭제 표시</text>
+<polyline points="316,256 346,256" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<text x="38" y="304" text-anchor="start" font-size="11" fill="#5f6d79">확정한 기록을 고치면 상태는 그대로 두고 변경 이력을 남김</text>
+<rect x="510" y="200" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="522" y="218" font-size="11.5" font-weight="600" fill="#5f6d79">처방</text>
+<rect x="528" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="590" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">작성 중</text>
+<rect x="682" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="744" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">발행</text>
+<polyline points="652,256 682,256" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="836" y="234" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="898" y="260.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">발행 취소</text>
+<polyline points="806,256 836,256" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<text x="528" y="304" text-anchor="start" font-size="11" fill="#5f6d79">발행을 취소한 뒤 다시 작성하면 새 처방이 됨</text>
+<rect x="20" y="386" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="404" font-size="11.5" font-weight="600" fill="#5f6d79">결제 요청</text>
+<rect x="38" y="420" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="100" y="446.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">결제 대기</text>
+<rect x="192" y="420" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="254" y="446.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">결제 완료</text>
+<polyline points="162,442 192,442" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="38" y="492" width="124" height="44" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="100" y="511.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">요청 취소</text>
+<text x="100" y="526.5" text-anchor="middle" font-size="11" fill="#5f6d79">결제 전</text>
+<polyline points="100,464 100,492" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="510" y="386" width="470" height="172" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="522" y="404" font-size="11.5" font-weight="600" fill="#5f6d79">계정</text>
+<rect x="528" y="420" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="590" y="446.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">사용</text>
+<rect x="682" y="420" width="124" height="44" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="744" y="446.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">정지</text>
+<polyline points="652,442 682,442" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)" marker-start="url(#tail)"/>
+<rect x="528" y="492" width="124" height="44" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="590" y="511.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">탈퇴</text>
+<text x="590" y="526.5" text-anchor="middle" font-size="11" fill="#5f6d79">환자 회원</text>
+<polyline points="590,464 590,492" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+</svg>

@@ -17,9 +17,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use feedev_core::llm::{Connection, Wire};
+use feedev_core::llm::{Connection, ModelTier, Wire};
 
-use crate::local_settings::AgentSettings;
+use crate::local_settings::{AgentSettings, CodeToolPolicy};
 
 /// 에이전트를 다른 LLM 연결로 돌리는 방법
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +32,7 @@ pub enum Routing {
     CodexOss,
 }
 
+#[derive(Debug)]
 pub struct AgentDef {
     pub id: &'static str,
     pub label: &'static str,
@@ -50,7 +51,8 @@ pub struct AgentDef {
     /// 모델을 정하는 선택지. 없으면 비어 있다
     pub model_flag: &'static str,
     pub routing: Routing,
-    /// 명령을 이 컴퓨터에 설치된 도구의 도움말에서 확인했는지(아니면 공개 문서 기준)
+    /// 명령을 이 컴퓨터에 설치된 도구의 도움말에서 확인했는지(아니면 공개 문서 기준). 에이전트 고르기가 모델 선택기로 바뀌어 지금은 화면에 보이지 않는다(표의 근거로 남긴다)
+    #[allow(dead_code)]
     pub verified: bool,
     pub note: &'static str,
 }
@@ -181,6 +183,46 @@ pub fn agent(id: &str) -> Option<&'static AgentDef> {
     AGENTS.iter().find(|a| a.id == id)
 }
 
+/// CLI 에이전트별 추천 모델 별칭·식별자 카탈로그 (모델 선택기에서 원클릭으로 고른다)
+#[derive(Debug, Clone, Copy)]
+pub struct AgentModelPreset {
+    pub agent_id: &'static str,
+    pub model: &'static str,
+    pub label: &'static str,
+    pub tier: ModelTier,
+    pub reasoning: bool,
+    pub summary: &'static str,
+}
+
+pub const AGENT_MODEL_PRESETS: &[AgentModelPreset] = &[
+    // Claude Code
+    AgentModelPreset { agent_id: "claude", model: "sonnet", label: "Claude Sonnet (권장 별칭)", tier: ModelTier::Balanced, reasoning: true, summary: "속도·설계 정밀도 균형 기본형" },
+    AgentModelPreset { agent_id: "claude", model: "opus", label: "Claude Opus (심층 설계)", tier: ModelTier::Deep, reasoning: true, summary: "복합 도메인 리빌드·교차 검증" },
+    AgentModelPreset { agent_id: "claude", model: "claude-opus-5-5", label: "Claude Opus 5.5", tier: ModelTier::Deep, reasoning: true, summary: "1M 컨텍스트 고정밀 아키텍처" },
+    AgentModelPreset { agent_id: "claude", model: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", tier: ModelTier::Balanced, reasoning: true, summary: "표준 화면·문서·코드 작성" },
+    AgentModelPreset { agent_id: "claude", model: "haiku", label: "Claude Haiku (경량·고속)", tier: ModelTier::Fast, reasoning: false, summary: "빠른 오타·레이아웃·검사 오류 수정" },
+    // Codex CLI
+    AgentModelPreset { agent_id: "codex", model: "gpt-5-codex", label: "GPT-5 Codex", tier: ModelTier::Balanced, reasoning: true, summary: "Codex 전용 에이전틱 코딩 표준" },
+    AgentModelPreset { agent_id: "codex", model: "o3", label: "OpenAI o3", tier: ModelTier::Deep, reasoning: true, summary: "심층 추론·계약 정합성 검증" },
+    AgentModelPreset { agent_id: "codex", model: "o4-mini", label: "OpenAI o4-mini", tier: ModelTier::Fast, reasoning: true, summary: "빠른 반복 수정·테스트 통과" },
+    // Gemini CLI
+    AgentModelPreset { agent_id: "gemini", model: "gemini-3.1-pro-preview", label: "Gemini 3.1 Pro", tier: ModelTier::Deep, reasoning: true, summary: "대규모 코드베이스·다중 문서 합성" },
+    AgentModelPreset { agent_id: "gemini", model: "gemini-2.5-pro", label: "Gemini 2.5 Pro", tier: ModelTier::Balanced, reasoning: true, summary: "1M 컨텍스트 설계·코드 반영" },
+    AgentModelPreset { agent_id: "gemini", model: "gemini-2.5-flash", label: "Gemini 2.5 Flash", tier: ModelTier::Fast, reasoning: true, summary: "빠른 초안·단순 수정" },
+    // OpenCode
+    AgentModelPreset { agent_id: "opencode", model: "anthropic/claude-sonnet-5-5", label: "Anthropic / Sonnet 5.5", tier: ModelTier::Balanced, reasoning: true, summary: "OpenCode 경유 Claude 표준" },
+    AgentModelPreset { agent_id: "opencode", model: "openai/gpt-5.4", label: "OpenAI / GPT-5.4", tier: ModelTier::Balanced, reasoning: true, summary: "OpenCode 경유 OpenAI 표준" },
+    AgentModelPreset { agent_id: "opencode", model: "ollama/qwen3-coder:30b", label: "Ollama / Qwen3 Coder 30B", tier: ModelTier::Deep, reasoning: true, summary: "로컬 Ollama 코딩 모델" },
+    // Aider
+    AgentModelPreset { agent_id: "aider", model: "sonnet", label: "Claude Sonnet (Aider)", tier: ModelTier::Balanced, reasoning: true, summary: "Aider 기본 권장 모델" },
+    AgentModelPreset { agent_id: "aider", model: "o3", label: "OpenAI o3 (Aider)", tier: ModelTier::Deep, reasoning: true, summary: "심층 아키텍처 리팩터링" },
+    AgentModelPreset { agent_id: "aider", model: "ollama_chat/qwen2.5-coder:14b", label: "Ollama / Qwen2.5 Coder", tier: ModelTier::Balanced, reasoning: false, summary: "로컬 Aider 실행" },
+];
+
+pub fn presets_for_agent(agent_id: &str) -> Vec<&'static AgentModelPreset> {
+    AGENT_MODEL_PRESETS.iter().filter(|p| p.agent_id == agent_id).collect()
+}
+
 // ---- 실행 파일 찾기 ---------------------------------------------------------
 
 /// 실행 파일을 찾아볼 폴더. Finder에서 연 앱은 PATH 가 짧아서, 도구가 흔히 설치되는 자리를 더한다.
@@ -250,6 +292,126 @@ fn strip_ansi(text: &str) -> String {
 
 // ---- 띄우기 ----------------------------------------------------------------
 
+/// 앱을 끝내는 중이라 도구를 띄우지 않았을 때의 글
+const QUITTING: &str = "앱을 끝내는 중이라 실행하지 않았습니다";
+
+/// 이 앱이 띄운 도구(에이전트 · 검증 명령 · 독립 리뷰)의 프로세스 묶음 표. 도구는 묶음 하나로 띄우므로(`process_group(0)`) 묶음 번호는 그 도구의 번호다.
+/// 앱을 끝낼 때(`stop_all_children`) 남은 묶음을 그 도구가 띄운 것까지 모두 끝낸다. 그러지 않으면 앱이 닫힌 뒤에도 에이전트가 남아 폴더의 파일을 고친다
+pub struct ChildTable {
+    /// (앱을 끝내는 중인지, 도는 묶음 번호)
+    inner: Mutex<(bool, Vec<u32>)>,
+}
+
+impl ChildTable {
+    pub const fn new() -> Self {
+        Self { inner: Mutex::new((false, Vec::new())) }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, Vec<u32>)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 앱을 끝내는 중이라 새로 띄우지 않는지
+    fn closing(&self) -> bool {
+        self.lock().0
+    }
+
+    /// 띄운 묶음을 적는다. 그 사이 앱을 끝내기 시작했으면 적지 않고 거짓이다(부르는 쪽이 그 묶음을 바로 끝낸다)
+    fn add(&self, pgid: u32) -> bool {
+        let mut table = self.lock();
+        if table.0 {
+            return false;
+        }
+        table.1.push(pgid);
+        true
+    }
+
+    fn remove(&self, pgid: u32) {
+        self.lock().1.retain(|p| *p != pgid);
+    }
+
+    /// 앞으로 띄우지 않게 하고, 적힌 묶음을 모두 끝낸다(그 도구가 띄운 것까지). 끝낸 묶음 수
+    fn stop_all(&self) -> usize {
+        let groups = {
+            let mut table = self.lock();
+            table.0 = true;
+            std::mem::take(&mut table.1)
+        };
+        for pgid in &groups {
+            kill_group(*pgid);
+        }
+        groups.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, pgid: u32) -> bool {
+        self.lock().1.contains(&pgid)
+    }
+}
+
+/// 이 앱이 띄운 도구의 묶음(앱 전체에 하나)
+static CHILDREN: ChildTable = ChildTable::new();
+
+/// 앱을 끝낼 때: 도는 도구(설계 작업 에이전트 · 구현 에이전트와 검증 명령 · 독립 리뷰)의 묶음을 모두 끝내고, 그 뒤로는 새로 띄우지 않는다. 끝낸 묶음 수
+pub fn stop_all_children() -> usize {
+    CHILDREN.stop_all()
+}
+
+/// 그 묶음(도구와 그 도구가 띄운 것)을 바로 끝낸다
+fn kill_group(pgid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("/bin/kill").args(["-9", &format!("-{pgid}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    #[cfg(not(unix))]
+    let _ = pgid;
+}
+
+/// 띄운 도구 하나가 표에 있다는 표시. 그 도구를 거둔(끝난) 뒤 버리면 표에서 지운다
+struct Tracked {
+    table: &'static ChildTable,
+    pgid: u32,
+}
+
+impl Tracked {
+    /// 띄운 도구를 표에 적는다. 그 사이 앱을 끝내기 시작했으면 그 묶음을 바로 끝낸다(앱이 끝난 뒤에 남아 일하지 않게)
+    fn new(table: &'static ChildTable, child: &std::process::Child) -> Self {
+        let pgid = child.id();
+        if !table.add(pgid) {
+            kill_group(pgid);
+        }
+        Self { table, pgid }
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        self.table.remove(self.pgid);
+    }
+}
+
+/// 도구를 띄우고 표에 적는다. 앱을 끝내는 중이면 띄우지 않는다.
+/// 방금 쓴 실행 파일은 잠깐 '쓰는 중'으로 잡혀 있을 수 있다(ETXTBSY: 다른 줄기가 그 사이에 프로그램을 띄우면 생긴다). 조금 기다려 다시 띄운다
+fn launch(table: &'static ChildTable, cmd: &mut Command) -> Result<(std::process::Child, Tracked), String> {
+    let program = PathBuf::from(cmd.get_program());
+    if table.closing() {
+        return Err(QUITTING.to_string());
+    }
+    let mut tries = 0;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => {
+                let tracked = Tracked::new(table, &child);
+                return Ok((child, tracked));
+            }
+            Err(err) if err.raw_os_error() == Some(26) && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(format!("실행 파일이 없습니다: {}", program.display())),
+            Err(_) => return Err(format!("실행하지 못했습니다: {}", program.display())),
+        }
+    }
+}
+
 pub struct RunOutput {
     pub ok: bool,
     pub code: Option<i32>,
@@ -304,18 +466,10 @@ pub fn run(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path
         cmd.process_group(0); // 한 묶음으로 띄워서, 끝낼 때 딸린 것들도 함께 끝낸다
     }
     let fail = |message: String| RunOutput { ok: false, code: None, output: message, millis: started.elapsed().as_millis(), timed_out: false };
-    // 방금 쓴 실행 파일은 잠깐 '쓰는 중'으로 잡혀 있을 수 있다(ETXTBSY). 조금 기다려 다시 띄운다
-    let mut tries = 0;
-    let mut child = loop {
-        match cmd.spawn() {
-            Ok(child) => break child,
-            Err(err) if err.raw_os_error() == Some(26) && tries < 10 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return fail(format!("실행 파일이 없습니다: {}", program.display())),
-            Err(_) => return fail(format!("실행하지 못했습니다: {}", program.display())),
-        }
+    // 앱을 끝내는 중이면 띄우지 않는다. 띄운 도구는 앱을 끝낼 때 함께 끝낸다(`stop_all_children`)
+    let (mut child, tracked) = match launch(&CHILDREN, &mut cmd) {
+        Ok(launched) => launched,
+        Err(message) => return fail(message),
     };
     let (out, err) = (collect(child.stdout.take().expect("stdout")), collect(child.stderr.take().expect("stderr")));
     let mut timed_out = false;
@@ -333,6 +487,8 @@ pub fn run(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path
             Err(_) => break None,
         }
     };
+    // 도구를 거뒀다: 앱을 끝낼 때 끝낼 표에서 뺀다
+    drop(tracked);
     // 남은 출력을 마저 받는다. 도구가 띄워 놓고 간 것이 출력을 붙잡고 있을 수 있어서 끝없이 기다리지는 않는다
     let deadline = Instant::now() + Duration::from_secs(2);
     while !(out.1.load(std::sync::atomic::Ordering::SeqCst) && err.1.load(std::sync::atomic::Ordering::SeqCst)) && Instant::now() < deadline {
@@ -342,6 +498,143 @@ pub fn run(program: &Path, args: &[String], env: &[(String, String)], cwd: &Path
     let (stdout, stderr) = (read(&out), read(&err));
     let ok = !timed_out && status.is_some_and(|s| s.success());
     // 잘 끝났으면 답만, 아니면 오류 출력도 함께 보인다
+    let mut output = if ok || stderr.is_empty() { stdout } else if stdout.is_empty() { stderr } else { format!("{stdout}\n{stderr}") };
+    if output.len() > MAX_OUTPUT {
+        let mut cut = output.len() - MAX_OUTPUT;
+        while !output.is_char_boundary(cut) {
+            cut += 1;
+        }
+        output = format!("…{}", &output[cut..]);
+    }
+    RunOutput { ok, code: status.and_then(|s| s.code()), output, millis: started.elapsed().as_millis(), timed_out }
+}
+
+/// `run` 과 같되, 출력을 나오는 대로 한 줄씩 넘긴다. 표준 출력 한 줄은 `parse` 로 사건으로 바꾸고, 표준 오류 한 줄은 그대로 보인다(`start_work` 와 같다).
+/// `stop` 을 누르거나 시간이 지나면 그 도구가 띄운 것들까지 함께 끝낸다(누른 것은 `stop.is_stopped()` 로 안다. 그때는 `ok` 가 아니다). 이미 눌렀으면 띄우지 않는다.
+/// 돌려주는 `output` 은 `run` 과 같은 꼴이다(잘 끝났으면 표준 출력, 아니면 오류 출력도. 길면 끝부분만). [AI 구현+검증]이 에이전트와 검증 명령을 이것으로 돌린다
+#[allow(clippy::too_many_arguments)]
+pub fn run_streaming(
+    program: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    cwd: &Path,
+    dirs: &[PathBuf],
+    timeout: Duration,
+    stop: &WorkHandle,
+    parse: fn(&str) -> Vec<WorkEvent>,
+    on_event: &mut dyn FnMut(WorkEvent),
+) -> RunOutput {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc::{RecvTimeoutError, Sender};
+    let started = Instant::now();
+    // 이미 멈추라고 했으면 띄우지 않는다(멈춘 뒤에 다음 단계의 명령이 잠깐이라도 돌지 않게)
+    if stop.is_stopped() {
+        return RunOutput { ok: false, code: None, output: String::new(), millis: 0, timed_out: false };
+    }
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(cwd).env("PATH", child_path(dirs)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.env("NO_COLOR", "1").env("TERM", "dumb");
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // 한 묶음으로 띄워서, 멈출 때 딸린 것들도 함께 끝낸다
+    }
+    let mut fail = |message: String| {
+        on_event(WorkEvent::Line(message.clone()));
+        RunOutput { ok: false, code: None, output: message, millis: started.elapsed().as_millis(), timed_out: false }
+    };
+    // 앱을 끝내는 중이면 띄우지 않는다(멈춘 에이전트 뒤의 다시 시도 · 검증 명령도). 띄운 도구는 앱을 끝낼 때 함께 끝낸다
+    let (mut child, tracked) = match launch(&CHILDREN, &mut cmd) {
+        Ok(launched) => launched,
+        Err(message) => return fail(message),
+    };
+    // 두 줄기가 읽은 줄을 이 줄기로 보낸다(true 면 표준 오류)
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, String)>();
+    fn read_lines(stream: impl Read + Send + 'static, is_err: bool, tx: Sender<(bool, String)>) {
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stream);
+            let mut raw = Vec::new();
+            while reader.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
+                if tx.send((is_err, String::from_utf8_lossy(&raw).trim_end_matches(['\n', '\r']).to_string())).is_err() {
+                    break;
+                }
+                raw.clear();
+            }
+        });
+    }
+    if let Some(out) = child.stdout.take() {
+        read_lines(out, false, tx.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        read_lines(err, true, tx.clone());
+    }
+    drop(tx);
+    let (mut stdout, mut stderr) = (String::new(), String::new());
+    let mut take = |(is_err, line): (bool, String)| {
+        let buf = if is_err { &mut stderr } else { &mut stdout };
+        buf.push_str(&line);
+        buf.push('\n');
+        // 출력이 끝없이 길어도 기억을 다 쓰지 않게 끝부분만 남긴다
+        if buf.len() > MAX_OUTPUT * 2 {
+            let mut cut = buf.len() - MAX_OUTPUT;
+            while !buf.is_char_boundary(cut) {
+                cut += 1;
+            }
+            buf.drain(..cut);
+        }
+        if is_err {
+            let shown = strip_ansi(&line);
+            if !shown.trim().is_empty() {
+                on_event(WorkEvent::Line(clip(&shown)));
+            }
+        } else {
+            for event in parse(&line) {
+                on_event(match event {
+                    WorkEvent::Line(text) => WorkEvent::Line(clip(&text)),
+                    other => other,
+                });
+            }
+        }
+    };
+    let mut killed = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if stop.is_stopped() || started.elapsed() > timeout => {
+                killed = true;
+                #[cfg(unix)]
+                let _ = Command::new("/bin/kill").args(["-9", &format!("-{}", child.id())]).status();
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+            Ok(None) => match rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(item) => {
+                    take(item);
+                    while let Ok(more) = rx.try_recv() {
+                        take(more);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                // 출력을 닫고도 아직 끝나지 않았다
+                Err(RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_millis(40)),
+            },
+            Err(_) => break None,
+        }
+    };
+    // 도구를 거뒀다: 앱을 끝낼 때 끝낼 표에서 뺀다
+    drop(tracked);
+    // 남은 출력을 마저 넘긴다. 도구가 띄워 놓고 간 것이 출력을 붙잡고 있으면 끝없이 기다리지 않는다
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Ok(item) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        take(item);
+    }
+    let timed_out = killed && !stop.is_stopped();
+    let ok = !killed && status.is_some_and(|s| s.success());
+    let (stdout, stderr) = (strip_ansi(&stdout).trim().to_string(), strip_ansi(&stderr).trim().to_string());
+    // 잘 끝났으면 답만, 아니면 오류 출력도 함께 보인다(`run` 과 같다)
     let mut output = if ok || stderr.is_empty() { stdout } else if stdout.is_empty() { stderr } else { format!("{stdout}\n{stderr}") };
     if output.len() > MAX_OUTPUT {
         let mut cut = output.len() - MAX_OUTPUT;
@@ -464,14 +757,33 @@ pub fn plan_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Op
 }
 
 /// 코드 구현 저장소(`code`) 작업용 명령을 짠다.
-/// 설계 작업과 달리 빌드·테스트 실행이 필요하므로 Claude Code 에 Bash 도구를 허용한다(격리된 작업 가지에서 실행).
+/// 설계 작업과 달리 빌드·테스트 실행이 필요하므로 기본 정책(`WorkspaceWrite`)에서는 Claude Code 에 Bash 도구를 허용한다(격리된 작업 가지에서 실행).
+/// 출력은 한 줄에 사건 하나(stream-json)로 받아, 도는 동안 한 일(고친 파일·돌린 명령)을 흘려 보인다(`run_streaming` · `parse_claude_events`).
+/// 앱은 이 컴퓨터 설정의 실행 정책을 넘기는 `plan_code_work_with_policy` 를 쓴다
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn plan_code_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, llm: Option<(&Connection, &str)>) -> Result<RunPlan, String> {
+    plan_code_work_with_policy(def, settings, prompt, llm, CodeToolPolicy::WorkspaceWrite)
+}
+
+/// 실행 정책(`CodeToolPolicy`)에 맞춰 코드 구현 에이전트 명령을 짠다.
+/// `StrictEditOnly` 이면 에이전트의 직접 쉘(Bash) 실행을 차단하고 파일 편집만 허용한다(검증 명령은 앱이 따로 돌린다).
+pub fn plan_code_work_with_policy(
+    def: &AgentDef,
+    settings: &AgentSettings,
+    prompt: &str,
+    llm: Option<(&Connection, &str)>,
+    policy: CodeToolPolicy,
+) -> Result<RunPlan, String> {
+    if policy == CodeToolPolicy::StrictEditOnly {
+        return plan_work(def, settings, prompt, llm, None);
+    }
     if def.id == "claude" {
         const CLAUDE_CODE_ARGS: &[&str] = &[
             "-p",
             "{prompt}",
             "--output-format",
-            "text",
+            "stream-json",
+            "--verbose",
             "--permission-mode",
             "acceptEdits",
             "--allowedTools",
@@ -482,6 +794,13 @@ pub fn plan_code_work(def: &AgentDef, settings: &AgentSettings, prompt: &str, ll
         return plan_with_extra(def, CLAUDE_CODE_ARGS, settings, prompt, llm, true);
     }
     plan_work(def, settings, prompt, llm, None)
+}
+
+/// 이 에이전트에게 실제로 걸리는 코드 구현 도구 범위. 엄격 제한(쉘 제외)은 Claude Code 에만 걸 수 있다:
+/// 다른 에이전트는 두 정책 모두 작업 명령 그대로 돈다(`plan_code_work_with_policy`. Codex 는 작업 폴더 샌드박스 안에서 명령을 실행할 수 있다).
+/// 확인 창과 실행 기록에 '명령 실행은 막음'이라고 적을지는 이것으로 정한다
+pub fn applied_code_policy(def: &AgentDef, policy: CodeToolPolicy) -> CodeToolPolicy {
+    if def.id == "claude" { policy } else { CodeToolPolicy::WorkspaceWrite }
 }
 
 /// 격리된 임시 폴더에서 읽기 전용 독립 리뷰를 맡기는 명령을 짠다(extra_args 무시로 권한 우회 차단)
@@ -534,6 +853,18 @@ fn plan_with_extra(def: &AgentDef, template: &[&str], settings: &AgentSettings, 
     if !model.is_empty() && !def.model_flag.is_empty() {
         args.extend([def.model_flag.to_string(), model]);
     }
+    if let Some(level) = settings.effort.wire_value() {
+        match def.id {
+            "codex" => {
+                args.extend(["-c".to_string(), format!("model_reasoning_effort=\"{level}\"")]);
+            }
+            "claude" => {
+                env.push(("CLAUDE_CODE_EFFORT_LEVEL".into(), level.into()));
+                shown_env.push(format!("CLAUDE_CODE_EFFORT_LEVEL={level}"));
+            }
+            _ => {}
+        }
+    }
     if include_extra {
         args.extend(split_args(&settings.extra_args)?);
     }
@@ -557,6 +888,142 @@ pub fn trial(def: &AgentDef, settings: &AgentSettings, detected: &Detected, llm:
     Ok((plan, output))
 }
 
+// ---- 같은 폴더에서 두 번 돌지 않게 ------------------------------------------------
+
+/// 지금 에이전트가 일하고 있는 폴더(정규화한 경로)와 무엇이 일하는지
+static BUSY_FOLDERS: Mutex<Vec<(PathBuf, String)>> = Mutex::new(Vec::new());
+
+/// 폴더를 맡았다는 표. 버리면(drop) 풀린다. 에이전트가 실제로 끝날 때까지 들고 있는다
+pub struct FolderClaim {
+    path: PathBuf,
+}
+
+impl FolderClaim {
+    /// 이 표가 그 폴더(또는 그 바깥 폴더)를 맡았는지. 맡은 폴더 안에서만 일하게 확인할 때 쓴다
+    pub fn covers(&self, path: &Path) -> bool {
+        normal_path(path).starts_with(&self.path)
+    }
+}
+
+impl Drop for FolderClaim {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = BUSY_FOLDERS.lock() {
+            busy.retain(|(p, _)| p != &self.path);
+        }
+    }
+}
+
+fn normal_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 그 폴더(또는 그 안·바깥 폴더)에서 다른 에이전트가 일하고 있으면 무엇이 일하는지
+pub fn folder_busy(path: &Path) -> Option<String> {
+    let path = normal_path(path);
+    BUSY_FOLDERS.lock().ok()?.iter().find(|(p, _)| path.starts_with(p) || p.starts_with(&path)).map(|(_, what)| what.clone())
+}
+
+/// 같은 폴더에서 다른 에이전트가 일하고 있을 때의 안내. 화면마다 같은 말을 쓴다
+pub fn busy_message(other: &str) -> String {
+    format!("이 폴더에서 이미 {other} 이(가) 일하고 있습니다. 그 작업이 끝나거나 멈춘 뒤 다시 실행하십시오")
+}
+
+/// 폴더를 맡는다. 이미 다른 에이전트가 그 폴더(또는 그 안·바깥 폴더)에서 일하고 있으면 까닭을 돌려준다
+pub fn claim_folder(path: &Path, what: &str) -> Result<FolderClaim, String> {
+    let path = normal_path(path);
+    let mut busy = BUSY_FOLDERS.lock().map_err(|_| "작업 상태를 확인하지 못했습니다".to_string())?;
+    if let Some((_, other)) = busy.iter().find(|(p, _)| path.starts_with(p) || p.starts_with(&path)) {
+        return Err(busy_message(other));
+    }
+    busy.push((path.clone(), what.to_string()));
+    Ok(FolderClaim { path })
+}
+
+// ---- 외부 모델로 보내기 전 확인 ------------------------------------------------------
+
+/// 이번 앱 실행 동안 '다시 묻지 않기'를 고른 보낼 곳(에이전트 · 연결과 그 주소 · 모델)
+static APPROVED_OUTGOING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 작성·구현 에이전트가 지시문과 폴더의 내용을 보내는 곳
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outgoing {
+    pub agent: String,
+    /// 공급자. 예: 'Anthropic(에이전트 자체 로그인)', '사내 게이트웨이 연결(https://…)'
+    pub provider: String,
+    pub model: String,
+    /// 이 컴퓨터 밖의 모델 서비스로 나가는지(모르면 나가는 것으로 본다)
+    pub external: bool,
+    /// 에이전트에게 주는 권한
+    pub permissions: String,
+    /// '이 세션 동안 다시 묻지 않기'를 기억하는 열쇠(에이전트 · 연결 · 연결의 종류와 주소 · 모델 · 용도)
+    pub key: String,
+}
+
+/// 그 에이전트를 그 설정·연결로 돌릴 때 무엇이 어디로 나가는지. `code_work` 는 구현 파이프라인(명령 실행 허용)
+pub fn outgoing(def: &AgentDef, settings: &AgentSettings, conn: Option<&Connection>, code_work: bool) -> Outgoing {
+    let model = if !settings.model.trim().is_empty() {
+        settings.model.trim().to_string()
+    } else {
+        conn.map(|c| c.model.trim().to_string()).filter(|m| !m.is_empty()).unwrap_or_else(|| "에이전트 기본 모델".into())
+    };
+    let (provider, external) = match conn {
+        Some(c) => (format!("{} 연결({})", c.label, c.base_url), !c.is_local()),
+        None if def.routing == Routing::None => (format!("{}(에이전트 자체 설정 · 외부일 수 있음)", def.maker), true),
+        None => (format!("{}(에이전트 자체 로그인)", def.maker), true),
+    };
+    let permissions = match (def.id, code_work) {
+        ("claude", false) => "작업 폴더 안의 파일 읽기·고치기 자동 승인 · 명령 실행과 웹 접근은 막음",
+        ("claude", true) => "코드 폴더 안의 파일 읽기·고치기 자동 승인 · 빌드·시험 명령 실행 허용",
+        ("codex", _) => "작업 폴더 안에서만 쓰기(workspace-write 샌드박스)",
+        ("gemini", _) => "모든 동작 자동 승인(--yolo)",
+        ("cline", _) => "승인 없이 진행(-y)",
+        ("aider", _) => "모든 변경 자동 승인(--yes)",
+        _ => "에이전트 설정을 따름",
+    };
+    // 연결의 종류와 주소도 넣는다: [LLM 연결]에서 같은 연결(같은 id)을 다른 주소로 고치면 보낼 곳이 바뀐 것이라 다시 묻는다
+    let key = format!("{}|{}|{}|{}|{}", def.id, conn.map(|c| c.id.as_str()).unwrap_or(""), conn.map(destination_of).unwrap_or_default(), model, if code_work { "code" } else { "design" });
+    Outgoing { agent: def.label.to_string(), provider, model, external, permissions: permissions.into(), key }
+}
+
+/// '다시 묻지 않기' 열쇠에 넣을 연결의 보낼 곳: 종류와 주소. 같은 주소를 달리 적은 것(앞뒤 빈칸 · 끝 빗금 · scheme 과 호스트의 대소문자)은 같은 곳으로 본다
+fn destination_of(conn: &Connection) -> String {
+    let url = conn.base_url.trim().trim_end_matches('/');
+    let address = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            let (host, path) = rest.split_once('/').map_or((rest, ""), |(host, path)| (host, path));
+            let path = if path.is_empty() { String::new() } else { format!("/{path}") };
+            format!("{}://{}{path}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+        }
+        None => url.to_ascii_lowercase(),
+    };
+    format!("{}@{address}", conn.preset.trim())
+}
+
+/// 이번 앱 실행 동안 다시 묻지 않기로 한 보낼 곳인지
+pub fn outgoing_approved(key: &str) -> bool {
+    APPROVED_OUTGOING.lock().is_ok_and(|keys| keys.iter().any(|k| k == key))
+}
+
+/// 이번 앱 실행 동안 그 보낼 곳은 다시 묻지 않는다(앱을 다시 열면 다시 묻는다)
+pub fn approve_outgoing(key: &str) {
+    if let Ok(mut keys) = APPROVED_OUTGOING.lock()
+        && !keys.iter().any(|k| k == key)
+    {
+        keys.push(key.to_string());
+    }
+}
+
+/// 실행 기록에 남길 승인. 외부로 나가지 않으면 없다. `context` 는 확인 창에 보인(보냈을) 맥락 요약,
+/// `earlier` 는 이 세션 동안 다시 묻지 않기로 앞서 승인해 이번에는 묻지 않았는지다. 승인한 사람은 서버가 로그인한 사람으로 적는다
+pub fn run_approval(o: &Outgoing, folder: &Path, context: &[String], earlier: bool) -> Option<feedev_core::RunApproval> {
+    if !o.external {
+        return None;
+    }
+    let how = if earlier { " · 이 세션 동안 다시 묻지 않기로 앞서 승인함" } else { "" };
+    let text = format!("{} · {} · {} · 권한: {} · 폴더: {} · 보낸 맥락: {}{how}", o.agent, o.model, o.provider, o.permissions, folder.display(), context.join(" · "));
+    Some(feedev_core::RunApproval { approved_by: String::new(), approved_at: chrono::Utc::now().to_rfc3339(), provider: o.provider.clone(), external: true, text: text.chars().take(2000).collect() })
+}
+
 // ---- 작업 맡기기: 출력을 나오는 대로 받는다 -------------------------------------
 
 pub enum WorkEvent {
@@ -569,6 +1036,8 @@ pub enum WorkEvent {
         cost_usd: Option<f64>,
         turns: Option<i32>,
     },
+    /// 에이전트가 마지막에 남긴 답(한 일 · 확인하지 못한 것). 여러 번 오면 마지막 것을 쓴다
+    Final(String),
     Done {
         ok: bool,
         code: Option<i32>,
@@ -578,8 +1047,8 @@ pub enum WorkEvent {
     },
 }
 
-/// 돌고 있는 작업을 멈추는 손잡이
-#[derive(Clone)]
+/// 돌고 있는 작업을 멈추는 손잡이. 새로 만들면(`default`) 아직 멈추지 않은 손잡이다(`run_streaming` 에 넘긴다)
+#[derive(Clone, Debug, Default)]
 pub struct WorkHandle {
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -587,6 +1056,11 @@ pub struct WorkHandle {
 impl WorkHandle {
     pub fn stop(&self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 멈추라고 했는지
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -598,12 +1072,22 @@ fn clip(line: &str) -> String {
 
 /// 에이전트를 띄우고 출력을 한 줄씩 보낸다. 멈추라고 하거나 시간이 지나면 그 도구가 띄운 것들까지 함께 끝낸다.
 /// `parse` 는 도구의 출력 한 줄을 `WorkEvent` 목록으로 바꾼다.
-pub fn start_work(program: PathBuf, plan: RunPlan, cwd: PathBuf, dirs: Vec<PathBuf>, timeout: Duration, parse: fn(&str) -> Vec<WorkEvent>) -> (async_channel::Receiver<WorkEvent>, WorkHandle) {
+/// `claim` 은 그 폴더를 맡았다는 표다. 도구가 실제로 끝날 때까지 들고 있다가 놓는다(화면이 먼저 사라져도 같은 폴더에 새로 띄우지 못한다)
+pub fn start_work(
+    program: PathBuf,
+    plan: RunPlan,
+    cwd: PathBuf,
+    dirs: Vec<PathBuf>,
+    timeout: Duration,
+    parse: fn(&str) -> Vec<WorkEvent>,
+    claim: Option<FolderClaim>,
+) -> (async_channel::Receiver<WorkEvent>, WorkHandle) {
     use std::io::{BufRead, BufReader};
     let (tx, rx) = async_channel::unbounded::<WorkEvent>();
     let handle = WorkHandle { stop: Arc::new(std::sync::atomic::AtomicBool::new(false)) };
     let stop = handle.stop.clone();
     std::thread::spawn(move || {
+        let claim_guard = claim;
         let started = Instant::now();
         let mut cmd = Command::new(&program);
         cmd.args(&plan.args).current_dir(&cwd).env("PATH", child_path(&dirs)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -616,11 +1100,12 @@ pub fn start_work(program: PathBuf, plan: RunPlan, cwd: PathBuf, dirs: Vec<PathB
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(err) => {
-                let why = if err.kind() == std::io::ErrorKind::NotFound { "실행 파일이 없습니다" } else { "실행하지 못했습니다" };
-                let _ = tx.send_blocking(WorkEvent::Line(format!("{why}: {}", program.display())));
+        // 앱을 끝내는 중이면 띄우지 않는다. 띄운 도구는 앱을 끝낼 때 함께 끝낸다(`stop_all_children`)
+        let (mut child, tracked) = match launch(&CHILDREN, &mut cmd) {
+            Ok(launched) => launched,
+            Err(message) => {
+                let _ = tx.send_blocking(WorkEvent::Line(message));
+                drop(claim_guard);
                 let _ = tx.send_blocking(WorkEvent::Done { ok: false, code: None, millis: 0, stopped: false });
                 return;
             }
@@ -672,12 +1157,16 @@ pub fn start_work(program: PathBuf, plan: RunPlan, cwd: PathBuf, dirs: Vec<PathB
                 Err(_) => break None,
             }
         };
+        // 도구를 거뒀다: 앱을 끝낼 때 끝낼 표에서 뺀다
+        drop(tracked);
         // 남은 출력을 마저 보낸다. 도구가 띄워 놓고 간 것이 출력을 붙잡고 있으면 끝없이 기다리지 않는다
         let deadline = Instant::now() + Duration::from_secs(2);
         while readers.iter().any(|r| !r.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         let ok = !stopped && status.is_some_and(|s| s.success());
+        // 도구가 끝났으니 폴더를 놓는다(끝났다는 알림을 받은 화면이 바로 다시 띄울 수 있게 알림보다 먼저)
+        drop(claim_guard);
         let _ = tx.send_blocking(WorkEvent::Done { ok, code: status.and_then(|s| s.code()), millis: started.elapsed().as_millis(), stopped });
     });
     (rx, handle)
@@ -768,6 +1257,12 @@ pub fn parse_claude_events(line: &str) -> Vec<WorkEvent> {
                 if session_id.is_some() || cost_usd.is_some() || turns.is_some() {
                     events.push(WorkEvent::Meta { session_id, model: None, cost_usd, turns });
                 }
+                // 잘 끝났으면 마지막 답(한 일 · 확인하지 못한 것)을 따로 남긴다
+                if v.get("is_error").and_then(Value::as_bool) != Some(true)
+                    && let Some(answer) = str_opt("result")
+                {
+                    events.push(WorkEvent::Final(final_answer(&answer)));
+                }
             }
             _ => {}
         }
@@ -798,6 +1293,10 @@ pub fn parse_codex_events(line: &str) -> Vec<WorkEvent> {
                             for l in text.lines().filter(|l| !l.trim().is_empty()) {
                                 events.push(WorkEvent::Line(l.to_string()));
                             }
+                            // 마지막 메시지가 마지막 답이다(앞의 것은 뒤의 것이 덮는다)
+                            if !text.trim().is_empty() {
+                                events.push(WorkEvent::Final(final_answer(text)));
+                            }
                         }
                     }
                     Some("command_execution") => {
@@ -826,6 +1325,14 @@ pub fn parse_codex_events(line: &str) -> Vec<WorkEvent> {
     events
 }
 
+/// 마지막 답은 실행 기록에 따로 남기므로 너무 길면 자른다
+const MAX_FINAL: usize = 4000;
+
+fn final_answer(text: &str) -> String {
+    let text = text.trim();
+    if text.chars().count() > MAX_FINAL { format!("{}…", text.chars().take(MAX_FINAL).collect::<String>()) } else { text.to_string() }
+}
+
 pub fn parse_plain_events(line: &str) -> Vec<WorkEvent> {
     render_plain(line).into_iter().map(WorkEvent::Line).collect()
 }
@@ -842,6 +1349,7 @@ pub fn event_parser(agent: &str) -> fn(&str) -> Vec<WorkEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feedev_core::llm::ReasoningEffort;
 
     fn conn(preset: &str, base: &str, model: &str) -> Connection {
         Connection { id: "c".into(), preset: preset.into(), label: "시험 연결".into(), base_url: base.into(), model: model.into(), context_window: 0, timeout_secs: 0 }
@@ -971,6 +1479,7 @@ echo "args:$*"; echo "key:${ANTHROPIC_API_KEY}"; echo "files:$(ls -A | wc -l | t
                         turns = t;
                     }
                 }
+                WorkEvent::Final(_) => {}
                 WorkEvent::Done { ok, stopped, .. } => return (lines, sid, cost, turns, ok, stopped),
             }
         }
@@ -1002,20 +1511,22 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
         let blocked = &plan.args[plan.args.iter().position(|a| a == "--disallowedTools").unwrap() + 1];
         assert!(blocked.split(',').any(|t| t == "Bash") && blocked.split(',').any(|t| t == "Task"), "{blocked}");
         assert!(!plan.display.contains("sk-secret") && plan.display.contains("claude -p"));
-        let (rx, _handle) = start_work(tool, plan, project.clone(), dirs_with(&dir), Duration::from_secs(20), event_parser("claude"));
+        let (rx, _handle) = start_work(tool, plan, project.clone(), dirs_with(&dir), Duration::from_secs(20), event_parser("claude"), None);
         let (lines, sid, cost, turns, ok, stopped) = events(rx);
         assert!(ok && !stopped, "{lines:?}");
         assert_eq!(sid.as_deref(), Some("sess-abc"));
         assert_eq!(turns, Some(3));
         assert!(cost.is_some_and(|c| (c - 0.1234).abs() < 1e-6));
-        assert_eq!(lines[0], "시작 · 모델 fake-model");
+        // 표준 오류는 다른 실행 줄기에서 읽으므로 그 줄의 자리는 정해져 있지 않다. 표준 출력에서 온 줄의 차례만 본다
+        let from_stdout: Vec<&String> = lines.iter().filter(|l| l.as_str() != "warning on stderr").collect();
+        assert_eq!(from_stdout[0], "시작 · 모델 fake-model");
         let real = project.canonicalize().unwrap();
         assert!(lines.iter().any(|l| l.contains(&format!("cwd={}", real.display())) && l.contains("key=sk-secret") && l.contains("--permission-mode acceptEdits")), "{lines:?}");
         assert!(lines.contains(&"· Edit design/model.json".to_string()), "{lines:?}");
         assert!(lines.contains(&"  ↳ 실패: Permission denied: Bash".to_string()), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("아주 긴 성공 결과")));
         assert!(lines.contains(&"warning on stderr".to_string()));
-        assert_eq!(lines.last().unwrap(), "끝남 · 3턴 · 4초 · $0.12");
+        assert_eq!(from_stdout.last().unwrap().as_str(), "끝남 · 3턴 · 4초 · $0.12");
         assert_eq!(std::fs::read_to_string(project.join("touched.txt")).unwrap().trim(), "edited");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1026,7 +1537,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
         let tool = fake_tool(&dir, "codex", "echo started; sleep 30; echo never");
         let plan = plan_work(agent("codex").unwrap(), &AgentSettings::default(), "지시", None, None).unwrap();
         assert!(plan.args.windows(2).any(|w| w == ["--sandbox", "workspace-write"]) && plan.args.contains(&"--json".to_string()));
-        let (rx, handle) = start_work(tool, plan, dir.clone(), dirs_with(&dir), Duration::from_secs(60), event_parser("codex"));
+        let (rx, handle) = start_work(tool, plan, dir.clone(), dirs_with(&dir), Duration::from_secs(60), event_parser("codex"), None);
         assert!(matches!(rx.recv_blocking().unwrap(), WorkEvent::Line(l) if l == "started"));
         let begun = Instant::now();
         handle.stop();
@@ -1045,7 +1556,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
         assert!(plan_review(agent("opencode").unwrap(), &AgentSettings::default(), "리뷰", None).is_err());
         // 없는 실행 파일
         let plan = plan_work(agent("codex").unwrap(), &AgentSettings::default(), "지시", None, None).unwrap();
-        let (rx, _) = start_work(dir.join("없는-도구"), plan, dir.clone(), dirs_with(&dir), Duration::from_secs(5), parse_plain_events);
+        let (rx, _) = start_work(dir.join("없는-도구"), plan, dir.clone(), dirs_with(&dir), Duration::from_secs(5), parse_plain_events, None);
         let (lines, _, _, _, ok, _) = events(rx);
         assert!(!ok && lines[0].starts_with("실행 파일이 없습니다"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -1073,6 +1584,117 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
     }
 
     #[test]
+    fn one_agent_per_folder_until_the_tool_really_ends() {
+        let dir = fresh("claim");
+        let design = dir.join("ws");
+        std::fs::create_dir_all(design.join("design")).unwrap();
+        let first = claim_folder(&design, "Claude Code").unwrap();
+        // 같은 폴더, 그 안의 폴더, 그 바깥 폴더 모두 막는다
+        let err = claim_folder(&design, "Codex CLI").err().unwrap();
+        assert!(err.contains("이미 Claude Code") && err.contains("멈춘 뒤 다시"), "{err}");
+        assert!(claim_folder(&design.join("design"), "x").is_err() && claim_folder(&dir, "x").is_err());
+        assert_eq!(folder_busy(&design).as_deref(), Some("Claude Code"));
+        // 옆 폴더는 따로 돌 수 있다
+        let other = dir.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let side = claim_folder(&other, "구현").unwrap();
+        drop(first);
+        assert!(folder_busy(&design).is_none());
+        // 띄운 도구가 끝나야 놓는다: 도구가 도는 동안은 막히고, 끝났다는 알림을 받으면 다시 맡을 수 있다
+        let tool = fake_tool(&dir, "codex", "sleep 1; echo done");
+        let plan = plan_work(agent("codex").unwrap(), &AgentSettings::default(), "지시", None, None).unwrap();
+        let claim = claim_folder(&design, "Codex CLI").unwrap();
+        let (rx, _h) = start_work(tool, plan, design.clone(), dirs_with(&dir), Duration::from_secs(20), parse_plain_events, Some(claim));
+        assert!(claim_folder(&design, "Claude Code").is_err(), "도는 동안은 같은 폴더에 띄우지 않는다");
+        let (_, _, _, _, ok, _) = events(rx);
+        assert!(ok);
+        drop(claim_folder(&design, "Claude Code").expect("끝난 뒤에는 맡을 수 있다"));
+        drop(side);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn outgoing_tells_where_the_work_goes_and_remembers_only_for_this_run_of_the_app() {
+        let claude = agent("claude").unwrap();
+        let own = outgoing(claude, &AgentSettings::default(), None, false);
+        assert!(own.external && own.provider.contains("Anthropic") && own.model == "에이전트 기본 모델", "{own:?}");
+        assert!(own.permissions.contains("명령 실행") && own.permissions.contains("막음"));
+        let local = outgoing(claude, &AgentSettings::default(), Some(&conn("ollama", "http://localhost:11434", "qwen3-coder")), false);
+        assert!(!local.external && local.model == "qwen3-coder", "{local:?}");
+        let pinned = outgoing(claude, &AgentSettings { model: "sonnet".into(), ..Default::default() }, Some(&conn("anthropic", "https://api.anthropic.com", "x")), true);
+        assert!(pinned.external && pinned.model == "sonnet" && pinned.permissions.contains("시험 명령 실행 허용"));
+        assert_ne!(own.key, pinned.key, "에이전트·연결·모델·용도가 다르면 따로 묻는다");
+        assert!(!outgoing_approved(&own.key));
+        approve_outgoing(&own.key);
+        approve_outgoing(&own.key);
+        assert!(outgoing_approved(&own.key) && !outgoing_approved(&pinned.key));
+        // 설정을 따르는 도구는 나가는 것으로 본다(모르면 묻는다)
+        assert!(outgoing(agent("opencode").unwrap(), &AgentSettings::default(), None, false).external);
+    }
+
+    /// '다시 묻지 않기'로 승인한 뒤 같은 연결을 다른 주소나 종류로 고치면 보낼 곳이 바뀐 것이다: 다시 묻는다
+    #[test]
+    fn a_remembered_destination_is_asked_again_when_the_connection_points_elsewhere() {
+        let claude = agent("claude").unwrap();
+        let gw = conn("anthropic-compatible", "https://llm-gw.example.com", "sonnet");
+        let approved = outgoing(claude, &AgentSettings::default(), Some(&gw), false);
+        approve_outgoing(&approved.key);
+        assert!(outgoing_approved(&approved.key));
+        // [LLM 연결]에서 같은 연결(같은 id)의 주소를 다른 외부 공급자로 고쳤다
+        let moved = Connection { base_url: "https://other-provider.example.net".into(), ..gw.clone() };
+        let now = outgoing(claude, &AgentSettings::default(), Some(&moved), false);
+        assert_ne!(now.key, approved.key);
+        assert!(!outgoing_approved(&now.key), "보낼 곳이 바뀌면 다시 묻는다");
+        // 연결의 종류(공급자)를 바꿔도 다시 묻는다
+        let other_kind = Connection { preset: "anthropic".into(), ..gw.clone() };
+        assert!(!outgoing_approved(&outgoing(claude, &AgentSettings::default(), Some(&other_kind), false).key));
+        // 같은 주소를 달리 적었을 뿐이면(대소문자 · 끝 빗금 · 앞뒤 빈칸) 같은 곳이다
+        let same = Connection { base_url: " HTTPS://LLM-GW.Example.com/ ".into(), ..gw.clone() };
+        assert_eq!(outgoing(claude, &AgentSettings::default(), Some(&same), false).key, approved.key);
+    }
+
+    #[test]
+    fn the_approval_records_where_it_went_and_whether_it_was_asked_this_time() {
+        let claude = agent("claude").unwrap();
+        let ext = outgoing(claude, &AgentSettings { model: "sonnet".into(), ..Default::default() }, None, true);
+        let context = vec!["태스크 T-BE-core-api-8263 · 지시문 900자".to_string(), "분석 요약 .feedev/context/analysis.md (4 KB)".to_string()];
+        let asked = run_approval(&ext, Path::new("/tmp/new-order"), &context, false).unwrap();
+        assert!(asked.external && asked.provider.contains("Anthropic") && asked.approved_by.is_empty(), "{asked:?}");
+        assert!(chrono::DateTime::parse_from_rfc3339(&asked.approved_at).is_ok(), "서버가 받는 꼴(RFC 3339)");
+        assert!(asked.text.contains("Claude Code · sonnet") && asked.text.contains("빌드·시험 명령 실행 허용") && asked.text.contains("/tmp/new-order") && asked.text.contains("analysis.md"), "{}", asked.text);
+        assert!(!asked.text.contains("앞서 승인"));
+        assert!(run_approval(&ext, Path::new("/tmp/x"), &context, true).unwrap().text.contains("앞서 승인"));
+        // 이 컴퓨터의 모델로만 돌면 승인을 남기지 않는다
+        let local = outgoing(claude, &AgentSettings::default(), Some(&conn("ollama", "http://localhost:11434", "qwen3-coder")), true);
+        assert!(run_approval(&local, Path::new("/tmp/x"), &context, false).is_none());
+    }
+
+    #[test]
+    fn a_claim_covers_its_folder_and_the_busy_message_is_shared() {
+        let dir = fresh("covers");
+        std::fs::create_dir_all(dir.join("code/src")).unwrap();
+        let claim = claim_folder(&dir.join("code"), "Claude Code 구현(T-1)").unwrap();
+        assert!(claim.covers(&dir.join("code")) && claim.covers(&dir.join("code/src")) && !claim.covers(&dir));
+        let err = claim_folder(&dir.join("code/src"), "x").err().unwrap();
+        assert_eq!(err, busy_message("Claude Code 구현(T-1)"));
+        assert!(err.starts_with("이 폴더에서 이미 Claude Code 구현(T-1)"), "{err}");
+        drop(claim);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_answer_is_kept_apart_from_the_log() {
+        let finals = |events: Vec<WorkEvent>| events.into_iter().filter_map(|e| if let WorkEvent::Final(t) = e { Some(t) } else { None }).collect::<Vec<_>>();
+        let ok = parse_claude_events(r#"{"type":"result","is_error":false,"num_turns":2,"duration_ms":1000,"result":"한 일: 로그인 화면 수정\n확인하지 못한 것: 모바일 폭"}"#);
+        assert_eq!(finals(ok), ["한 일: 로그인 화면 수정\n확인하지 못한 것: 모바일 폭"]);
+        let failed = parse_claude_events(r#"{"type":"result","is_error":true,"num_turns":1,"duration_ms":900,"result":"Credit balance is too low"}"#);
+        assert!(finals(failed).is_empty(), "오류로 끝난 답은 마지막 답으로 남기지 않는다");
+        let codex = parse_codex_events(r#"{"type":"item.completed","item":{"type":"agent_message","text":"고친 파일: design/model.json"}}"#);
+        assert_eq!(finals(codex), ["고친 파일: design/model.json"]);
+        assert!(final_answer(&"가".repeat(5000)).chars().count() <= MAX_FINAL + 1);
+    }
+
+    #[test]
     fn a_stuck_tool_is_stopped_and_failures_show_the_error_output() {
         let dir = fresh("stuck");
         let slow = fake_tool(&dir, "slow", "printf '시작\\n'; sleep 30 & wait");
@@ -1082,6 +1704,244 @@ echo '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-a
         let done = run(&bad, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(5));
         assert_eq!((done.ok, done.code, done.output.as_str()), (false, Some(3), "답의 일부\nNot logged in"));
         assert!(run(&dir.join("없는-도구"), &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(1)).output.contains("실행 파일이 없습니다"));
+    }
+
+    #[test]
+    fn streaming_runs_pass_lines_as_they_come_and_stop_on_request() {
+        let dir = fresh("streaming");
+        let tool = fake_tool(&dir, "tool", "echo '하나'; echo '경고' >&2; sleep 1; echo '둘'; exit 3");
+        let mut got: Vec<(Instant, String)> = Vec::new();
+        let out = run_streaming(&tool, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(10), &WorkHandle::default(), parse_plain_events, &mut |ev| {
+            if let WorkEvent::Line(l) = ev {
+                got.push((Instant::now(), l));
+            }
+        });
+        // 표준 출력의 차례는 지키고, 끝난 뒤에 몰아서가 아니라 나오는 대로 넘긴다. 표준 오류도 한 줄씩 넘긴다
+        let stdout: Vec<&(Instant, String)> = got.iter().filter(|(_, l)| l != "경고").collect();
+        assert_eq!(stdout.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>(), ["하나", "둘"]);
+        assert!(stdout[1].0.duration_since(stdout[0].0) >= Duration::from_millis(500));
+        assert!(got.iter().any(|(_, l)| l == "경고"));
+        // 결과는 `run` 과 같은 꼴이다(오류로 끝나면 표준 출력과 오류 출력)
+        assert_eq!((out.ok, out.code, out.output.as_str(), out.timed_out), (false, Some(3), "하나\n둘\n경고", false));
+        assert_eq!(run(&tool, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(10)).output, out.output);
+        // 멈추면 그 도구가 띄운 것까지 끝낸다(누른 줄기에서 바로 알 수 있다)
+        let slow = fake_tool(&dir, "slow", "echo started; sleep 30 & wait; echo never");
+        let stop = WorkHandle::default();
+        let presser = stop.clone();
+        let mut lines = Vec::new();
+        let begun = Instant::now();
+        let stopped = run_streaming(&slow, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(60), &stop, parse_plain_events, &mut |ev| {
+            if let WorkEvent::Line(l) = ev {
+                if l == "started" {
+                    presser.stop();
+                }
+                lines.push(l);
+            }
+        });
+        assert!(!stopped.ok && !stopped.timed_out && stop.is_stopped() && begun.elapsed() < Duration::from_secs(5), "{:?}", begun.elapsed());
+        assert_eq!(lines, ["started"]);
+        // 시간이 지나도 끝낸다(멈춘 것과 나눈다)
+        let late = run_streaming(&slow, &[], &[], &dir, &dirs_with(&dir), Duration::from_millis(1200), &WorkHandle::default(), parse_plain_events, &mut |_| {});
+        assert!(late.timed_out && !late.ok && late.output.contains("started"));
+        // 사건 줄로 내는 도구는 읽는 말로 넘기고, 사건(마지막 답)도 넘긴다
+        let claude = fake_tool(&dir, "claude", r#"echo '{"type":"result","is_error":false,"num_turns":1,"duration_ms":2000,"result":"한 일: 목록 API"}'"#);
+        let mut events = Vec::new();
+        let done = run_streaming(&claude, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(10), &WorkHandle::default(), event_parser("claude"), &mut |ev| match ev {
+            WorkEvent::Line(l) => events.push(l),
+            WorkEvent::Final(t) => events.push(format!("마지막 답: {t}")),
+            _ => {}
+        });
+        assert!(done.ok && done.output.starts_with("{\"type\":\"result\""));
+        assert_eq!(events, ["끝남 · 1턴 · 2초", "마지막 답: 한 일: 목록 API"]);
+        // 없는 실행 파일
+        let mut seen = Vec::new();
+        let gone = run_streaming(&dir.join("없는-도구"), &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(1), &WorkHandle::default(), parse_plain_events, &mut |ev| {
+            if let WorkEvent::Line(l) = ev {
+                seen.push(l);
+            }
+        });
+        assert!(!gone.ok && gone.code.is_none() && gone.output.starts_with("실행 파일이 없습니다") && seen[0].starts_with("실행 파일이 없습니다"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_handle_stopped_beforehand_starts_nothing() {
+        let dir = fresh("prestopped");
+        let marker = dir.join("ran.txt");
+        let tool = fake_tool(&dir, "tool", &format!("touch '{}'\necho ran", marker.display()));
+        let stop = WorkHandle::default();
+        stop.stop();
+        let mut lines = Vec::new();
+        let out = run_streaming(&tool, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(10), &stop, parse_plain_events, &mut |ev| {
+            if let WorkEvent::Line(l) = ev {
+                lines.push(l);
+            }
+        });
+        // 멈춘 뒤에는(예: 에이전트를 끊은 뒤의 검증 명령) 잠깐이라도 띄우지 않는다
+        assert!(!out.ok && !out.timed_out && out.code.is_none() && out.output.is_empty() && lines.is_empty());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 앱을 끝낼 때: 표에 적힌 도구 묶음을 그 도구가 띄운 것까지 끝내고, 그 뒤로는 새로 띄우지 않는다(띄우던 중에 끼어든 것도 바로 끝낸다)
+    #[test]
+    fn quitting_the_app_ends_every_tool_group_it_started() {
+        use std::os::unix::process::CommandExt;
+        static TABLE: ChildTable = ChildTable::new();
+        let dir = fresh("quit");
+        let grandchild = dir.join("grandchild.pid");
+        let alive = |pid: &str| Command::new("/bin/kill").args(["-0", pid]).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+        // 도구가 또 다른 것을 띄워 두고 기다린다(에이전트가 띄운 명령처럼)
+        let tool = fake_tool(&dir, "tool", &format!("sleep 30 &\necho $! > '{}'\nwait", grandchild.display()));
+        let group = |cmd: &mut Command| {
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+        };
+        let mut cmd = Command::new(&tool);
+        group(&mut cmd);
+        let (mut child, tracked) = launch(&TABLE, &mut cmd).unwrap();
+        assert!(TABLE.contains(child.id()) && !TABLE.closing());
+        let begun = Instant::now();
+        while !grandchild.is_file() || std::fs::read_to_string(&grandchild).unwrap_or_default().trim().is_empty() {
+            assert!(begun.elapsed() < Duration::from_secs(5), "도구가 뜨지 않음");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let inner = std::fs::read_to_string(&grandchild).unwrap().trim().to_string();
+        assert!(alive(&inner));
+        assert_eq!(TABLE.stop_all(), 1);
+        let ended = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            assert!(ended.elapsed() < Duration::from_secs(5), "도구가 끝나지 않음");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 도구가 띄운 것도 함께 끝난다(앱이 닫힌 뒤에 남아 일하지 않는다)
+        while alive(&inner) {
+            assert!(ended.elapsed() < Duration::from_secs(5), "도구가 띄운 것이 남음");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(tracked);
+        assert!(!TABLE.contains(child.id()) && TABLE.closing());
+        // 그 뒤로는 띄우지 않는다
+        let mut again = Command::new(&tool);
+        group(&mut again);
+        assert_eq!(launch(&TABLE, &mut again).err().as_deref(), Some(QUITTING));
+        // 끝내기 시작한 때 막 띄워진 것도 표에 적지 않고 바로 끝낸다
+        let mut raced = Command::new(&tool);
+        group(&mut raced);
+        let mut late = raced.spawn().unwrap();
+        let late_tracked = Tracked::new(&TABLE, &late);
+        let caught = Instant::now();
+        while late.try_wait().unwrap().is_none() {
+            assert!(caught.elapsed() < Duration::from_secs(5), "끼어든 도구가 끝나지 않음");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(late_tracked);
+        assert_eq!(TABLE.stop_all(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 작업 맡기기 · 흘려 받기 · 한 번 돌리기 모두 띄운 도구를 앱의 표에 적고(앱을 끝낼 때 끝낸다), 그 도구가 끝나면 뺀다
+    #[test]
+    fn every_way_of_starting_a_tool_puts_it_on_the_quit_list_until_it_ends() {
+        let dir = fresh("tracked");
+        let tool = fake_tool(&dir, "tool", "echo \"pid:$$\"; sleep 1; echo done");
+        let pid_of = |line: &str| line.strip_prefix("pid:").and_then(|p| p.trim().parse::<u32>().ok());
+        // 작업 맡기기(설계 작업 에이전트)
+        let plan = RunPlan { args: vec![], env: vec![], display: String::new() };
+        let (rx, _handle) = start_work(tool.clone(), plan, dir.clone(), dirs_with(&dir), Duration::from_secs(20), parse_plain_events, None);
+        let pid = loop {
+            match rx.recv_blocking().expect("줄") {
+                WorkEvent::Line(line) => {
+                    if let Some(pid) = pid_of(&line) {
+                        break pid;
+                    }
+                }
+                WorkEvent::Done { .. } => panic!("번호를 알리기 전에 끝남"),
+                _ => {}
+            }
+        };
+        assert!(CHILDREN.contains(pid), "도는 동안 표에 있다");
+        let (_, _, _, _, ok, _) = events(rx);
+        assert!(ok && !CHILDREN.contains(pid), "끝나면 뺀다");
+        // 흘려 받기(구현 에이전트 · 검증 명령)
+        let mut seen = None;
+        let out = run_streaming(&tool, &[], &[], &dir, &dirs_with(&dir), Duration::from_secs(20), &WorkHandle::default(), parse_plain_events, &mut |ev| {
+            if let WorkEvent::Line(line) = ev
+                && let Some(pid) = pid_of(&line)
+            {
+                seen = Some((pid, CHILDREN.contains(pid)));
+            }
+        });
+        let (pid, listed) = seen.expect("번호 줄");
+        assert!(out.ok && listed && !CHILDREN.contains(pid));
+        // 한 번 돌리기(독립 리뷰 · 버전 묻기): 다른 줄기에서 돌리고 표를 본다
+        let pidfile = dir.join("run.pid");
+        let slow = fake_tool(&dir, "slow", &format!("echo $$ > '{}'\nsleep 1", pidfile.display()));
+        let (dirs, cwd) = (dirs_with(&dir), dir.clone());
+        let worker = std::thread::spawn(move || run(&slow, &[], &[], &cwd, &dirs, Duration::from_secs(20)));
+        let begun = Instant::now();
+        let pid = loop {
+            if let Some(pid) = std::fs::read_to_string(&pidfile).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+                break pid;
+            }
+            assert!(begun.elapsed() < Duration::from_secs(5), "도구가 뜨지 않음");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // 띄운 줄기가 표에 적기 전에 도구가 먼저 번호를 쓸 수 있어 잠깐 기다린다
+        while !CHILDREN.contains(pid) && begun.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(CHILDREN.contains(pid));
+        assert!(worker.join().unwrap().ok && !CHILDREN.contains(pid));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn code_work_streams_its_events_and_may_run_build_commands() {
+        let plan = plan_code_work(agent("claude").unwrap(), &AgentSettings::default(), "구현", None).unwrap();
+        // 도는 동안 한 일을 흘려 보이려고 사건 줄(stream-json)로 받는다
+        assert!(plan.args.windows(2).any(|w| w == ["--output-format", "stream-json"]) && plan.args.contains(&"--verbose".to_string()), "{:?}", plan.args);
+        assert!(plan.args.contains(&"Read,Edit,Write,Glob,Grep,Bash".to_string()) && plan.args.contains(&"acceptEdits".to_string()));
+        // 다른 에이전트는 작업 명령을 그대로 쓴다(Codex 는 JSONL 사건)
+        let codex = plan_code_work(agent("codex").unwrap(), &AgentSettings::default(), "구현", None).unwrap();
+        assert!(codex.args.contains(&"--json".to_string()));
+        // 엄격 제한(쉘 제외)으로 맡겨도 사건 줄로 받아 흘려 보인다
+        let strict = plan_code_work_with_policy(agent("claude").unwrap(), &AgentSettings::default(), "구현", None, CodeToolPolicy::StrictEditOnly).unwrap();
+        assert!(strict.args.windows(2).any(|w| w == ["--output-format", "stream-json"]), "{:?}", strict.args);
+    }
+
+    #[test]
+    fn effort_and_strict_code_policy_are_wired_cleanly() {
+        assert!(!presets_for_agent("claude").is_empty() && !presets_for_agent("codex").is_empty());
+        let high = AgentSettings { model: "o3".into(), effort: ReasoningEffort::High, ..Default::default() };
+        let codex_plan = plan_run(agent("codex").unwrap(), &high, "q", None).unwrap();
+        assert!(codex_plan.args.windows(2).any(|w| w == ["-c", "model_reasoning_effort=\"high\""]), "{:?}", codex_plan.args);
+
+        let claude_high = AgentSettings { model: "opus".into(), effort: ReasoningEffort::High, ..Default::default() };
+        let claude_plan = plan_run(agent("claude").unwrap(), &claude_high, "q", None).unwrap();
+        assert!(claude_plan.env.contains(&("CLAUDE_CODE_EFFORT_LEVEL".into(), "high".into())));
+
+        let strict = plan_code_work_with_policy(agent("claude").unwrap(), &AgentSettings::default(), "구현", None, CodeToolPolicy::StrictEditOnly).unwrap();
+        let blocked = &strict.args[strict.args.iter().position(|a| a == "--disallowedTools").unwrap() + 1];
+        assert!(blocked.split(',').any(|t| t == "Bash"), "{blocked}");
+
+        let normal = plan_code_work_with_policy(agent("claude").unwrap(), &AgentSettings::default(), "구현", None, CodeToolPolicy::WorkspaceWrite).unwrap();
+        let allowed = &normal.args[normal.args.iter().position(|a| a == "--allowedTools").unwrap() + 1];
+        assert!(allowed.split(',').any(|t| t == "Bash"), "{allowed}");
+    }
+
+    /// 엄격 제한(쉘 제외)은 Claude Code 에만 걸린다. 다른 에이전트는 두 정책의 명령이 같으므로, 확인 창 · 실행 기록에 '명령 실행은 막음'이라고 적지 않는다
+    #[test]
+    fn the_strict_code_policy_applies_only_where_the_command_changes() {
+        let plan = |id: &str, policy: CodeToolPolicy| plan_code_work_with_policy(agent(id).unwrap(), &AgentSettings::default(), "구현", None, policy).unwrap().args;
+        let claude = agent("claude").unwrap();
+        assert_ne!(plan("claude", CodeToolPolicy::StrictEditOnly), plan("claude", CodeToolPolicy::WorkspaceWrite));
+        assert_eq!(applied_code_policy(claude, CodeToolPolicy::StrictEditOnly), CodeToolPolicy::StrictEditOnly);
+        assert_eq!(applied_code_policy(claude, CodeToolPolicy::WorkspaceWrite), CodeToolPolicy::WorkspaceWrite);
+        for def in AGENTS.iter().filter(|d| d.id != "claude" && !d.work_args.is_empty()) {
+            assert_eq!(plan(def.id, CodeToolPolicy::StrictEditOnly), plan(def.id, CodeToolPolicy::WorkspaceWrite), "{}", def.id);
+            assert_eq!(applied_code_policy(def, CodeToolPolicy::StrictEditOnly), CodeToolPolicy::WorkspaceWrite, "{}", def.id);
+        }
     }
 
     /// 이 컴퓨터에 설치된 에이전트를 실제로 찾아 버전을 물어본다(모델에는 아무것도 보내지 않는다):

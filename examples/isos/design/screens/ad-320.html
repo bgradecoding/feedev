@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>의료기관 상세</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-320">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div data-rid="UI-AD-320-01">
+                <a class="btn small" href="ad-310.html"><span class="ic ic-chevron-left" aria-hidden="true"></span>참여 의료기관</a>
+                <h1 id="title"></h1>
+                <p class="page-desc"><span class="badge" id="status-badge"></span> <span id="status-note"></span></p>
+              </div>
+              <div class="page-actions row">
+                <a class="btn" href="ad-330.html" data-rid="UI-AD-320-08">예약 조건</a>
+                <button type="button" class="btn" id="status-btn" data-open="status-dialog" data-rid="UI-AD-320-09"></button>
+              </div>
+            </div>
+            <div class="alert good" id="saved" role="status" hidden><span class="alert-icon" aria-hidden="true"><span class="ic ic-check-circle"></span></span><div><strong id="saved-text"></strong></div></div>
+
+            <section class="panel" aria-label="의료기관 정보">
+              <div class="tabs" role="tablist" aria-label="정보 구분" style="padding-top: 14px">
+                <button type="button" role="tab" id="tab-info" aria-selected="true" aria-controls="panel-info">기본 정보</button>
+                <button type="button" role="tab" id="tab-dept" aria-selected="false" aria-controls="panel-dept" tabindex="-1">진료과목</button>
+                <button type="button" role="tab" id="tab-doc" aria-selected="false" aria-controls="panel-doc" tabindex="-1">소속 의료진 <b id="n-doc"></b></button>
+              </div>
+
+              <div role="tabpanel" id="panel-info" aria-labelledby="tab-info" class="panel-body">
+                <div class="detail-grid">
+                  <div class="stack">
+                    <div class="form-grid" data-rid="UI-AD-320-02">
+                      <label class="field"><span class="label">기관 이름<span class="req" aria-hidden="true">*</span></span><input class="input" id="f-name" maxlength="40" /></label>
+                      <label class="field"><span class="label">지역<span class="req" aria-hidden="true">*</span></span><input class="input" id="f-region" maxlength="20" /></label>
+                    </div>
+                    <div class="stack-sm" data-rid="UI-AD-320-03">
+                      <span class="label">기관 이미지 <span class="muted">(선택)</span></span>
+                      <div class="row">
+                        <span class="inst-thumb lg" id="f-thumb"></span>
+                        <div class="stack-sm">
+                          <div class="row"><button type="button" class="btn small" id="img-add"></button><button type="button" class="btn ghost small" id="img-del">지우기</button></div>
+                          <p class="hint">JPG, PNG, WebP · 5MB까지 · 환자 화면의 기관 카드 맨 앞에 보입니다. 올리지 않으면 기본 그림이 나옵니다.</p>
+                        </div>
+                      </div>
+                    </div>
+                    <label class="field" data-rid="UI-AD-320-04"
+                      ><span class="label">공식 사이트 주소 <span class="muted">(선택)</span></span
+                      ><input class="input" type="url" id="f-site" placeholder="https://" inputmode="url" aria-describedby="site-error site-hint" /><span class="hint" id="site-hint">https 로 시작하는 주소만 넣을 수 있습니다. 넣으면 환자 화면의 기관 카드에 링크가 나옵니다.</span></label
+                    >
+                    <p class="field-error" id="site-error" role="alert" hidden>https:// 로 시작하는 주소를 입력하십시오.</p>
+                    <p class="field-error" id="info-error" role="alert" hidden>기관 이름과 지역을 입력하십시오.</p>
+                    <div class="row"><button type="button" class="btn primary" id="save-info" data-rid="UI-AD-320-05">저장</button></div>
+                  </div>
+                  <div class="stack-sm">
+                    <h2 class="small strong">환자 화면에 보이는 모습</h2>
+                    <div class="preview-box" id="preview" data-rid="UI-AD-320-10" aria-label="환자 화면의 기관 카드 미리 보기"></div>
+                    <p class="hint">저장하기 전에도 입력한 내용이 바로 반영돼 보입니다.</p>
+                  </div>
+                </div>
+              </div>
+
+              <div role="tabpanel" id="panel-dept" aria-labelledby="tab-dept" class="panel-body" hidden>
+                <fieldset class="fieldset" data-rid="UI-AD-320-06">
+                  <legend>이 기관에서 진료하는 과목</legend>
+                  <div id="dept-list" class="stack-sm"></div>
+                </fieldset>
+                <p class="hint">진료과목을 빼도 그 과목으로 이미 접수된 신청과 확정된 예약은 그대로입니다.</p>
+                <div class="row" style="margin-top: 12px"><button type="button" class="btn primary" id="save-dept">저장</button></div>
+              </div>
+
+              <div role="tabpanel" id="panel-doc" aria-labelledby="tab-doc" hidden>
+                <div class="table-wrap">
+                  <table class="table">
+                    <thead>
+                      <tr><th scope="col">의료진</th><th scope="col">진료과목</th><th scope="col">소개</th><th scope="col">계정 상태</th></tr>
+                    </thead>
+                    <tbody id="doc-rows" data-rid="UI-AD-320-07"></tbody>
+                  </table>
+                </div>
+                <div class="panel-body row"><a class="btn" href="ad-220.html"><span class="ic ic-plus" aria-hidden="true"></span>의료진 등록</a><span class="small muted">의료진을 등록할 때 소속 기관을 정합니다.</span></div>
+              </div>
+            </section>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>의료기관 상세</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>의료기관 상세</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>저장하지 못했습니다</h2><p>입력한 내용은 그대로 있습니다. 잠시 뒤에 다시 저장하십시오.</p><button type="button" class="btn primary" data-state-link="normal">돌아가기</button></div>
+          </section>
+          <div class="toast demo-toast" role="status"></div>
+        </main>
+      </div>
+    </div>
+
+    <div class="dialog-backdrop" id="status-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="status-title">
+        <div class="dialog-head"><h2 id="status-title"></h2><p id="status-desc"></p></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close data-focus>닫기</button>
+          <button type="button" class="btn primary" id="status-ok" data-close></button>
+        </div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('institutions');
+      const $ = (id) => document.getElementById(id);
+      const id = Demo.state().admin.openInst;
+      const inst = () => Demo.institution(id);
+      const NO_IMAGE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 21V8a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v13" /><path d="M2.5 21h19" /><path d="M12 10v5M9.5 12.5h5" /><path d="M10 21v-3h4v3" /></svg>';
+      const SAMPLE_IMAGES = ['../assets/inst-1.svg', '../assets/inst-2.svg'];
+      let image = inst().image; // 저장하기 전의 이미지 선택
+      let departments = [...inst().departments];
+
+      const saved = (text) => {
+        $('saved-text').textContent = text;
+        $('saved').hidden = false;
+        $('saved').scrollIntoView({ block: 'nearest' });
+      };
+      const renderHead = () => {
+        const i = inst();
+        const active = i.status === 'active';
+        $('title').textContent = i.name;
+        $('status-badge').textContent = active ? '참여 중' : '참여 중지';
+        $('status-badge').className = `badge ${active ? 'good' : ''}`;
+        $('status-note').textContent = active ? '환자 화면의 기관 목록에 나옵니다.' : '환자 화면의 기관 목록에 나오지 않습니다. 이미 확정된 예약은 그대로입니다.';
+        $('status-btn').textContent = active ? '참여 중지' : '참여 재개';
+        $('status-title').textContent = active ? '이 기관의 참여를 중지합니까?' : '이 기관의 참여를 다시 시작합니까?';
+        $('status-desc').textContent = active ? '환자 화면의 기관 목록에서 빠지고 새 예약 신청을 받지 않습니다. 이미 확정된 예약은 그대로 진행됩니다.' : '환자 화면의 기관 목록에 다시 나오고 예약 신청을 받습니다.';
+        $('status-ok').textContent = active ? '참여 중지' : '참여 재개';
+      };
+      // 환자 화면의 기관 카드와 같은 모양으로 미리 보인다.
+      const renderPreview = () => {
+        const name = $('f-name').value.trim() || '기관 이름';
+        const site = $('f-site').value.trim();
+        const badges = departments.map((d) => `<span class="badge">${Demo.esc(Demo.departments[d].name)}</span>`).join('');
+        $('f-thumb').innerHTML = image ? `<img src="${Demo.esc(image)}" alt="" />` : NO_IMAGE;
+        $('img-add').textContent = image ? '이미지 바꾸기' : '이미지 올리기';
+        $('img-del').hidden = !image;
+        $('preview').innerHTML = `<div class="card inst-card"><div class="inst-pick"><span class="inst-thumb">${image ? `<img src="${Demo.esc(image)}" alt="" />` : NO_IMAGE}</span><span class="inst-text"><strong>${Demo.esc(name)}</strong><span class="xsmall muted">${Demo.esc($('f-region').value.trim())}</span><span class="row">${badges}</span></span></div>${/^https:\/\/\S+/.test(site) ? '<span class="inst-site">공식 사이트<span class="ic ic-external" aria-hidden="true"></span></span>' : ''}</div>`;
+      };
+      const renderDepartments = () => {
+        $('dept-list').innerHTML = Object.values(Demo.departments)
+          .map((d) => `<label class="check"><input type="checkbox" value="${d.id}"${departments.includes(d.id) ? ' checked' : ''} /><span>${Demo.esc(d.name)} <span class="muted small">· ${Demo.esc(d.desc)}</span></span></label>`)
+          .join('');
+      };
+      const renderDoctors = () => {
+        const list = Demo.users('staff').filter((u) => u.institutionId === id);
+        $('n-doc').textContent = list.length;
+        $('doc-rows').innerHTML = list.length
+          ? list.map((u) => `<tr><td><strong>${Demo.esc(u.name)}</strong><div class="xsmall muted">${Demo.esc(u.email)}</div></td><td>${Demo.esc(Demo.departments[u.departmentId]?.name ?? '')}</td><td>${Demo.esc(Demo.doctor(u.id).intro || '없음')}</td><td><span class="badge ${u.status === 'active' ? 'good' : 'danger'}">${u.status === 'active' ? '사용' : '정지'}</span></td></tr>`).join('')
+          : '<tr><td colspan="4" class="muted">소속 의료진이 없습니다. 의료진을 등록하면 환자가 이 기관에서 의료진을 고를 수 있습니다.</td></tr>';
+      };
+
+      const i0 = inst();
+      $('f-name').value = i0.name;
+      $('f-region').value = i0.region;
+      $('f-site').value = i0.site ?? '';
+      for (const el of [$('f-name'), $('f-region'), $('f-site')]) el.addEventListener('input', renderPreview);
+
+      $('img-add').addEventListener('click', () => {
+        // 시연에서는 파일 선택 창을 열지 않고 예시 그림을 번갈아 넣는다.
+        image = SAMPLE_IMAGES[(SAMPLE_IMAGES.indexOf(image) + 1) % SAMPLE_IMAGES.length];
+        Demo.emit('ACT-AD-10');
+        renderPreview();
+        Demo.notice('시연에서는 예시 그림을 넣어요.\n실제 화면에서는 파일을 골라 올립니다.');
+      });
+      $('img-del').addEventListener('click', () => {
+        image = null;
+        renderPreview();
+      });
+      $('save-info').addEventListener('click', () => {
+        const name = $('f-name').value.trim();
+        const region = $('f-region').value.trim();
+        const site = $('f-site').value.trim();
+        const badSite = site !== '' && !/^https:\/\/\S+$/.test(site);
+        $('info-error').hidden = !!(name && region);
+        $('site-error').hidden = !badSite;
+        $('f-site').setAttribute('aria-invalid', String(badSite));
+        if (!name || !region) return $('f-name').focus();
+        if (badSite) return $('f-site').focus();
+        Demo.emit('ACT-AD-09');
+        Demo.patchInstitution(id, { name, region, site: site || null, image });
+        renderHead();
+        saved('기본 정보를 저장했습니다. 환자 화면의 기관 목록에 바로 반영됩니다.');
+      });
+      $('dept-list').addEventListener('change', () => {
+        departments = [...$('dept-list').querySelectorAll('input:checked')].map((b) => b.value);
+        renderPreview();
+      });
+      $('save-dept').addEventListener('click', () => {
+        Demo.emit('ACT-AD-11');
+        Demo.patchInstitution(id, { departments });
+        saved('진료과목을 저장했습니다.');
+      });
+      $('status-ok').addEventListener('click', () => {
+        Demo.emit('ACT-AD-12');
+        Demo.patchInstitution(id, { status: inst().status === 'active' ? 'stopped' : 'active' });
+        renderHead();
+        saved(inst().status === 'active' ? '참여를 다시 시작했습니다.' : '참여를 중지했습니다.');
+      });
+
+      renderHead();
+      renderDepartments();
+      renderDoctors();
+      renderPreview();
+      Demo.emit('ACT-AD-08');
+    </script>
+  </body>
+</html>

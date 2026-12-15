@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>감사 기록</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-510">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <div class="page-head">
+            <div><h1>감사 기록</h1><p class="page-desc">누가 언제 무엇을 조회하고 바꿨는지의 기록입니다. 기록은 고치거나 지울 수 없고, 이 화면에서 조회한 사실도 기록됩니다.</p></div>
+          </div>
+          <section class="panel" aria-label="조회 조건">
+            <div class="panel-body stack-sm">
+              <div class="filters" data-rid="UI-AD-510-01">
+                <label class="field"><span class="label">시작일</span><input class="input" type="date" id="from" value="2026-11-25" /></label>
+                <label class="field"><span class="label">종료일</span><input class="input" type="date" id="to" value="2026-12-01" /></label>
+                <label class="field"><span class="label">의료기관</span><select class="select" id="inst"></select></label>
+                <label class="field"
+                  ><span class="label">행위</span
+                  ><select class="select" id="kind">
+                    <option value="">전체</option>
+                    <option>로그인과 계정</option>
+                    <option>권한 변경</option>
+                    <option>예약</option>
+                    <option>진료</option>
+                    <option>진료기록과 처방</option>
+                    <option>결제</option>
+                    <option>관리</option>
+                    <option>감사</option>
+                    <option>거부</option>
+                  </select></label
+                >
+              </div>
+              <label class="field" data-rid="UI-AD-510-02"><span class="label">조회 사유<span class="req" aria-hidden="true">*</span></span><input class="input" id="reason" maxlength="100" placeholder="예: 정기 점검" aria-describedby="reason-error" /></label>
+              <p class="field-error" id="reason-error" role="alert" hidden>조회 사유를 입력하십시오. 사유는 감사 기록에 함께 남습니다.</p>
+              <p class="field-error" id="range-error" role="alert" hidden>시작일이 종료일보다 늦습니다. 기간을 확인하십시오.</p>
+              <div class="row"><button type="button" class="btn primary" id="search" data-rid="UI-AD-510-03">조회</button></div>
+            </div>
+          </section>
+
+          <section class="state" data-state="normal" aria-label="조회 전">
+            <div class="state-box empty" style="margin-top: 16px"><span class="sb-icon" aria-hidden="true"><span class="ic ic-search"></span></span><h2>조건과 사유를 넣고 조회하십시오</h2><p>조회한 사실과 사유는 감사 기록에 남습니다.</p></div>
+          </section>
+
+          <section class="state" data-state="result" aria-label="조회 결과" hidden>
+            <section class="panel" aria-label="조회 결과" style="margin-top: 16px">
+              <div class="panel-head">
+                <div><h2 data-focus tabindex="-1">조회 결과 <span id="count"></span></h2><p>진료 내용은 표시하지 않고 대상 번호만 보입니다.</p></div>
+                <button type="button" class="btn small" id="export" data-rid="UI-AD-510-05">내보내기</button>
+              </div>
+              <div class="panel-body" id="export-box" data-rid="UI-AD-510-06" hidden></div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr><th scope="col">일시</th><th scope="col">사용자</th><th scope="col">행위</th><th scope="col">대상</th><th scope="col">의료기관</th><th scope="col">결과</th></tr>
+                  </thead>
+                  <tbody id="rows" data-rid="UI-AD-510-04"></tbody>
+                </table>
+              </div>
+            </section>
+          </section>
+
+          <section class="state" data-state="empty" aria-label="결과 없음" hidden>
+            <div class="state-box empty" style="margin-top: 16px"><span class="sb-icon" aria-hidden="true"><span class="ic ic-search"></span></span><h2>조건에 맞는 기록이 없습니다</h2><p>기간이나 조건을 바꿔 다시 조회하십시오.</p></div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="조회 중" hidden>
+            <div class="panel" aria-busy="true" style="margin-top: 16px"><div class="panel-body"><span class="sr-only" role="status">조회하는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="state-box error" role="alert" style="margin-top: 16px"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>감사 기록을 불러오지 못했습니다</h2><p>잠시 뒤에 다시 조회하십시오.</p><button type="button" class="btn primary" data-state-link="normal">돌아가기</button></div>
+          </section>
+          <div class="toast demo-toast" role="status"></div>
+        </main>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('audit');
+      const $ = (id) => document.getElementById(id);
+      $('inst').innerHTML = '<option value="">전체</option>' + Demo.allInstitutions().map((i) => `<option value="${i.id}">${Demo.esc(i.name)}</option>`).join('');
+      // 예시 기록. 대상은 번호만 적고 내용은 싣지 않는다.
+      const EVENTS = [
+        ['2026-12-01 10:12', '류가상 · 관리자', '관리', '의료기관 정보 수정', '기관 i1', 'i1', '성공', '2026-12-01'],
+        ['2026-12-01 10:05', '김예시 · 환자', '진료', '문진 제출', '예약 R-1128-0020', 'i1', '성공', '2026-12-01'],
+        ['2026-12-01 09:58', '박시험 · 의료진', '예약', '예약 상세 조회(문진 포함)', '예약 R-1128-0020', 'i1', '성공', '2026-12-01'],
+        ['2026-12-01 09:05', '정모의 · 환자', '예약', '예약 신청 등록', '신청 R-1201-0029', 'i1', '성공', '2026-12-01'],
+        ['2026-11-30 16:20', '최가상 · 환자', '예약', '예약 신청 등록', '신청 R-1130-0027', 'i1', '성공', '2026-11-30'],
+        ['2026-11-30 14:02', '서모의 · 의료진', '거부', '신청 상세 조회', '신청 R-1129-0021', 'i3', '권한 없음', '2026-11-30'],
+        ['2026-11-28 14:41', '박시험 · 의료진', '예약', '예약 확정', '신청 R-1128-0020', 'i1', '성공', '2026-11-28'],
+        ['2026-11-27 11:30', '민시험 · 관리자', '로그인과 계정', '계정 정지', '사용자 u4', '', '성공', '2026-11-27'],
+        ['2026-11-26 17:10', '민시험 · 관리자', '감사', '감사 기록 조회', '사유: 정기 점검', '', '성공', '2026-11-26'],
+      ];
+      let shown = [];
+      $('search').addEventListener('click', () => {
+        const reason = $('reason').value.trim();
+        $('reason-error').hidden = !!reason;
+        $('reason').setAttribute('aria-invalid', String(!reason));
+        if (!reason) return $('reason').focus();
+        const inst = $('inst').value;
+        const kind = $('kind').value;
+        const from = $('from').value;
+        const to = $('to').value;
+        const reversed = from && to && from > to;
+        $('range-error').hidden = !reversed;
+        if (reversed) return $('from').focus();
+        shown = EVENTS.filter((e) => (!inst || e[5] === inst) && (!kind || e[2] === kind) && (!from || e[7] >= from) && (!to || e[7] <= to));
+        Demo.emit('ACT-AD-17');
+        $('count').textContent = `${shown.length}건`;
+        $('rows').innerHTML = shown.map(([at, who, , what, target, instId, result]) => `<tr><td class="nowrap">${at}</td><td>${Demo.esc(who)}</td><td>${Demo.esc(what)}</td><td class="mono">${Demo.esc(target)}</td><td>${Demo.esc(instId ? Demo.institution(instId).name : '해당 없음')}</td><td><span class="badge ${result === '성공' ? '' : 'warn'}">${result}</span></td></tr>`).join('');
+        $('export-box').hidden = true;
+        Demo.show(shown.length ? 'result' : 'empty');
+      });
+      $('export').addEventListener('click', () => {
+        Demo.emit('ACT-AD-18');
+        const box = $('export-box');
+        box.hidden = false;
+        box.innerHTML = '<div class="alert" role="status"><span class="alert-icon" aria-hidden="true"><span class="ic ic-refresh"></span></span><div><strong>내보내기 요청을 접수했습니다</strong><p>파일을 만드는 중입니다. 준비되면 이 자리에서 받을 수 있습니다.</p></div></div>';
+        setTimeout(() => {
+          // 파일이 준비됐는지 확인하고 받기 주소를 받는다.
+          Demo.emit('ACT-AD-20');
+          box.innerHTML = `<div class="alert good" role="status"><span class="alert-icon" aria-hidden="true"><span class="ic ic-check-circle"></span></span><div><strong>파일이 준비됐습니다 · ${shown.length}건</strong><p>받을 수 있는 시간이 지나면 다시 요청하십시오.</p><button type="button" class="btn small" id="download">파일 받기</button></div></div>`;
+          document.getElementById('download').addEventListener('click', () => Demo.notice('시연에서는 파일을 받지 않습니다.\n실제 화면에서는 파일이 내려받아집니다.'));
+        }, 1500);
+      });
+    </script>
+  </body>
+</html>

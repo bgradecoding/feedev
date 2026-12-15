@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>진료 이력</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-510">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-100.html" aria-label="홈으로">‹</a></div>
+        <h1 class="appbar-title">진료 이력</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <h2 class="p-title">지난 진료</h2>
+            <div class="stack-sm pc-two" id="visits" data-rid="UI-PT-510-01"></div>
+            <p class="small muted" data-rid="UI-PT-510-03">진료 내용과 처방은 진료받은 의료기관에 문의해 주세요.</p>
+          </div>
+        </section>
+
+        <section class="state" data-state="empty" aria-label="진료 이력 없음" hidden>
+          <div class="p-body">
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true">＋</span><h2>아직 받은 진료가 없어요</h2><p>진료를 마치면 이 화면에서 지난 진료를 볼 수 있어요.</p></div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-210.html">진료 예약 신청</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>진료 이력을 불러오지 못했어요</h2><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      const list = Demo.myVisits();
+      document.getElementById('visits').innerHTML = list
+        .map((x) => {
+          const doc = Demo.doctor(x.doctorId);
+          const bill = x.today ? x.bill : { amount: x.paid, status: 'paid' };
+          const pay = !bill || bill.status === 'cancelled' ? '<span class="badge">진료비 요청 전</span>' : bill.status === 'paid' ? `<span class="badge good">결제 완료 · ${Demo.won(bill.amount)}</span>` : `<span class="badge warn">결제 대기 · ${Demo.won(bill.amount)}</span>`;
+          const action = bill?.status === 'requested' ? '<a class="btn primary small" href="pt-410.html">결제하기</a>' : '';
+          return `<article class="card stack-sm"><h3 class="appt-when">${Demo.fmtOption({ date: x.date, time: x.time })}</h3><strong>${Demo.esc(Demo.institution(x.institutionId).name)}</strong><span class="small muted">${Demo.esc(Demo.departments[doc.departmentId].name)} · ${Demo.esc(doc.name)} 의사 · ${x.mode} 진료</span><div class="row" data-rid="UI-PT-510-02">${pay}${action}</div></article>`;
+        })
+        .join('');
+      Demo.autoState(() => (list.length ? null : 'empty'));
+      Demo.emit('ACT-CL-12');
+    </script>
+  </body>
+</html>

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1346" width="1000" height="1346" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="문진에서 진료 종료까지 흐름">
+<title>문진에서 진료 종료까지 흐름</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="1346" fill="#ffffff"/>
+<rect x="24" y="14" width="312" height="1318" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="36" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">환자</text>
+<rect x="344" y="14" width="312" height="1318" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="356" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">의료진</text>
+<rect x="664" y="14" width="312" height="1318" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="676" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">시스템</text>
+<rect x="42" y="50" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="80.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">1. 문진 작성, 사진 첨부</text>
+<text x="180" y="95.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-310</text>
+<rect x="362" y="142" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="172.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">2. 예약 상세에서 문진 확인</text>
+<text x="500" y="187.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-130</text>
+<polyline points="180,116 180,129 500,129 500,142" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="234" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="264.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">3. 장치 점검</text>
+<text x="180" y="279.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-320</text>
+<polyline points="500,208 500,221 180,221 180,234" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="326" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="356.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">4. 대기실에서 진료 상태 확인</text>
+<text x="180" y="371.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-330</text>
+<polyline points="180,300 180,326" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="418" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="448.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">5. 장치 점검 후 진료실 입장</text>
+<text x="500" y="463.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-210</text>
+<polyline points="180,392 180,405 500,405 500,418" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="510" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="540.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">6. 진료실 입장</text>
+<text x="180" y="555.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-340</text>
+<polyline points="500,484 500,497 180,497 180,510" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="602" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="632.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">7. 진료 시작</text>
+<text x="500" y="647.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-210</text>
+<polyline points="180,576 180,589 500,589 500,602" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="694" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="717.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">8. 화상 또는 음성 진료. 채팅,</text>
+<text x="180" y="732.5" text-anchor="middle" font-size="11" fill="#5f6d79">파일 주고받기</text>
+<text x="180" y="746.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-340</text>
+<polyline points="500,668 500,681 180,681 180,694" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="786" width="276" height="66" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="816.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">9. 진료 방식 전환</text>
+<text x="500" y="831.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-210 · 선택 단계</text>
+<polyline points="180,760 180,773 500,773 500,786" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="682" y="878" width="276" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="901.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">10. 연결이 끊기면 자동으로 다시</text>
+<text x="820" y="916.5" text-anchor="middle" font-size="11" fill="#5f6d79">연결</text>
+<text x="820" y="930.5" text-anchor="middle" font-size="11" fill="#5f6d79">예외 단계</text>
+<polyline points="500,852 500,865 820,865 820,878" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="362" y="970" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="1000.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">11. 진료 종료</text>
+<text x="500" y="1015.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-210</text>
+<polyline points="820,944 820,957 500,957 500,970" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="42" y="1062" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="1092.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">12. 진료 종료 안내 확인</text>
+<text x="180" y="1107.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-350</text>
+<polyline points="500,1036 500,1049 180,1049 180,1062" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="1154" width="276" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="1184.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">13. 확정 예약 취소</text>
+<text x="500" y="1199.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-130 · 예외 단계</text>
+<polyline points="180,1128 180,1141 500,1141 500,1154" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="682" y="1246" width="276" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="1269.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">14. 종료 예정 시각까지 시작하지</text>
+<text x="820" y="1284.5" text-anchor="middle" font-size="11" fill="#5f6d79">않은 진료를 미진행으로 처리</text>
+<text x="820" y="1298.5" text-anchor="middle" font-size="11" fill="#5f6d79">예외 단계</text>
+<polyline points="500,1220 500,1233 820,1233 820,1246" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+</svg>

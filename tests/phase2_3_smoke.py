@@ -149,7 +149,28 @@ check('Express·JWT·요구사항·API·엔티티·질문·범위외 추출',
       and len(rep['extracted']['outOfScope']) == 1,
       rep)
 
+check('분석 기록에 분석한 AS-IS 저장소(경로·가지·커밋)가 남음',
+      (rep.get('source') or {}).get('folder') == 'rw/asis-conduit' and rep['source'].get('branch') == 'main' and len(rep['source'].get('commit') or '') >= 7,
+      rep.get('source'))
+listed = expect('분석 이력 조회', 'dev', 'GET', '/api/projects/conduit/analysis', 200)
+check('분석 이력에도 원천이 함께 나옴', listed[0]['id'] == rep['id'] and listed[0].get('source') == rep['source'], listed[0].get('source'))
+expect('없는 분석 번호로는 초안을 만들지 않음(404)', 'dev', 'POST', '/api/projects/conduit/analysis/draft', 404, {'analysisId': '00000000-0000-4000-8000-000000000000', 'writeToFolder': True})
 draft = expect('분석 결과로 검사 통과 초안 설계 생성 및 폴더 기록', 'dev', 'POST', '/api/projects/conduit/analysis/draft', 200, {'analysisId': rep['id'], 'writeToFolder': True})
+check('초안 응답에 쓴 폴더가 나오고, 처음 쓰는 것이라 옮겨 둔 이전 design/ 은 없음', draft.get('writtenTo') == proj_dir and not draft.get('backup'), {k: draft.get(k) for k in ('writtenTo', 'backup')})
+model_draft = json.load(open(os.path.join(proj_dir, 'design', 'model.json'), encoding='utf-8'))
+check('초안 원본의 내부 메모에 만든 분석(번호·시각·대상)이 남음',
+      (model_draft['meta'].get('internal') or {}).get('draft', {}).get('analysisId') == rep['id'] and model_draft['meta']['internal']['draft'].get('source', {}).get('folder') == 'rw/asis-conduit',
+      model_draft['meta'].get('internal'))
+art_ifs = {(i['method'], i['path']): i for i in model_draft['interfaces']}
+check('기존 API 3건이 모두 인터페이스가 되고, 첫 GET 이라고 공개가 되지 않음(접근 기준 확인 질문)',
+      {('GET', '/api/articles'), ('POST', '/api/articles'), ('POST', '/api/articles/{slug}/comments')}.issubset(set(art_ifs))
+      and all(i['contract']['auth'] == 'bearer' for i in model_draft['interfaces'])
+      and any(r['name'] == 'API 접근 기준 확인' and r['status'] == '기본안' for r in model_draft['rules']),
+      [(i['method'], i['path'], i['contract']['auth']) for i in model_draft['interfaces']])
+req_of_fn = {f['id']: f['requirements'] for f in model_draft['functions']}
+req_text = {r['id']: r['text'] for r in model_draft['requirements']}
+comment_reqs = [req_text[r] for r in req_of_fn[art_ifs[('POST', '/api/articles/{slug}/comments')]['function']]]
+check('요구사항은 뜻이 맞는 API 에 이어짐(댓글 작성 요구사항 → 댓글 등록 API)', any('댓글' in t for t in comment_reqs), comment_reqs)
 check('초안 파일 9개 생성', len(draft['files']) >= 8 and '초안 설계 생성 완료' in draft['summary'], draft['summary'])
 chk = expect('생성된 초안이 design/check 통과', 'dev', 'POST', '/api/projects/conduit/design/check', 200, {})
 check('초안 정합성 검사 100% 통과', chk['passed'] is True and chk['errors'] == [], chk)
@@ -165,11 +186,23 @@ check('OpenAPI 3.1 · DDL · Gherkin · 권한 매트릭스 모두 포함',
       and len(spec['permissions']) == 3
       and spec['coverage']['interfacesWithContract'] == 3,
       spec['coverage'])
+list_schema = spec['openapiJson']['paths']['/api/articles']['get']['responses']['200']['content']['application/json']['schema']
+check('목록 응답 스키마: item.* 필드는 items 배열 원소의 속성(최상위 속성이 아님)',
+      list_schema['properties']['items']['type'] == 'array'
+      and list_schema['properties']['items']['items']['type'] == 'object'
+      and len(list_schema['properties']['items']['items'].get('properties') or {}) >= 1
+      and not any(k.startswith('item.') for k in list_schema['properties']),
+      list_schema)
 
 # ---- 3. 인프라(IaC) + 개발환경(devenv)
 expect('고객은 인프라 API 접근 불가', 'cust', 'GET', '/api/projects/conduit/versions/v0.1/infra', 403)
 inf = expect('v0.1 IaC 생성 및 보안 감사', 'dev', 'GET', '/api/projects/conduit/versions/v0.1/infra', 200)
-check('Terraform·K8s·Compose·Dockerfile 생성 및 보안 감사 통과', inf['audit']['passed'] is True and len(inf['files']) == 5, inf['audit'])
+inf_paths = {f['path'] for f in inf['files']}
+check('Terraform·K8s·Compose·Dockerfile 생성 및 보안 감사 통과, 기존 환경 변수(JWT_SECRET)는 운영 의존성 대응 파일(ops.tf)에 이름만 있는 비밀값으로',
+      inf['audit']['passed'] is True
+      and {'infra/terraform/main.tf', 'infra/terraform/variables.tf', 'infra/k8s/deployment.yaml', 'docker-compose.yml', 'Dockerfile', 'infra/terraform/ops.tf'}.issubset(inf_paths)
+      and 'resource "aws_secretsmanager_secret" "env_jwt_secret"' in next(f['content'] for f in inf['files'] if f['path'] == 'infra/terraform/ops.tf'),
+      {'audit': inf['audit'], 'paths': sorted(inf_paths)})
 devenv = expect('v0.1 개발환경 표준 파일 생성', 'dev', 'GET', '/api/projects/conduit/versions/v0.1/devenv', 200)
 check('Devcontainer·Compose·env·seed.sql 4개 생성', len(devenv['files']) == 4 and any(f['path'] == 'scripts/seed.sql' for f in devenv['files']))
 
@@ -178,9 +211,41 @@ diff_res = expect('전체 신규 시맨틱 Diff 및 DAG 미리보기', 'dev', 'G
 check('신규 항목과 계층별 태스크(db/backend/frontend/infra/test) 도출', diff_res['diff']['added'] >= 10 and len(diff_res['tasks']) >= 4, diff_res['diff'])
 tasks = expect('구현 태스크 DAG DB 생성', 'dev', 'POST', '/api/projects/conduit/tasks', 201, {'fromVersion': '', 'toVersion': 'v0.1'})
 check('DB 에 태스크가 저장되고 선행 의존성이 연결됨', len(tasks) >= 4 and any(t['layer'] == 'backend' and t['dependsOn'] for t in tasks), [(t['taskKey'], t['layer'], t['dependsOn']) for t in tasks])
-first_id = tasks[0]['id']
+as_is_task = tasks[0]
+check("기존 시스템(AS-IS 저장소)을 분석한 설계라 맨 앞에 'AS-IS 동작 고정' 시험 태스크: 선행 없음 · 기존 API 만 · 기존 시험이 없음을 알림 · 마지막 검증이 이를 선행으로 둠",
+      as_is_task['layer'] == 'test' and as_is_task['title'].startswith('AS-IS 동작 고정') and as_is_task['dependsOn'] == []
+      and as_is_task['contextSlice']['interfaces'] and all(i.get('asIs') for i in as_is_task['contextSlice']['interfaces'])
+      and '기존 시험이 없으므로' in as_is_task['description']
+      and any(t['layer'] == 'test' and as_is_task['taskKey'] in t['dependsOn'] for t in tasks[1:]),
+      as_is_task)
+first_task = next(t for t in tasks if t['layer'] == 'db')
+first_id = first_task['id']
 updated = expect('태스크 상태 및 가지 갱신', 'dev', 'PATCH', f'/api/projects/conduit/tasks/{first_id}', 200, {'status': 'done', 'branch': 'feedev/task-001', 'note': 'DDL 적용 완료'})
 check('태스크 상태가 done 으로 반영됨', updated['status'] == 'done' and updated['branch'] == 'feedev/task-001', updated)
+# 데스크톱은 가지를 만들지 못하면 빈 가지('')를 보낸다: '가지 없음'으로 저장하고 예전 가지 이름을 남기지 않는다. 가지를 보내지 않으면 그대로 둔다
+kept = expect('가지 없이 메모만 고침', 'dev', 'PATCH', f'/api/projects/conduit/tasks/{first_id}', 200, {'note': 'DDL 적용 완료(확인)'})
+cleared = expect('가지를 만들지 못해 빈 가지를 보냄', 'dev', 'PATCH', f'/api/projects/conduit/tasks/{first_id}', 200, {'branch': '', 'note': '가지 격리 실패'})
+listed = next(t for t in expect('빈 가지를 보낸 뒤 태스크 목록', 'dev', 'GET', '/api/projects/conduit/tasks', 200) if t['id'] == first_id)
+rebranched = expect('다시 가지를 만들어 보냄', 'dev', 'PATCH', f'/api/projects/conduit/tasks/{first_id}', 200, {'branch': 'feedev/task-002'})
+blank = expect('빈칸만 든 가지를 보냄', 'dev', 'PATCH', f'/api/projects/conduit/tasks/{first_id}', 200, {'branch': '   '})
+check("빈 가지는 '가지 없음'으로 저장되고 응답·목록 모두 빈 값 · 가지를 보내지 않은 갱신은 가지를 그대로 둠 · 상태는 그대로 done",
+      kept['branch'] == 'feedev/task-001' and cleared['branch'] == '' and listed['branch'] == '' and listed['note'] == '가지 격리 실패'
+      and rebranched['branch'] == 'feedev/task-002' and blank['branch'] == '' and cleared['status'] == listed['status'] == blank['status'] == 'done',
+      {'kept': kept['branch'], 'cleared': cleared['branch'], 'listed': listed['branch'], 'rebranched': rebranched['branch'], 'blank': blank['branch']})
+check('태스크 열쇠는 계층·서비스 이름이고 자리 번호(TASK-001)가 아님', all(t['taskKey'].startswith('T-') for t in tasks) and len({t['taskKey'] for t in tasks}) == len(tasks), [t['taskKey'] for t in tasks])
+again = expect('같은 버전 쌍으로 태스크를 다시 만듦', 'dev', 'POST', '/api/projects/conduit/tasks', 201, {'fromVersion': '', 'toVersion': 'v0.1'})
+all_tasks = expect('태스크 목록', 'dev', 'GET', '/api/projects/conduit/tasks', 200)
+pair = [t for t in all_tasks if t['fromVersion'] == '' and t['toVersion'] == 'v0.1']
+check('다시 만들어도 같은 일의 열쇠는 같고, 끝낸 태스크는 그대로 두고 겹쳐 만들지 않음',
+      {t['taskKey'] for t in again} == {t['taskKey'] for t in tasks} - {first_task['taskKey']}
+      and len([t for t in pair if t['taskKey'] == first_task['taskKey']]) == 1
+      and len(pair) == len(tasks)
+      and next(t for t in pair if t['id'] == first_id)['status'] == 'done',
+      [(t['taskKey'], t['status']) for t in pair])
+check("목록은 쌍 안에서 'AS-IS 동작 고정'(DAG 맨 앞)이 먼저, 그 뒤는 계층 차례(DB 가 먼저)",
+      pair[0]['taskKey'] == as_is_task['taskKey'] and pair[0]['title'].startswith('AS-IS 동작 고정') and pair[1]['layer'] == 'db'
+      and [t['taskKey'] for t in pair if t['layer'] == 'test'][-1] != as_is_task['taskKey'],
+      [(t['taskKey'], t['layer']) for t in pair])
 
 # ---- 5. 시험 실행 기록 + 양방향 추적성 & Spec Drift 감지
 expect('고객은 시험 기록 접근 불가', 'cust', 'GET', '/api/projects/conduit/test-runs', 403)
@@ -205,6 +270,17 @@ check('RQ-AN-01 검증 완료 · 미구현 IF 감지 · Shadow API 감지 · 인
       and '/api/internal-debug' in trace['reverseSyncPrompt']
       and 'E2E 요구사항 추적표' in trace['handoverMarkdown'],
       {'verified': trace['verifiedCount'], 'drifts': trace['drifts']})
+
+# ---- 6. 분석할 것이 없으면 '성공'으로 남기지 않는다
+empty_dir = os.path.join(WORK, 'empty-design')
+os.makedirs(empty_dir, exist_ok=True)
+expect('빈 프로젝트 생성', 'admin', 'POST', '/api/projects', 201, {'slug': 'p23-empty', 'name': '빈 분석 시험', 'rootPath': empty_dir})
+empty = expect('분석 대상이 하나도 없으면 400', 'admin', 'POST', '/api/projects/p23-empty/analysis', 400, {})
+check('무엇을 고르면 되는지 알림', '기존 코드(AS-IS) 폴더를 고르거나' in str(empty.get('error', '')), empty)
+check('빈 분석 기록이 남지 않음', expect('빈 프로젝트의 분석 이력', 'admin', 'GET', '/api/projects/p23-empty/analysis', 200) == [])
+no_rep = expect('분석이 없으면 초안을 만들지 않음(409)', 'admin', 'POST', '/api/projects/p23-empty/analysis/draft', 409, {'writeToFolder': True})
+check('먼저 분석하라고 알림', '먼저' in str(no_rep.get('error', '')), no_rep)
+check('빈 프로젝트 폴더에 아무것도 쓰지 않음', os.listdir(empty_dir) == [], os.listdir(empty_dir))
 
 fake.stop()
 shutil.rmtree(WORK, ignore_errors=True)

@@ -4,27 +4,41 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>FEEDEV 설계 검토</title>
+    <script type="module" src="app/theme.js" blocking="render"></script>
     <link rel="stylesheet" href="app/shell.css" />
+    <link rel="stylesheet" href="app/design-lint.css" />
   </head>
   <body>
     <header class="top">
       <div class="top-brand"><strong>FEEDEV</strong><span id="project"></span></div>
       <label class="top-field">버전 <select id="sel-version"></select></label>
       <label class="top-field">피드백 세션 <select id="sel-session"></select></label>
-      <button type="button" class="tb" id="btn-new-session" title="고른 버전으로 새 피드백 세션을 만들고 회의 세션으로 엽니다">새 세션</button>
-      <button type="button" class="tb" id="btn-meeting" hidden title="구성원 화면이 이 세션을 기본으로 엽니다">모두에게 이 세션 열기</button>
+      <button type="button" class="tb" id="btn-new-session" title="선택한 버전으로 새 회의 세션 열기">새 세션</button>
+      <button type="button" class="tb" id="btn-meeting" hidden title="모든 구성원이 이 세션을 기본으로 보게 합니다">회의 세션으로 지정</button>
       <span class="pill" id="session-status" hidden></span>
-      <div class="spacer"></div>
-      <div class="seg" role="group" aria-label="모드">
-        <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
-        <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
+      <!-- 오른쪽 묶음: 창이 좁아 한 줄에 다 들어가지 않으면 묶음째 아랫줄 오른쪽으로 내려간다([검토 · 확정]이 잘리지 않게) -->
+      <div class="top-actions">
+        <div class="seg mode-seg" role="group" aria-label="모드">
+          <button type="button" id="mode-demo" aria-pressed="true" title="화면을 실제처럼 조작 (단축키 1)">시연</button>
+          <button type="button" id="mode-comment" aria-pressed="false" title="화면 요소를 골라 코멘트 (단축키 2)">코멘트</button>
+          <button type="button" id="mode-backend" class="mode-backend-btn" aria-pressed="false" title="백엔드 API · 화면에 연동된 API 와 데이터 보기 (단축키 3 또는 B)">백엔드 API</button>
+        </div>
+        <div class="seg" role="group" aria-label="보기">
+          <button type="button" id="view-external" aria-pressed="true">회의용</button>
+          <button type="button" id="view-internal" aria-pressed="false">내부용</button>
+        </div>
+        <button type="button" class="tb primary" id="btn-review">검토 · 확정</button>
+        <span class="pill" id="viewer" hidden></span>
+        <button type="button" class="tb icon" id="btn-theme" aria-label="다크 모드">
+          <svg class="ui-icon moon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z" />
+          </svg>
+          <svg class="ui-icon sun" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" />
+          </svg>
+        </button>
       </div>
-      <div class="seg" role="group" aria-label="보기">
-        <button type="button" id="view-external" aria-pressed="true">회의용</button>
-        <button type="button" id="view-internal" aria-pressed="false">내부용</button>
-      </div>
-      <button type="button" class="tb primary" id="btn-review">검토 · 확정</button>
-      <span class="pill" id="viewer" hidden></span>
     </header>
 
     <div class="body" id="body">
@@ -39,29 +53,43 @@
           <div id="nav-screens" hidden></div>
           <div id="nav-docs" hidden></div>
         </div>
-        <div class="left-foot"><button type="button" class="tb ghost" id="btn-reset-demo">시연 데이터 처음으로</button></div>
+        <div class="left-foot"><button type="button" class="tb ghost" id="btn-reset-demo">시연 데이터 초기화</button></div>
       </nav>
 
-      <main class="stage">
+      <main class="stage" id="stage">
+        <canvas id="matrix-rain" class="matrix-rain" aria-hidden="true"></canvas>
+        <div class="matrix-crt-grid" aria-hidden="true"></div>
+        <div class="matrix-scanbeam" id="matrix-scanbeam" aria-hidden="true"></div>
         <div class="stage-bar">
-          <button type="button" class="tb ghost icon" id="toggle-left" title="왼쪽 패널 접기·펴기" aria-label="왼쪽 패널 접기·펴기">◧</button>
+          <button type="button" class="tb ghost icon" id="toggle-left" title="왼쪽 패널 전환  [" aria-label="왼쪽 패널" aria-expanded="true"></button>
           <span class="mono" id="screen-id"></span>
           <strong id="screen-title"></strong>
           <div class="seg small" id="width-seg" role="group" aria-label="화면 폭"></div>
           <label class="top-field dark">상태 <select id="sel-state"></select></label>
           <div class="spacer"></div>
           <span class="hint" id="mode-hint"></span>
-          <button type="button" class="tb ghost icon" id="toggle-right" title="오른쪽 패널 접기·펴기" aria-label="오른쪽 패널 접기·펴기">◨</button>
+          <button type="button" class="tb" id="btn-design-lint" hidden title="현재 화면을 검사하고 자동 수정 결과와 근거를 확인합니다" aria-label="디자인 린트">
+            <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3m8 0h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M3 12h18"/></svg>
+            <span>디자인 린트</span>
+          </button>
+          <button type="button" class="tb ghost icon" id="toggle-right" title="오른쪽 패널 전환  ]" aria-label="오른쪽 패널" aria-expanded="true"></button>
         </div>
-        <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
-        <div class="stage-area" id="stage-area">
-          <div class="frame-box" id="frame-box">
-            <div class="frame" id="frame">
-              <iframe id="screen" title="화면 시연"></iframe>
-              <div class="hover-box" id="hover-box" hidden><span id="hover-label"></span></div>
-              <div class="pins" id="pins"></div>
+        <div class="stage-split" id="stage-split">
+          <div class="stage-primary" id="stage-primary">
+            <div class="empty-stage" id="empty-stage" hidden></div>
+            <div class="doc-area" id="doc-area" hidden><article class="doc" id="doc"></article></div>
+            <div class="stage-area" id="stage-area">
+              <div class="frame-box" id="frame-box">
+                <div class="frame" id="frame">
+                  <iframe id="screen" title="화면 시연"></iframe>
+                  <div class="hover-box" id="hover-box" hidden><span id="hover-label"></span></div>
+                  <div class="pins" id="pins"></div>
+                </div>
+                <div class="xray-layer" id="xray-layer" hidden></div>
+              </div>
             </div>
           </div>
+          <section class="backend-inspector" id="backend-inspector" aria-label="백엔드 API 및 데이터 보기" inert aria-hidden="true"></section>
         </div>
       </main>
 
@@ -82,8 +110,8 @@
           <div id="comment-list"></div>
         </section>
         <section class="pane" id="pane-flow" hidden>
-          <p class="note">화면 동작에 맞춰 설계 기준의 호출 순서를 표시함. 실제 서버 실행 기록이 아님.</p>
-          <label class="check"><input type="checkbox" id="follow-flow" checked /> 동작이 일어나면 이 탭으로 이동</label>
+          <p class="note">설계상 호출 순서입니다. 실제 서버 기록과 다를 수 있습니다.</p>
+          <label class="check"><input type="checkbox" id="follow-flow" checked /> 화면 조작 시 자동으로 열기</label>
           <div id="diagram"></div>
           <div id="flow-current"></div>
           <div id="flow-log"></div>
@@ -97,7 +125,7 @@
     <dialog id="dlg-session">
       <form method="dialog" id="form-session">
         <h2>새 피드백 세션</h2>
-        <p class="note">세션은 선택한 설계 버전을 기준으로 엽니다. 회의 중에는 기록만 하고, 검토를 마친 뒤 확정해 공유합니다.</p>
+        <p class="note">회의 중에 모은 의견은 검토 후 확정해 공유합니다.</p>
         <label>기준 버전 <input id="ns-version" readonly /></label>
         <label>세션 이름 <input id="ns-title" maxlength="100" required placeholder="예: 화면 협의 1차" /></label>
         <label>회의 일자 <input id="ns-date" type="date" required /></label>

@@ -8,11 +8,12 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use feedev_core::{
-    CreateProject, CreateUser, FileEntry, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectSettings, ProjectSummary, Role, SetMember, SetupRequest, SetupStatus, Ticket, UpdateProject, UpdateUser, User, perm,
+    CreateProject, CreateUser, FileEntry, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectFolder, ProjectSettings, ProjectSummary, Role, SetMember, SetupRequest, SetupStatus, Ticket, UpdateProject, UpdateUser, User, perm,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::Row;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 use crate::{
@@ -28,6 +29,14 @@ fn cookie(state: &Shared, token: &str, max_age: i64) -> HeaderValue {
 pub fn name_of(value: &str, max: usize, what: &str) -> AppResult<String> {
     let v: String = value.trim().chars().take(max).collect();
     if v.is_empty() { Err(AppError::bad(format!("{what} 값이 필요합니다"))) } else { Ok(v) }
+}
+
+/// 프로젝트 이름과 설명은 고객 화면(포털 목록, 검토 화면 제목)과 설계 문서에 보인다. 회의에 보이는 글과 같은 내부 표기 검사를 한다
+fn customer_text(policy: &feedev_core::design::check::CheckPolicy, value: &str, what: &str) -> AppResult<()> {
+    match policy.visible_text_hit(value) {
+        Some(hit) => Err(AppError::bad(format!("{what}에 내부 표기 '{hit}' 가 있습니다. 이 글은 고객 화면과 설계 문서에 보이므로 다른 말로 쓰십시오"))),
+        None => Ok(()),
+    }
 }
 
 // ---- 로그인 --------------------------------------------------------------
@@ -94,8 +103,9 @@ pub async fn setup(State(state): State<Shared>, Json(body): Json<SetupRequest>) 
     let name = name_of(&body.name, 60, "이름")?;
     let hash = hash_password(&body.password)?;
     let id = Uuid::new_v4();
-    // 계정이 하나도 없을 때만 들어간다. 둘이 동시에 와도 하나만 된다
-    let made = sqlx::query("insert into users (id, email, name, password_hash, system_admin) select $1, $2, $3, $4, true where not exists (select 1 from users)").bind(id).bind(&email).bind(&name).bind(hash).execute(&state.db).await?;
+    // 계정이 하나도 없을 때만 들어간다. 둘이 동시에 와도 하나만 된다.
+    // 첫 관리자는 비밀번호를 스스로 정했으므로 처음 비밀번호 표시(must_change_password)를 켜지 않는다
+    let made = sqlx::query("insert into users (id, email, name, password_hash, system_admin, must_change_password) select $1, $2, $3, $4, true, false where not exists (select 1 from users)").bind(id).bind(&email).bind(&name).bind(hash).execute(&state.db).await?;
     if made.rows_affected() == 0 {
         return Err(AppError::conflict("이미 계정이 있습니다. 로그인하십시오"));
     }
@@ -165,9 +175,39 @@ async fn projects_of(state: &Shared, user: &AuthUser) -> AppResult<Vec<ProjectSu
         .collect())
 }
 
+/// 프로젝트 등록 화면에서 고른 폴더와 대조할 목록. Git 설계 저장소가 있으면 기존 폴더는 원본이 아니다.
+/// project_ctx와 같이 시스템 관리자도 프로젝트에 구성원으로 들어가 있으면 그 역할로 분석 이력을 본다.
+pub async fn project_folders(State(state): State<Shared>, user: AuthUser) -> AppResult<Json<Vec<ProjectFolder>>> {
+    user.require_system_admin()?;
+    let rows = sqlx::query(
+        "select p.slug, p.name, p.root_path, p.archived, \
+                case when m.user_id is null or $2 = any(r.permissions) \
+                     then (select count(*) from analysis_reports a where a.project_id = p.id) end as analysis_count \
+         from projects p left join memberships m on m.project_id = p.id and m.user_id = $1 left join roles r on r.id = m.role_id \
+         where p.root_path <> '' and not exists (select 1 from project_repos d where d.project_id = p.id and d.role = 'design') \
+         order by p.archived, p.name, p.slug",
+    )
+    .bind(user.id)
+    .bind(perm::DESIGN_INTERNAL)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows
+        .into_iter()
+        .map(|r| ProjectFolder {
+            slug: r.get("slug"),
+            name: r.get("name"),
+            root_path: r.get("root_path"),
+            archived: r.get("archived"),
+            analysis_count: r.get("analysis_count"),
+        })
+        .collect()))
+}
+
 pub async fn me(State(state): State<Shared>, user: AuthUser) -> AppResult<Json<Me>> {
     let system_permissions = user.system_permissions();
-    Ok(Json(Me { menu: feedev_core::global_menu(&system_permissions), projects: projects_of(&state, &user).await?, user: user.to_user(), system_permissions }))
+    // 시스템 관리자가 만들어 주거나 다시 정해 준 비밀번호인지. 앱은 이 값이 참이면 먼저 [내 계정]에서 비밀번호를 바꾸게 한다
+    let must_change_password: bool = sqlx::query_scalar("select must_change_password from users where id = $1").bind(user.id).fetch_optional(&state.db).await?.unwrap_or(false);
+    Ok(Json(Me { menu: feedev_core::global_menu(&system_permissions), projects: projects_of(&state, &user).await?, user: user.to_user(), system_permissions, must_change_password }))
 }
 
 pub async fn roles(State(state): State<Shared>, _user: AuthUser) -> AppResult<Json<Vec<Role>>> {
@@ -183,14 +223,82 @@ fn check_root(path: &str) -> AppResult<String> {
     Ok(p.to_string_lossy().into_owned())
 }
 
-pub async fn create_project(State(state): State<Shared>, user: AuthUser, Json(body): Json<CreateProject>) -> AppResult<(StatusCode, Json<ProjectSummary>)> {
+// ---- 이 컴퓨터 서버 · 설계 작업 폴더 ---------------------------------------------
+
+/// 데스크톱 앱이 이 컴퓨터에 띄운 서버인지(serve 의 `--auto-project-folders`, `FEEDEV_AUTO_PROJECT_FOLDERS`).
+/// 켜져 있으면 폴더 없이 만든 프로젝트에 `<자료 폴더>/projects/<주소>/` 설계 작업 폴더를 만들어 준다
+static AUTO_PROJECT_FOLDERS: AtomicBool = AtomicBool::new(false);
+
+pub fn set_auto_project_folders(on: bool) {
+    AUTO_PROJECT_FOLDERS.store(on, Ordering::Relaxed);
+}
+
+pub fn auto_project_folders() -> bool {
+    AUTO_PROJECT_FOLDERS.load(Ordering::Relaxed)
+}
+
+/// 설계 원본이 없을 때의 안내(화면마다 처방이 다르지 않게 한 문구로 맞춘다)
+pub fn no_design_message() -> &'static str {
+    if auto_project_folders() {
+        "이 프로젝트에는 아직 설계 원본이 없습니다. [분석 · 설계]에서 설계 작업 폴더를 정하십시오"
+    } else {
+        "이 프로젝트에는 아직 설계 원본이 없습니다. 관리자에게 설계 폴더 지정이나 설계 저장소 연결을 요청하십시오"
+    }
+}
+
+/// 기존 코드 저장소로 보이는 폴더를 설계 작업 폴더로 쓰려 할 때의 안내. 판정은 `feedev_core::design::code_folder_signal`(데스크톱과 같은 기준)이 한다
+pub fn code_folder_message(signal: &str) -> String {
+    format!("이 폴더는 기존 코드 저장소로 보입니다(예: {signal}). 설계 작업 폴더는 기존 코드와 다른 빈 폴더로 정하십시오. 기존 코드는 [분석 · 설계]에서 AS-IS 폴더로 연결합니다.")
+}
+
+/// 프로젝트 만들기 요청. `allowCodeFolder` 는 기존 코드 폴더를 일부러 설계 폴더로 쓸 때(고급·API용)
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectBody {
+    #[serde(flatten)]
+    pub project: CreateProject,
+    #[serde(default)]
+    pub allow_code_folder: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProjectBody {
+    #[serde(flatten)]
+    pub project: UpdateProject,
+    #[serde(default)]
+    pub allow_code_folder: bool,
+}
+
+pub async fn create_project(State(state): State<Shared>, user: AuthUser, Json(body): Json<CreateProjectBody>) -> AppResult<(StatusCode, Json<ProjectSummary>)> {
     user.require_system_admin()?;
+    let allow_code_folder = body.allow_code_folder;
+    let body = body.project;
     if !valid_slug(&body.slug) {
         return Err(AppError::bad("프로젝트 주소는 영문 소문자로 시작하고 소문자·숫자·붙임표만 씁니다(40자까지)"));
     }
+    let policy = feedev_core::design::check::CheckPolicy::default();
+    customer_text(&policy, &body.name, "프로젝트 이름")?;
+    customer_text(&policy, &body.description, "프로젝트 설명")?;
     let name = name_of(&body.name, 100, "프로젝트 이름")?;
-    // 폴더를 비우면 설계 원본은 프로젝트의 [저장소]에서 Git 저장소를 연결해 받는다
-    let root = if body.root_path.trim().is_empty() { None } else { Some(check_root(&body.root_path)?) };
+    // 폴더를 비우면: 이 컴퓨터 서버는 앱 폴더 안에 새 설계 작업 폴더를 만들고, 다른 서버는 [저장소]에서 Git 저장소를 연결해 받는다
+    let root = if !body.root_path.trim().is_empty() {
+        let root = check_root(&body.root_path)?;
+        if !allow_code_folder && let Some(signal) = feedev_core::design::code_folder_signal(std::path::Path::new(&root)) {
+            return Err(AppError::bad(code_folder_message(&signal)));
+        }
+        Some(root)
+    } else if auto_project_folders() {
+        let dir = state.cfg.data_dir.join("projects").join(&body.slug);
+        let taken: Option<Uuid> = sqlx::query_scalar("select id from projects where slug = $1").bind(&body.slug).fetch_optional(&state.db).await?;
+        if taken.is_some() {
+            return Err(AppError::conflict("이미 쓰는 프로젝트 주소입니다"));
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("설계 작업 폴더를 만들지 못했습니다: {e}")))?;
+        Some(dir.to_string_lossy().into_owned())
+    } else {
+        None
+    };
     let id = Uuid::new_v4();
     let description: String = body.description.trim().chars().take(500).collect();
     let res = sqlx::query("insert into projects (id, slug, name, description, root_path) values ($1, $2, $3, $4, $5)").bind(id).bind(&body.slug).bind(&name).bind(&description).bind(&root).execute(&state.db).await;
@@ -218,15 +326,34 @@ pub async fn project(State(state): State<Shared>, user: AuthUser, Path(slug): Pa
     }))
 }
 
-pub async fn update_project(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<UpdateProject>) -> AppResult<Json<Value>> {
+pub async fn update_project(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<UpdateProjectBody>) -> AppResult<Json<Value>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
     ctx.require(perm::PROJECT_SETTINGS, "프로젝트 설정")?;
+    let allow_code_folder = body.allow_code_folder;
+    let body = body.project;
+    // 바꾸는 이름·설명에도 같은 검사를 한다(프로젝트의 검사 설정을 따른다. 그대로 둔 값은 다시 보지 않는다)
+    let policy = ctx.design.as_ref().map(|d| feedev_core::design::check::CheckPolicy::load(&d.root.join("design"))).unwrap_or_default();
+    if let Some(changed) = body.name.as_deref().filter(|n| n.trim() != ctx.summary.name) {
+        customer_text(&policy, changed, "프로젝트 이름")?;
+    }
+    if let Some(changed) = body.description.as_deref().filter(|d| d.trim() != ctx.summary.description) {
+        customer_text(&policy, changed, "프로젝트 설명")?;
+    }
     let name = body.name.as_deref().map(|n| name_of(n, 100, "프로젝트 이름")).transpose()?;
     // 저장소 폴더는 서버 컴퓨터의 경로라서 시스템 관리자만 바꾼다. 빈 문자열이면 폴더 연결을 해제한다
     let (change_root, root): (bool, Option<String>) = match body.root_path.as_deref() {
         Some(path) => {
             user.require_system_admin()?;
-            if path.trim().is_empty() { (true, None) } else { (true, Some(check_root(path)?)) }
+            if path.trim().is_empty() {
+                (true, None)
+            } else {
+                let root = check_root(path)?;
+                // 지금 폴더를 그대로 다시 보낸 것은 막지 않는다(이미 쓰던 폴더)
+                if !allow_code_folder && ctx.folder.as_deref() != Some(root.as_str()) && let Some(signal) = feedev_core::design::code_folder_signal(std::path::Path::new(&root)) {
+                    return Err(AppError::bad(code_folder_message(&signal)));
+                }
+                (true, Some(root))
+            }
         }
         None => (false, None),
     };
@@ -268,8 +395,12 @@ pub async fn set_member(State(state): State<Shared>, user: AuthUser, Path(slug):
     if role_ok.is_none() {
         return Err(AppError::bad("없는 역할입니다"));
     }
-    if target == user.id && body.role_id != "admin" && !user.system_admin {
-        guard_last_admin(&state, ctx.id, target).await?;
+    // 관리자의 역할을 바꾸면 그 프로젝트에 관리자가 남는지 본다. 누가 바꾸든(시스템 관리자가 자기 역할을 바꿀 때도) 같다
+    if body.role_id != "admin" {
+        let current: Option<String> = sqlx::query_scalar("select role_id from memberships where project_id = $1 and user_id = $2").bind(ctx.id).bind(target).fetch_optional(&state.db).await?;
+        if current.as_deref() == Some("admin") {
+            guard_last_admin(&state, ctx.id, target).await?;
+        }
     }
     sqlx::query("insert into memberships (project_id, user_id, role_id) values ($1, $2, $3) on conflict (project_id, user_id) do update set role_id = excluded.role_id").bind(ctx.id).bind(target).bind(&body.role_id).execute(&state.db).await?;
     state.audit(Some(user.id), Some(ctx.id), "member.set", json!({ "email": email, "role": body.role_id })).await;
@@ -279,7 +410,7 @@ pub async fn set_member(State(state): State<Shared>, user: AuthUser, Path(slug):
 /// 마지막 관리자가 빠지면 프로젝트를 관리할 사람이 없어진다
 async fn guard_last_admin(state: &Shared, project: Uuid, leaving: Uuid) -> AppResult<()> {
     let others: i64 = sqlx::query_scalar("select count(*) from memberships where project_id = $1 and role_id = 'admin' and user_id <> $2").bind(project).bind(leaving).fetch_one(&state.db).await?;
-    if others == 0 { Err(AppError::conflict("프로젝트에 관리자가 한 명은 있어야 합니다")) } else { Ok(()) }
+    if others == 0 { Err(AppError::conflict("프로젝트에 관리자가 한 명은 있어야 합니다. 다른 구성원을 먼저 관리자로 정한 뒤 바꾸십시오")) } else { Ok(()) }
 }
 
 pub async fn remove_member(State(state): State<Shared>, user: AuthUser, Path((slug, user_id)): Path<(String, Uuid)>) -> AppResult<Json<Value>> {
@@ -304,12 +435,22 @@ pub async fn users(State(state): State<Shared>, user: AuthUser) -> AppResult<Jso
     Ok(Json(rows.into_iter().map(|r| User { id: r.get::<Uuid, _>("id").to_string(), email: r.get("email"), name: r.get("name"), system_admin: r.get("system_admin"), active: r.get("active") }).collect()))
 }
 
-pub async fn insert_user(db: &sqlx::PgPool, body: &CreateUser) -> AppResult<User> {
+/// 계정을 만든다. `must_change_password` 를 켜면 그 사람이 처음 로그인했을 때 앱이 비밀번호를 먼저 바꾸게 한다
+/// (남이 정해 준 처음 비밀번호. 첫 설정의 첫 관리자처럼 스스로 정한 비밀번호는 끈다)
+pub async fn insert_user(db: &sqlx::PgPool, body: &CreateUser, must_change_password: bool) -> AppResult<User> {
     let email = clean_email(&body.email)?;
     let name = name_of(&body.name, 60, "이름")?;
     let hash = hash_password(&body.password)?;
     let id = Uuid::new_v4();
-    let res = sqlx::query("insert into users (id, email, name, password_hash, system_admin) values ($1, $2, $3, $4, $5)").bind(id).bind(&email).bind(&name).bind(hash).bind(body.system_admin).execute(db).await;
+    let res = sqlx::query("insert into users (id, email, name, password_hash, system_admin, must_change_password) values ($1, $2, $3, $4, $5, $6)")
+        .bind(id)
+        .bind(&email)
+        .bind(&name)
+        .bind(hash)
+        .bind(body.system_admin)
+        .bind(must_change_password)
+        .execute(db)
+        .await;
     match res {
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(AppError::conflict("이미 등록된 이메일입니다")),
         Err(err) => Err(err.into()),
@@ -319,8 +460,9 @@ pub async fn insert_user(db: &sqlx::PgPool, body: &CreateUser) -> AppResult<User
 
 pub async fn create_user(State(state): State<Shared>, user: AuthUser, Json(body): Json<CreateUser>) -> AppResult<(StatusCode, Json<User>)> {
     user.require_system_admin()?;
-    let created = insert_user(&state.db, &body).await?;
-    state.audit(Some(user.id), None, "user.create", json!({ "email": created.email })).await;
+    // 시스템 관리자가 정해 준 처음 비밀번호다. 그 사람이 처음 로그인하면 앱이 먼저 바꾸게 한다
+    let created = insert_user(&state.db, &body, true).await?;
+    state.audit(Some(user.id), None, "user.create", json!({ "email": created.email, "mustChangePassword": true })).await;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -343,14 +485,20 @@ pub async fn update_user(State(state): State<Shared>, user: AuthUser, Path(id): 
         }
     }
     let hash = body.password.as_deref().map(hash_password).transpose()?;
-    let done = sqlx::query("update users set name = coalesce($2, name), password_hash = coalesce($3, password_hash), system_admin = coalesce($4, system_admin), active = coalesce($5, active) where id = $1")
-        .bind(id)
-        .bind(name)
-        .bind(&hash)
-        .bind(body.system_admin)
-        .bind(body.active)
-        .execute(&state.db)
-        .await?;
+    // 처음 비밀번호 표시: 본인이 자기 비밀번호를 바꾸면 끈다. 시스템 관리자가 남의 비밀번호를 다시 정해 주면 켠다(그 사람이 다음에 로그인하면 바꾸게)
+    let must_change_password: Option<bool> = hash.as_ref().map(|_| !own);
+    let done = sqlx::query(
+        "update users set name = coalesce($2, name), password_hash = coalesce($3, password_hash), system_admin = coalesce($4, system_admin), active = coalesce($5, active), \
+         must_change_password = coalesce($6, must_change_password) where id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&hash)
+    .bind(body.system_admin)
+    .bind(body.active)
+    .bind(must_change_password)
+    .execute(&state.db)
+    .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found("없는 계정입니다"));
     }
@@ -358,7 +506,7 @@ pub async fn update_user(State(state): State<Shared>, user: AuthUser, Path(id): 
     if hash.is_some() || body.active == Some(false) {
         sqlx::query("delete from auth_sessions where user_id = $1 and token_hash <> $2").bind(id).bind(&user.token_hash).execute(&state.db).await?;
     }
-    state.audit(Some(user.id), None, "user.update", json!({ "userId": id, "password": hash.is_some() })).await;
+    state.audit(Some(user.id), None, "user.update", json!({ "userId": id, "password": hash.is_some(), "mustChangePassword": must_change_password })).await;
     Ok(Json(json!({ "ok": true })))
 }
 

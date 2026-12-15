@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>접속 기록</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-520">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div><h1>접속 기록</h1><p class="page-desc" data-rid="UI-AD-520-03">사용자의 로그인 기록입니다. 이 화면을 조회한 사실도 감사 기록에 남습니다.</p></div>
+            </div>
+            <section class="panel" aria-label="접속 기록">
+              <div class="panel-body stack-sm" data-rid="UI-AD-520-01">
+                <div class="row" id="kinds" role="group" aria-label="계정 구분"></div>
+                <div class="filters">
+                  <label class="field"><span class="label">시작일</span><input class="input" type="date" id="from" value="2026-11-30" /></label>
+                  <label class="field"><span class="label">종료일</span><input class="input" type="date" id="to" value="2026-12-01" /></label>
+                  <label class="field"
+                    ><span class="label">결과</span
+                    ><select class="select" id="result">
+                      <option value="">전체</option>
+                      <option>성공</option>
+                      <option>실패</option>
+                    </select></label
+                  >
+                </div>
+                <p class="field-error" id="range-error" role="alert" hidden>시작일이 종료일보다 늦습니다. 기간을 확인하십시오.</p>
+              </div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead>
+                    <tr><th scope="col">일시</th><th scope="col">계정</th><th scope="col">구분</th><th scope="col">접속 주소</th><th scope="col">브라우저</th><th scope="col">결과</th></tr>
+                  </thead>
+                  <tbody id="rows" data-rid="UI-AD-520-02"></tbody>
+                </table>
+              </div>
+              <div class="panel-body" id="none" hidden><div class="state-box empty"><span class="sb-icon" aria-hidden="true"><span class="ic ic-search"></span></span><h2>조건에 맞는 접속 기록이 없습니다</h2><p>기간이나 조건을 바꿔 보십시오.</p></div></div>
+            </section>
+          </section>
+
+          <section class="state" data-state="empty" aria-label="기록 없음" hidden>
+            <div class="page-head"><div><h1>접속 기록</h1></div></div>
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true"><span class="ic ic-inbox"></span></span><h2>이 기간에 접속 기록이 없습니다</h2><p>기간을 바꿔 다시 조회하십시오.</p></div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>접속 기록</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>접속 기록</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>접속 기록을 불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="normal">다시 시도</button></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('access');
+      const $ = (id) => document.getElementById(id);
+      // 예시 기록. 접속 주소는 문서용으로 정해진 주소 대역이다.
+      const LOGS = [
+        ['2026-12-01 10:02', '김예시', '환자', '203.0.113.24', 'Safari · iOS', '성공', '2026-12-01'],
+        ['2026-12-01 10:00', '류가상', '관리자', '198.51.100.7', 'Chrome · Windows', '성공', '2026-12-01'],
+        ['2026-12-01 09:40', '박시험', '의료진', '198.51.100.31', 'Edge · Windows', '성공', '2026-12-01'],
+        ['2026-12-01 09:39', '박시험', '의료진', '198.51.100.31', 'Edge · Windows', '실패', '2026-12-01'],
+        ['2026-12-01 09:03', '정모의', '환자', '203.0.113.88', 'Chrome · Android', '성공', '2026-12-01'],
+        ['2026-11-30 16:18', '최가상', '환자', '203.0.113.52', 'Chrome · Windows', '성공', '2026-11-30'],
+        ['2026-11-30 13:55', '서모의', '의료진', '198.51.100.44', 'Chrome · Windows', '성공', '2026-11-30'],
+        ['2026-11-30 08:30', '민시험', '관리자', '198.51.100.9', 'Chrome · Windows', '성공', '2026-11-30'],
+      ];
+      const KINDS = ['전체', '환자', '의료진', '관리자'];
+      let kind = '전체';
+      const render = () => {
+        $('kinds').innerHTML = KINDS.map((k) => `<button type="button" class="filter-chip" data-kind="${k}" aria-pressed="${kind === k}">${k}</button>`).join('');
+        const result = $('result').value;
+        const from = $('from').value;
+        const to = $('to').value;
+        const reversed = from && to && from > to;
+        $('range-error').hidden = !reversed;
+        const hit = reversed ? [] : LOGS.filter((l) => (kind === '전체' || l[2] === kind) && (!result || l[5] === result) && (!from || l[6] >= from) && (!to || l[6] <= to));
+        $('rows').innerHTML = hit.map(([at, who, k, ip, browser, r]) => `<tr><td class="nowrap">${at}</td><td><strong>${Demo.esc(who)}</strong></td><td>${k}</td><td class="mono">${ip}</td><td>${browser}</td><td><span class="badge ${r === '성공' ? '' : 'warn'}">${r}</span></td></tr>`).join('');
+        $('none').hidden = hit.length > 0;
+      };
+      $('kinds').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-kind]');
+        if (!b) return;
+        kind = b.dataset.kind;
+        render();
+      });
+      $('result').addEventListener('change', render);
+      $('from').addEventListener('change', render);
+      $('to').addEventListener('change', render);
+      render();
+      Demo.emit('ACT-AD-19');
+    </script>
+  </body>
+</html>

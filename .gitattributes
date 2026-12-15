@@ -1,0 +1,4 @@
+# ISOS 버전 해시는 경로와 파일 바이트까지 비교한다. Windows 체크아웃에서도 그대로 유지한다.
+examples/isos/design/** -text
+examples/isos/versions/** -text
+*.sh text eol=lf

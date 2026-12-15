@@ -18,7 +18,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -115,10 +115,13 @@ async function checkOne(job) {{
     const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
     frame.onload = finish;
     frame.onerror = () => {{ consoleErrors.push('화면 파일을 불러오지 못함'); finish(); }};
-    setTimeout(finish, 4000);
+    setTimeout(() => {{
+      if (!done) consoleErrors.push('화면 로드 시간 초과');
+      finish();
+    }}, 4000);
   }});
-  host.appendChild(frame);
   frame.src = '/' + job.file + (job.states.length > 0 ? '#' + job.states[0] : '');
+  host.appendChild(frame);
   await loaded;
   await wait(80);
   const win = frame.contentWindow;
@@ -222,6 +225,93 @@ use std::sync::atomic::AtomicU64;
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+// 가상 시간은 페이지가 쓰는 시간이다. 앱 시작·종료나 네트워크가 멎어도 실제 대기 시간은 제한한다.
+const CHROME_TIMEOUT: Duration = Duration::from_secs(20);
+
+struct BrowserSession {
+    dir: PathBuf,
+}
+
+impl BrowserSession {
+    fn new() -> Result<Self, String> {
+        loop {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("feedev-chrome-{}-{seq}", std::process::id()));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("크롬 임시 폴더를 만들지 못했습니다: {e}")),
+            }
+        }
+    }
+
+    fn run(&self, chrome: &Path, args: &[&str]) -> Result<String, String> {
+        let mut command = Command::new(chrome);
+        command.args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-component-update",
+            "--disable-sync",
+        ]);
+        #[cfg(target_os = "macos")]
+        command.args(["--use-mock-keychain", "--password-store=basic"]);
+        command.arg(format!("--user-data-dir={}", self.dir.join("profile").display())).args(args);
+        self.run_with_timeout(command, CHROME_TIMEOUT)
+    }
+
+    fn run_with_timeout(&self, mut command: Command, timeout: Duration) -> Result<String, String> {
+        // 파이프를 상속한 보조 프로세스가 남아도 EOF를 기다리지 않도록 파일로 받는다.
+        let stdout = self.dir.join("stdout");
+        let stderr = self.dir.join("stderr");
+        let output = |path: &Path| fs::File::create(path).map_err(|e| format!("크롬 출력 파일을 만들지 못했습니다: {e}"));
+        command.stdin(Stdio::null()).stdout(output(&stdout)?).stderr(output(&stderr)?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn().map_err(|e| format!("크롬을 실행하지 못했습니다: {e}"))?;
+        let start = Instant::now();
+        let status = loop {
+            let error = match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                Ok(None) => format!("크롬이 {}초 안에 응답하지 않아 중단했습니다. Chrome 실행 상태를 확인하고 다시 시도하세요.", timeout.as_secs()),
+                Err(e) => format!("크롬 실행 상태를 읽지 못했습니다: {e}"),
+            };
+            // 이번 작업 전용 그룹만 종료한다. 사용 중인 브라우저에는 영향을 주지 않는다.
+            #[cfg(unix)]
+            let _ = Command::new("/bin/kill").args(["-9", &format!("-{}", child.id())]).status();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        };
+        if !status.success() {
+            let msg = fs::read_to_string(stderr).unwrap_or_default();
+            return Err(format!("크롬 실행 실패({status}): {}", msg.lines().last().unwrap_or("")));
+        }
+        fs::read_to_string(stdout).map_err(|e| format!("크롬 출력을 읽지 못했습니다: {e}"))
+    }
+}
+
+impl Drop for BrowserSession {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
 const LOAD_ERROR_SHIM: &str = r#"<script>(function(){var e=window.__feedevErrors=[];window.addEventListener('error',function(ev){e.push(String(ev.message||'로드 오류'));});window.addEventListener('unhandledrejection',function(ev){e.push(String(ev.reason||'처리되지 않은 거부'));});if(window.console&&console.error){var o=console.error;console.error=function(){try{e.push(Array.prototype.slice.call(arguments).map(String).join(' '));}catch(_){}return o.apply(console,arguments);};}})();</script>"#;
 
 fn percent_decode(raw: &str) -> String {
@@ -284,6 +374,7 @@ impl TempDesignServer {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                         let mut reader = BufReader::new(match stream.try_clone() {
                             Ok(s) => s,
                             Err(_) => continue,
@@ -369,38 +460,20 @@ pub fn verify_screens(base: &Path) -> Result<BrowserVerifyReport, String> {
         }
     }
     let mut all_results = Vec::new();
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let profile_dir = std::env::temp_dir().join(format!("feedev-chrome-verify-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&profile_dir);
-    fs::create_dir_all(&profile_dir).map_err(|e| e.to_string())?;
+    let session = BrowserSession::new()?;
     // 화면이 많아도 시간 안에 끝나도록 8개씩 나누어 돌린다
     for chunk in jobs.chunks(8) {
         let harness = build_harness_html(&Value::Array(chunk.to_vec()));
         let server = TempDesignServer::start(base.to_path_buf(), harness, true)?;
         let url = format!("http://127.0.0.1:{}/__verify.html", server.port);
-        let out = Command::new(&chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                &format!("--user-data-dir={}", profile_dir.display()),
-                "--window-size=1360,920",
-                "--virtual-time-budget=12000",
-                "--dump-dom",
-                &url,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("크롬을 실행하지 못했습니다: {e}"))?;
+        let dom = session.run(&chrome, &["--window-size=1360,920", "--virtual-time-budget=12000", "--dump-dom", &url])?;
         drop(server);
-        if !out.status.success() {
-            let _ = fs::remove_dir_all(&profile_dir);
-            return Err(format!("크롬 검증이 오류로 끝났습니다: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")));
+        let results = parse_harness_dom(&dom)?;
+        if results.len() != chunk.len() || results.iter().zip(chunk).any(|(r, job)| r.screen_id != s(job, "id") || r.width != s(job, "width")) {
+            return Err("요청한 화면과 브라우저 검증 결과가 일치하지 않습니다. 다시 시도하세요.".into());
         }
-        all_results.extend(parse_harness_dom(&String::from_utf8_lossy(&out.stdout))?);
+        all_results.extend(results);
     }
-    let _ = fs::remove_dir_all(&profile_dir);
     let failed = all_results.iter().filter(|r| !r.passed).count();
     let warned = all_results.iter().filter(|r| !r.warnings.is_empty()).count();
     let summary = if failed == 0 {
@@ -411,6 +484,14 @@ pub fn verify_screens(base: &Path) -> Result<BrowserVerifyReport, String> {
     Ok(BrowserVerifyReport { chrome_found: true, chrome_path: chrome.display().to_string(), checked_runs: all_results.len(), passed: failed == 0, summary, results: all_results })
 }
 
+fn read_screenshot(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path).map_err(|e| format!("화면 캡처를 읽지 못했습니다: {e}"))?;
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR") || !bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82") {
+        return Err("화면 캡처 파일이 완성되지 않았습니다".into());
+    }
+    Ok(bytes)
+}
+
 /// HTML 문서 내보내기(`--shots`)용 화면 기본 상태 그림(PNG)을 찍는다. 크롬이 없으면 빈 맵을 돌려준다.
 pub fn capture_shots(base: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     let Some(chrome) = find_chrome() else {
@@ -418,10 +499,7 @@ pub fn capture_shots(base: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
     };
     let model: Value = fs::read_to_string(base.join("model.json")).map_err(|_| "원본(model.json)을 찾지 못했습니다".to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| format!("원본을 읽지 못했습니다: {e}")))?;
     let phone_apps: std::collections::HashSet<&str> = list(&model, "apps").iter().filter(|a| strs(a, "widths").contains(&"phone")).map(|a| s(a, "id")).collect();
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("feedev-shots-{}-{seq}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut session = BrowserSession::new()?;
     let server = TempDesignServer::start(base.to_path_buf(), String::new(), false)?;
     let mut shots = HashMap::new();
     for sc in list(&model, "screens") {
@@ -430,38 +508,64 @@ pub fn capture_shots(base: &Path) -> Result<HashMap<String, Vec<u8>>, String> {
         if !safe_screen_filename_id(id) || file.is_empty() {
             continue;
         }
-        let png = dir.join(format!("{id}.png"));
         let is_phone = phone_apps.contains(s(sc, "app"));
         let url = format!("http://127.0.0.1:{}/{file}", server.port);
         let size = if is_phone { "500,844" } else { "1280,800" };
-        let _ = Command::new(&chrome)
-            .args([
-                "--headless=new",
-                "--disable-gpu",
-                "--hide-scrollbars",
-                "--no-first-run",
-                &format!("--user-data-dir={}", dir.join("profile").display()),
-                &format!("--window-size={size}"),
-                "--virtual-time-budget=2500",
-                &format!("--screenshot={}", png.display()),
-                &url,
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if let Ok(bytes) = fs::read(&png) {
-            shots.insert(id.to_string(), bytes);
-        }
+        let capture = |session: &BrowserSession| {
+            let png = session.dir.join(format!("{id}.png"));
+            session.run(&chrome, &["--hide-scrollbars", &format!("--window-size={size}"), "--virtual-time-budget=2500", &format!("--screenshot={}", png.display()), &url])?;
+            read_screenshot(&png)
+        };
+        // Chrome 종료 과정이 멈춘 경우 이전 프로필과 미완성 파일을 버리고 이 화면만 한 번 더 찍는다.
+        let bytes = capture(&session).or_else(|first| {
+            session = BrowserSession::new()?;
+            capture(&session).map_err(|last| format!("{id} 화면 캡처 실패: {first} (재시도: {last})"))
+        })?;
+        shots.insert(id.to_string(), bytes);
     }
     drop(server);
-    let _ = fs::remove_dir_all(&dir);
     Ok(shots)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_missing_and_incomplete_screenshots() {
+        let session = BrowserSession::new().unwrap();
+        let path = session.dir.join("screen.png");
+        assert!(read_screenshot(&path).is_err());
+        fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+        assert!(read_screenshot(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_stalled_browser_and_cleans_up_profile() {
+        let session = BrowserSession::new().unwrap();
+        let dir = session.dir.clone();
+        let mut command = Command::new("/bin/sleep");
+        command.arg("30");
+        let start = Instant::now();
+        let err = session.run_with_timeout(command, Duration::from_millis(100)).unwrap_err();
+        assert!(err.contains("중단했습니다"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        drop(session);
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collects_browser_output_and_reports_errors() {
+        let session = BrowserSession::new().unwrap();
+        let mut command = Command::new("/bin/echo");
+        command.arg("ok");
+        assert_eq!(session.run_with_timeout(command, CHROME_TIMEOUT).unwrap(), "ok\n");
+        let mut fail = Command::new("/bin/sh");
+        fail.args(["-c", "echo issue >&2; exit 1"]);
+        assert!(session.run_with_timeout(fail, CHROME_TIMEOUT).unwrap_err().contains("issue"));
+    }
 
     #[test]
     fn builds_harness_and_parses_dom_results() {
