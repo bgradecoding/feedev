@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>예약 현황판</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-MD-110">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">✚</span>
+          <div class="brand-text"><strong>비대면진료</strong><small>의료진</small></div>
+        </div>
+        <div class="nav-heading">진료</div>
+        <nav class="side-nav" aria-label="의료진 메뉴">
+          <a href="md-110.html" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span>예약 현황판</a>
+          <a href="#"><span class="nav-icon" aria-hidden="true">☰</span>환자 기록</a>
+        </nav>
+        <div class="sidebar-foot"><strong data-bind="inst"></strong>예시 데이터</div>
+      </aside>
+
+      <div class="workspace">
+        <header class="topbar">
+          <div class="top-left"><span class="small muted">2026. 12. 01 (화) · 한국 시간</span></div>
+          <div class="top-right">
+            <div class="user-chip">
+              <span class="avatar" aria-hidden="true" data-bind="initial"></span>
+              <span><strong data-bind="name"></strong><small data-bind="role"></small></span>
+            </div>
+            <button type="button" class="btn small">로그아웃</button>
+          </div>
+        </header>
+
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div>
+                <h1>예약 현황판</h1>
+                <p class="page-desc">내게 온 예약 신청과 확정된 진료입니다. 시간은 한국 시간입니다.</p>
+              </div>
+              <div class="page-actions row small muted" data-rid="UI-MD-110-03">
+                <span role="status" id="refreshed">30초마다 자동 갱신 · 마지막 갱신 오전 10:12:30</span>
+                <button type="button" class="btn small" id="refresh">지금 갱신</button>
+              </div>
+            </div>
+
+            <section class="panel" aria-label="예약 현황">
+              <div class="tabs" role="tablist" aria-label="현황 구분" data-rid="UI-MD-110-01" style="padding-top: 14px">
+                <button type="button" role="tab" id="tab-req" aria-selected="true" aria-controls="panel-req">확정 대기 신청 <b id="n-req"></b></button>
+                <button type="button" role="tab" id="tab-today" aria-selected="false" aria-controls="panel-today" tabindex="-1">오늘 진료 <b id="n-today"></b></button>
+                <button type="button" role="tab" id="tab-next" aria-selected="false" aria-controls="panel-next" tabindex="-1">예정 <b id="n-next"></b></button>
+              </div>
+
+              <div role="tabpanel" id="panel-req" aria-labelledby="tab-req">
+                <div class="board-row board-head" aria-hidden="true"><span>환자</span><span>진료과목</span><span>희망 일시</span><span>신청 · 응답 기한</span><span>동작</span></div>
+                <div id="rows" data-rid="UI-MD-110-04"></div>
+                <div class="tab-panel" id="rows-empty" hidden>
+                  <div class="state-box empty"><span class="sb-icon" aria-hidden="true">＋</span><h2>확정을 기다리는 신청이 없습니다</h2><p>새 신청이 들어오면 이 목록에 표시됩니다.</p></div>
+                </div>
+              </div>
+
+              <div role="tabpanel" id="panel-today" aria-labelledby="tab-today" hidden>
+                <div class="queue-head" aria-hidden="true"><span>시간</span><span>환자</span><span>상태</span><span>동작</span></div>
+                <ul class="list" id="today-rows" aria-label="오늘 진료" data-rid="UI-MD-110-06">
+                  <li class="queue-row"><span class="num strong">10:00</span><span class="who"><span class="avatar" aria-hidden="true">오</span><span><span class="li-title">오시험</span><span class="li-meta">61세 · 남</span></span></span><span class="row"><span class="badge">진료 종료</span></span><a class="btn small" href="#">기록 보기</a></li>
+                  <li class="queue-row"><span class="num strong">15:30</span><span class="who"><span class="avatar violet" aria-hidden="true">이</span><span><span class="li-title">이모의</span><span class="li-meta">34세 · 여</span></span></span><span class="row"><span class="badge info">예정</span></span><a class="btn soft small" href="#">진료실 열기</a></li>
+                </ul>
+              </div>
+
+              <div role="tabpanel" id="panel-next" aria-labelledby="tab-next" hidden>
+                <div class="queue-head" aria-hidden="true"><span>일시</span><span>환자</span><span>상태</span><span>동작</span></div>
+                <ul class="list" id="next-rows" aria-label="예정 진료"></ul>
+              </div>
+            </section>
+          </section>
+
+          <section class="state" data-state="empty" aria-label="신청 없음" hidden>
+            <div class="page-head"><div><h1>예약 현황판</h1></div></div>
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true">＋</span><h2>확정을 기다리는 신청과 예정된 진료가 없습니다</h2><p>새 신청이 들어오면 이 화면에 표시됩니다.</p></div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>예약 현황판</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">현황을 불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>예약 현황판</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>현황을 불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="normal">다시 시도</button></div>
+          </section>
+
+          <section class="state" data-state="denied" aria-label="권한 없음" hidden>
+            <div class="page-head"><div><h1>예약 현황판</h1></div></div>
+            <div class="state-box denied" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>이 화면을 볼 권한이 없습니다</h2><p>소속 기관의 관리자에게 문의하십시오.</p></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      const persona = Demo.personaDoctor();
+      const bind = { inst: Demo.institution(persona.institutionId).name, initial: persona.name[0], name: persona.name, role: `의사 · ${Demo.departments[persona.departmentId].name}` };
+      for (const el of document.querySelectorAll('[data-bind]')) el.textContent = bind[el.dataset.bind];
+      const $ = (id) => document.getElementById(id);
+      const today = Demo.NOW.slice(0, 10);
+
+      const render = () => {
+        const all = Demo.boardRequests();
+        const pending = all.filter((r) => r.status === 'requested');
+        $('n-req').textContent = pending.length;
+        $('rows').innerHTML = pending
+          .map((r) => {
+            const urgent = r.respondBy.slice(0, 10) <= Demo.addDays(today, 1);
+            return `<div class="board-row">
+              <span class="who"><span class="avatar" aria-hidden="true">${Demo.esc(r.patient.name[0])}</span><span><span class="li-title">${Demo.esc(r.patient.name)} ${r.isNew ? '<span class="badge info" data-rid="UI-MD-110-02">새 신청</span>' : ''}</span><span class="li-meta">${r.patient.age}세 · ${r.patient.sex}</span></span></span>
+              <span>${Demo.esc(Demo.departments[persona.departmentId].name)}</span>
+              <span><span class="li-title">${Demo.fmtOption(r.options[0])}</span><span class="li-meta">${r.options.length > 1 ? `외 ${r.options.length - 1}개` : '1개'}</span></span>
+              <span><span class="li-meta">신청 ${Demo.fmtStamp(r.createdAt)}</span><span class="badge ${urgent ? 'warn' : ''}">응답 기한 ${Demo.fmtStamp(r.respondBy)}</span></span>
+              <a class="btn primary small" href="md-120.html" data-open-request="${r.id}" data-rid="UI-MD-110-05">신청 보기</a>
+            </div>`;
+          })
+          .join('');
+        $('rows-empty').hidden = pending.length > 0;
+        const upcoming = [{ when: { date: '2026-12-03', time: '10:00' }, name: '송예시', meta: '52세 · 여' }, ...all.filter((r) => r.status === 'confirmed').map((r) => ({ when: r.confirmed, name: r.patient.name, meta: `${r.patient.age}세 · ${r.patient.sex}` }))].sort((a, b) => `${a.when.date}${a.when.time}`.localeCompare(`${b.when.date}${b.when.time}`));
+        $('n-next').textContent = upcoming.length;
+        // 오늘 진료: 이 의료진에게 확정된 오늘 예약을 진료 상태와 함께 보인다.
+        const visitRow = $('today-visit');
+        if (visitRow) visitRow.remove();
+        const vr = Demo.visitRequest();
+        if (vr.doctorId === persona.id) {
+          const v = Demo.visit();
+          const status = vr.status === 'cancelled' ? '<span class="badge">취소</span>' : v.ended ? '<span class="badge">진료 종료</span>' : v.started ? '<span class="badge good">진료 중</span>' : '<span class="badge info">예정</span>';
+          $('today-rows').firstElementChild.insertAdjacentHTML('afterend', `<li class="queue-row" id="today-visit"><span class="num strong">${vr.confirmed.time}</span><span class="who"><span class="avatar" aria-hidden="true">${Demo.esc(vr.patient.name[0])}</span><span><span class="li-title">${Demo.esc(vr.patient.name)}</span><span class="li-meta">${vr.patient.age}세 · ${vr.patient.sex} · 문진 ${v.questionnaire.submitted ? '제출' : '제출 전'}</span></span></span><span class="row">${status}</span><a class="btn soft small" href="md-130.html" data-rid="UI-MD-110-07">예약 보기</a></li>`);
+        }
+        $('n-today').textContent = $('today-rows').children.length;
+        $('next-rows').innerHTML = upcoming.map((u) => `<li class="queue-row" style="grid-template-columns: 190px minmax(150px, 1.3fr) minmax(130px, 1fr) auto"><span class="strong">${Demo.fmtOption(u.when)}</span><span class="who"><span class="avatar" aria-hidden="true">${Demo.esc(u.name[0])}</span><span><span class="li-title">${Demo.esc(u.name)}</span><span class="li-meta">${Demo.esc(u.meta)}</span></span></span><span class="row"><span class="badge good">확정</span></span><a class="btn small" href="#">예약 보기</a></li>`).join('');
+      };
+      $('rows').addEventListener('click', (e) => {
+        const a = e.target.closest('[data-open-request]');
+        if (!a) return;
+        Demo.state().openRequestId = a.dataset.openRequest;
+        Demo.save();
+      });
+      $('refresh').addEventListener('click', () => {
+        Demo.emit('ACT-BK-08');
+        $('refreshed').textContent = '30초마다 자동 갱신 · 마지막 갱신 방금';
+        render();
+      });
+      render();
+      Demo.emit('ACT-BK-07');
+    </script>
+  </body>
+</html>

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>결제 완료</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-420">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"></div>
+        <h1 class="appbar-title">결제 완료</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <div class="hero stack-sm"><span class="badge good">결제 완료</span><h2 class="p-title">결제를 마쳤어요</h2></div>
+            <dl class="kv card" id="result" data-rid="UI-PT-420-01"></dl>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-510.html" data-rid="UI-PT-420-02">진료 이력 보기</a></div>
+        </section>
+
+        <section class="state" data-state="pending" aria-label="결과 확인 중" hidden>
+          <div class="p-body">
+            <div class="state-box" data-rid="UI-PT-420-03"><span class="sb-icon" aria-hidden="true">↻</span><h2 data-focus tabindex="-1">결제 결과를 확인하고 있어요</h2><p role="status">결제는 접수됐어요. 결과가 확인되면 이 화면이 바뀌어요. 다시 결제하지 마세요.</p></div>
+          </div>
+          <div class="bottom-cta"><a class="btn block" href="pt-510.html">진료 이력에서 확인하기</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>결제 결과를 불러오지 못했어요</h2><p>결제가 됐는지는 진료 이력에서 확인할 수 있어요. 다시 결제하지 마세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      const $ = (id) => document.getElementById(id);
+      const r = Demo.visitRequest();
+      const d = Demo.describe(r);
+      const kv = (rows) => rows.map(([k, x]) => `<dt>${k}</dt><dd>${Demo.esc(x)}</dd>`).join('');
+      const info = [['의료기관', d.institution.name], ['의료진', `${d.doctor.name} 의사 · ${d.department.name}`], ['진료 일시', Demo.fmtOption(r.confirmed)]];
+      const bill = Demo.after().bill;
+      $('result').innerHTML = kv([...info, ['결제 금액', bill ? Demo.won(bill.amount) : ''], ['결제 시각', bill?.paidAt ?? ''], ['결제 방식', '시험 결제']]);
+      Demo.emit('ACT-PY-03');
+    </script>
+  </body>
+</html>

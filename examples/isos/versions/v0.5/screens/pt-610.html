@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>내 정보</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-610">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-100.html" aria-label="홈으로">‹</a></div>
+        <h1 class="appbar-title">내 정보</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <h2 class="p-title">내 정보</h2>
+            <div class="alert good" id="saved" role="status" hidden><span class="alert-icon" aria-hidden="true">✓</span><div><strong>휴대폰 번호를 바꿨어요.</strong></div></div>
+            <dl class="kv card" id="info" data-rid="UI-PT-610-01"></dl>
+            <p class="small muted">이름, 생년월일, 성별, 이메일은 이 화면에서 바꿀 수 없어요.</p>
+            <a class="card row-between" href="pt-620.html" data-rid="UI-PT-610-03"><strong>설정 · 탈퇴</strong><span aria-hidden="true">›</span></a>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="edit" data-rid="UI-PT-610-02">휴대폰 번호 바꾸기</button></div>
+        </section>
+
+        <section class="state" data-state="edit" aria-label="수정" hidden>
+          <div class="p-body">
+            <h2 class="p-title" data-focus tabindex="-1">휴대폰 번호 바꾸기</h2>
+            <label class="field" data-rid="UI-PT-610-04"><span class="label">새 휴대폰 번호</span><input class="input" type="tel" id="f-phone" autocomplete="tel" inputmode="numeric" placeholder="010-0000-0000" maxlength="13" aria-describedby="phone-error" /></label>
+            <p class="field-error" id="phone-error" role="alert" hidden>휴대폰 번호를 확인해 주세요.</p>
+          </div>
+          <div class="bottom-cta">
+            <button type="button" class="btn primary lg block" id="save" data-rid="UI-PT-610-05">저장</button>
+            <button type="button" class="btn block" data-state-link="normal">취소</button>
+          </div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>내 정보를 불러오지 못했어요</h2><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('me');
+      const $ = (id) => document.getElementById(id);
+      const profile = Demo.state().profile;
+      const render = () => {
+        $('info').innerHTML = [['이름', profile.name], ['생년월일', profile.birth], ['성별', profile.sex], ['휴대폰 번호', profile.phone], ['이메일', profile.email], ['가입일', profile.joined]].map(([k, v]) => `<dt>${k}</dt><dd>${Demo.esc(v)}</dd>`).join('');
+      };
+      $('save').addEventListener('click', () => {
+        const phone = $('f-phone').value.trim();
+        const ok = /^010-?\d{4}-?\d{4}$/.test(phone);
+        $('phone-error').hidden = ok;
+        if (!ok) return $('f-phone').focus();
+        Demo.emit('ACT-MB-04');
+        profile.phone = phone;
+        Demo.save();
+        render();
+        $('saved').hidden = false;
+        Demo.show('normal');
+      });
+      render();
+      Demo.emit('ACT-MB-03');
+    </script>
+  </body>
+</html>

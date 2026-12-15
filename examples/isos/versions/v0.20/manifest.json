@@ -1,0 +1,9 @@
+{
+  "id": "v0.20",
+  "title": "설계 문서 초안 보강(데이터베이스가 지키는 것, 알림 발행 대기, 결정이 필요한 사항)",
+  "createdAt": "2026-11-20T09:41:38.358Z",
+  "basedOn": "v0.19",
+  "sessions": [],
+  "note": "",
+  "treeHash": "a087c43afbc45fbe68f8dcb4e4c7744a8898d2bbc14635f9108b69b847d8fb65"
+}

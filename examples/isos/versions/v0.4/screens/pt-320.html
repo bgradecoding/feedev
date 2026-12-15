@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>장치 점검</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-320">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-310.html" aria-label="문진으로">‹</a></div>
+        <h1 class="appbar-title">장치 점검</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="점검 완료">
+          <div class="p-body">
+            <div class="p-progress" data-rid="UI-PT-320-01">
+              <span>진료 준비 2 / 3 · 장치 점검</span>
+              <div class="p-progress-bar" aria-hidden="true"><i style="--v: 66%"></i></div>
+            </div>
+            <h2 class="p-title" data-focus tabindex="-1">진료 준비가 끝났어요</h2>
+            <div class="video" role="img" aria-label="내 카메라 미리 보기" data-rid="UI-PT-320-02">
+              <div>
+                <span class="video-symbol" aria-hidden="true">☺</span>
+                <p>내 얼굴이 잘 보이나요?<br />밝은 곳에서 화면을 얼굴 높이에 맞춰 주세요.</p>
+              </div>
+            </div>
+            <div class="stack-sm" data-rid="UI-PT-320-03">
+              <ul class="check-list" aria-label="점검 결과">
+                <li><span class="check-mark" aria-hidden="true">✓</span><span><strong>카메라 · 잘 보여요</strong><span class="xsmall muted">앞쪽 카메라</span></span></li>
+                <li><span class="check-mark" aria-hidden="true">✓</span><span><strong>마이크 · 소리가 들어와요</strong><span class="meter" role="img" aria-label="마이크 소리 크기 보통"><i style="--v: 62%"></i></span></span></li>
+                <li>
+                  <span class="check-mark" aria-hidden="true">✓</span>
+                  <span><strong>스피커 · 소리가 들렸어요</strong><button type="button" class="link-btn" id="beep" data-rid="UI-PT-320-04">시험 소리 다시 듣기</button></span>
+                </li>
+                <li><span class="check-mark" aria-hidden="true">✓</span><span><strong>인터넷 · 좋아요</strong><span class="xsmall muted">연결 상태 좋음</span></span></li>
+              </ul>
+              <p class="sr-only" role="status">점검 네 가지를 모두 통과했습니다.</p>
+              <button type="button" class="link-btn" id="recheck">다시 점검</button>
+            </div>
+            <div class="notice" data-rid="UI-PT-320-05">
+              <strong>진료 중에는 이렇게 해 주세요</strong>
+              <span>화면을 끄거나 다른 앱으로 가지 마세요. 영상이 멈출 수 있어요. 가능하면 와이파이에 연결해 주세요.</span>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-330.html" data-rid="UI-PT-320-06">대기실로 이동</a></div>
+        </section>
+
+        <section class="state" data-state="checking" aria-label="점검 중" hidden>
+          <div class="p-body" aria-busy="true">
+            <div class="p-progress">
+              <span>진료 준비 2 / 3 · 장치 점검</span>
+              <div class="p-progress-bar" aria-hidden="true"><i style="--v: 66%"></i></div>
+            </div>
+            <h2 class="p-title" data-focus tabindex="-1">카메라와 마이크를 확인하고 있어요</h2>
+            <p class="p-lead" role="status">허용 창이 뜨면 [허용]을 눌러 주세요.</p>
+            <div class="skeleton" aria-hidden="true"><span class="sk block"></span><span class="sk block"></span></div>
+          </div>
+        </section>
+
+        <section class="state" data-state="blocked" aria-label="권한 필요" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert" data-rid="UI-PT-320-07">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2 data-focus tabindex="-1">카메라와 마이크를 쓸 수 없어요</h2>
+              <p>브라우저 주소 창 옆의 설정에서 카메라와 마이크를 [허용]으로 바꾼 뒤 다시 점검해 주세요.</p>
+            </div>
+            <ul class="check-list" aria-label="점검 결과">
+              <li><span class="check-mark is-bad" aria-hidden="true">!</span><span><strong>카메라 · 허용이 필요해요</strong></span></li>
+              <li><span class="check-mark is-bad" aria-hidden="true">!</span><span><strong>마이크 · 허용이 필요해요</strong></span></li>
+            </ul>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-recheck>다시 점검</button></div>
+        </section>
+
+        <section class="state" data-state="inapp" aria-label="지원하지 않는 브라우저" hidden>
+          <div class="p-body">
+            <div class="state-box denied" data-rid="UI-PT-320-08">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2 data-focus tabindex="-1">이 화면에서는 화상 진료를 할 수 없어요</h2>
+              <p>메일이나 메신저 앱 안에서 열린 화면이에요. 아이폰은 Safari, 안드로이드는 Chrome에서 열어 주세요.</p>
+              <button type="button" class="btn primary" id="copy-link">주소 복사</button>
+            </div>
+          </div>
+        </section>
+        <div class="toast demo-toast" role="status"></div>
+      </main>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      // 장치 점검은 브라우저 안에서만 한다. 서버를 부르지 않는다.
+      const recheck = () => {
+        Demo.show('checking');
+        setTimeout(() => Demo.show('normal'), 1200);
+      };
+      document.getElementById('recheck').addEventListener('click', recheck);
+      for (const b of document.querySelectorAll('[data-recheck]')) b.addEventListener('click', recheck);
+      document.getElementById('beep').addEventListener('click', () => Demo.notice('시연에서는 소리를 내지 않아요.\n실제 화면에서는 시험 소리가 나와요.'));
+      document.getElementById('copy-link').addEventListener('click', () => Demo.notice('시연에서는 복사하지 않아요.\n실제 화면에서는 이 화면의 주소가 복사돼요.'));
+    </script>
+  </body>
+</html>

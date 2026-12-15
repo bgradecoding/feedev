@@ -13,8 +13,8 @@ PROFILE="${1:-release}"
 cd "$PLATFORM"
 
 case "$PROFILE" in
-  release) cargo build --release -p feedev-desktop -p feedev-server; BIN="$PLATFORM/target/release"; OUT="$PLATFORM/dist" ;;
-  debug) cargo build -p feedev-desktop -p feedev-server; BIN="$PLATFORM/target/debug"; OUT="$PLATFORM/dist/debug" ;;
+  release) cargo build --locked --release -p feedev-desktop -p feedev-server; BIN="$PLATFORM/target/release"; OUT="$PLATFORM/dist" ;;
+  debug) cargo build --locked -p feedev-desktop -p feedev-server; BIN="$PLATFORM/target/debug"; OUT="$PLATFORM/dist/debug" ;;
   *) echo "쓰는 법: $0 [release|debug]" >&2; exit 1 ;;
 esac
 

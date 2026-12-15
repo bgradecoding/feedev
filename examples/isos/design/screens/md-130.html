@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>예약 상세</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-MD-130">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div>
+                <a class="btn small" href="md-110.html"><span class="ic ic-chevron-left" aria-hidden="true"></span>예약 현황판</a>
+                <h1>예약 상세</h1>
+                <p class="page-desc">확정된 예약입니다. 환자가 제출한 문진을 진료 전에 확인하십시오.</p>
+              </div>
+            </div>
+            <div class="detail-grid">
+              <div class="stack">
+                <section class="panel" aria-labelledby="info-title">
+                  <div class="panel-head"><div><h2 id="info-title">예약 정보</h2></div><span class="badge good">확정</span></div>
+                  <div class="panel-body"><dl class="kv" id="info" data-rid="UI-MD-130-01"></dl></div>
+                </section>
+                <section class="panel" aria-labelledby="q-title">
+                  <div class="panel-head"><div><h2 id="q-title">문진</h2><p id="q-meta"></p></div></div>
+                  <div class="panel-body stack">
+                    <div id="answers" data-rid="UI-MD-130-02"></div>
+                    <div class="stack-sm" id="photo-box">
+                      <h3 class="small strong">첨부 사진</h3>
+                      <ul class="photo-grid" id="photos" data-rid="UI-MD-130-03" aria-label="문진 첨부 사진"></ul>
+                    </div>
+                  </div>
+                </section>
+              </div>
+              <section class="panel" aria-labelledby="act-title">
+                <div class="panel-head"><div><h2 id="act-title">진료</h2><p id="open-note"></p></div></div>
+                <div class="panel-body stack">
+                  <a class="btn primary" href="md-210.html" id="open-room" data-rid="UI-MD-130-04" aria-describedby="open-why">진료실 열기</a>
+                  <p class="disabled-reason" id="open-why" hidden></p>
+                  <div class="divider"></div>
+                  <p class="small muted">진료를 볼 수 없게 됐으면 진료 시작 전까지 예약을 취소할 수 있습니다. 환자에게 취소 안내 메일이 발송됩니다.</p>
+                  <button type="button" class="btn danger" id="cancel-open" data-open="cancel-dialog" data-rid="UI-MD-130-05" aria-describedby="cancel-why">예약 취소</button>
+                  <p class="disabled-reason" id="cancel-why" hidden>진료가 시작되어 예약을 취소할 수 없습니다.</p>
+                </div>
+              </section>
+            </div>
+          </section>
+
+          <section class="state" data-state="cancelled" aria-label="취소 완료" hidden>
+            <div class="page-head"><div><a class="btn small" href="md-110.html"><span class="ic ic-chevron-left" aria-hidden="true"></span>예약 현황판</a><h1>예약 상세</h1></div></div>
+            <div class="panel">
+              <div class="panel-body stack" data-rid="UI-MD-130-06">
+                <span class="badge">취소</span>
+                <h2 data-focus tabindex="-1">예약을 취소했습니다</h2>
+                <dl class="kv" id="cancel-result"></dl>
+                <p class="small muted">환자에게 취소 안내 메일을 발송했습니다. 메일에는 취소 사실과 일시만 들어갑니다.</p>
+              </div>
+            </div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>예약 상세</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">예약을 불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>예약 상세</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>예약을 불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="auto">다시 시도</button></div>
+          </section>
+
+          <section class="state" data-state="denied" aria-label="권한 없음" hidden>
+            <div class="page-head"><div><h1>예약 상세</h1></div></div>
+            <div class="state-box denied" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-lock"></span></span><h2>이 예약을 볼 권한이 없습니다</h2><p>본인에게 확정된 예약만 볼 수 있습니다.</p><a class="btn" href="md-110.html">예약 현황판으로</a></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div class="dialog-backdrop" id="cancel-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="cancel-title">
+        <div class="dialog-head"><h2 id="cancel-title">예약을 취소합니까?</h2><p>취소하면 되돌릴 수 없습니다.</p></div>
+        <label class="field"
+          ><span class="label">취소 사유<span class="req" aria-hidden="true">*</span></span
+          ><select class="select" id="cancel-reason" data-focus>
+            <option>해당 일시 진료 불가</option>
+            <option>의료기관 사정</option>
+            <option>기타</option>
+          </select></label
+        >
+        <label class="field"><span class="label">메모 <span class="muted">(환자에게 보이지 않음)</span></span><textarea class="textarea" id="cancel-memo" rows="2" maxlength="200"></textarea></label>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close>닫기</button>
+          <button type="button" class="btn danger primary" id="cancel-ok" data-close>예약 취소</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-backdrop" id="photo-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="photo-title">
+        <div class="dialog-head"><h2 id="photo-title">첨부 사진</h2><p id="photo-name"></p></div>
+        <div class="photo-view">예시 화면에는 실제 사진이 없습니다.<br />실제 화면에서는 이 자리에 사진이 보입니다.</div>
+        <div class="dialog-actions"><button type="button" class="btn primary" data-close data-focus>닫기</button></div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountStaffShell('board');
+      const $ = (id) => document.getElementById(id);
+      const v = Demo.visit();
+      // 현황판에서 고른 예약을 연다. 고른 것이 없으면 오늘 진료를 연다. 문진과 진료 상태는 시연에서 오늘 진료에만 있다.
+      const openId = Demo.state().openAppointmentId;
+      const r = (openId && Demo.request(openId)) || Demo.visitRequest();
+      const isVisit = r.id === Demo.VISIT_ID;
+      const d = Demo.describe(r);
+      const kv = (rows) => rows.map(([k, x]) => `<dt>${k}</dt><dd>${Demo.esc(x)}</dd>`).join('');
+
+      $('info').innerHTML = kv([['환자', `${r.patient.name} · ${r.patient.age}세 · ${r.patient.sex}`], ['진료과목', d.department.name], ['확정 일시', Demo.fmtOption(r.confirmed)], ['접수 번호', r.id], ['신청 때 적은 증상', r.memo || '없음']]);
+      const q = isVisit ? v.questionnaire : { submitted: false };
+      $('q-meta').textContent = q.submitted ? `제출 ${q.submittedAt}` : '';
+      $('answers').innerHTML = q.submitted
+        ? `<dl class="kv">${kv([['증상', q.answers.symptom], ['시작', q.answers.since || '적지 않음'], ['먹는 약', q.answers.meds || '없음'], ['알레르기', q.answers.allergy || '없음']])}</dl>`
+        : '<div class="state-box empty"><span class="sb-icon" aria-hidden="true"><span class="ic ic-inbox"></span></span><h2>환자가 아직 문진을 제출하지 않았습니다</h2><p>환자는 진료 시작 전까지 문진을 제출하거나 고칠 수 있습니다.</p></div>';
+      const photos = isVisit ? v.files.filter((f) => f.source === 'questionnaire') : [];
+      $('photo-box').hidden = photos.length === 0;
+      $('photos').innerHTML = photos.map((f) => `<li><button type="button" class="photo-tile" data-photo="${f.id}" data-open="photo-dialog" aria-label="${Demo.esc(f.name)} 크게 보기">${Demo.esc(f.name)}</button></li>`).join('');
+      $('open-note').textContent = `진료실은 진료 시작 ${Demo.rules.joinMinutes}분 전부터 열 수 있습니다.`;
+      // 입장 가능 시각 전에는 진료실을 열 수 없다. 버튼을 끄고 이유를 보인다.
+      const minutesLeft = (new Date(`${r.confirmed.date}T${r.confirmed.time}`) - new Date(Demo.NOW)) / 60000;
+      if (minutesLeft > Demo.rules.joinMinutes) {
+        const open = $('open-room');
+        open.removeAttribute('href');
+        open.setAttribute('aria-disabled', 'true');
+        $('open-why').hidden = false;
+        $('open-why').textContent = `${Demo.fmtOption(r.confirmed)} 진료입니다. 진료 시작 ${Demo.rules.joinMinutes}분 전부터 열 수 있습니다.`;
+      }
+
+      $('photos').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-photo]');
+        if (!b) return;
+        $('photo-name').textContent = photos.find((f) => f.id === b.dataset.photo).name;
+        Demo.emit('ACT-VS-13');
+      });
+      const showCancelled = () => {
+        $('cancel-result').innerHTML = kv([['환자', r.patient.name], ['취소한 예약', Demo.fmtOption(r.confirmed)], ['사유', r.cancelReason ?? '해당 일시 진료 불가'], ...(r.cancelMemo ? [['메모(환자에게 보이지 않음)', r.cancelMemo]] : []), ['처리 시각', '12월 1일 (화) 오전 10:13']]);
+      };
+      $('cancel-ok').addEventListener('click', () => {
+        Demo.emit('ACT-VS-15');
+        Demo.cancel(r.id, $('cancel-reason').value, $('cancel-memo').value.trim());
+        showCancelled();
+        Demo.show('cancelled');
+      });
+      // 진료가 시작된 뒤에는 취소할 수 없다. 버튼을 끄고 이유를 보인다.
+      if (isVisit && v.started) {
+        $('cancel-open').disabled = true;
+        $('cancel-why').hidden = false;
+      }
+      if (r.status === 'cancelled') showCancelled();
+      // 이 화면에서 방금 취소한 경우에도 오류에서 돌아가면 취소됨 상태로 간다(취소한 예약의 진료실 열기가 다시 보이지 않게).
+      Demo.autoState(() => (r.status === 'cancelled' ? 'cancelled' : null));
+      Demo.emit('ACT-VS-14');
+    </script>
+  </body>
+</html>

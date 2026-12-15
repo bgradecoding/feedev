@@ -2,6 +2,14 @@
 
 레거시 현대화(기존 시스템 리빌드)를 맡은 개발자를 위한 도구다. 기존 코드를 분석해 새 설계 초안을 만들고, 그 설계를 고객과 함께 검토하고, AI 에이전트와 함께 다시 만든 뒤, 인프라를 배포 준비까지 가져간다. 여러 프로젝트와 여러 역할이 함께 쓴다. 개발자와 관리자는 데스크톱 앱으로, 고객은 브라우저로 들어온다. 프로젝트마다 설계 저장소 한 벌(`design/`, `versions/`, `data/`)을 읽는다.
 
+## ISOS 예시로 바로 실행하기
+
+[준비 사항](examples/isos/README.md)을 확인한 뒤 저장소 루트에서 macOS 앱은 `python3 tools/isos-demo.py --desktop`, 브라우저는 `python3 tools/isos-demo.py`로 실행한다. Windows PowerShell에서는 `py -3 tools/isos-demo.py`로 브라우저 시연을 시작한다.
+
+첫 실행에 관리자 `demo@isos.example`과 **ISOS** 프로젝트를 만든다. 터미널에 한 번 표시되는 비밀번호를 보관하고 로그인한 뒤 **ISOS**를 선택한다. 같은 명령으로 다시 실행하면 이전 작업과 계정이 유지된다. [Claude Code 실행 안내](CLAUDE.md)와 [시연 폴더 및 옵션](examples/isos/README.md)도 참고한다.
+
+## 저장소 구성
+
 | 위치 | 내용 |
 |---|---|
 | `shell/` | 검토 페이지(HTML·JS). 고객이 브라우저로 보는 화면이고, 데스크톱 앱의 가운데 웹뷰도 이것을 띄운다. 서버가 `--shell-dir`로 받아 `/p/<프로젝트>/`에서 내보낸다 |
@@ -262,7 +270,7 @@ feedev-server design init --name "<프로젝트 이름>" --root <폴더>  # 빈 
 예전 도구와의 관계
 
 - 이 도구는 Node로 만든 설계 검토 도구에서 나왔다. 검사, 버전의 내용 값(`treeHash`), 문서 뽑기와 Markdown 내보내기, 읽기용 HTML 한 파일, 모델 기반 구성도 SVG 생성, 전송 판정 기반 독립 리뷰를 Rust 플랫폼으로 통합했다. 예전 설계 저장소의 작업본과 버전 25개, 일부러 망가뜨린 사본 47가지에서 오류 목록이 같고, 내보낸 문서 249개가 글자까지 같았다(`node_parity.rs`)
-- 예전 도구와 그 설계 저장소는 여기에 들어 있지 않다. 위 비교를 다시 돌리려면 그 폴더를 `FEEDEV_LEGACY_REPO`로 알려 준다(아래 '확인')
+- 여기에는 ISOS 설계 작업본과 버전만 들어 있다. 예전 도구와 세션 기록은 별도로 준비한다. 위 비교를 다시 돌리려면 그 폴더를 `FEEDEV_LEGACY_REPO`로 알려 준다(아래 '확인')
 - 프로젝트별 내부 표기 규칙은 `design/feedev.json`으로 정의한다(없으면 기존 기본 목록 사용)
 - 더한 검사: 없는 화면 폭, 상태가 하나도 없는 화면, 통째로 빠진 목록(검토 화면이 열지 못하는 값), 헤드리스 크롬 화면 검증
 - 검토 페이지가 문서를 그리는 데는 `shell/`의 JS(`docs-model.js`, `prose-model.js`)를 쓰고, 내보내기는 Rust 쪽(`crates/core/src/design/`)이 한다. 두 쪽은 같은 결과를 내야 한다. 한쪽을 고치면 다른 쪽도 고친다
@@ -353,7 +361,7 @@ cargo test -p feedev-desktop keychain -- --ignored       # 운영체제의 키 �
 
 `tests/run.sh`는 실제 DB와 실제 세션 기록을 건드리지 않는다. Git 연동 시험의 토큰은 모두 `fake_git_host.py`에 적힌 가짜 값이다.
 
-**시험 재료.** 검토·Git·설계 작업을 보는 서버 시험과 `node_parity`는 버전과 세션 기록이 쌓인 예전 설계 저장소 한 벌을 재료로 쓴다. 그 저장소는 여기에 들어 있지 않다. 폴더를 `FEEDEV_LEGACY_REPO`로 알려 준다.
+**시험 재료.** 검토·Git·설계 작업을 보는 서버 시험과 `node_parity`는 버전과 세션 기록이 쌓인 예전 설계 저장소 한 벌을 재료로 쓴다. 여기에 포함된 ISOS 예시에는 세션 기록과 예전 도구가 빠져 있다. 폴더를 `FEEDEV_LEGACY_REPO`로 알려 준다.
 
 ```
 FEEDEV_LEGACY_REPO=<예전 설계 저장소 폴더> tests/run.sh

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>관리자 로그인</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-010">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <main class="auth-wrap" id="main" tabindex="-1">
+      <div class="auth-card">
+        <div class="auth-brand">
+          <span class="brand-mark" aria-hidden="true">✚</span>
+          <div class="brand-text"><strong>비대면진료</strong><small>관리자</small></div>
+        </div>
+
+        <section class="state" data-state="normal" aria-label="로그인"><div class="panel">
+          <div class="panel-body stack">
+            <h1>관리자 로그인</h1>
+            <div class="stack" data-rid="UI-AD-010-01">
+              <label class="field"><span class="label">이메일</span><input class="input" type="email" id="email" autocomplete="username" value="ryu@admin.example" /></label>
+              <label class="field"><span class="label">비밀번호</span><input class="input" type="password" id="password" autocomplete="current-password" /></label>
+            </div>
+            <button type="button" class="btn primary block" data-state-link="mfa" data-rid="UI-AD-010-02">로그인</button>
+            <p class="small muted">관리자 계정은 다른 관리자가 추가합니다. 비밀번호를 잊었으면 다른 관리자에게 문의하십시오.</p>
+          </div>
+        </div></section>
+
+        <section class="state" data-state="mfa" aria-label="추가 인증" hidden><div class="panel">
+          <div class="panel-body stack">
+            <h1 data-focus tabindex="-1">추가 인증</h1>
+            <p class="small">인증 앱에 표시된 6자리 번호를 입력하십시오.</p>
+            <label class="field" data-rid="UI-AD-010-03"><span class="label">인증 번호</span><input class="input code" id="code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" value="123456" /></label>
+            <a class="btn primary block" href="ad-100.html" data-rid="UI-AD-010-04">확인</a>
+            <button type="button" class="link-btn" data-state-link="normal">다른 계정으로 로그인</button>
+          </div>
+        </div></section>
+
+        <section class="state" data-state="failed" aria-label="로그인 실패" hidden><div class="panel">
+          <div class="panel-body stack">
+            <h1>관리자 로그인</h1>
+            <div class="alert danger" role="alert" data-rid="UI-AD-010-05"><span class="alert-icon" aria-hidden="true">!</span><div><strong data-focus tabindex="-1">로그인하지 못했습니다</strong><p>이메일 또는 비밀번호를 확인하십시오.</p></div></div>
+            <label class="field"><span class="label">이메일</span><input class="input" type="email" autocomplete="username" value="ryu@admin.example" /></label>
+            <label class="field"><span class="label">비밀번호</span><input class="input" type="password" autocomplete="current-password" /></label>
+            <button type="button" class="btn primary block" data-state-link="mfa">로그인</button>
+          </div>
+        </div></section>
+
+        <section class="state" data-state="expired" aria-label="자동 로그아웃" hidden><div class="panel">
+          <div class="panel-body stack">
+            <h1>관리자 로그인</h1>
+            <div class="alert warn" role="status" data-rid="UI-AD-010-06"><span class="alert-icon" aria-hidden="true">!</span><div><strong data-focus tabindex="-1">자동으로 로그아웃됐습니다</strong><p>30분 동안 사용하지 않아 로그아웃했습니다. 다시 로그인하십시오.</p></div></div>
+            <label class="field"><span class="label">이메일</span><input class="input" type="email" autocomplete="username" value="ryu@admin.example" /></label>
+            <label class="field"><span class="label">비밀번호</span><input class="input" type="password" autocomplete="current-password" /></label>
+            <button type="button" class="btn primary block" data-state-link="mfa">로그인</button>
+          </div>
+        </div></section>
+
+        <section class="state" data-state="loading" aria-label="확인 중" hidden><div class="panel">
+          <div class="panel-body" aria-busy="true"><span class="sr-only" role="status">로그인 정보를 확인하는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </div></section>
+      </div>
+    </main>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+  </body>
+</html>

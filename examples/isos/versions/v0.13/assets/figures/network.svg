@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 618" width="1000" height="618" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="네트워크 구성도(운영 환경)">
+<title>네트워크 구성도(운영 환경)</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="618" fill="#ffffff"/>
+<rect x="410" y="16" width="180" height="48" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="37.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">인터넷</text>
+<text x="500" y="52.5" text-anchor="middle" font-size="11" fill="#5f6d79">결제대행사, Cognito 관리 API</text>
+<rect x="150" y="94" width="700" height="486" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="162" y="112" font-size="11.5" font-weight="600" fill="#5f6d79">운영 VPC</text>
+<rect x="170" y="122" width="320" height="444" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="182" y="140" font-size="11.5" font-weight="600" fill="#5f6d79">가용영역 A</text>
+<rect x="182" y="150" width="296" height="76" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="194" y="168" font-size="11.5" font-weight="600" fill="#5f6d79">공개 서브넷</text>
+<rect x="258" y="174" width="120" height="40" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="318" y="198.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">NAT Gateway</text>
+<rect x="182" y="242" width="296" height="190" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="194" y="260" font-size="11.5" font-weight="600" fill="#5f6d79">사설 서브넷</text>
+<rect x="198" y="332" width="150" height="56" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="273" y="357.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">ECS 태스크</text>
+<text x="273" y="372.5" text-anchor="middle" font-size="11" fill="#5f6d79">서비스마다 1개</text>
+<rect x="362" y="332" width="104" height="56" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="414" y="364.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">VPC 엔드포인트</text>
+<rect x="182" y="448" width="296" height="104" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="194" y="466" font-size="11.5" font-weight="600" fill="#5f6d79">데이터 서브넷</text>
+<rect x="510" y="122" width="320" height="444" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="522" y="140" font-size="11.5" font-weight="600" fill="#5f6d79">가용영역 B</text>
+<rect x="522" y="150" width="296" height="76" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="534" y="168" font-size="11.5" font-weight="600" fill="#5f6d79">공개 서브넷</text>
+<rect x="598" y="174" width="120" height="40" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="658" y="198.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">NAT Gateway</text>
+<rect x="522" y="242" width="296" height="190" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="534" y="260" font-size="11.5" font-weight="600" fill="#5f6d79">사설 서브넷</text>
+<rect x="538" y="332" width="150" height="56" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="613" y="357.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">ECS 태스크</text>
+<text x="613" y="372.5" text-anchor="middle" font-size="11" fill="#5f6d79">서비스마다 1개</text>
+<rect x="702" y="332" width="104" height="56" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="754" y="364.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">VPC 엔드포인트</text>
+<rect x="522" y="448" width="296" height="104" rx="8" fill="#f6f6f6" stroke="#93a1ae" stroke-width="1.1"/>
+<text x="534" y="466" font-size="11.5" font-weight="600" fill="#5f6d79">데이터 서브넷</text>
+<polyline points="318,174 318,40 410,40" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="658,174 658,40 590,40" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="250" y="270" width="500" height="40" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="294.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">내부 ALB</text>
+<polyline points="273,310 273,332" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="613,310 613,332" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="210" y="480" width="216" height="56" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="318" y="505.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">RDS 주 인스턴스</text>
+<text x="318" y="520.5" text-anchor="middle" font-size="11" fill="#5f6d79">PostgreSQL</text>
+<rect x="550" y="480" width="216" height="56" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="658" y="505.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">RDS 대기 인스턴스</text>
+<text x="658" y="520.5" text-anchor="middle" font-size="11" fill="#5f6d79">장애 시 자동 전환</text>
+<polyline points="426,508 550,508" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)" marker-start="url(#tail)"/>
+<rect x="456.5" y="487" width="63" height="15" fill="#ffffff"/><text x="488" y="498" text-anchor="middle" font-size="11" fill="#5f6d79">동기 복제</text>
+<polyline points="273,388 273,480" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="613,388 613,440 330,440 330,480" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="14" y="266" width="116" height="48" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="72" y="287.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">API Gateway</text>
+<text x="72" y="302.5" text-anchor="middle" font-size="11" fill="#5f6d79">VPC Link</text>
+<polyline points="130,290 250,290" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="868" y="334" width="122" height="52" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="929" y="357.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">AWS 서비스</text>
+<text x="929" y="372.5" text-anchor="middle" font-size="11" fill="#5f6d79">S3, SQS 등</text>
+<polyline points="806,360 868,360" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<text x="150" y="604" text-anchor="start" font-size="11" fill="#5f6d79">시험 환경은 같은 구조에 가용영역 1곳을 기준으로 구성함: 서비스당 태스크 1개, RDS 단일 인스턴스, NAT Gateway 1개.</text>
+</svg>

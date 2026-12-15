@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>홈</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-100">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"></div>
+        <h1 class="appbar-title">비대면진료</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <h2 class="p-title"><span data-bind="name"></span> 님, 안녕하세요</h2>
+            <div class="hero stack-sm" id="next" data-rid="UI-PT-100-01"></div>
+            <a class="card row-between" href="pt-250.html" data-rid="UI-PT-100-02"><span><strong>확정을 기다리는 신청</strong><span class="small muted" id="pending-note"></span></span><span class="badge warn" id="pending"></span></a>
+            <a class="card row-between" href="pt-510.html" data-rid="UI-PT-100-04"><strong>지난 진료</strong><span aria-hidden="true">›</span></a>
+            <div class="emergency" role="note"><strong>응급 상황이면 바로 119에 연락하세요</strong></div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-210.html" data-rid="UI-PT-100-03">진료 예약 신청</a></div>
+        </section>
+
+        <section class="state" data-state="empty" aria-label="예약 없음" hidden>
+          <div class="p-body">
+            <h2 class="p-title"><span data-bind="name"></span> 님, 안녕하세요</h2>
+            <div class="state-box empty"><span class="sb-icon" aria-hidden="true">＋</span><h2>예정된 진료가 없어요</h2><p>의료기관과 의료진을 고르고 희망 일시를 알려 주세요.</p></div>
+            <a class="card row-between" href="pt-510.html"><strong>지난 진료</strong><span aria-hidden="true">›</span></a>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-210.html">진료 예약 신청</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>정보를 불러오지 못했어요</h2><p>인터넷 연결을 확인하고 다시 시도해 주세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="auto">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('home');
+      for (const el of document.querySelectorAll('[data-bind="name"]')) el.textContent = Demo.me.name;
+      const mine = Demo.state().requests.filter((r) => r.mine);
+      const pending = mine.filter((r) => r.status === 'requested');
+      // 가장 가까운 확정 진료 1건. 오늘 진료이고 끝나지 않았으면 진료 준비로 이어 준다.
+      const next = mine.filter((r) => r.status === 'confirmed' && !(r.id === Demo.VISIT_ID && Demo.visit().ended)).sort((a, b) => `${a.confirmed.date}${a.confirmed.time}`.localeCompare(`${b.confirmed.date}${b.confirmed.time}`))[0];
+      if (next) {
+        const d = Demo.describe(next);
+        const today = next.id === Demo.VISIT_ID;
+        document.getElementById('next').innerHTML = `<span class="badge good">${today ? '오늘 진료' : '확정된 진료'}</span><h3 class="appt-when">${Demo.fmtOption(next.confirmed)}</h3><p>${Demo.esc(d.institution.name)} · ${Demo.esc(d.doctor.name)} 의사</p><div class="row">${today ? '<a class="btn primary small" href="pt-320.html">진료 준비</a>' : ''}<a class="btn small" href="pt-250.html">내 예약 보기</a></div>`;
+      } else {
+        document.getElementById('next').innerHTML = '<strong>확정된 진료가 없어요</strong><p class="small">신청한 예약이 확정되면 이 자리에 보여요.</p>';
+      }
+      document.getElementById('pending').textContent = `${pending.length}건`;
+      document.getElementById('pending-note').textContent = pending.length ? ' · 의료진이 확정하면 메일로 알려 드려요' : ' · 없어요';
+      Demo.autoState(() => (mine.some((r) => ['requested', 'confirmed'].includes(r.status)) ? null : 'empty'));
+      Demo.emit('ACT-BK-05');
+    </script>
+  </body>
+</html>

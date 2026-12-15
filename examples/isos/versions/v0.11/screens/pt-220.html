@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>진료과목·의료진 선택</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-220">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-210.html" aria-label="뒤로">‹</a></div>
+        <h1 class="appbar-title">진료 예약</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <div class="p-progress">
+              <span>예약 신청 2 / 4 · 진료과목과 의료진</span>
+              <div class="p-progress-bar" aria-hidden="true"><i style="--v: 50%"></i></div>
+            </div>
+            <h2 class="p-title">진료과목과 의료진을 골라 주세요</h2>
+            <div class="card row-between" data-rid="UI-PT-220-01">
+              <span class="stack-sm"><span class="xsmall muted">의료기관</span><strong id="inst-name"></strong></span>
+              <a class="link-btn" href="pt-210.html">바꾸기</a>
+            </div>
+            <fieldset class="fieldset" data-rid="UI-PT-220-02">
+              <legend>진료과목</legend>
+              <div class="stack-sm" id="dept-list"></div>
+            </fieldset>
+            <fieldset class="fieldset" data-rid="UI-PT-220-03">
+              <legend id="doc-legend">의료진</legend>
+              <div class="stack-sm" id="doc-list"></div>
+              <p class="hint" id="doc-hint">진료과목을 먼저 골라 주세요.</p>
+            </fieldset>
+          </div>
+          <div class="bottom-cta">
+            <button type="button" class="btn primary lg block" id="next" data-rid="UI-PT-220-04" disabled>다음 · 희망 일시 고르기</button>
+          </div>
+        </section>
+
+        <section class="state" data-state="empty" aria-label="의료진 없음" hidden>
+          <div class="p-body">
+            <div class="state-box empty">
+              <span class="sb-icon" aria-hidden="true">＋</span>
+              <h2>이 진료과목은 지금 신청할 수 있는 의료진이 없어요</h2>
+              <p>다른 진료과목이나 다른 의료기관을 골라 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다른 진료과목 고르기</button></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true">
+            <span class="sr-only" role="status">진료과목과 의료진을 불러오는 중입니다</span>
+            <div class="skeleton" aria-hidden="true"><span class="sk short"></span><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div>
+          </div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>진료과목과 의료진을 불러오지 못했어요</h2>
+              <p>인터넷 연결을 확인하고 다시 시도해 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('book');
+      const draft = Demo.state().draft;
+      if (!draft.institutionId) draft.institutionId = 'i1';
+      const inst = Demo.institution(draft.institutionId);
+      document.getElementById('inst-name').textContent = inst.name;
+      const deptList = document.getElementById('dept-list');
+      const docList = document.getElementById('doc-list');
+      const next = document.getElementById('next');
+
+      const render = () => {
+        deptList.innerHTML = inst.departments
+          .map((id) => {
+            const d = Demo.departments[id];
+            return `<button type="button" class="card selectable row-between" data-dept="${id}" aria-pressed="${draft.departmentId === id}"><span class="stack-sm"><strong>${Demo.esc(d.name)}</strong><span class="xsmall muted">${Demo.esc(d.desc)}</span></span></button>`;
+          })
+          .join('');
+        const docs = draft.departmentId ? Demo.doctorsOf(inst.id, draft.departmentId) : [];
+        document.getElementById('doc-hint').hidden = Boolean(draft.departmentId);
+        document.getElementById('doc-legend').textContent = draft.departmentId ? `${Demo.departments[draft.departmentId].name} 의료진 (${docs.length}명)` : '의료진';
+        docList.innerHTML = docs
+          .map(
+            (d) =>
+              `<button type="button" class="card selectable" data-doc="${d.id}" aria-pressed="${draft.doctorId === d.id}"><span class="doctor-card"><span class="avatar lg" aria-hidden="true">${Demo.esc(d.name[0])}</span><span><strong>${Demo.esc(d.name)} 의사</strong><small>${Demo.esc(Demo.departments[d.departmentId].name)} · ${Demo.esc(d.intro)} (예시 소개)</small></span></span></button>`,
+          )
+          .join('');
+        next.disabled = !draft.doctorId;
+      };
+      deptList.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-dept]');
+        if (!b) return;
+        draft.departmentId = b.dataset.dept;
+        draft.doctorId = null;
+        Demo.save();
+        render();
+      });
+      docList.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-doc]');
+        if (!b) return;
+        draft.doctorId = b.dataset.doc;
+        Demo.save();
+        render();
+      });
+      next.addEventListener('click', () => {
+        location.href = 'pt-230.html';
+      });
+      render();
+      Demo.emit('ACT-BK-02');
+    </script>
+  </body>
+</html>

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>비밀번호 재설정</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-040">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="pt-030.html" aria-label="로그인으로"><span class="ic ic-chevron-left" aria-hidden="true"></span></a></div>
+        <h1 class="appbar-title">비밀번호 재설정</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="이메일 입력">
+          <div class="p-body">
+            <h2 class="p-title">가입한 이메일을 알려 주세요</h2>
+            <label class="field" data-rid="UI-PT-040-01"><span class="label">이메일</span><input class="input" type="email" id="f-email" autocomplete="username" aria-describedby="email-error" /></label>
+            <p class="field-error" id="email-error" role="alert" hidden>이메일 형식을 확인해 주세요.</p>
+            <p class="small muted">가입한 주소가 맞으면 확인 번호를 보내 드려요.</p>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="send" data-rid="UI-PT-040-02">확인 번호 받기</button></div>
+        </section>
+
+        <section class="state" data-state="code" aria-label="새 비밀번호" hidden>
+          <div class="p-body">
+            <h2 class="p-title" data-focus tabindex="-1">새 비밀번호를 정해 주세요</h2>
+            <p class="p-lead">메일로 받은 확인 번호 6자리와 새 비밀번호를 입력해 주세요.</p>
+            <div class="stack" data-rid="UI-PT-040-03">
+              <label class="field"><span class="label">확인 번호</span><input class="input code" id="f-code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" /></label>
+              <label class="field"><span class="label">새 비밀번호</span><input class="input" type="password" id="f-pw" autocomplete="new-password" maxlength="64" aria-describedby="pw-hint" /><span class="hint" id="pw-hint">10자 이상, 영문·숫자·기호 중 두 가지 이상</span></label>
+            </div>
+            <p class="field-error" id="code-error" role="alert" hidden></p>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" id="change" data-rid="UI-PT-040-04">비밀번호 바꾸기</button></div>
+        </section>
+
+        <section class="state" data-state="done" aria-label="변경 완료" hidden>
+          <div class="p-body">
+            <div class="hero stack-sm" data-rid="UI-PT-040-05"><span class="badge good">변경 완료</span><h2 class="p-title" data-focus tabindex="-1">비밀번호를 바꿨어요</h2><p>새 비밀번호로 로그인해 주세요.</p></div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-030.html">로그인</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="처리 중" hidden>
+          <div class="p-body" aria-busy="true"><span class="sr-only" role="status">처리하는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div>
+        </section>
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body"><div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>비밀번호를 바꾸지 못했어요</h2><p>확인 번호가 맞지 않거나 시간이 지났어요. 번호를 다시 받아 주세요.</p></div></div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">번호 다시 받기</button></div>
+        </section>
+      </main>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav(null, true);
+      const $ = (id) => document.getElementById(id);
+      $('send').addEventListener('click', () => {
+        const ok = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test($('f-email').value.trim());
+        $('email-error').hidden = ok;
+        if (ok) Demo.show('code');
+      });
+      $('change').addEventListener('click', () => {
+        const pw = $('f-pw').value;
+        const kinds = [/[A-Za-z]/, /\d/, /[^A-Za-z\d]/].filter((r) => r.test(pw)).length;
+        const problem = !/^\d{6}$/.test($('f-code').value.trim()) ? '확인 번호 6자리를 입력해 주세요.' : pw.length < 10 || kinds < 2 ? '비밀번호는 10자 이상, 영문·숫자·기호 중 두 가지 이상이어야 해요.' : '';
+        $('code-error').hidden = !problem;
+        $('code-error').textContent = problem;
+        if (!problem) Demo.show('done');
+      });
+    </script>
+  </body>
+</html>

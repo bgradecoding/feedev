@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>내 예약</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body class="pt" data-screen="UI-PT-250">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="phone">
+      <header class="appbar">
+        <div class="appbar-side"><a class="icon-btn" href="#" aria-label="뒤로">‹</a></div>
+        <h1 class="appbar-title">내 예약</h1>
+        <div class="appbar-side"><button type="button" class="icon-btn" data-toggle="large-text" aria-pressed="false" aria-label="큰 글씨로 보기">가</button></div>
+      </header>
+
+      <main class="p-main" id="main" tabindex="-1">
+        <section class="state" data-state="normal" aria-label="기본">
+          <div class="p-body">
+            <h2 class="p-title">내 예약</h2>
+            <div class="row" id="filters" data-rid="UI-PT-250-01" role="group" aria-label="상태로 거르기"></div>
+            <div class="stack" id="cards" data-rid="UI-PT-250-02"></div>
+            <p class="small muted" id="none" hidden>이 상태의 예약이 없어요.</p>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-210.html">새로 예약 신청하기</a></div>
+        </section>
+
+        <section class="state" data-state="empty" aria-label="예약 없음" hidden>
+          <div class="p-body">
+            <div class="state-box empty">
+              <span class="sb-icon" aria-hidden="true">＋</span>
+              <h2>아직 신청한 예약이 없어요</h2>
+              <p>의료기관을 고르고 희망 일시를 내면 의료진이 확정해요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><a class="btn primary lg block" href="pt-210.html">예약 신청하기</a></div>
+        </section>
+
+        <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+          <div class="p-body" aria-busy="true">
+            <span class="sr-only" role="status">예약을 불러오는 중입니다</span>
+            <div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div>
+          </div>
+        </section>
+
+        <section class="state" data-state="error" aria-label="오류" hidden>
+          <div class="p-body">
+            <div class="state-box error" role="alert">
+              <span class="sb-icon" aria-hidden="true">!</span>
+              <h2>예약을 불러오지 못했어요</h2>
+              <p>인터넷 연결을 확인하고 다시 시도해 주세요.</p>
+            </div>
+          </div>
+          <div class="bottom-cta"><button type="button" class="btn primary lg block" data-state-link="normal">다시 시도</button></div>
+        </section>
+      </main>
+    </div>
+
+    <div class="dialog-backdrop" id="cancel-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="cancel-title">
+        <div class="dialog-head"><h2 id="cancel-title">취소할까요?</h2></div>
+        <p class="small" id="cancel-desc"></p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close>닫기</button>
+          <button type="button" class="btn danger primary" id="cancel-ok" data-close>취소하기</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountPatientNav('mine');
+      const FILTERS = [
+        ['all', '전체', () => true],
+        ['requested', '확정 대기', (r) => r.status === 'requested'],
+        ['confirmed', '확정', (r) => r.status === 'confirmed'],
+        ['closed', '종료', (r) => ['rejected', 'expired', 'cancelled'].includes(r.status)],
+      ];
+      let filter = 'all';
+      let cancelId = null;
+      const $ = (id) => document.getElementById(id);
+      const mine = () => Demo.state().requests.filter((r) => r.mine).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      const card = (r) => {
+        const { doctor, institution, department } = Demo.describe(r);
+        const st = Demo.STATUS[r.status];
+        const options = `<ol class="option-list">${r.options.map((o, i) => `<li class="option-item"><span class="option-rank" aria-hidden="true">${i + 1}</span><strong>${Demo.fmtOption(o)}</strong></li>`).join('')}</ol>`;
+        const body = {
+          requested: `<p class="small muted">의료진이 아래 희망 일시 중 하나로 확정해요. ${Demo.fmtStamp(r.respondBy)}까지 답이 없으면 만료돼요.</p>${options}`,
+          confirmed: `<h3 class="appt-when">${r.confirmed ? Demo.fmtOption(r.confirmed) : ''}</h3><p class="small muted">진료 시작 ${Demo.rules.cancelHours}시간 전까지 취소할 수 있어요.</p>`,
+          rejected: `<p class="small"><strong>거절 사유</strong> · ${Demo.esc(r.rejectReason ?? '')}</p>${options}`,
+          expired: `<p class="small muted">의료진의 응답 기한이 지나 신청이 만료됐어요.</p>${options}`,
+          cancelled: `<p class="small muted">취소한 예약이에요.</p>${options}`,
+        }[r.status];
+        const action = { requested: `<button type="button" class="btn danger small" data-cancel="${r.id}" data-open="cancel-dialog" data-rid="UI-PT-250-04">신청 취소</button>`, confirmed: `<button type="button" class="btn danger small" data-cancel="${r.id}" data-open="cancel-dialog" data-rid="UI-PT-250-04">예약 취소</button>` }[r.status] ?? `<button type="button" class="btn small" data-again="${r.id}" data-rid="UI-PT-250-05">다시 신청</button>`;
+        return `<article class="card stack-sm" aria-label="${Demo.esc(institution.name)} ${st.label}">
+          <div class="row-between"><span class="badge ${st.badge}">${st.label}</span><span class="xsmall muted">접수 번호 ${r.id}</span></div>
+          <strong>${Demo.esc(institution.name)}</strong>
+          <span class="small muted">${Demo.esc(department.name)} · ${Demo.esc(doctor.name)} 의사</span>
+          <div class="stack-sm" data-rid="UI-PT-250-03">${body}</div>
+          <div class="row">${action}</div>
+        </article>`;
+      };
+      const render = () => {
+        const all = mine();
+        $('filters').innerHTML = FILTERS.map(([key, label, test]) => `<button type="button" class="filter-chip" data-filter="${key}" aria-pressed="${filter === key}">${label} ${all.filter(test).length}</button>`).join('');
+        const shown = all.filter(FILTERS.find(([key]) => key === filter)[2]);
+        $('cards').innerHTML = shown.map(card).join('');
+        $('none').hidden = shown.length > 0;
+      };
+      $('filters').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-filter]');
+        if (!b) return;
+        filter = b.dataset.filter;
+        render();
+      });
+      $('cards').addEventListener('click', (e) => {
+        const cancel = e.target.closest('[data-cancel]');
+        if (cancel) {
+          cancelId = cancel.dataset.cancel;
+          const r = Demo.request(cancelId);
+          $('cancel-desc').textContent = r.status === 'confirmed' ? `${Demo.fmtOption(r.confirmed)} 예약을 취소해요. 취소하면 되돌릴 수 없어요.` : '확정 전인 신청을 취소해요. 취소하면 되돌릴 수 없어요.';
+        }
+        const again = e.target.closest('[data-again]');
+        if (again) {
+          const r = Demo.request(again.dataset.again);
+          const { doctor } = Demo.describe(r);
+          Demo.state().draft = { institutionId: doctor.institutionId, departmentId: doctor.departmentId, doctorId: doctor.id, options: [], memo: '' };
+          Demo.save();
+          location.href = 'pt-230.html';
+        }
+      });
+      $('cancel-ok').addEventListener('click', () => {
+        if (!cancelId) return;
+        Demo.emit('ACT-BK-06');
+        Demo.cancel(cancelId);
+        cancelId = null;
+        render();
+      });
+      render();
+      Demo.emit('ACT-BK-05');
+    </script>
+  </body>
+</html>

@@ -1,0 +1,196 @@
+/* 시연본 화면 공통 보정.
+   기기 틀(휴대폰, PC)은 검토 화면이 그리므로 화면 안에서는 틀을 그리지 않는다.
+   환자 화면은 한 벌로 휴대폰 폭과 PC 폭을 함께 지원한다. */
+html,
+body {
+  height: 100%;
+}
+body {
+  margin: 0;
+}
+.phone {
+  width: 100%;
+  max-width: none;
+  height: 100vh;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.app {
+  min-height: 100vh;
+}
+.pc-nav {
+  display: none;
+}
+.hero > .badge {
+  justify-self: start;
+}
+.option-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.option-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.option-rank {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: var(--mint);
+  color: var(--teal-strong);
+  font-weight: 800;
+  font-size: var(--fs-sm);
+}
+.option-item strong {
+  flex: 1;
+  font-variant-numeric: tabular-nums;
+}
+.inst-card {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  width: 100%;
+}
+.inst-card .row {
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.radio-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  cursor: pointer;
+}
+.radio-row:has(input:checked) {
+  border-color: var(--teal);
+  background: var(--mint);
+}
+.radio-row.is-disabled {
+  background: var(--surface-2);
+  cursor: not-allowed;
+  color: var(--muted);
+}
+.radio-row input {
+  margin-top: 4px;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--teal);
+}
+.radio-row strong {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+.detail-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.board-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.2fr) minmax(110px, 0.8fr) minmax(170px, 1.2fr) minmax(170px, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  padding: 14px 22px;
+  border-top: 1px solid var(--line-soft);
+}
+.board-head {
+  font-size: var(--fs-xs);
+  font-weight: 800;
+  color: var(--muted);
+  border-top: 0;
+  padding-block: 10px;
+  background: var(--surface-2);
+}
+
+/* PC 폭(환자 화면) */
+@media (min-width: 900px) {
+  .pc-nav {
+    display: block;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+    flex-shrink: 0;
+  }
+  .pc-nav-in {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 14px 24px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .pc-brand {
+    font-size: var(--fs-lg);
+    letter-spacing: -0.03em;
+    margin-right: 20px;
+  }
+  .pc-nav nav {
+    display: flex;
+    gap: 4px;
+    flex: 1;
+  }
+  .pc-nav nav a {
+    padding: 8px 14px;
+    border-radius: 9px;
+    text-decoration: none;
+    color: var(--ink-2);
+    font-weight: 750;
+  }
+  .pc-nav nav a[aria-current='page'] {
+    background: var(--mint);
+    color: var(--teal-strong);
+  }
+  .pc-user {
+    color: var(--muted);
+    font-size: var(--fs-sm);
+    font-weight: 700;
+  }
+  .phone > .appbar {
+    display: none;
+  }
+  .phone .p-body {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 36px 24px 24px;
+  }
+  .phone .bottom-cta {
+    width: 100%;
+    max-width: 760px;
+    margin: 0 auto;
+    padding: 12px 24px 32px;
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    background: none;
+    position: static;
+  }
+  .phone .bottom-cta .btn.block {
+    width: auto;
+    min-width: 220px;
+  }
+  .phone .slot-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .pc-two {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+}

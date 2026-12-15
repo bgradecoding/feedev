@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>사용자</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-AD-210">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="기본">
+            <div class="page-head">
+              <div><h1>사용자</h1><p class="page-desc" data-rid="UI-AD-210-06">계정 정보와 상태만 다룹니다. 이 화면을 조회한 사실도 감사 기록에 남습니다.</p></div>
+              <div class="page-actions"><a class="btn primary" href="ad-220.html" data-rid="UI-AD-210-07"><span class="ic ic-plus" aria-hidden="true"></span>의료진 등록</a></div>
+            </div>
+            <div class="alert good" id="done" role="status" hidden><span class="alert-icon" aria-hidden="true"><span class="ic ic-check-circle"></span></span><div><strong id="done-text"></strong></div></div>
+            <section class="panel" aria-label="사용자 목록">
+              <div class="panel-body stack-sm">
+                <div class="row" id="kinds" role="group" aria-label="사용자 구분" data-rid="UI-AD-210-01"></div>
+                <div class="filters" data-rid="UI-AD-210-02">
+                  <label class="field"><span class="label">검색</span><input class="input" type="search" id="q" placeholder="이름, 이메일" autocomplete="off" /></label>
+                  <label class="field"
+                    ><span class="label">계정 상태</span
+                    ><select class="select" id="status">
+                      <option value="">전체</option>
+                      <option value="active">사용</option>
+                      <option value="suspended">정지</option>
+                    </select></label
+                  >
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table class="table">
+                  <thead id="head"></thead>
+                  <tbody id="rows" data-rid="UI-AD-210-03"></tbody>
+                </table>
+              </div>
+              <div class="panel-body" id="none" hidden><div class="state-box empty"><span class="sb-icon" aria-hidden="true"><span class="ic ic-search"></span></span><h2>조건에 맞는 사용자가 없습니다</h2><p>검색어나 계정 상태를 바꿔 보십시오.</p></div></div>
+            </section>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>사용자</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>사용자</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-exclaim"></span></span><h2>사용자를 불러오지 못했습니다</h2><p>잠시 뒤에 다시 시도하십시오.</p><button type="button" class="btn primary" data-state-link="normal">다시 시도</button></div>
+          </section>
+
+          <section class="state" data-state="denied" aria-label="권한 없음" hidden>
+            <div class="page-head"><div><h1>사용자</h1></div></div>
+            <div class="state-box denied" role="alert"><span class="sb-icon" aria-hidden="true"><span class="ic ic-lock"></span></span><h2>이 화면을 볼 권한이 없습니다</h2><p>관리자 역할이 있는 계정만 볼 수 있습니다.</p></div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div class="dialog-backdrop" id="status-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="sd-title">
+        <div class="dialog-head"><h2 id="sd-title"></h2><p id="sd-desc"></p></div>
+        <label class="field"><span class="label">사유<span class="req" aria-hidden="true">*</span></span><input class="input" id="sd-reason" maxlength="100" data-focus aria-describedby="sd-error" /></label>
+        <p class="field-error" id="sd-error" role="alert" hidden>사유를 입력하십시오. 감사 기록에 남습니다.</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close>닫기</button>
+          <button type="button" class="btn primary" id="sd-ok"></button>
+        </div>
+      </div>
+    </div>
+
+    <div class="dialog-backdrop" id="mfa-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="md-title">
+        <div class="dialog-head"><h2 id="md-title">추가 인증을 초기화합니까?</h2><p id="md-desc"></p></div>
+        <div class="dialog-actions">
+          <button type="button" class="btn" data-close data-focus>닫기</button>
+          <button type="button" class="btn primary" id="md-ok" data-close>초기화</button>
+        </div>
+      </div>
+    </div>
+
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountAdminShell('users');
+      const $ = (id) => document.getElementById(id);
+      const KINDS = [['patient', '환자'], ['staff', '의료진'], ['admin', '관리자']];
+      let kind = 'staff';
+      let targetId = null;
+      const find = (id) => Demo.users(kind).find((u) => u.id === id);
+      const done = (text) => {
+        $('done-text').textContent = text;
+        $('done').hidden = false;
+      };
+      const render = () => {
+        $('kinds').innerHTML = KINDS.map(([key, label]) => `<button type="button" class="filter-chip" data-kind="${key}" aria-pressed="${kind === key}">${label} ${Demo.users(key).filter((u) => !u.removed).length}</button>`).join('');
+        const staffLike = kind !== 'patient';
+        $('head').innerHTML = `<tr><th scope="col">이름</th><th scope="col">이메일</th>${kind === 'staff' ? '<th scope="col">소속 · 진료과목</th>' : ''}${kind === 'patient' ? '<th scope="col">가입일</th>' : ''}<th scope="col">계정 상태</th>${staffLike ? '<th scope="col">추가 인증</th>' : ''}<th scope="col">최근 로그인</th><th scope="col"><span class="sr-only">동작</span></th></tr>`;
+        const key = $('q').value.trim();
+        const status = $('status').value;
+        const hit = Demo.users(kind).filter((u) => !u.removed && `${u.name} ${u.email}`.includes(key) && (!status || u.status === status));
+        $('rows').innerHTML = hit
+          .map((u) => {
+            const me = u.id === Demo.ADMIN_ME.id;
+            const active = u.status === 'active';
+            const where = kind === 'staff' ? `<td>${Demo.esc(Demo.institution(u.institutionId)?.name ?? '')}<div class="xsmall muted">${Demo.esc(Demo.departments[u.departmentId]?.name ?? '')}</div></td>` : '';
+            const joined = kind === 'patient' ? `<td class="nowrap">${u.joined}</td>` : '';
+            const mfa = staffLike ? `<td><span class="badge ${u.mfa ? '' : 'warn'}">${u.mfa ? '등록' : '미등록'}</span></td>` : '';
+            const actions = me
+              ? '<span class="xsmall muted">내 계정은 정지할 수 없습니다</span>'
+              : `<button type="button" class="btn small ${active ? 'danger' : ''}" data-status="${u.id}" data-open="status-dialog" data-rid="UI-AD-210-04">${active ? '정지' : '정지 해제'}</button>${staffLike && u.mfa ? `<button type="button" class="btn ghost small" data-mfa="${u.id}" data-open="mfa-dialog" data-rid="UI-AD-210-05">추가 인증 초기화</button>` : ''}`;
+            return `<tr><td><strong>${Demo.esc(u.name)}</strong>${me ? ' <span class="badge info">나</span>' : ''}</td><td>${Demo.esc(u.email)}</td>${where}${joined}<td><span class="badge ${active ? 'good' : 'danger'}">${active ? '사용' : '정지'}</span></td>${mfa}<td class="nowrap">${Demo.esc(u.lastLogin)}</td><td class="t-actions"><span class="row">${actions}</span></td></tr>`;
+          })
+          .join('');
+        $('none').hidden = hit.length > 0;
+      };
+      $('kinds').addEventListener('click', (e) => {
+        const b = e.target.closest('[data-kind]');
+        if (!b) return;
+        kind = b.dataset.kind;
+        $('done').hidden = true;
+        Demo.emit('ACT-AD-02');
+        render();
+      });
+      $('q').addEventListener('input', render);
+      $('status').addEventListener('change', render);
+      $('rows').addEventListener('click', (e) => {
+        const s = e.target.closest('[data-status]');
+        const m = e.target.closest('[data-mfa]');
+        if (s) {
+          targetId = s.dataset.status;
+          const u = find(targetId);
+          const active = u.status === 'active';
+          $('sd-title').textContent = active ? `${u.name} 계정을 정지합니까?` : `${u.name} 계정의 정지를 풉니까?`;
+          $('sd-desc').textContent = active ? '정지하면 바로 로그인할 수 없고, 로그인 중이면 로그아웃됩니다. 예약과 기록은 그대로 남습니다.' : '정지를 풀면 다시 로그인할 수 있습니다.';
+          $('sd-ok').textContent = active ? '정지' : '정지 해제';
+          $('sd-reason').value = '';
+          $('sd-error').hidden = true;
+        }
+        if (m) {
+          targetId = m.dataset.mfa;
+          $('md-desc').textContent = `${find(targetId).name} 계정의 추가 인증 등록을 지웁니다. 다음 로그인 때 다시 등록해야 합니다.`;
+        }
+      });
+      $('sd-ok').addEventListener('click', () => {
+        const reason = $('sd-reason').value.trim();
+        $('sd-error').hidden = !!reason;
+        if (!reason) return $('sd-reason').focus();
+        const u = find(targetId);
+        const next = u.status === 'active' ? 'suspended' : 'active';
+        Demo.emit('ACT-AD-03');
+        Demo.patchUser(targetId, { status: next });
+        $('status-dialog').querySelector('[data-close]').click();
+        render();
+        done(next === 'suspended' ? `${u.name} 계정을 정지했습니다.` : `${u.name} 계정의 정지를 풀었습니다.`);
+      });
+      $('md-ok').addEventListener('click', () => {
+        const u = find(targetId);
+        Demo.emit('ACT-AD-05');
+        Demo.patchUser(targetId, { mfa: false });
+        render();
+        done(`${u.name} 계정의 추가 인증을 초기화했습니다.`);
+      });
+      render();
+      Demo.emit('ACT-AD-02');
+    </script>
+  </body>
+</html>

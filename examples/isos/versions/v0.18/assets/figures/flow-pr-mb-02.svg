@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 518" width="1000" height="518" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="의료진 첫 로그인에서 현황판까지 흐름">
+<title>의료진 첫 로그인에서 현황판까지 흐름</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="518" fill="#ffffff"/>
+<rect x="24" y="14" width="472" height="490" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="36" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">의료진</text>
+<rect x="504" y="14" width="472" height="490" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="516" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">시스템</text>
+<rect x="580" y="50" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="740" y="80.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">1. 등록된 의료진에게 비밀번호 설정</text>
+<text x="740" y="95.5" text-anchor="middle" font-size="11" fill="#5f6d79">안내 메일 발송</text>
+<rect x="100" y="142" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="260" y="165.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">2. 첫 로그인. 비밀번호 설정, 추가</text>
+<text x="260" y="180.5" text-anchor="middle" font-size="11" fill="#5f6d79">인증 등록</text>
+<text x="260" y="194.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-010</text>
+<polyline points="740,116 740,129 260,129 260,142" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="100" y="234" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="260" y="264.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">3. 로그인, 추가 인증</text>
+<text x="260" y="279.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-010</text>
+<polyline points="260,208 260,234" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="100" y="326" width="320" height="66" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="260" y="356.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">4. 여러 기관 소속이면 기관 선택</text>
+<text x="260" y="371.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-010 · 선택 단계</text>
+<polyline points="260,300 260,326" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="100" y="418" width="320" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="260" y="448.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">5. 비밀번호 재설정</text>
+<text x="260" y="463.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-020 · 예외 단계</text>
+<polyline points="260,392 260,418" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+</svg>

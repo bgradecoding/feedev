@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 380" width="1000" height="380" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="요청의 권한 확인 순서">
+<title>요청의 권한 확인 순서</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="380" fill="#ffffff"/>
+<rect x="30" y="24" width="200" height="64" rx="6" fill="#f3f5f7" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="130" y="53.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">사용자 브라우저</text>
+<text x="130" y="68.5" text-anchor="middle" font-size="11" fill="#5f6d79">로그인 뒤 받은 토큰으로 요청</text>
+<rect x="270" y="24" width="200" height="64" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="370" y="46.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">AWS WAF</text>
+<text x="370" y="61.5" text-anchor="middle" font-size="11" fill="#5f6d79">요청 수 제한</text>
+<text x="370" y="75.5" text-anchor="middle" font-size="11" fill="#5f6d79">IP 허용 목록 규칙 자리</text>
+<polyline points="230,56 270,56" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="510" y="24" width="200" height="64" rx="6" fill="#fff5ea" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="610" y="46.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">Amazon API Gateway</text>
+<text x="610" y="61.5" text-anchor="middle" font-size="11" fill="#5f6d79">토큰 확인</text>
+<text x="610" y="75.5" text-anchor="middle" font-size="11" fill="#5f6d79">경로별 권한 범위 확인</text>
+<polyline points="470,56 510,56" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="750" y="24" width="200" height="64" rx="6" fill="#eef4fb" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="850" y="46.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">내부 ALB</text>
+<text x="850" y="61.5" text-anchor="middle" font-size="11" fill="#5f6d79">API Gateway에서 온</text>
+<text x="850" y="75.5" text-anchor="middle" font-size="11" fill="#5f6d79">요청만 받음</text>
+<polyline points="710,56 750,56" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<polyline points="850,88 850,112 226,112 226,168" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="20" y="134" width="960" height="114" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="32" y="152" font-size="11.5" font-weight="600" fill="#5f6d79">백엔드 서비스의 확인 순서</text>
+<rect x="40" y="168" width="205" height="64" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="142.5" y="190.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">1. 토큰 재검증</text>
+<text x="142.5" y="205.5" text-anchor="middle" font-size="11" fill="#5f6d79">서명, 만료, 로그인 종류</text>
+<text x="142.5" y="219.5" text-anchor="middle" font-size="11" fill="#5f6d79">계정 상태, 미사용 시간</text>
+<rect x="275" y="168" width="205" height="64" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="377.5" y="197.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">2. 역할 확인</text>
+<text x="377.5" y="212.5" text-anchor="middle" font-size="11" fill="#5f6d79">환자, 의료진, 관리자</text>
+<polyline points="245,200 275,200" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="510" y="168" width="205" height="64" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="612.5" y="197.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">3. 대상 확인</text>
+<text x="612.5" y="212.5" text-anchor="middle" font-size="11" fill="#5f6d79">본인, 담당, 소속 기관</text>
+<polyline points="480,200 510,200" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="745" y="168" width="205" height="64" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="847.5" y="190.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">4. 처리와 기록</text>
+<text x="847.5" y="205.5" text-anchor="middle" font-size="11" fill="#5f6d79">업무 처리</text>
+<text x="847.5" y="219.5" text-anchor="middle" font-size="11" fill="#5f6d79">감사 기록 저장</text>
+<polyline points="715,200 745,200" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="40" y="300" width="675" height="56" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="377.5" y="325.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">거부</text>
+<text x="377.5" y="340.5" text-anchor="middle" font-size="11" fill="#5f6d79">요청을 처리하지 않음. 권한 검사에 걸린 요청은 감사 기록에 남김</text>
+<polyline points="142,232 142,300" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<polyline points="377,232 377,300" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<polyline points="612,232 612,300" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="318" y="261" width="118" height="15" fill="#ffffff"/><text x="377" y="272" text-anchor="middle" font-size="11" fill="#5f6d79">조건에 맞지 않으면</text>
+<rect x="745" y="300" width="205" height="56" rx="6" fill="#f1eefa" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="847.5" y="325.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">데이터베이스</text>
+<text x="847.5" y="340.5" text-anchor="middle" font-size="11" fill="#5f6d79">Amazon RDS for PostgreSQL</text>
+<polyline points="847,232 847,300" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+</svg>

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>진료기록</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-MD-220">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <div class="app">
+      <aside class="sidebar"></aside>
+      <div class="workspace">
+        <header class="topbar"></header>
+        <main class="main" id="main" tabindex="-1">
+          <section class="state" data-state="normal" aria-label="작성">
+            <div class="page-head">
+              <div><a class="btn small" href="md-210.html">← 진료실</a><h1>진료기록</h1><p class="page-desc" data-bind="who" data-rid="UI-MD-220-01"></p></div>
+              <div class="page-actions row" data-rid="UI-MD-220-09"><a class="btn" href="md-230.html">처방 작성</a><a class="btn" href="md-250.html">결제 요청</a></div>
+            </div>
+            <div class="alert good" id="saved" role="status" hidden><span class="alert-icon" aria-hidden="true">✓</span><div><strong>임시 저장했습니다. 확정해야 기록이 완성됩니다.</strong></div></div>
+            <div class="detail-grid">
+              <section class="panel" aria-label="기록 작성">
+                <div class="panel-head"><div><h2>기록</h2></div><span class="badge warn">작성 중</span></div>
+                <div class="panel-body stack">
+                  <div class="stack" data-rid="UI-MD-220-02">
+                    <label class="field"><span class="label">주호소<span class="req" aria-hidden="true">*</span></span><input class="input" id="f-complaint" maxlength="200" /><span class="hint">200자까지</span></label>
+                    <label class="field"><span class="label">소견·진단<span class="req" aria-hidden="true">*</span></span><textarea class="textarea" id="f-finding" rows="3" maxlength="2000"></textarea><span class="hint">2,000자까지</span></label>
+                    <label class="field"><span class="label">계획·안내</span><textarea class="textarea" id="f-plan" rows="3" maxlength="2000"></textarea><span class="hint">2,000자까지</span></label>
+                  </div>
+                  <p class="field-error" id="form-error" role="alert" hidden>주호소와 소견·진단을 입력하십시오.</p>
+                  <div class="row"><button type="button" class="btn" id="save" data-rid="UI-MD-220-03">임시 저장</button><button type="button" class="btn primary" id="finalize" data-rid="UI-MD-220-04">확정</button></div>
+                </div>
+              </section>
+              <section class="panel" aria-label="변경 이력"><div class="panel-head"><div><h2>변경 이력</h2><p>작성, 확정, 수정, 삭제 표시가 차례로 남습니다.</p></div></div><div class="panel-body"><ul class="log-list" data-log data-rid="UI-MD-220-08"></ul></div></section>
+            </div>
+          </section>
+
+          <section class="state" data-state="final" aria-label="확정됨" hidden>
+            <div class="page-head">
+              <div><a class="btn small" href="md-210.html">← 진료실</a><h1>진료기록</h1><p class="page-desc" data-bind="who"></p></div>
+              <div class="page-actions row"><a class="btn" href="md-230.html">처방 작성</a><a class="btn" href="md-250.html">결제 요청</a></div>
+            </div>
+            <div class="detail-grid">
+              <section class="panel" aria-label="확정된 기록">
+                <div class="panel-head"><div><h2 data-focus tabindex="-1">기록</h2><p id="final-line"></p></div><span class="badge good">확정</span></div>
+                <div class="panel-body stack">
+                  <dl class="kv" id="view" data-rid="UI-MD-220-05"></dl>
+                  <div class="row"><button type="button" class="btn" data-state-link="amend" data-rid="UI-MD-220-06">수정</button><button type="button" class="btn danger" data-open="delete-dialog" data-rid="UI-MD-220-07">삭제</button></div>
+                </div>
+              </section>
+              <section class="panel" aria-label="변경 이력"><div class="panel-head"><div><h2>변경 이력</h2><p>작성, 확정, 수정, 삭제 표시가 차례로 남습니다.</p></div></div><div class="panel-body"><ul class="log-list" data-log></ul></div></section>
+            </div>
+          </section>
+
+          <section class="state" data-state="amend" aria-label="수정" hidden>
+            <div class="page-head">
+              <div><a class="btn small" href="md-210.html">← 진료실</a><h1>진료기록 수정</h1><p class="page-desc" data-bind="who"></p></div>
+              
+            </div>
+            <section class="panel" aria-label="기록 수정" style="max-width: 760px">
+              <div class="panel-body stack">
+                <p class="small muted">고치기 전 내용은 변경 이력에 그대로 남습니다.</p>
+                <div class="stack">
+                  <label class="field"><span class="label">주호소<span class="req" aria-hidden="true">*</span></span><input class="input" id="a-complaint" maxlength="200" /><span class="hint">200자까지</span></label>
+                    <label class="field"><span class="label">소견·진단<span class="req" aria-hidden="true">*</span></span><textarea class="textarea" id="a-finding" rows="3" maxlength="2000"></textarea><span class="hint">2,000자까지</span></label>
+                    <label class="field"><span class="label">계획·안내</span><textarea class="textarea" id="a-plan" rows="3" maxlength="2000"></textarea><span class="hint">2,000자까지</span></label>
+                </div>
+                <label class="field" data-rid="UI-MD-220-10"><span class="label">수정 사유<span class="req" aria-hidden="true">*</span></span><input class="input" id="a-reason" maxlength="100" /></label>
+                <p class="field-error" id="amend-error" role="alert" hidden>주호소, 소견·진단, 수정 사유를 입력하십시오.</p>
+                <div class="row"><button type="button" class="btn primary" id="amend-save" data-rid="UI-MD-220-11">수정 저장</button><button type="button" class="btn" data-state-link="final">취소</button></div>
+              </div>
+            </section>
+          </section>
+
+          <section class="state" data-state="deleted" aria-label="삭제 표시됨" hidden>
+            <div class="page-head">
+              <div><a class="btn small" href="md-210.html">← 진료실</a><h1>진료기록</h1><p class="page-desc" data-bind="who"></p></div>
+              
+            </div>
+            <div class="detail-grid">
+              <section class="panel" aria-label="삭제 표시된 기록">
+                <div class="panel-body stack" data-rid="UI-MD-220-12">
+                  <span class="badge danger">삭제 표시</span>
+                  <h2 data-focus tabindex="-1">삭제 표시한 기록입니다</h2>
+                  <p class="small muted">내용과 변경 이력은 보존됩니다. 목록에는 삭제 표시와 함께 나옵니다.</p>
+                  <dl class="kv" id="deleted-view"></dl>
+                </div>
+              </section>
+              <section class="panel" aria-label="변경 이력"><div class="panel-head"><div><h2>변경 이력</h2><p>작성, 확정, 수정, 삭제 표시가 차례로 남습니다.</p></div></div><div class="panel-body"><ul class="log-list" data-log></ul></div></section>
+            </div>
+          </section>
+
+          <section class="state" data-state="loading" aria-label="불러오는 중" hidden>
+            <div class="page-head"><div><h1>진료기록</h1></div></div>
+            <div class="panel" aria-busy="true"><div class="panel-body"><span class="sr-only" role="status">불러오는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span><span class="sk block"></span></div></div></div>
+          </section>
+          <section class="state" data-state="error" aria-label="오류" hidden>
+            <div class="page-head"><div><h1>진료기록</h1></div></div>
+            <div class="state-box error" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>진료기록을 저장하지 못했습니다</h2><p>입력한 내용은 그대로 있습니다. 잠시 뒤에 다시 저장하십시오.</p><button type="button" class="btn primary" data-state-link="auto">돌아가기</button></div>
+          </section>
+          <section class="state" data-state="denied" aria-label="권한 없음" hidden>
+            <div class="page-head"><div><h1>진료기록</h1></div></div>
+            <div class="state-box denied" role="alert"><span class="sb-icon" aria-hidden="true">!</span><h2>이 화면을 볼 권한이 없습니다</h2><p>본인이 진료한 건의 기록만 작성하고 볼 수 있습니다.</p></div>
+          </section>
+        </main>
+      </div>
+    </div>
+    <div class="dialog-backdrop" id="delete-dialog" hidden>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="delete-dialog-title">
+        <div class="dialog-head"><h2 id="delete-dialog-title">기록을 삭제 표시합니까?</h2><p>기록을 지우지 않고 삭제 표시만 합니다. 내용과 변경 이력은 보존됩니다.</p></div>
+        <label class="field"><span class="label">사유<span class="req" aria-hidden="true">*</span></span><input class="input" id="delete-dialog-reason" maxlength="100" data-focus aria-describedby="delete-dialog-error" /></label>
+        <p class="field-error" id="delete-dialog-error" role="alert" hidden>사유를 입력하십시오. 변경 이력에 남습니다.</p>
+        <div class="dialog-actions"><button type="button" class="btn" data-close>닫기</button><button type="button" class="btn primary" id="delete-dialog-ok">삭제 표시</button></div>
+      </div>
+    </div>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      Demo.mountStaffShell('records');
+      const $ = (id) => document.getElementById(id);
+      const r = Demo.visitRequest();
+      const v = Demo.visit();
+      const who = `${r.patient.name} · ${r.patient.age}세 · ${r.patient.sex} · ${Demo.fmtOption(r.confirmed)} 진료 · ${v.mode === 'audio' ? '음성' : '화상'}`;
+      for (const el of document.querySelectorAll('[data-bind="who"]')) el.textContent = who;
+      const kv = (rows) => rows.map(([k, x]) => `<dt>${k}</dt><dd>${Demo.esc(x)}</dd>`).join('');
+      const logHtml = (kind) => Demo.logOf(kind).map((l) => `<li><strong>${Demo.esc(l.what)}</strong><span class="small muted">${Demo.esc(l.at)} · ${Demo.esc(l.who)}${l.reason ? ` · 사유: ${Demo.esc(l.reason)}` : ''}</span></li>`).join('') || '<li class="small muted">아직 기록이 없습니다.</li>';
+      const read = (p) => ({ complaint: $(`${p}complaint`).value.trim(), finding: $(`${p}finding`).value.trim(), plan: $(`${p}plan`).value.trim() });
+      const fill = (p, f) => { $(`${p}complaint`).value = f?.complaint ?? ''; $(`${p}finding`).value = f?.finding ?? ''; $(`${p}plan`).value = f?.plan ?? ''; };
+      const render = () => {
+        const rec = Demo.after().record;
+        for (const el of document.querySelectorAll('[data-log]')) el.innerHTML = logHtml('record');
+        if (!rec) return;
+        const rows = kv([['주호소', rec.fields.complaint], ['소견·진단', rec.fields.finding], ['계획·안내', rec.fields.plan || '없음']]);
+        $('view').innerHTML = rows;
+        $('deleted-view').innerHTML = rows;
+        const last = rec.log.find((l) => l.what === '확정' || l.what === '수정');
+        $('final-line').textContent = last ? `${last.what} ${last.at} · ${last.who}` : '';
+        fill('f-', rec.fields);
+        fill('a-', rec.fields);
+      };
+      $('save').addEventListener('click', () => {
+        Demo.emit('ACT-CL-02');
+        Demo.saveRecord(read('f-'), '임시 저장');
+        $('saved').hidden = false;
+        render();
+      });
+      $('finalize').addEventListener('click', () => {
+        const f = read('f-');
+        const bad = !f.complaint || !f.finding;
+        $('form-error').hidden = !bad;
+        if (bad) return;
+        Demo.emit('ACT-CL-03');
+        Demo.saveRecord(f, '확정');
+        render();
+        Demo.show('final');
+      });
+      $('amend-save').addEventListener('click', () => {
+        const f = read('a-');
+        const reason = $('a-reason').value.trim();
+        const bad = !f.complaint || !f.finding || !reason;
+        $('amend-error').hidden = !bad;
+        if (bad) return;
+        Demo.emit('ACT-CL-04');
+        Demo.saveRecord(f, '수정', reason);
+        $('a-reason').value = '';
+        render();
+        Demo.show('final');
+      });
+      $('delete-dialog-ok').addEventListener('click', () => {
+        const reason = $('delete-dialog-reason').value.trim();
+        $('delete-dialog-error').hidden = !!reason;
+        if (!reason) return $('delete-dialog-reason').focus();
+        Demo.emit('ACT-CL-05');
+        Demo.saveRecord(null, '삭제 표시', reason);
+        $('delete-dialog').querySelector('[data-close]').click();
+        render();
+        Demo.show('deleted');
+      });
+      render();
+      Demo.autoState(() => ({ final: 'final', deleted: 'deleted' })[Demo.after().record?.status] ?? null);
+      Demo.emit('ACT-CL-01');
+    </script>
+  </body>
+</html>

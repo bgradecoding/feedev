@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1162" width="1000" height="1162" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="예약 신청에서 확정까지 흐름">
+<title>예약 신청에서 확정까지 흐름</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="1162" fill="#ffffff"/>
+<rect x="24" y="14" width="312" height="1134" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="36" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">환자</text>
+<rect x="344" y="14" width="312" height="1134" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="356" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">의료진</text>
+<rect x="664" y="14" width="312" height="1134" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="676" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">시스템</text>
+<rect x="42" y="50" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="80.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">1. 참여 의료기관 선택</text>
+<text x="180" y="95.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-210</text>
+<rect x="42" y="142" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="172.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">2. 진료과목과 의료진 선택</text>
+<text x="180" y="187.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-220</text>
+<polyline points="180,116 180,142" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="234" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="264.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">3. 희망 일시 입력</text>
+<text x="180" y="279.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-230</text>
+<polyline points="180,208 180,234" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="326" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="356.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">4. 신청 내용 확인 후 신청</text>
+<text x="180" y="371.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-240</text>
+<polyline points="180,300 180,326" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="682" y="418" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="448.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">5. 환자에게 신청 접수 메일,</text>
+<text x="820" y="463.5" text-anchor="middle" font-size="11" fill="#5f6d79">의료진에게 새 신청 알림 메일 발송</text>
+<polyline points="180,392 180,405 820,405 820,418" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="510" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="540.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">6. 예약 현황판에서 새 신청 확인</text>
+<text x="500" y="555.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-110</text>
+<polyline points="820,484 820,497 500,497 500,510" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="362" y="602" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="625.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">7. 신청 상세 확인 후 확정 또는</text>
+<text x="500" y="640.5" text-anchor="middle" font-size="11" fill="#5f6d79">거절</text>
+<text x="500" y="654.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-MD-120</text>
+<polyline points="500,576 500,602" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="682" y="694" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="731.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">8. 확정 또는 거절 메일 발송</text>
+<polyline points="500,668 500,681 820,681 820,694" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="42" y="786" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="816.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">9. 내 예약에서 결과 확인</text>
+<text x="180" y="831.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-250</text>
+<polyline points="820,760 820,773 180,773 180,786" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="682" y="878" width="276" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="901.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">10. 응답 기한이 지난 신청 만료</text>
+<text x="820" y="916.5" text-anchor="middle" font-size="11" fill="#5f6d79">처리</text>
+<text x="820" y="930.5" text-anchor="middle" font-size="11" fill="#5f6d79">예외 단계</text>
+<polyline points="180,852 180,865 820,865 820,878" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="42" y="970" width="276" height="66" rx="6" fill="#f6f6f6" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="180" y="1000.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">11. 신청 또는 확정 예약 취소</text>
+<text x="180" y="1015.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-PT-250 · 예외 단계</text>
+<polyline points="820,944 820,957 180,957 180,970" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="682" y="1062" width="276" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="820" y="1092.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">12. 확정된 예약의 진료 전에</text>
+<text x="820" y="1107.5" text-anchor="middle" font-size="11" fill="#5f6d79">리마인더 메일 발송</text>
+<polyline points="180,1036 180,1049 820,1049 820,1062" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+</svg>

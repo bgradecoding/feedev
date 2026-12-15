@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 610" width="1000" height="610" font-family="-apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', sans-serif" role="img" aria-label="계정과 기록 관리 흐름">
+<title>계정과 기록 관리 흐름</title>
+<defs>
+<marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#1f2a35"/></marker>
+<marker id="tail" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#1f2a35"/></marker>
+</defs>
+<rect x="0" y="0" width="1000" height="610" fill="#ffffff"/>
+<rect x="24" y="14" width="952" height="582" rx="8" fill="none" stroke="#93a1ae" stroke-width="1.1" stroke-dasharray="5 4"/>
+<text x="36" y="32" font-size="11.5" font-weight="600" fill="#5f6d79">관리자</text>
+<rect x="340" y="50" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="80.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">1. 처리할 일 확인</text>
+<text x="500" y="95.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-100</text>
+<rect x="340" y="142" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="172.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">2. 사용자 조회, 계정 정지와 해제</text>
+<text x="500" y="187.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-210</text>
+<polyline points="500,116 500,142" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="340" y="234" width="320" height="66" rx="6" fill="#ffffff" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="264.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">3. 추가 인증 초기화</text>
+<text x="500" y="279.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-210 · 선택 단계</text>
+<polyline points="500,208 500,234" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="340" y="326" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="349.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">4. 역할별 권한 확인, 관리자 추가와</text>
+<text x="500" y="364.5" text-anchor="middle" font-size="11" fill="#5f6d79">역할 회수</text>
+<text x="500" y="378.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-410</text>
+<polyline points="500,300 500,326" fill="none" stroke="#1f2a35" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#head)"/>
+<rect x="340" y="418" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="448.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">5. 감사 기록 조회, 내보내기</text>
+<text x="500" y="463.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-510</text>
+<polyline points="500,392 500,418" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+<rect x="340" y="510" width="320" height="66" rx="6" fill="#eaf4ee" stroke="#5b6b7a" stroke-width="1.2"/>
+<text x="500" y="540.5" text-anchor="middle" font-size="13" font-weight="600" fill="#1f2a35">6. 접속 기록 조회</text>
+<text x="500" y="555.5" text-anchor="middle" font-size="11" fill="#5f6d79">화면 UI-AD-520</text>
+<polyline points="500,484 500,510" fill="none" stroke="#1f2a35" stroke-width="1.3" marker-end="url(#head)"/>
+</svg>

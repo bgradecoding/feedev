@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>의료진 로그인</title>
+    <link rel="stylesheet" href="../assets/isos.css" />
+    <link rel="stylesheet" href="../assets/review.css" />
+  </head>
+  <body data-screen="UI-MD-010">
+    <a class="skip" href="#main">본문으로 건너뛰기</a>
+    <main class="auth-wrap" id="main" tabindex="-1">
+      <div class="auth-card">
+        <div class="auth-brand"><span class="brand-mark" aria-hidden="true"><span class="ic ic-cross"></span></span><div class="brand-text"><strong>비대면진료</strong><small>의료진</small></div></div>
+        <section class="state" data-state="normal" aria-label="로그인"><div class="panel"><div class="panel-body stack">
+          <h1>의료진 로그인</h1>
+          <div class="stack" data-rid="UI-MD-010-01">
+            <label class="field"><span class="label">이메일</span><input class="input" type="email" autocomplete="username" value="p1@clinic.example" /></label>
+            <label class="field"><span class="label">비밀번호</span><input class="input" type="password" autocomplete="current-password" /></label>
+          </div>
+          <button type="button" class="btn primary block" data-state-link="mfa" data-rid="UI-MD-010-02">로그인</button>
+          <div class="row-between"><a class="link-btn" href="md-020.html" data-rid="UI-MD-010-09">비밀번호를 잊었습니다</a></div>
+        </div></div></section>
+        <section class="state" data-state="mfa" aria-label="추가 인증" hidden><div class="panel"><div class="panel-body stack">
+          <h1 data-focus tabindex="-1">추가 인증</h1>
+          <p class="small">인증 앱에 표시된 6자리 번호를 입력하십시오.</p>
+          <label class="field" data-rid="UI-MD-010-03"><span class="label">인증 번호</span><input class="input code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" value="123456" /></label>
+          <button type="button" class="btn primary block" id="mfa-ok" data-rid="UI-MD-010-04">확인</button>
+        </div></div></section>
+        <section class="state" data-state="first" aria-label="첫 로그인 설정" hidden><div class="panel"><div class="panel-body stack">
+          <h1 data-focus tabindex="-1">처음 로그인할 때 설정</h1>
+          <p class="small">안내 메일의 임시 비밀번호로 들어온 뒤, 쓸 비밀번호를 정하고 추가 인증을 등록합니다.</p>
+          <div class="stack" data-rid="UI-MD-010-05">
+            <label class="field"><span class="label">새 비밀번호</span><input class="input" type="password" id="f-pw" autocomplete="new-password" maxlength="64" aria-describedby="pw-hint" /><span class="hint" id="pw-hint">10자 이상, 영문·숫자·기호 중 두 가지 이상</span></label>
+          </div>
+          <div class="info-box stack-sm" data-rid="UI-MD-010-06">
+            <strong>추가 인증 등록</strong>
+            <p class="small">인증 앱으로 아래 그림을 읽은 뒤, 앱에 표시된 번호를 입력하십시오. 그림을 읽을 수 없으면 글자 키를 인증 앱에 넣으십시오.</p>
+            <div class="photo-view" role="img" aria-label="인증 앱 등록용 그림 자리">등록용 그림 자리</div>
+            <div class="row"><span class="small">글자 키</span><code class="mfa-key" id="mfa-key">JBSW Y3DP EHPK 3PXP</code><button type="button" class="btn small" id="copy-key">키 복사</button></div>
+            <label class="field"><span class="label">인증 번호</span><input class="input code" id="f-code" autocomplete="one-time-code" inputmode="numeric" maxlength="6" /></label>
+          </div>
+          <p class="field-error" id="first-error" role="alert" hidden></p>
+          <button type="button" class="btn primary block" id="first-ok">설정 마치기</button>
+        </div></div></section>
+        <section class="state" data-state="pick" aria-label="기관 선택" hidden><div class="panel"><div class="panel-body stack">
+          <h1 data-focus tabindex="-1">어느 기관에서 진료합니까?</h1>
+          <p class="small">여러 기관에 소속돼 있습니다. 고른 기관의 신청과 예약만 보입니다.</p>
+          <div class="stack-sm" id="insts" data-rid="UI-MD-010-07"></div>
+        </div></div></section>
+        <section class="state" data-state="failed" aria-label="로그인 실패" hidden><div class="panel"><div class="panel-body stack">
+          <h1>의료진 로그인</h1>
+          <div class="alert danger" role="alert" data-rid="UI-MD-010-08"><span class="alert-icon" aria-hidden="true"><span class="ic ic-alert-circle"></span></span><div><strong data-focus tabindex="-1">로그인하지 못했습니다</strong><p>이메일 또는 비밀번호를 확인하십시오.</p></div></div>
+          <div class="stack">
+            <label class="field"><span class="label">이메일</span><input class="input" type="email" autocomplete="username" value="p1@clinic.example" /></label>
+            <label class="field"><span class="label">비밀번호</span><input class="input" type="password" autocomplete="current-password" /></label>
+          </div>
+          <button type="button" class="btn primary block" data-state-link="mfa">로그인</button>
+        </div></div></section>
+        <section class="state" data-state="expired" aria-label="자동 로그아웃" hidden><div class="panel"><div class="panel-body stack">
+          <h1>의료진 로그인</h1>
+          <div class="alert warn" role="status" data-rid="UI-MD-010-10"><span class="alert-icon" aria-hidden="true"><span class="ic ic-alert-circle"></span></span><div><strong data-focus tabindex="-1">자동으로 로그아웃됐습니다</strong><p>30분 동안 사용하지 않아 로그아웃했습니다. 다시 로그인하십시오.</p></div></div>
+          <div class="stack">
+            <label class="field"><span class="label">이메일</span><input class="input" type="email" autocomplete="username" value="p1@clinic.example" /></label>
+            <label class="field"><span class="label">비밀번호</span><input class="input" type="password" autocomplete="current-password" /></label>
+          </div>
+          <button type="button" class="btn primary block" data-state-link="mfa">로그인</button>
+        </div></div></section>
+        <section class="state" data-state="loading" aria-label="확인 중" hidden><div class="panel"><div class="panel-body" aria-busy="true"><span class="sr-only" role="status">로그인 정보를 확인하는 중입니다</span><div class="skeleton" aria-hidden="true"><span class="sk title"></span><span class="sk block"></span></div></div></div></section>
+      </div>
+    </main>
+    <script src="../assets/proto.js"></script>
+    <script src="../assets/mock.js"></script>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      // 시연 속 의료진은 한 기관 소속이다. 기관 선택 상태는 두 기관에 소속된 경우를 보이는 예시다.
+      $('insts').innerHTML = Demo.allInstitutions().slice(0, 2).map((i) => `<a class="card row-between" href="md-110.html"><strong>${Demo.esc(i.name)}</strong><span class="small muted">${Demo.esc(i.region)}</span></a>`).join('');
+      $('mfa-ok').addEventListener('click', () => {
+        Demo.emit('ACT-MB-06');
+        location.href = 'md-110.html';
+      });
+      $('first-ok').addEventListener('click', () => {
+        const pw = $('f-pw').value;
+        const kinds = [/[A-Za-z]/, /\d/, /[^A-Za-z\d]/].filter((r) => r.test(pw)).length;
+        const problem = pw.length < 10 || kinds < 2 ? '비밀번호는 10자 이상, 영문·숫자·기호 중 두 가지 이상이어야 합니다.' : !/^\d{6}$/.test($('f-code').value.trim()) ? '인증 앱의 번호 6자리를 입력하십시오.' : '';
+        $('first-error').hidden = !problem;
+        $('first-error').textContent = problem;
+        if (problem) return;
+        Demo.emit('ACT-MB-06');
+        location.href = 'md-110.html';
+      });
+      document.getElementById('copy-key').addEventListener('click', () => Demo.notice('시연에서는 복사하지 않습니다.\n실제 화면에서는 글자 키가 복사됩니다.'));
+    </script>
+  </body>
+</html>

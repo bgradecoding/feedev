@@ -1,0 +1,9 @@
+{
+  "id": "v0.1",
+  "title": "예약 신청에서 확정까지 (첫 조각)",
+  "createdAt": "2026-11-17T08:08:10.281Z",
+  "basedOn": null,
+  "sessions": [],
+  "note": "환자 5화면, 의료진 2화면",
+  "treeHash": "39f31efff6739b4f99adfc2bf258a09ce8fc0f48cbd81dbf5b885abad6e8df61"
+}
