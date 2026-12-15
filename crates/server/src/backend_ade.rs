@@ -7,6 +7,8 @@
 //!      `DELETE /p/{slug}/api/backend/equivalence`      — 저장한 동작 비교 기록 지우기(그 버전 모두, 또는 한 API)
 //!      `GET  /api/projects/{slug}/equivalence`         — 동작 비교 요약(가장 최근 버전, API 마다 가장 최근 결과). 이름 대조 이관률과 따로 센다
 
+mod fields;
+
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
@@ -341,19 +343,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         if req_fields.is_empty() {
             if contract.is_some() { Value::Null } else { json!({}) }
         } else {
-            let mut obj = Map::new();
-            for (i, f) in req_fields.iter().enumerate() {
-                let fname = s(f, "name");
-                if !fname.is_empty() {
-                    let val = f
-                        .get("example")
-                        .filter(|v| !v.is_null())
-                        .cloned()
-                        .unwrap_or_else(|| sample_value_for_field(fname, s(f, "type"), i));
-                    obj.insert(fname.to_string(), val);
-                }
-            }
-            Value::Object(obj)
+            fields::object_sample(req_fields)
         }
     } else {
         Value::Null
@@ -409,7 +399,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         }
     } else {
         // 목록 원소 필드(item.*)
-        let item_subfields: Vec<(&str, &str)> = res_fields.iter().filter_map(|f| s(f, "name").strip_prefix("item.").filter(|sub| !sub.is_empty()).map(|sub| (sub, s(f, "type")))).collect();
+        let item_subfields: Vec<(&str, &Value)> = res_fields.iter().filter_map(|f| s(f, "name").strip_prefix("item.").filter(|sub| !sub.is_empty()).map(|sub| (sub, f))).collect();
         // 원소 필드를 담을 목록: 계약에 배열로 적은 필드 가운데 이름이 items 인 것, 없으면 첫 번째(글자 목록 string[] 은 빼고)
         let list_fields: Vec<&str> = res_fields
             .iter()
@@ -420,7 +410,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         let item_row = |r_idx: usize| -> Value {
             let mut m = Map::new();
             for (sub_n, sub_t) in &item_subfields {
-                m.insert((*sub_n).to_string(), sample_value_for_field(sub_n, sub_t, r_idx));
+                m.insert((*sub_n).to_string(), fields::sample(sub_t, sub_n, r_idx));
             }
             Value::Object(m)
         };
@@ -437,6 +427,8 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
                     example.unwrap_or_else(|| sample_value_for_field(fname, ftype, i))
                 } else if Some(fname) == list_owner && !item_subfields.is_empty() {
                     json!([item_row(0), item_row(1)])
+                } else if f.get("itemType").is_some() || !list(f, "children").is_empty() {
+                    fields::sample(f, fname, i)
                 } else {
                     example.unwrap_or_else(|| json!([make_entity_row(0), make_entity_row(1)]))
                 };
@@ -449,7 +441,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
                 ok_body.insert(fname.to_string(), json!("cur_002"));
                 empty_body.insert(fname.to_string(), Value::Null);
             } else {
-                let v = example.unwrap_or_else(|| sample_value_for_field(fname, ftype, i));
+                let v = fields::sample(f, fname, i);
                 ok_body.insert(fname.to_string(), v);
                 empty_body.insert(fname.to_string(), Value::Null);
             }
@@ -457,20 +449,19 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         // 배열 필드 없이 원소 필드만 적은 예전 계약(`item.email` + `token`)은 그 필드를 레코드에 둔다(진단이 레코드에서 찾는다)
         if list_owner.is_none() {
             for (i, (sub_n, sub_t)) in item_subfields.iter().enumerate() {
-                ok_body.entry(sub_n.to_string()).or_insert_with(|| sample_value_for_field(sub_n, sub_t, i));
+                ok_body.entry(sub_n.to_string()).or_insert_with(|| fields::sample(sub_t, sub_n, i));
                 empty_body.entry(sub_n.to_string()).or_insert(Value::Null);
             }
         }
     }
 
-    let ok_status: u16 = contract
-        .and_then(|c| c.get("successStatus"))
-        .and_then(|v| v.as_u64().map(|n| n as u16))
-        .unwrap_or(if method == "POST" && !path.ends_with("/login") && !path.ends_with("/favorite") && !path.ends_with("/follow") {
-            201
-        } else {
-            200
-        });
+    let ok_status = expected_status(iface);
+    let no_content = matches!(ok_status, 204 | 205);
+    let (ok_body, empty_body) = if no_content {
+        (Value::Null, Value::Null)
+    } else {
+        (Value::Object(ok_body), Value::Object(empty_body))
+    };
 
     json!({
         "okStatus": ok_status,
@@ -484,7 +475,7 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
         },
         "responses": {
             "ok": { "status": ok_status, "body": ok_body },
-            "empty": { "status": 200, "body": empty_body },
+            "empty": { "status": if no_content { ok_status } else { 200 }, "body": empty_body },
             "400": { "status": 400, "body": { "error": { "code": "INVALID_INPUT", "message": "필수 입력 항목이 누락되었거나 형식이 올바르지 않습니다." } } },
             "401": { "status": 401, "body": { "error": { "code": "AUTH_REQUIRED", "message": "인증 토큰이 없거나 만료되었습니다." } } },
             "403": { "status": 403, "body": { "error": { "code": "FORBIDDEN", "message": "이 리소스를 처리할 역할 권한이 없습니다." } } },
@@ -1538,10 +1529,14 @@ pub fn validate_local_backend_base(raw: &str, own_ports: &[u16]) -> AppResult<St
     let rest = trimmed
         .strip_prefix("http://")
         .ok_or_else(|| AppError::bad("로컬 백엔드 실호출은 http://127.0.0.1:<포트> 또는 http://localhost:<포트> 주소만 허용합니다"))?;
-    if rest.contains(['/', '?', '#', '@', '\\', ' ']) {
-        return Err(AppError::bad("로컬 백엔드 기본 주소에는 호스트와 포트만 적으십시오(예: http://127.0.0.1:8080)"));
+    // 게이트웨이의 기본 경로는 허용하되 인코딩된 구분자, 빈 구간, 상위 경로 등은 받지 않는다.
+    let (authority, prefix) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    for segment in prefix.split('/').skip(1) {
+        if matches!(segment, "" | "." | "..") || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~')) {
+            return Err(AppError::bad("기본 경로를 확인하세요. 예시 주소는 http://127.0.0.1:8080/api 입니다"));
+        }
     }
-    let (host, port_str) = rest
+    let (host, port_str) = authority
         .split_once(':')
         .ok_or_else(|| AppError::bad("로컬 백엔드 포트를 명시하십시오(예: http://127.0.0.1:8080)"))?;
     if !matches!(host, "127.0.0.1" | "localhost") {
@@ -1551,7 +1546,7 @@ pub fn validate_local_backend_base(raw: &str, own_ports: &[u16]) -> AppResult<St
     if own_ports.contains(&port) {
         return Err(AppError::bad("FEEDEV 서버 자신의 포트로 실호출을 보낼 수 없습니다. 대상 백엔드 포트를 지정하십시오"));
     }
-    Ok(format!("http://127.0.0.1:{port}"))
+    Ok(format!("http://127.0.0.1:{port}{prefix}"))
 }
 
 fn percent_encode_segment(raw: &str) -> String {
@@ -1674,6 +1669,7 @@ const ENVELOPE_KEYS: [&str; 8] = ["data", "result", "article", "user", "profile"
 
 /// 응답 계약 필드 하나
 struct DeclaredField<'a> {
+    definition: &'a Value,
     /// 계약에 적힌 이름. 보고에 그대로 쓴다(`item.id`)
     name: &'a str,
     /// 응답에서 찾는 이름(목록 원소 필드는 `item.` 을 뗀 것)
@@ -2320,7 +2316,7 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
                 None => (name, false),
             };
             let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
-            (!key.is_empty()).then_some(DeclaredField { name, key, ty: s(f, "type"), required, item })
+            (!key.is_empty()).then_some(DeclaredField { definition: f, name, key, ty: s(f, "type"), required, item })
         })
         .collect();
 
@@ -2373,9 +2369,15 @@ pub fn analyze_contract_drift(iface: &Value, actual_status: u16, actual_body: &V
                     Some(v)
                 })
         };
-        match found {
-            Some(v) if value_matches_contract_type(v, f.ty) => matched_fields.push(f.name.to_string()),
-            Some(_) => type_mismatches.push(format!("{} (기대: {})", f.name, f.ty)),
+        let checked = if f.item && f.definition["nullable"].is_boolean() && let Some(rows) = elements {
+            fields::check_items(f.definition, rows, f.key, f.required)
+        } else {
+            found.map(|v| fields::check(f.definition, v, f.name))
+        };
+        match checked {
+            Some(Ok(())) => matched_fields.push(f.name.to_string()),
+            Some(Err(fields::Issue::Missing(path))) => missing_fields.push(path),
+            Some(Err(fields::Issue::Type(issue))) => type_mismatches.push(issue),
             None => {
                 if f.required {
                     missing_fields.push(f.name.to_string());
@@ -2599,9 +2601,9 @@ fn judge_live(iface: &Value, status: u16, expect: Option<u16>, location: Option<
     drift
 }
 
-/// 실호출로 넘기는 요청 머리글: 인증(authorization), accept·accept-language, x-* 만 넘긴다. 나머지(cookie·host·content-length 등)는 버리고
+/// 실호출에는 인증, accept·accept-language, x-* 를 넘긴다. 중복 방지 키는 단건 쓰기에만 허용한다. 나머지(cookie·host·content-length 등)는 버리고
 /// 버린 이름을 돌려준다(화면에 '보내지 않은 머리글'로 알린다. 세션 쿠키로 로그인하는 레거시를 재현할 수 없는 까닭이 보이게)
-fn forwarded_headers(headers: &BTreeMap<String, String>) -> (Vec<(HeaderName, HeaderValue)>, Vec<String>) {
+fn forwarded_headers(headers: &BTreeMap<String, String>, single_write: bool) -> (Vec<(HeaderName, HeaderValue)>, Vec<String>) {
     let mut sent = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     for (hk, hv) in headers {
@@ -2609,7 +2611,9 @@ fn forwarded_headers(headers: &BTreeMap<String, String>) -> (Vec<(HeaderName, He
         if low.is_empty() {
             continue;
         }
-        let allowed = (matches!(low.as_str(), "authorization" | "accept" | "accept-language") || low.starts_with("x-")) && !matches!(low.as_str(), "cookie" | "host" | "content-length");
+        let allowed = matches!(low.as_str(), "authorization" | "accept" | "accept-language")
+            || low.starts_with("x-")
+            || (single_write && low == "idempotency-key" && !hv.trim().is_empty());
         match (allowed, HeaderName::from_bytes(low.as_bytes()), HeaderValue::from_str(hv.trim())) {
             (true, Ok(name), Ok(value)) => sent.push((name, value)),
             _ => {
@@ -2735,7 +2739,7 @@ pub async fn simulate_api(
     let mut req_builder = client.request(req_method, &full_url).header(header::ACCEPT, "application/json");
 
     // 안전한 요청 헤더만 전달 (FEEDEV 세션 쿠키 절대 전달 금지!). 버린 머리글 이름은 결과에 알린다
-    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers);
+    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers, matches!(method_str.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
     for (hname, hval) in sent_headers {
         req_builder = req_builder.header(hname, hval);
     }
@@ -2835,7 +2839,7 @@ struct LiveBody {
 /// (그렇지 않으면 못 읽은 본문 때문에 거짓 '누락'·미선언 필드가 나와 1-클릭 등록·불일치 코멘트로 이어진다).
 /// - 성공(2xx)이 아닌 응답은 본문 모양과 상관없이 상태만 견준다(선언한 오류 상태인지, 성공 상태가 아닌지). 본문 글자는 그대로 돌려준다.
 ///   계약에 선언하지 않은 인증·권한 오류(로그인이 필요한 API)에는 보낸 인증 머리글을 확인하라고 덧붙인다
-/// - 본문이 없는 HEAD·204 응답은 필드를 견주지 않고 계약이 약속한 것과 맞는지 본다(`empty_body_drift`)
+/// - 본문이 없는 HEAD·204·205 응답은 필드를 견주지 않고 계약이 약속한 것과 맞는지 본다(`empty_body_drift`)
 fn read_live_body(iface: &Value, status: u16, content_type: &str, raw: &[u8], truncated: bool) -> LiveBody {
     let text = || Some(String::from_utf8_lossy(raw).chars().take(RESPONSE_TEXT_LIMIT).collect::<String>());
     if !(200..300).contains(&status) {
@@ -2859,7 +2863,7 @@ fn read_live_body(iface: &Value, status: u16, content_type: &str, raw: &[u8], tr
     }
     if raw.is_empty() {
         let head = s(iface, "method").eq_ignore_ascii_case("HEAD");
-        let drift = if head || status == 204 { empty_body_drift(iface, status, head) } else { analyze_contract_drift(iface, status, &Value::Null) };
+        let drift = if head || matches!(status, 204 | 205) { empty_body_drift(iface, status, head) } else { analyze_contract_drift(iface, status, &Value::Null) };
         return LiveBody { body: Value::Null, text: None, drift };
     }
     match serde_json::from_slice::<Value>(raw) {
@@ -4518,7 +4522,8 @@ pub async fn compare_api(
     let ignore = clean_ignore_list(body.ignore_fields.as_deref());
     let rules = IgnoreRules::new(&ignore);
     // 안전한 요청 머리글만 넘긴다(FEEDEV 세션 쿠키는 넘기지 않음). 값은 저장하지 않고 이름만 남긴다
-    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers);
+    let single_write = !body.all && targets.first().is_some_and(|t| matches!(t.method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE"));
+    let (sent_headers, dropped_headers) = forwarded_headers(&body.headers, single_write);
     let header_names: Vec<String> = sent_headers.iter().map(|(n, _)| n.as_str().to_string()).collect();
 
     // 보내기·견주기·저장·기록은 따로 도는 작업에서 끝낸다(요청이 도중에 끊겨도 두 서버에 간 호출의 결과와 기록이 남게)
@@ -4904,6 +4909,40 @@ mod tests {
         assert_eq!(request["queryParams"], json!({"page":1}));
         assert_eq!(request["headers"]["x-auto-poll"], "true");
         assert!(request["headers"].get("authorization").is_none());
+    }
+
+    #[test]
+    fn live_base_supports_local_gateway_paths_only() {
+        assert_eq!(validate_local_backend_base("http://localhost:3000/api/v1.2/", &[]).unwrap(), "http://127.0.0.1:3000/api/v1.2");
+        for suffix in ["/../api", "/api/.", "/api//v1", "//host/api", "/a%2fb", "/a?x=1", "/a#x", "/a@host", "/a b", r"/a\b"] {
+            assert!(validate_local_backend_base(&format!("http://localhost:3000{suffix}"), &[]).is_err(), "{suffix}");
+        }
+        assert!(validate_local_backend_base("http://localhost:4320/api", &[4320]).is_err());
+        assert!(validate_local_backend_base("http://localhost:3000@external.invalid/api", &[]).is_err());
+    }
+
+    #[test]
+    fn live_forwards_idempotency_key_only_on_single_writes() {
+        let headers = BTreeMap::from([("Idempotency-Key".into(), " retry-1 ".into())]);
+        let (sent, dropped) = forwarded_headers(&headers, true);
+        assert!(dropped.is_empty());
+        assert_eq!(sent[0].0, "idempotency-key");
+        assert_eq!(sent[0].1, "retry-1");
+        let (sent, dropped) = forwarded_headers(&headers, false);
+        assert!(sent.is_empty());
+        assert_eq!(dropped, ["idempotency-key"]);
+        for v in [" ", "bad\r\nvalue"] {
+            assert!(forwarded_headers(&BTreeMap::from([("idempotency-key".into(), v.into())]), true).0.is_empty());
+        }
+    }
+
+    #[test]
+    fn mock_no_content_does_not_invent_a_payload() {
+        let iface = json!({"method":"POST","path":"/confirm","contract":{"successStatus":204,"response":[]}});
+        let samples = build_interface_samples(&iface, &[], &[]);
+        for kind in ["ok", "empty"] {
+            assert_eq!(samples["responses"][kind], json!({"status":204,"body":null}));
+        }
     }
 
     #[test]
@@ -6606,7 +6645,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        let (pass, dropped) = forwarded_headers(&sent);
+        let (pass, dropped) = forwarded_headers(&sent, false);
         let names: Vec<&str> = pass.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(names, vec!["authorization", "x-trace"]);
         assert_eq!(dropped, vec!["cookie", "host", "origin"]);

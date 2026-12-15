@@ -16,12 +16,13 @@ use axum::{
 };
 use chrono::Utc;
 use feedev_core::{
-    CheckResult, CheckoutRequest, CreateDesignPr, DesignStatus, FigureReport, Responses, SubmitWorkPr, WorkSubmission,
-    design::{analyze, browser, check, devenv, diff, export, figures, html, infra, review_gate, spec, trace, version},
+    CheckResult, CheckoutRequest, CreateDesignPr, DesignSourceFile, DesignSourceList, DesignStatus, FigureReport, Responses, SubmitWorkPr, WorkSubmission, WriteDesignSourceFile,
+    design::{analyze, browser, check, devenv, diff, export, figures, html, infra, review_gate, source, spec, trace, version},
     perm,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::OwnedRwLockWriteGuard;
 
 use crate::{
@@ -224,6 +225,168 @@ pub async fn submit_pr(State(state): State<Shared>, user: AuthUser, Path(slug): 
 pub async fn create_pr(State(state): State<Shared>, user: AuthUser, Path(slug): Path<String>, Json(body): Json<CreateDesignPr>) -> AppResult<Json<WorkSubmission>> {
     let ctx = project_ctx(&state, &user, &slug).await?;
     Ok(Json(gitapi::create_design_pr(&state, &user, &ctx, body).await?))
+}
+
+// ---- 설계 소스 파일 목록 · 읽기 · 쓰기 -----------------------------------------------
+
+#[derive(Deserialize, Default)]
+pub struct SourceVersionQuery {
+    #[serde(default)]
+    pub version: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct SourceFileQuery {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+// 기존 소스 편집기와 같은 형식에, 읽어 둔 내용을 바탕으로 고칠 때 쓸 식별자만 덧붙인다.
+#[derive(Serialize)]
+pub struct SourceSnapshot {
+    #[serde(flatten)]
+    file: DesignSourceFile,
+    revision: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceWrite {
+    #[serde(flatten)]
+    file: WriteDesignSourceFile,
+    expected_revision: Option<String>,
+}
+
+fn source_revision(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+impl SourceSnapshot {
+    fn new(file: DesignSourceFile) -> Self {
+        Self { revision: source_revision(&file.content), file }
+    }
+}
+
+fn source_writability(ctx: &ProjectCtx, ver: &str) -> (bool, String) {
+    if ver != "work" {
+        return (false, format!("고정 버전({ver})은 읽기 전용입니다. 고치려면 작업본으로 전환하십시오."));
+    }
+    if !ctx.can(perm::DESIGN_WORK) {
+        return (false, "설계 작업 권한이 없어 읽기만 할 수 있습니다.".into());
+    }
+    if ctx.design_source == "git" {
+        return (
+            false,
+            "Git 설계 저장소입니다. [설계 작업] 탭에서 로컬 작업 공간을 내려받아 고친 뒤 PR로 올리십시오.".into(),
+        );
+    }
+    if ctx.design_source != "folder" || ctx.folder.is_none() {
+        return (false, "설계 작업 폴더가 연결되어 있지 않습니다.".into());
+    }
+    (true, String::new())
+}
+
+pub async fn list_source_files(
+    State(state): State<Shared>,
+    user: AuthUser,
+    Path(slug): Path<String>,
+    Query(q): Query<SourceVersionQuery>,
+) -> AppResult<Json<DesignSourceList>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_INTERNAL, "설계 소스 보기")?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let design = ctx.design.as_ref().ok_or_else(|| crate::web::no_design_conflict(&ctx))?;
+    let ver = if q.version.trim().is_empty() { "work" } else { q.version.trim() };
+    let files = source::list_files(&design.root, ver).map_err(AppError::bad)?;
+    let has_work = design.root.join("design").join("model.json").is_file();
+    let can_work = ctx.can(perm::DESIGN_WORK) && ctx.design_source == "folder" && ctx.folder.is_some();
+    let (writable, read_only_reason) = source_writability(&ctx, ver);
+    Ok(Json(DesignSourceList {
+        version: ver.to_string(),
+        writable,
+        read_only_reason,
+        has_work,
+        can_work,
+        files,
+    }))
+}
+
+pub async fn read_source_file(
+    State(state): State<Shared>,
+    user: AuthUser,
+    Path(slug): Path<String>,
+    Query(q): Query<SourceFileQuery>,
+) -> AppResult<Json<SourceSnapshot>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    ctx.require(perm::DESIGN_INTERNAL, "설계 소스 보기")?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let design = ctx.design.as_ref().ok_or_else(|| crate::web::no_design_conflict(&ctx))?;
+    let ver = if q.version.trim().is_empty() { "work" } else { q.version.trim() };
+    let path = q.path.trim();
+    let content = source::read_file(&design.root, ver, path).map_err(|msg| {
+        if msg.starts_with("파일이 없습니다:") {
+            AppError::not_found(msg)
+        } else {
+            AppError::bad(msg)
+        }
+    })?;
+    let (writable, _) = source_writability(&ctx, ver);
+    Ok(Json(SourceSnapshot::new(DesignSourceFile {
+        version: ver.to_string(),
+        path: path.to_string(),
+        content,
+        writable,
+    })))
+}
+
+/// 프로젝트 쓰기 잠금을 잡은 채로 현재 작업본을 대조하고 저장한다. 삭제된 파일도 다시 만들지 않는다.
+fn save_source(root: &FsPath, body: SourceWrite) -> AppResult<SourceSnapshot> {
+    let path = body.file.path.trim();
+    if let Some(expected) = body.expected_revision {
+        let changed = || AppError::conflict("작업본이 변경되거나 삭제되어 저장하지 않았습니다. 화면을 다시 불러온 뒤 시도하십시오.");
+        let current = source::read_file(root, "work", path).map_err(|msg| {
+            if msg.starts_with("파일이 없습니다:") { changed() } else { AppError::bad(msg) }
+        })?;
+        if source_revision(&current) != expected {
+            return Err(changed());
+        }
+    }
+    source::write_work_file(root, path, &body.file.content).map_err(|msg| {
+        if msg.starts_with("JSON 문법 오류") {
+            AppError::new(StatusCode::UNPROCESSABLE_ENTITY, msg)
+        } else {
+            AppError::bad(msg)
+        }
+    })?;
+    Ok(SourceSnapshot::new(DesignSourceFile {
+        version: "work".into(),
+        path: path.to_string(),
+        content: body.file.content,
+        writable: true,
+    }))
+}
+
+pub async fn write_source_file(
+    State(state): State<Shared>,
+    user: AuthUser,
+    Path(slug): Path<String>,
+    Json(body): Json<SourceWrite>,
+) -> AppResult<Json<SourceSnapshot>> {
+    let (ctx, root, _guard) = locked(&state, &user, &slug).await?;
+    let saved = save_source(&root, body)?;
+    state
+        .audit(
+            Some(user.id),
+            Some(ctx.id),
+            "design.file.write",
+            json!({ "path": saved.file.path, "bytes": saved.file.content.len() }),
+        )
+        .await;
+    Ok(Json(saved))
 }
 
 #[derive(Deserialize)]
@@ -806,6 +969,48 @@ fn code_commit_of(code: &FsPath) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_revision_keeps_legacy_clients_and_protects_save_and_undo() {
+        let root = std::env::temp_dir().join(format!("feedev-revision-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("design")).unwrap();
+        let path = "design/screens/example.html";
+        let save = |body: Value| save_source(&root, serde_json::from_value(body).unwrap());
+        // 기존 편집기는 리비전 없이 새 파일을 만들고, 응답에 추가된 필드를 무시할 수 있다.
+        let original = save(json!({ "path": path, "content": "abc" })).unwrap();
+        let reply = serde_json::to_value(&original).unwrap();
+        assert_eq!(reply["revision"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(serde_json::from_value::<DesignSourceFile>(reply).unwrap(), original.file);
+
+        let update = json!({ "path": path, "content": "수정본\n", "expectedRevision": original.revision });
+        let changed = save(update.clone()).unwrap();
+        assert_eq!(changed.revision, source_revision("수정본\n"));
+        assert_eq!(save(update).err().unwrap().status, StatusCode::CONFLICT);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "수정본\n");
+        let undo = json!({ "path": path, "content": original.file.content, "expectedRevision": changed.revision });
+        assert_eq!(save(undo).unwrap().revision, original.revision);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "abc");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn guarded_source_write_does_not_recreate_deleted_files_or_skip_validation() {
+        let root = std::env::temp_dir().join(format!("feedev-revision-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("design")).unwrap();
+        let path = "design/model.json";
+        fs::write(root.join(path), "{}").unwrap();
+        let save = |path: &str| {
+            let body = json!({ "path": path, "content": "broken", "expectedRevision": source_revision("{}") });
+            save_source(&root, serde_json::from_value(body).unwrap()).err().unwrap().status
+        };
+        assert_eq!(save("design/../design/model.json"), StatusCode::BAD_REQUEST);
+        assert_eq!(save(path), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "{}");
+        fs::remove_file(root.join(path)).unwrap();
+        assert_eq!(save(path), StatusCode::CONFLICT);
+        assert!(!root.join(path).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// 인계 리포트의 코드 커밋: 코드 폴더가 저장소의 하위 폴더여도(예: backend/) 위 폴더의 .git 에서 읽고, 가장 가까운 .git 에서 멈춘다
     #[test]

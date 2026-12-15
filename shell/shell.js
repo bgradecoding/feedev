@@ -3,6 +3,8 @@
 import { API_COMMENT_PRESETS, asIsSummary, createBackendController } from './backend-mode.js';
 import { DOC_OF_TARGET, buildDocs, buildTrace, composeDocs } from './docs-model.js';
 import { clipUnits, inlineTokens, parseProse } from './prose-model.js';
+import { applyTheme } from './theme.js';
+import { createDesignLint } from './design-lint.js';
 
 const $ = (id) => document.getElementById(id);
 const h = (tag, props, ...children) => {
@@ -69,7 +71,6 @@ const api = async (method, url, body) => {
 // 브라우저로 열었을 때는 아무것도 달라지지 않는다.
 const QUERY = new URLSearchParams(location.search);
 const EMBED = QUERY.has('embed');
-document.documentElement.classList.toggle('embed', EMBED);
 const tell = (message) => {
   if (!EMBED) return;
   try {
@@ -287,6 +288,7 @@ const countFor = (test) => comments().filter(test).length;
 
 // ---- 화면(iframe) --------------------------------------------------------
 const frame = $('screen');
+let lint;
 const frameDoc = () => {
   try {
     return frame.contentDocument;
@@ -301,6 +303,7 @@ const screen = () => S.ix?.screens.get(S.screenId);
 const go = (screenId, state) => {
   const sc = S.ix.screens.get(screenId);
   if (!sc) return;
+  lint?.close();
   if (S.docId || S.stepId) {
     S.docId = null;
     S.stepId = null;
@@ -315,18 +318,23 @@ const go = (screenId, state) => {
   fit();
 };
 const setState = (state) => {
+  lint?.close();
   const win = frame.contentWindow;
   if (win) win.location.hash = state === screen()?.states[0].id ? '' : `#${state}`;
 };
 const fit = () => {
   const d = DEVICES[S.width];
   const area = $('stage-area');
-  const pad = S.width === 'phone' ? 64 : 40;
+  const pad = lint?.active() ? (S.width === 'phone' ? 40 : 24) : S.width === 'phone' ? 64 : 40;
   const availW = Math.max(200, area.clientWidth - pad);
   // 진입 API 버튼이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
   const availH = Math.max(120, area.clientHeight - pad - (S.mode === 'backend' ? 30 : 0));
   let height = d.h;
-  if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
+  if (lint?.active()) {
+    // 검사 목록을 펼칠 때 원래의 기기 뷰포트를 유지한다. 표시 배율만 줄여 반응형 분기를 바꾸지 않는다.
+    height = lint.height();
+    S.scale = Math.min(1, availW / d.w, availH / height);
+  } else if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
   else {
     S.scale = Math.min(1, availW / d.w);
     height = Math.max(600, Math.round(availH / S.scale)); // PC 폭은 세로를 남는 높이에 맞춘다
@@ -382,6 +390,7 @@ const blockInComment = (e) => {
   setTarget(rid ? targetOfElement(rid) : targetOfScreen());
 };
 const onKey = (e) => {
+  if (e.key === 'Escape' && lint?.active()) return lint.close();
   const typing = e.target.closest?.('input, textarea, select, [contenteditable]');
   if (EMBED) {
     if (!typing && !e.metaKey && !e.ctrlKey && !e.altKey && ['1', '2', '3', 'b', 'B', '[', ']', 'Escape'].includes(e.key)) tell({ type: 'key', key: e.key });
@@ -397,6 +406,7 @@ const onKey = (e) => {
   if (e.key === ']') $('toggle-right').click();
 };
 frame.addEventListener('load', () => {
+  lint?.close();
   const doc = frameDoc();
   if (!doc?.body) return;
   S.screenId = doc.body.dataset.screen ?? S.screenId;
@@ -419,6 +429,7 @@ frame.addEventListener('load', () => {
 // ---- 코멘트 핀 -----------------------------------------------------------
 let lastPins = '';
 const layoutPins = () => {
+  lint?.sync();
   const doc = frameDoc();
   if (!doc?.body) return;
   const fr = $('frame');
@@ -459,6 +470,7 @@ const setMode = (mode) => {
   }
   const prev = S.mode;
   S.mode = mode;
+  lint?.sync();
   $('mode-demo').setAttribute('aria-pressed', String(mode === 'demo'));
   $('mode-comment').setAttribute('aria-pressed', String(mode === 'comment'));
   $('mode-backend')?.setAttribute('aria-pressed', String(mode === 'backend'));
@@ -847,6 +859,7 @@ const setStageTitle = (text) => {
   $('screen-title').title = text;
 };
 const renderStageBar = () => {
+  lint?.sync();
   if (S.stepId) {
     const st = S.ix.steps.get(S.stepId);
     $('screen-id').textContent = '시스템 단계';
@@ -1423,6 +1436,7 @@ let reopening = null;
 // 무엇이 없는지와 누가 무엇을 하면 되는지 알린다. 고객에게는 '아직 공유된 설계가 없습니다'를 보인다.
 // 상태가 바뀔 때마다 다시 그려 앞서 보이던 안내(이미 풀린 읽기 실패 등)를 남기지 않고, 백엔드 API 인스펙터의 빈 상태도 같은 글로 맞춘다
 const renderEmpty = () => {
+  lint?.sync();
   const empty = !S.versionId;
   $('empty-stage').hidden = !empty;
   $('body').classList.toggle('is-empty', empty);
@@ -1493,8 +1507,7 @@ const pickVersion = async (id) => {
     openFailed(err);
   }
 };
-setInterval(async () => {
-  if (document.hidden) return;
+const pollReview = async () => {
   try {
     const before = S.meetingSession;
     const versionsBefore = versionsSignature();
@@ -1567,6 +1580,9 @@ setInterval(async () => {
   } catch {
     // 잠깐 끊겨도 다음 차례에 다시 받는다
   }
+};
+setInterval(() => {
+  if (!document.hidden) void pollReview();
 }, 10_000);
 const reloadSession = async () => {
   await refreshState();
@@ -1808,7 +1824,13 @@ const syncPanels = () => {
 syncPanels();
 compactLayout.addEventListener('change', syncPanels);
 for (const side of ['left', 'right']) {
-  $(`toggle-${side}`).addEventListener('click', () => showPanel(side, $('body').classList.contains(`no-${side}`)));
+  $(`toggle-${side}`).addEventListener('click', () => {
+    if (side === 'right' && lint?.active()) {
+      lint.close();
+      return showPanel('right', true);
+    }
+    showPanel(side, $('body').classList.contains(`no-${side}`));
+  });
 }
 document.querySelector('.left-scroll').addEventListener('click', (event) => {
   if (compactLayout.matches && event.target.closest('button.nav-item')) showPanel('left', false);
@@ -1835,6 +1857,13 @@ for (const b of document.querySelectorAll('[data-left]'))
 for (const b of document.querySelectorAll('[data-right]')) b.addEventListener('click', () => setRightTab(b.dataset.right));
 for (const b of document.querySelectorAll('[data-scope]')) b.addEventListener('click', () => ((S.scope = b.dataset.scope), renderComments()));
 document.addEventListener('keydown', onKey);
+lint = createDesignLint({
+  $, h, S, frame, frameDoc, currentState, screen, canInternal, fit, toast, base: BASE,
+  panel: (active, restore) => {
+    if (EMBED) tell({ type: 'lint', active });
+    else if (active || (restore && !compactLayout.matches)) showPanel('right', !active);
+  },
+});
 new ResizeObserver(fit).observe($('stage-area'));
 
 // [다시 시도](인스펙터, 앱 안의 가운데 카드): 처음 띄울 때와 같이 검토 기록을 다시 받아 볼 버전을 연다(openReview).
@@ -1899,6 +1928,9 @@ backend = createBackendController({
 
 if (EMBED) {
   const commands = {
+    lint: () => lint.start(),
+    'lint-close': () => lint.close(),
+    theme: (c) => applyTheme(c.dark),
     // 아직 연 버전이 없을 때 열지 못하면 가운데·인스펙터 안내와 알림을 그 까닭으로 맞춘다(위의 [버전]으로 고를 때와 같다)
     version: (c) => S.versions.some((v) => v.id === c.id) && pickVersion(c.id),
     session: (c) => selectSession(c.id || null),
@@ -1930,6 +1962,25 @@ if (EMBED) {
     select: (c) => ((S.focusId = c.id ? String(c.id) : null), renderComments()),
     // 앱에서 코멘트나 세션이 바뀌었을 때 다시 받는다
     refresh: () => reloadSession(),
+    // 작업 탭에서 돌아오면 새 버전과 코멘트를 즉시 확인한다. 고정 버전은 보던 화면을 그대로 둔다.
+    resume: async () => {
+      const wasWork = S.versionId === 'work';
+      await pollReview();
+      if (wasWork && S.versionId === 'work' && S.versions.some((v) => v.work)) {
+        backend?.forgetBundle();
+        const state = currentState();
+        const seq = modelSeq;
+        await setView(S.view);
+        // 작업본 HTML도 새로 읽는다. 그 사이 버전이나 보기를 바꿨다면 그쪽에서 그린다.
+        if (modelSeq !== seq + 1 || S.docId || S.stepId) return;
+        const sc = screen() ?? S.model.screens[0];
+        if (sc) {
+          const prev = frame.src;
+          go(sc.id, sc.id === S.screenId && sc.states.some((st) => st.id === state) ? state : undefined);
+          if (frame.src === prev) frame.contentWindow?.location.reload();
+        }
+      }
+    },
     reset: () => $('btn-reset-demo').click(),
   };
   window.__feedev = { cmd: (c) => guard(async () => commands[c?.type]?.(c))() };

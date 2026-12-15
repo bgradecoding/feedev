@@ -513,11 +513,24 @@ impl ReviewView {
         let Some(model) = &self.model else { return div() };
         let function = model.functions.iter().find(|f| f.id == a.function);
         let interface = model.interfaces.iter().find(|i| i.id == a.interface);
+        let act_id_for_src = a.id.clone();
+        let can_open_src = self.internal_view && self.can(perm::DESIGN_INTERNAL);
         let mut card = v_flex().gap_2().p_3().border_t_1().border_color(border).child(
             h_flex()
                 .gap_2()
                 .items_center()
                 .child(div().flex_1().min_w_0().text_sm().font_semibold().child(a.label.clone()))
+                .children(can_open_src.then(|| {
+                    Button::new("flow-action-src")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::FileText)
+                        .label("영역 코드")
+                        .tooltip("이 호출 동작과 연결된 API·스크립트 영역을 엽니다")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.emit(OpenSourceModal(this.source_context_for_item(act_id_for_src.clone(), true)));
+                        }))
+                }))
                 .child(icon_button("replay-flow", IconName::RotateCw, "다시 재생").xsmall().on_click(cx.listener(|this, _, _, cx| this.replay_flow(cx)))),
         );
         if !a.trigger.is_empty() {
@@ -532,9 +545,24 @@ impl ReviewView {
         }
         match interface {
             Some(i) => {
+                let if_id_for_src = i.id.clone();
                 let target = self.target_of("interface", i.id.clone(), format!("{} {}", i.method, i.path), "");
                 card = card
-                    .child(h_flex().gap_2().items_center().child(mono("인터페이스", cx)).child(div().flex_1().min_w_0().text_xs().child(format!("{} {}", i.id, i.name))).children(self.comment_button("flow-interface", "코멘트", target, cx)))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(mono("인터페이스", cx))
+                            .child(div().flex_1().min_w_0().text_xs().child(format!("{} {}", i.id, i.name)))
+                            .children(can_open_src.then(|| {
+                                icon_button("flow-if-src", IconName::FileText, "이 API 계약 영역 코드 열기")
+                                    .xsmall()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.emit(OpenSourceModal(this.source_context_for_item(if_id_for_src.clone(), true)));
+                                    }))
+                            }))
+                            .children(self.comment_button("flow-interface", "코멘트", target, cx)),
+                    )
                     .child(div().px_2().py_1().rounded(px(4.)).border_1().border_color(border).text_xs().font_semibold().child(format!("{} {}", i.method, i.path)));
                 // 기존 코드의 대응(방식·경로와 코드 위치)은 내부용 보기에서만 보인다(회의용 보기에는 서버도 위치를 보내지 않는다)
                 if let Some(summary) = i.as_is.as_ref().filter(|_| self.internal_view).and_then(as_is_summary) {
@@ -626,8 +654,10 @@ impl ReviewView {
         pane = pane.child(head).child(section_title(format!("화면 항목 {}개", screen.elements.len()), cx));
 
         let screen_id = screen.id.clone();
+        let can_open_src = self.internal_view && self.can(perm::DESIGN_INTERNAL);
         for (ix, e) in screen.elements.iter().enumerate() {
             let hover_id = e.id.clone();
+            let el_id_for_src = e.id.clone();
             let memo = e.internal.as_ref().and_then(|i| i.get("note")).and_then(|n| n.as_str()).map(str::to_string);
             let target = self.target_on_screen("element", e.id.clone(), e.label.clone(), "");
             let mut item = v_flex()
@@ -639,7 +669,22 @@ impl ReviewView {
                 .border_color(border)
                 // 항목 위에 마우스를 올리면 화면에서 그 요소를 강조한다
                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.page(json!({ "type": "hover", "id": hovered.then(|| hover_id.clone()) }), cx)))
-                .child(h_flex().gap_2().items_center().child(mono(e.id.clone(), cx)).child(div().flex_1().min_w_0().text_sm().font_semibold().child(e.label.clone())).child(chip(e.kind.clone(), cx)).children(self.comment_button(("e-comment", ix), "코멘트", target, cx)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(mono(e.id.clone(), cx))
+                        .child(div().flex_1().min_w_0().text_sm().font_semibold().child(e.label.clone()))
+                        .child(chip(e.kind.clone(), cx))
+                        .children(can_open_src.then(|| {
+                            icon_button(("e-src", ix), IconName::FileText, "이 항목의 마크업·명세 영역 열기")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.emit(OpenSourceModal(this.source_context_for_item(el_id_for_src.clone(), false)));
+                                }))
+                        }))
+                        .children(self.comment_button(("e-comment", ix), "코멘트", target, cx)),
+                )
                 .child(div().text_sm().child(e.desc.clone()));
             if self.internal_view
                 && let Some(memo) = memo {

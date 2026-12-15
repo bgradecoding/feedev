@@ -15,6 +15,7 @@ mod model_picker;
 mod pages;
 mod review;
 mod settings_pages;
+mod source_modal;
 mod ui;
 mod work_page;
 mod workspace;
@@ -22,12 +23,12 @@ mod workspace;
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 
-gpui_kit::actions!(feedev, [Quit]);
+gpui_kit::actions!(feedev, [Quit, FollowSystemTheme]);
 
 /// 앱 메뉴. 편집 메뉴의 항목은 시스템의 동작에 이어져 있어 가운데 웹뷰 안에서도 복사·붙여넣기가 된다
 fn menus() -> Vec<Menu> {
     vec![
-        Menu::new("FEEDEV").items([MenuItem::action("FEEDEV 종료", Quit)]),
+        Menu::new("FEEDEV").items([MenuItem::action("시스템 테마 따르기", FollowSystemTheme), MenuItem::separator(), MenuItem::action("FEEDEV 종료", Quit)]),
         Menu::new("편집").items([
             MenuItem::os_action("실행 취소", Undo, OsAction::Undo),
             MenuItem::os_action("다시 실행", Redo, OsAction::Redo),
@@ -79,10 +80,20 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(size(px(1440.), px(900.)), cx)),
             window_min_size: Some(size(px(1100.), px(700.))),
-            titlebar: Some(TitlebarOptions { title: Some("FEEDEV".into()), ..Default::default() }),
-            ..Default::default()
+            titlebar: Some(TitlebarOptions { title: Some("FEEDEV".into()), ..component::TitleBar::title_bar_options() }),
+            ..component::TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::AppView::new(window, cx))).expect("창을 열지 못했습니다");
+        let (window, app) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| app::AppView::new(window, cx))).expect("창을 열지 못했습니다");
+        let app = app.downgrade();
+        cx.on_action(move |_: &FollowSystemTheme, cx| {
+            // 메뉴 이벤트를 전달하는 동안에는 GPUI가 창을 빌려 쓰므로 반환한 뒤 적용한다.
+            let app = app.clone();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = app.update(cx, |app, cx| app.follow_system_theme(window, cx));
+                });
+            });
+        });
         cx.activate(true);
     });
 }

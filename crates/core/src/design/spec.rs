@@ -299,14 +299,25 @@ fn with_name(field: &Value, name: &str) -> Value {
 fn field_prop(f: &Value) -> Map<String, Value> {
     let raw_ty = s(f, "type");
     let mut prop = Map::new();
+    let children = list(f, "children");
     if is_array_field_type(raw_ty) {
         prop.insert("type".into(), json!("array"));
-        prop.insert("items".into(), element_type_schema(raw_ty));
+        let items = match s(f, "itemType") {
+            _ if !children.is_empty() => fields_to_schema(children),
+            element @ ("object" | "integer" | "number" | "boolean") => json!({ "type": element }),
+            _ => element_type_schema(raw_ty),
+        };
+        prop.insert("items".into(), items);
     } else {
         let (ty, fmt) = json_schema_type(raw_ty);
         prop.insert("type".into(), json!(ty));
         if let Some(format) = fmt {
             prop.insert("format".into(), json!(format));
+        }
+        if ty == "object" && !children.is_empty()
+            && let Value::Object(nested) = fields_to_schema(children)
+        {
+            prop.extend(nested);
         }
     }
     let desc = s(f, "desc");
@@ -367,6 +378,9 @@ fn fields_to_schema(fields: &[Value]) -> Value {
                     prop.insert(key.into(), v.clone());
                 }
             }
+        }
+        if f["nullable"] == true && let Some(ty) = prop.get_mut("type") {
+            *ty = json!([ty, "null"]);
         }
         props.insert(name.to_string(), Value::Object(prop));
         if f.get("required").and_then(Value::as_bool).unwrap_or(false) {
@@ -493,6 +507,9 @@ pub fn generate_openapi_json(model: &Value) -> Value {
                 }
                 let (ty, fmt) = json_schema_type(s(p, "type"));
                 let mut schema = json!({ "type": ty });
+                if p["nullable"] == true {
+                    schema["type"] = json!([ty, "null"]);
+                }
                 if let Some(f) = fmt {
                     schema["format"] = json!(f);
                 }
@@ -535,7 +552,8 @@ pub fn generate_openapi_json(model: &Value) -> Value {
         if matches!(method.as_str(), "post" | "put" | "patch") {
             let req_fields = contract.map(|c| list(c, "request")).unwrap_or(&[]);
             if !req_fields.is_empty() {
-                op.insert("requestBody".into(), json!({ "required": true, "content": { "application/json": { "schema": fields_to_schema(req_fields) } } }));
+                let required = contract.and_then(|c| c["requestRequired"].as_bool()).unwrap_or(true);
+                op.insert("requestBody".into(), json!({ "required": required, "content": { "application/json": { "schema": fields_to_schema(req_fields) } } }));
             } else if contract.is_none() {
                 op.insert("requestBody".into(), json!({ "required": false, "content": { "application/json": { "schema": { "type": "object" } } } }));
             }
@@ -551,8 +569,12 @@ pub fn generate_openapi_json(model: &Value) -> Value {
             && (path.ends_with("/login") || path.ends_with("/logout") || path.ends_with("/favorite") || path.ends_with("/follow") || path.ends_with("/verify"));
         let ok_code = explicit_ok.unwrap_or_else(|| if method == "post" && !action_like_post { "201".into() } else { "200".into() });
         let res_fields = contract.map(|c| list(c, "response")).unwrap_or(&[]);
-        let res_schema = if res_fields.is_empty() { json!({ "type": "object" }) } else { fields_to_schema(res_fields) };
-        responses.insert(ok_code, json!({ "description": "성공", "content": { "application/json": { "schema": res_schema } } }));
+        let mut success = json!({ "description": "성공" });
+        if !matches!(ok_code.as_str(), "204" | "205") {
+            let res_schema = if res_fields.is_empty() { json!({ "type": "object" }) } else { fields_to_schema(res_fields) };
+            success["content"] = json!({ "application/json": { "schema": res_schema } });
+        }
+        responses.insert(ok_code, success);
         if let Some(c) = contract {
             for err in list(c, "errors") {
                 let code = err.get("status").and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_else(|| s(err, "status").to_string());

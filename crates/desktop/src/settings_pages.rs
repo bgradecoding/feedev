@@ -244,9 +244,10 @@ impl UnifiedSettingsView {
         cx.notify();
     }
 
-    fn save_settings(&mut self, appearance_changed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        match local_settings::save(&self.settings) {
-            Ok(()) => {
+    fn save_settings(&mut self, appearance_changed: bool, change: impl FnOnce(&mut LocalSettings), window: &mut Window, cx: &mut Context<Self>) {
+        match local_settings::update(change) {
+            Ok(settings) => {
+                self.settings = settings;
                 self.error = None;
                 if appearance_changed {
                     local_settings::apply_appearance(&self.settings, Some(window.appearance()), cx);
@@ -269,8 +270,7 @@ impl UnifiedSettingsView {
                 .label(mode.label())
                 .selected(ui_cfg.theme == mode)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.ui.theme = mode;
-                    this.save_settings(true, window, cx);
+                    this.save_settings(true, |s| s.ui.theme = mode, window, cx);
                 }))
         }));
 
@@ -281,8 +281,7 @@ impl UnifiedSettingsView {
                 .label(label)
                 .selected(ui_cfg.font_size == sz)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.ui.font_size = sz;
-                    this.save_settings(true, window, cx);
+                    this.save_settings(true, |s| s.ui.font_size = sz, window, cx);
                 }))
         }));
 
@@ -293,8 +292,7 @@ impl UnifiedSettingsView {
                 .label(label)
                 .selected(ui_cfg.mono_font_size == sz)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.ui.mono_font_size = sz;
-                    this.save_settings(true, window, cx);
+                    this.save_settings(true, |s| s.ui.mono_font_size = sz, window, cx);
                 }))
         }));
 
@@ -304,16 +302,14 @@ impl UnifiedSettingsView {
                 .label(sb.label())
                 .selected(ui_cfg.scrollbar == sb)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.ui.scrollbar = sb;
-                    this.save_settings(true, window, cx);
+                    this.save_settings(true, |s| s.ui.scrollbar = sb, window, cx);
                 }))
         }));
 
         let sidebar_switch = Switch::new("pref-sidebar-collapsed")
             .checked(ui_cfg.sidebar_collapsed)
             .on_change(cx.listener(|this, v: &bool, window, cx| {
-                this.settings.ui.sidebar_collapsed = *v;
-                this.save_settings(true, window, cx);
+                this.save_settings(true, |s| s.ui.sidebar_collapsed = *v, window, cx);
             }));
 
         v_flex()
@@ -338,12 +334,10 @@ impl UnifiedSettingsView {
         let store = SecretStore::current();
 
         let cp_switch = Switch::new("pol-checkpoint").checked(pol.auto_checkpoint).on_change(cx.listener(|this, v: &bool, window, cx| {
-            this.settings.policy.auto_checkpoint = *v;
-            this.save_settings(false, window, cx);
+            this.save_settings(false, |s| s.policy.auto_checkpoint = *v, window, cx);
         }));
         let check_switch = Switch::new("pol-autocheck").checked(pol.auto_check_after_work).on_change(cx.listener(|this, v: &bool, window, cx| {
-            this.settings.policy.auto_check_after_work = *v;
-            this.save_settings(false, window, cx);
+            this.save_settings(false, |s| s.policy.auto_check_after_work = *v, window, cx);
         }));
 
         let code_policies = v_flex().gap_1().items_end().children(CodeToolPolicy::ALL.iter().copied().enumerate().map(|(ix, cp)| {
@@ -352,8 +346,7 @@ impl UnifiedSettingsView {
                 .label(cp.label())
                 .selected(pol.code_tool_policy == cp)
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.policy.code_tool_policy = cp;
-                    this.save_settings(false, window, cx);
+                    this.save_settings(false, |s| s.policy.code_tool_policy = cp, window, cx);
                 }))
         }));
 
@@ -364,23 +357,20 @@ impl UnifiedSettingsView {
                 .label(label)
                 .selected(pol.effective_timeout_mins() == u64::from(mins))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings.policy.agent_timeout_mins = mins;
-                    this.save_settings(false, window, cx);
+                    this.save_settings(false, |s| s.policy.agent_timeout_mins = mins, window, cx);
                 }))
         }));
 
         let cross_switch = Switch::new("pol-cross-family")
             .checked(pol.prefer_cross_family_reviewer)
             .on_change(cx.listener(|this, v: &bool, window, cx| {
-                this.settings.policy.prefer_cross_family_reviewer = *v;
-                this.save_settings(false, window, cx);
+                this.save_settings(false, |s| s.policy.prefer_cross_family_reviewer = *v, window, cx);
             }));
 
         let strict_rev_switch = Switch::new("pol-strict-local-rev")
             .checked(pol.strict_local_review_approval)
             .on_change(cx.listener(|this, v: &bool, window, cx| {
-                this.settings.policy.strict_local_review_approval = *v;
-                this.save_settings(false, window, cx);
+                this.save_settings(false, |s| s.policy.strict_local_review_approval = *v, window, cx);
             }));
 
         v_flex()
@@ -462,18 +452,14 @@ impl UnifiedSettingsView {
                                 .ghost()
                                 .label("해제")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    match kind {
-                                        "설계 작업 공간" => {
-                                            this.settings.workspaces.remove(&key_rm);
-                                        }
-                                        "개발 코드 저장소" => {
-                                            this.settings.code_workspaces.remove(&key_rm);
-                                        }
-                                        _ => {
-                                            this.settings.as_is_workspaces.remove(&key_rm);
-                                        }
-                                    }
-                                    this.save_settings(false, window, cx);
+                                    this.save_settings(false, |settings| {
+                                        let paths = match kind {
+                                            "설계 작업 공간" => &mut settings.workspaces,
+                                            "개발 코드 저장소" => &mut settings.code_workspaces,
+                                            _ => &mut settings.as_is_workspaces,
+                                        };
+                                        paths.remove(&key_rm);
+                                    }, window, cx);
                                 })),
                         ),
                 );

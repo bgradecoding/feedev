@@ -1275,6 +1275,7 @@ enum Stage {
     Preview,
     Write,
     Version,
+    Work,
     Review,
 }
 
@@ -1520,9 +1521,16 @@ impl AnalysisView {
     }
 
     fn stage(&self) -> Stage {
+        // 기존 설계를 연결했다면 서버 분석 이력이 없어도 작업본과 버전부터 이어 간다.
         if self.reports.is_empty() {
-            Stage::Analyze
-        } else if !self.has_design() || self.sample_design() {
+            return match &self.status {
+                Some(s) if !s.versions.is_empty() => Stage::Review,
+                Some(s) if s.has_design && self.is_folder() && !self.sample_design() => Stage::Version,
+                Some(s) if s.has_design => Stage::Work,
+                _ => Stage::Analyze,
+            };
+        }
+        if !self.has_design() || self.sample_design() {
             if self.draft.is_some() { Stage::Write } else { Stage::Preview }
         } else if self.is_folder() && self.no_versions() {
             Stage::Version
@@ -2686,7 +2694,7 @@ impl Render for AnalysisView {
             }
             // 폴더 오류는 저장 위치에 이미 보인다.
             if let Some(reason) = preview_block {
-                if !self.reports.is_empty() || (!has_design && self.loaded && self.running.is_none()) {
+                if !self.reports.is_empty() || (!has_design && no_versions && self.loaded && self.running.is_none()) {
                     c2 = c2.child(note(reason, cx));
                 }
             } else if is_folder && let Some((reason, false)) = write_block {
@@ -2696,9 +2704,10 @@ impl Render for AnalysisView {
         if let Some(diff) = &self.confirm_force {
             c2 = c2.child(self.force_confirm_el(diff, cx));
         }
-        if has_design {
+        if has_design || self.status.as_ref().is_some_and(|s| !s.versions.is_empty()) {
             let review = Button::new("draft-open-review").small().icon(IconName::ArrowRight).label(menu_label("review")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("review"))));
-            c2 = c2.child(ui::row().flex_wrap().child(if stage == Stage::Review { review.primary() } else { review }).child(Button::new("draft-open-work").small().ghost().label(menu_label("work")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("work"))))));
+            let work = Button::new("draft-open-work").small().label(menu_label("work")).on_click(cx.listener(|_, _, _, cx| cx.emit(OpenMenu("work"))));
+            c2 = c2.child(ui::row().flex_wrap().child(if stage == Stage::Review { review.primary() } else { review }).child(if stage == Stage::Work { work.primary() } else { work.ghost() }));
         }
         if let Some(draft) = &self.draft {
             let prompt = draft.ai_prompt.clone();

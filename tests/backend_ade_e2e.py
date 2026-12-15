@@ -545,7 +545,7 @@ class TwinBackend:
 
             def _record(self, body):
                 outer.seen.append({'method': self.command, 'path': self.path, 'auth': self.headers.get('Authorization'),
-                                   'cookie': self.headers.get('Cookie'), 'body': body})
+                                   'cookie': self.headers.get('Cookie'), 'key': self.headers.get('Idempotency-Key'), 'body': body})
 
             def _send(self, code, payload):
                 self._send_raw(code, 'application/json; charset=utf-8', json.dumps(payload, ensure_ascii=False).encode('utf-8'))
@@ -1199,6 +1199,13 @@ export default router;
     twin_asis, twin_same, twin_diff = TwinBackend('asis'), TwinBackend('same'), TwinBackend('diff')
     extra_srvs.extend([twin_asis, twin_same, twin_diff])
     asis_base, same_base, diff_base = twin_asis.start(), twin_same.start(), twin_diff.start()
+    prefixed = expect('기본 경로가 있는 쓰기 요청을 중복 방지 키와 함께 실호출', 'dev', 'POST', '/p/conduit-ade/api/backend/simulate', 200, {
+        **live_art, 'interfaceId': post_art_if['id'], 'baseUrl': asis_base + '/gateway/v1/', 'pathParams': {},
+        'headers': {'Idempotency-Key': 'one-request', 'Cookie': 'not-sent'}, 'body': {'title': '등록'},
+    })
+    check('기본 경로와 API 경로를 한 번씩 붙이고 단건 쓰기에만 키 전달', bool(twin_asis.seen)
+          and twin_asis.seen[-1]['path'] == '/gateway/v1/api/articles' and twin_asis.seen[-1]['key'] == 'one-request'
+          and twin_asis.seen[-1]['cookie'] is None and prefixed.get('droppedHeaders') == ['cookie'], twin_asis.seen[-1:])
     CMP = '/p/conduit-ade/api/backend/equivalence'
     v1_ids = [i['id'] for i in model_v1['interfaces']]
     v1_writes = [i['id'] for i in model_v1['interfaces'] if i['method'].upper() in ('POST', 'PUT', 'PATCH', 'DELETE')]
@@ -1275,9 +1282,12 @@ export default router;
           sum_all)
     seen_a, seen_s = len(twin_asis.seen), len(twin_same.seen)
     eq_w = expect('쓰기 요청도 보내기를 켜면 POST 도 두 서버에 보냄', 'dev', 'POST', CMP, 200,
-                  {'version': 'v0.1', 'view': 'internal', 'all': True, 'includeWrites': True, 'asIsUrl': asis_base, 'toBeUrl': same_base})
+                  {'version': 'v0.1', 'view': 'internal', 'all': True, 'includeWrites': True, 'asIsUrl': asis_base, 'toBeUrl': same_base,
+                   'headers': {'Idempotency-Key': 'never-reuse'}})
     posts_a = [x for x in twin_asis.seen[seen_a:] if x['method'] != 'GET']
     posts_s = [x for x in twin_same.seen[seen_s:] if x['method'] != 'GET']
+    check('여러 API 에 한 중복 방지 키를 재사용하지 않음', eq_w.get('droppedHeaders') == ['idempotency-key']
+          and all(x['key'] is None for x in posts_a + posts_s), eq_w.get('droppedHeaders'))
     check('쓰기 요청도 보내기를 켜면 쓰기 API 도 계약의 예시 요청(본문 포함)으로 두 서버에 같게 보내 견줌',
           len(posts_a) == len(v1_writes) and posts_a == posts_s and any(x['body'] for x in posts_a)
           and all(x.get('verdict') == 'same' for x in (eq_w.get('results') or [])),
@@ -4093,6 +4103,11 @@ export default router;
             one_write_ok = page_js(cdp, f"""
                 await pickApi({json.dumps(post_art_if['id'])});
                 await until(() => insp().querySelector('[data-fk="rn-compare"]') && !insp().querySelector('[data-fk="rn-compare"]').disabled, 6000);
+                const key = insp().querySelector('[data-fk="rn-header-Idempotency-Key"]');
+                if (key) {{
+                    key.value = 'compare-one';
+                    key.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }}
                 const before = insp().querySelector('[data-fk="cmp-result"]');
                 insp().querySelector('[data-fk="rn-compare"]').click();
                 await until(() => $('dlg-confirm').open, 4000);
@@ -4106,7 +4121,8 @@ export default router;
             ok_posts_a = [x for x in twin_asis.seen[seen_ok_a:] if x['method'] == 'POST']
             ok_posts_s = [x for x in twin_same.seen[seen_ok_s:] if x['method'] == 'POST']
             check('쓰기 요청을 확인하면 같은 요청(본문 포함)을 두 시스템에 한 번씩 보내 견줌',
-                  len(ok_posts_a) == 1 and ok_posts_a == ok_posts_s and bool(ok_posts_a[0]['body']) and (one_write_ok or {}).get('verdict') in ('같음', '다름'),
+                  len(ok_posts_a) == 1 and ok_posts_a == ok_posts_s and bool(ok_posts_a[0]['body']) and ok_posts_a[0]['key'] == 'compare-one'
+                  and (one_write_ok or {}).get('verdict') in ('같음', '다름'),
                   {'asis': ok_posts_a, 'same': ok_posts_s, 'ui': one_write_ok})
             open_as(cdp, 'admin', '/p/conduit-ade/')
             cmp_back = page_js(cdp, CMP_OPEN_V01 + f"""

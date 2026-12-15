@@ -14,6 +14,9 @@ use std::{
     sync::LazyLock,
 };
 
+mod openapi;
+pub use openapi::OpenApiContract;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +47,9 @@ pub struct DiscoveredEndpoint {
     /// 경로 값의 타입(처리 메서드 선언에서 읽음, 예: `id` → `integer`). 계약의 경로 값 타입과 예시 값을 정할 때 쓴다
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub param_types: BTreeMap<String, String>,
+    /// OpenAPI 에 명시된 계약. 필드와 접근 기준을 추정하기 전에 적용한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract: Option<OpenApiContract>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2978,8 +2984,9 @@ fn analyze_file(rep: &mut AsIsReport, c: &mut Collect, rel: &str, full: &Path) {
     // 내장 OpenAPI / Swagger 스펙 파일 자동 추출
     if matches!(fname.as_str(), "openapi.yaml" | "openapi.yml" | "openapi.json" | "swagger.yaml" | "swagger.yml" | "swagger.json") {
         let doc_res = extract_from_document(&rel, &text, 1);
+        // 같은 경로가 코드에도 있으면 파일 순서와 관계없이 처리 메서드와 계약을 함께 남긴다.
         for ep in doc_res.endpoints {
-            if c.seen_ep.insert((ep.method.clone(), ep.path.clone())) {
+            if ep.contract.is_some() || c.seen_ep.insert((ep.method.clone(), ep.path.clone())) {
                 rep.endpoints.push(ep);
             }
         }
@@ -3260,7 +3267,7 @@ fn analyze_file(rep: &mut AsIsReport, c: &mut Collect, rel: &str, full: &Path) {
             if p.starts_with('/') && c.seen_ep.insert((m.clone(), p.clone())) {
                 // 선언에서 읽은 타입 가운데 이 경로에 있는 값만 남긴다
                 let param_types: BTreeMap<String, String> = param_types.into_iter().filter(|(k, _)| p.contains(&format!("{{{k}}}")) || p.contains(&format!(":{k}"))).collect();
-                rep.endpoints.push(DiscoveredEndpoint { method: m, path: p, file: rel.clone(), line: line_no, summary: String::new(), handler, param_types });
+                rep.endpoints.push(DiscoveredEndpoint { method: m, path: p, file: rel.clone(), line: line_no, summary: String::new(), handler, param_types, ..Default::default() });
             }
         };
         if matches!(ext.as_str(), "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs") {
@@ -3600,6 +3607,9 @@ fn finish_report(rep: &mut AsIsReport, c: Collect, walk: &WalkState, limits: &Sc
     rep.auth_signals = auth_signals.into_iter().collect();
     rep.integrations = integrations.into_iter().collect();
     rep.background_jobs = background_jobs.into_iter().collect();
+    if rep.endpoints.iter().any(|ep| ep.contract.is_some()) {
+        rep.endpoints = dedup_endpoints(&rep.endpoints);
+    }
     rep.domains = compute_domains(&rep.endpoints, &rep.entities, &rep.screens);
 
     // 스택: 잠금 파일로 빌드 도구를 바로잡고, DB 엔진·템플릿을 더한다
@@ -4046,6 +4056,18 @@ pub fn dedup_endpoints(endpoints: &[DiscoveredEndpoint]) -> Vec<DiscoveredEndpoi
     for ep in endpoints {
         let key = normalize_ep_key(&ep.method, &ep.path);
         if let Some(&pos) = idx_by_key.get(&key) {
+            if let Some(contract) = &ep.contract {
+                if let Some(current) = out[pos].contract.as_mut() {
+                    if current.public.is_none() || contract.public == Some(false) {
+                        current.public = contract.public;
+                        current.roles.clone_from(&contract.roles);
+                    }
+                } else {
+                    // 경로 변수의 이름도 같은 문서의 파라미터와 맞춘다.
+                    out[pos].path.clone_from(&ep.path);
+                    out[pos].contract = Some(contract.clone());
+                }
+            }
             if out[pos].summary.is_empty() && !ep.summary.is_empty() {
                 out[pos].summary = ep.summary.clone();
             }
@@ -4085,26 +4107,13 @@ pub fn extract_from_document(filename: &str, text: &str, start_seq: usize) -> Do
     let mut res = DocExtractResult::default();
     let mut seq = start_seq.max(1);
 
-    // 1. OpenAPI JSON 시도
-    if let Ok(v) = serde_json::from_str::<Value>(text)
-        && let Some(paths) = v.get("paths").and_then(Value::as_object)
-    {
-        for (path, methods) in paths {
-            if let Some(m_obj) = methods.as_object() {
-                for (method, op) in m_obj {
-                    let m = method.to_ascii_uppercase();
-                    if !matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
-                        continue;
-                    }
-                    let summary = op.get("summary").and_then(Value::as_str).or_else(|| op.get("operationId").and_then(Value::as_str)).unwrap_or("").to_string();
-                    res.endpoints.push(DiscoveredEndpoint { method: m, path: path.clone(), file: filename.into(), line: 0, summary, ..Default::default() });
-                }
-            }
-        }
+    // 1. JSON 과 YAML 에 같은 계약 해석을 적용한다.
+    if let Some(endpoints) = openapi::extract(filename, text) {
+        res.endpoints = endpoints;
         return res;
     }
 
-    // 2. OpenAPI YAML 간이 파서
+    // 2. 일부만 작성된 YAML 이라면 기존처럼 경로와 제목만 읽는다.
     if text.contains("openapi:") && text.contains("\npaths:") {
         let mut cur_path = String::new();
         let mut cur_method = String::new();
@@ -4792,6 +4801,10 @@ fn access_rules_in_match_order(as_is: &AsIsReport) -> std::borrow::Cow<'_, [Acce
 /// 공개 경로 규칙을 고르면 다른 설정의 비공개 나머지 요청 기본값(anyRequest)과도 어긋난 것으로 본다(인증 시작 경로만 뺀다).
 /// 고르지 않은 파일의 가려진 규칙·어긋난 규칙도 보므로 파일·원천 차례와 관계없이 같은 결과다
 fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, String, bool) {
+    decide_access_with_contract(rules, method, path, None)
+}
+
+fn decide_access_with_contract(rules: &[AccessRule], method: &str, path: &str, contract: Option<&OpenApiContract>) -> (ApiAccess, String, bool) {
     let fits = |r: &AccessRule| (r.method.is_empty() || r.method.eq_ignore_ascii_case(method)) && ant_match(&r.pattern, path);
     let differs = |a: &AccessRule, b: &AccessRule| a.access != b.access || a.roles != b.roles;
     let mut configs: Vec<(&str, usize)> = Vec::new();
@@ -4834,6 +4847,12 @@ fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, 
             picks.iter().filter_map(|&(first, h)| h.map(|s| (first, s))).min_by(|a, b| (&a.1.file, a.1.origin, a.1.line, &a.1.pattern).cmp(&(&b.1.file, b.1.origin, b.1.line, &b.1.pattern)))
         });
         if other.is_none() && shadow.is_none() {
+            if let Some(public) = contract.and_then(|c| c.public)
+                && public != (access == ApiAccess::Public)
+            {
+                let restricted = if public { access } else { ApiAccess::Auth };
+                return (restricted, format!("접근 기준 확인 필요: 기존 보안 설정 {}과 OpenAPI 보안 선언이 다름", access_rule_at(r)), true);
+            }
             return (access, format!("접근 기준: 기존 보안 설정 {}", access_rule_at(r)), false);
         }
         let public = access == ApiAccess::Public;
@@ -4857,6 +4876,12 @@ fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, 
             (true, false) => ". 가려진 규칙과 어긋나 공개로 두지 않음",
         };
         return (access, format!("접근 기준 확인 필요: {}{tail}", why.join(". ")), true);
+    }
+    if let Some(contract) = contract
+        && let Some(public) = contract.public
+    {
+        let access = if public { ApiAccess::Public } else if contract.roles.is_empty() { ApiAccess::Auth } else { ApiAccess::Role(contract.roles.clone()) };
+        return (access, "접근 기준: OpenAPI 보안 선언".into(), false);
     }
     if is_login_like(path) || (rules.is_empty() && method.eq_ignore_ascii_case("POST") && path.trim_end_matches('/') == "/api/users") {
         return (ApiAccess::Public, "접근 기준: 로그인·가입 경로라 공개로 둠".into(), false);
@@ -5070,6 +5095,7 @@ struct BuiltItem {
     link_note: String,
     /// 경로 값의 타입(코드 선언에서 읽음)
     param_types: BTreeMap<String, String>,
+    contract: Option<OpenApiContract>,
     rq_id: String,
     fn_id: String,
     if_id: String,
@@ -5762,7 +5788,8 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
     let new_item = |key: String, rq_id: String, extra_rqs: Vec<String>, clean_text: String, short_name: String, actor: String, method: String, path: String, ep: Option<&DiscoveredEndpoint>, domain: String, link_note: String, book: &mut IdBook| -> BuiltItem {
         let is_admin = actor == "관리자" || infer_app_group(&path) == "admin";
         let is_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-        let (access, access_note, hidden) = decide_access(&access_rules, &method, &path);
+        let contract = ep.and_then(|ep| ep.contract.as_ref());
+        let (access, access_note, hidden) = decide_access_with_contract(&access_rules, &method, &path, contract);
         let is_public = access == ApiAccess::Public;
         let access_text = access_label(&access, &actor, hidden);
         let ends_with_param = path.trim_end_matches('/').rsplit('/').next().is_some_and(|s| s.starts_with(':') || s.starts_with('{'));
@@ -5779,6 +5806,7 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
             auth_hidden: hidden,
             link_note,
             param_types: ep.map(|e| e.param_types.clone()).unwrap_or_default(),
+            contract: contract.cloned(),
             rq_id,
             clean_text,
             short_name,
@@ -6111,7 +6139,8 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
             })
             .unwrap_or_default();
 
-        let mut contract_params = Vec::new();
+        let documented = it.contract.as_ref();
+        let mut contract_params = documented.map(|c| c.params.clone()).unwrap_or_default();
         for seg in it.path.split('/') {
             let param_name = seg
                 .strip_prefix(':')
@@ -6119,6 +6148,9 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
                 .or_else(|| seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(str::to_string));
             if let Some(pname) = param_name.filter(|p| !p.is_empty()) {
                 // 경로 값의 타입은 기존 코드의 선언(@PathVariable Long id 등)을 따르고, 예시 값도 그 형식으로 둔다(실호출이 형식 오류로 실패하지 않게)
+                if contract_params.iter().any(|p| p["in"] == "path" && p["name"] == pname) {
+                    continue;
+                }
                 let ty = it.param_types.get(&pname).cloned().unwrap_or_else(|| "string".into());
                 let mut param = json!({
                     "name": pname,
@@ -6135,14 +6167,16 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
                 contract_params.push(param);
             }
         }
-        let is_collection_get = it.method == "GET" && contract_params.is_empty() && !it.path.ends_with("/user") && !it.path.ends_with("/me") && !it.path.ends_with("/health");
+        let is_collection_get = documented.is_none() && it.method == "GET" && contract_params.is_empty() && !it.path.ends_with("/user") && !it.path.ends_with("/me") && !it.path.ends_with("/health");
         if is_collection_get {
             contract_params.push(json!({ "name": "limit", "in": "query", "type": "integer", "required": false, "desc": "조회 건수(기본 20)" }));
             contract_params.push(json!({ "name": "offset", "in": "query", "type": "integer", "required": false, "desc": "시작 오프셋(기본 0)" }));
         }
 
         let action_less_body = it.method == "POST" && (it.path.ends_with("/favorite") || it.path.ends_with("/follow") || it.path.ends_with("/logout"));
-        let req_fields: Vec<Value> = if !it.is_write || it.method == "DELETE" || action_less_body {
+        let req_fields: Vec<Value> = if let Some(request) = documented.and_then(|c| c.request.as_ref()) {
+            request.clone()
+        } else if !it.is_write || it.method == "DELETE" || action_less_body {
             Vec::new()
         } else if it.path.ends_with("/login") {
             vec![
@@ -6170,7 +6204,9 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
             if writable.is_empty() { vec![json!({ "name": "payload", "type": "string", "required": true, "desc": "요청 입력 값" })] } else { writable }
         };
 
-        let res_fields: Vec<Value> = if it.method == "DELETE" && !it.path.ends_with("/favorite") && !it.path.ends_with("/follow") {
+        let res_fields: Vec<Value> = if let Some(response) = documented.and_then(|c| c.response.as_ref()) {
+            response.clone()
+        } else if it.method == "DELETE" && !it.path.ends_with("/favorite") && !it.path.ends_with("/follow") {
             vec![json!({ "name": "deleted", "type": "boolean", "required": true, "desc": "삭제 완료 여부" })]
         } else if is_collection_get {
             let mut list_res = vec![
@@ -6243,6 +6279,19 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
                 ]
             }),
         );
+        if let Some(doc) = documented {
+            let contract = &mut iface["contract"];
+            if !doc.roles.is_empty() && !it.auth_hidden {
+                contract["roles"] = json!(doc.roles);
+            }
+            if let Some(required) = doc.request_required {
+                contract["requestRequired"] = json!(required);
+            }
+            if let Some(status) = doc.success_status {
+                contract["successStatus"] = json!(status);
+                contract["errors"] = Value::Array(doc.errors.iter().map(|status| json!({ "status": status, "code": "", "when": format!("HTTP {status}") })).collect());
+            }
+        }
         if_json.push(Value::Object(iface));
         let svc_node = format!("svc:{}", it.service_id);
         let mut svc_internal = json!({
@@ -7663,6 +7712,183 @@ type ArticleModel struct {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn openapi_contracts_reach_draft_and_export_without_copying_values() {
+        let dir = temp_dir("openapi-contracts");
+        write_tree(&dir, &[
+            ("a/routes.js", "router.get('/tasks/:key', listTasks);".into()),
+            ("b/openapi.yaml", r#"
+openapi: 3.1.0
+security: &login [{ bearer: [] }]
+paths:
+  /tasks/{id}:
+    parameters:
+      - { in: path, name: id, schema: { $ref: '#/components/schemas/Identifier' } }
+      - { $ref: '#/components/parameters/Locale' }
+    get:
+      summary: 작업 목록
+      security: []
+      parameters:
+        - { in: query, name: active, required: true, schema: { type: boolean } }
+        - { in: header, name: X-Locale, required: false, schema: { type: string } }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Task' } }
+                  pending: { type: array, items: { $ref: '#/components/schemas/Task' } }
+        '404': { description: do-not-copy }
+    delete:
+      security: *login
+      responses:
+        '204': { description: done }
+  /tasks:
+    post:
+      x-example-roles: [editor]
+      requestBody: { $ref: '#/components/requestBodies/Create' }
+      responses:
+        '202': { $ref: '#/components/responses/Task' }
+components:
+  parameters:
+    Locale: { in: header, name: X-Locale, required: true, schema: { type: string } }
+  requestBodies:
+    Create:
+      required: false
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Task' }
+  responses:
+    Task:
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Task' }
+  schemas:
+    Identifier: { type: string, format: uuid }
+    Task:
+      type: object
+      required: [id, name]
+      properties:
+        id: { $ref: '#/components/schemas/Identifier' }
+        name: { type: [string, 'null'], example: do-not-copy }
+        parent: { oneOf: [{ $ref: '#/components/schemas/Identifier' }, { type: 'null' }] }
+        assignee:
+          type: object
+          required: [active]
+          properties:
+            active: { type: boolean }
+            email: { type: string, format: email, nullable: true }
+"#.into()),
+        ]);
+        let report = analyze_codebase(&dir);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(report.endpoints.len(), 3);
+        let get = report.endpoints.iter().find(|e| e.method == "GET").unwrap();
+        assert_eq!((get.handler.as_str(), get.path.as_str()), ("listTasks", "/tasks/{id}"));
+        let saved = serde_json::to_string(&report).unwrap();
+        assert!(!saved.contains("do-not-copy"));
+        let report = serde_json::from_str(&saved).unwrap();
+        let draft = draft_model(&synthesize_rebuild_design("작업", &report, &DocExtractResult::default()));
+        let contract = |method| &draft["interfaces"].as_array().unwrap().iter().find(|i| i["method"] == method).unwrap()["contract"];
+        let read = contract("GET");
+        assert_eq!(read["auth"], "public");
+        assert_eq!(read["params"].as_array().unwrap().len(), 3);
+        assert_eq!(read["params"][0]["type"], "uuid");
+        assert_eq!(read["params"][1]["required"], false);
+        assert_eq!(read["params"][2]["in"], "query");
+        assert!(read["response"][0].get("children").is_none());
+        assert_eq!(read["response"][1]["name"], "item.id");
+        assert_eq!(read["response"][4]["name"], "item.assignee");
+        assert_eq!(read["response"][4]["children"][0]["name"], "active");
+        assert_eq!(read["response"][4]["children"][0]["nullable"], false);
+        assert_eq!(read["response"][5]["children"][3]["children"][1]["nullable"], true);
+        assert_eq!(read["errors"][0]["status"], 404);
+        assert_eq!(contract("DELETE")["auth"], "bearer");
+        assert_eq!(contract("DELETE")["response"], json!([]));
+        let create = contract("POST");
+        assert_eq!(create["auth"], "bearer");
+        assert_eq!(create["roles"], json!(["editor"]));
+        assert_eq!(create["successStatus"], 202);
+        assert_eq!(create["request"][1]["nullable"], true);
+        assert_eq!(create["request"][1]["required"], true);
+        assert_eq!(create["response"][2]["type"], "uuid");
+        assert_eq!(create["response"][2]["nullable"], true);
+        let spec = crate::design::spec::generate_bundle_from_model(&draft);
+        let paths = &spec.openapi_json["paths"];
+        assert!(paths["/tasks/{id}"]["delete"]["responses"]["204"].get("content").is_none());
+        let lists = &paths["/tasks/{id}"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]["properties"];
+        for key in ["items", "pending"] {
+            let assignee = &lists[key]["items"]["properties"]["assignee"];
+            assert_eq!(assignee["required"], json!(["active"]));
+            assert_eq!(assignee["properties"]["active"]["type"], "boolean");
+            assert_eq!(assignee["properties"]["email"]["type"], json!(["string", "null"]));
+        }
+        assert_eq!(paths["/tasks"]["post"]["requestBody"]["required"], false);
+        assert_eq!(paths["/tasks"]["post"]["responses"]["202"]["content"]["application/json"]["schema"]["properties"]["name"]["type"], json!(["string", "null"]));
+    }
+
+    #[test]
+    fn openapi_reused_yaml_anchors_and_alternative_requests() {
+        let mut doc = String::from(r#"
+openapi: 3.1.0
+security: &auth [{ bearer: [] }]
+components:
+  requestBodies:
+    Create: &body
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - required: [kind, email]
+                properties: { kind: { type: string }, email: { type: string } }
+              - required: [kind, id]
+                properties: { kind: { type: string }, id: { type: integer } }
+  responses:
+    Created: &created { description: created }
+paths:
+"#);
+        // 공통 보안 선언과 본문을 반복해서 쓰는 명세도 경로만 읽는 방식으로 돌아가면 안 된다.
+        for i in 0..40 {
+            doc.push_str(&format!("  /tasks/{i}:\n    post:\n      security: *auth\n      requestBody: *body\n      responses: {{ '201': *created }}\n"));
+        }
+        let endpoints = extract_from_document("openapi.yml", &doc, 1).endpoints;
+        assert_eq!(endpoints.len(), 40);
+        for ep in endpoints {
+            let contract = ep.contract.unwrap();
+            assert_eq!(contract.public, Some(false));
+            assert_eq!(contract.success_status, Some(201));
+            let fields = contract.request.unwrap();
+            assert_eq!(fields.len(), 3);
+            assert!(fields.iter().all(|f| f["required"] == (f["name"] == "kind")));
+        }
+    }
+
+    #[test]
+    fn openapi_json_ignores_nonlocal_and_circular_refs_and_respects_stricter_access() {
+        let spec = json!({
+            "openapi": "3.0.3",
+            "paths": {"/login": {"post": {
+                "security": [{"bearer": []}],
+                "parameters": [{"$ref":"file:///example"}, {"$ref":"#/components/loop"}],
+                "responses": {"200": {"$ref": "https://example.org/schemas.json"}}
+            }}},
+            "components": {"loop": {"$ref":"#/components/loop"}}
+        });
+        let report = extract_from_document("openapi.json", &spec.to_string(), 1);
+        let contract = report.endpoints[0].contract.as_ref().unwrap();
+        assert!(contract.params.is_empty());
+        assert_eq!(contract.response, Some(vec![]));
+        assert_eq!(decide_access_with_contract(&[], "POST", "/login", Some(contract)).0, ApiAccess::Auth);
+        let rule = AccessRule { pattern: "/**".into(), access: "인증 필요".into(), ..Default::default() };
+        let public = OpenApiContract { public: Some(true), ..Default::default() };
+        let (access, _, check) = decide_access_with_contract(&[rule], "GET", "/tasks", Some(&public));
+        assert_eq!(access, ApiAccess::Auth);
+        assert!(check);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! 이 컴퓨터의 연결 설정: LLM 연결과 코드 에이전트.
+//! 이 컴퓨터의 연결 설정, 외관, 작업 공간.
 //! 서버에 올리지 않는다. 이 컴퓨터에서 도는 모델과 이 컴퓨터에 설치된 에이전트는 이 컴퓨터에서만 뜻이 있기 때문이다.
 //!
 //! API 키는 설정 파일에 적지 않고 운영체제의 키 보관소(macOS 키체인, Windows 자격 증명 관리자, Linux Secret Service)에 둔다.
@@ -6,6 +6,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use feedev_core::llm::{Connection, ModelInfo, ReasoningEffort};
@@ -467,16 +468,59 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-pub fn save_to(dir: &Path, settings: &LocalSettings) -> Result<(), String> {
+// 백그라운드 작업이 기록을 남기는 중에 테마를 바꿔도 한쪽의 변경이 사라지지 않게 읽기부터 교체까지 묶는다.
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
+
+/// 화면은 읽기에 실패하면 기본값으로 열지만, 저장할 때는 파일이 없는 경우에만 기본값으로 시작한다.
+fn read_for_update(dir: &Path) -> Result<(LocalSettings, serde_json::Value), String> {
+    let file = settings_file(dir);
+    let invalid = || format!("설정 파일을 읽지 못해 저장하지 않았습니다. {}", file.display());
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((LocalSettings::default(), serde_json::json!({}))),
+        Err(_) => return Err(invalid()),
+    };
+    let document: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+    if !document.is_object() || document.get("ui").is_some_and(|v| !v.is_object()) {
+        return Err(invalid());
+    }
+    let settings = LocalSettings::deserialize(&document).map_err(|_| invalid())?;
+    Ok((settings, document))
+}
+
+fn write_settings(dir: &Path, settings: &impl Serialize) -> Result<(), String> {
     let text = serde_json::to_string_pretty(settings).map_err(|_| "설정을 적지 못했습니다".to_string())?;
     write_private(&settings_file(dir), &text).map_err(|_| format!("설정 파일을 쓰지 못했습니다: {}", settings_file(dir).display()))
+}
+
+/// 빠른 전환은 테마만 바꾼다. 다른 버전이 추가한 필드도 그대로 둔다.
+pub fn save_theme(preference: ThemePreference) -> Result<(), String> {
+    save_theme_in(&app_dir(), preference)
+}
+fn save_theme_in(dir: &Path, preference: ThemePreference) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let (_, mut document) = read_for_update(dir)?;
+    document["ui"]["theme"] = serde_json::json!(preference);
+    write_settings(dir, &document)
 }
 
 pub fn load() -> LocalSettings {
     load_from(&app_dir())
 }
+
+/// 작업 공간·모델 등의 화면에서 이전에 읽어 둔 설정을 저장할 때, 그 사이 다른 곳에서 고른 테마를 유지한다.
 pub fn save(settings: &LocalSettings) -> Result<(), String> {
     save_to(&app_dir(), settings)
+}
+fn save_to(dir: &Path, settings: &LocalSettings) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let (current, document) = read_for_update(dir)?;
+    if document.pointer("/ui/theme").is_some() && current.ui.theme != settings.ui.theme {
+        let mut merged = settings.clone();
+        merged.ui.theme = current.ui.theme;
+        return write_settings(dir, &merged);
+    }
+    write_settings(dir, settings)
 }
 
 /// 지금 파일의 설정을 읽어 `change` 를 더해 저장하고, 저장한 설정을 돌려준다.
@@ -486,9 +530,10 @@ pub fn update(change: impl FnOnce(&mut LocalSettings)) -> Result<LocalSettings, 
     update_in(&app_dir(), change)
 }
 fn update_in(dir: &Path, change: impl FnOnce(&mut LocalSettings)) -> Result<LocalSettings, String> {
-    let mut settings = load_from(dir);
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let (mut settings, _) = read_for_update(dir)?;
     change(&mut settings);
-    save_to(dir, &settings)?;
+    write_settings(dir, &settings)?;
     Ok(settings)
 }
 
@@ -510,8 +555,6 @@ fn remove_connection_in(dir: &Path, store: &SecretStore, id: &str) -> Result<Loc
 }
 
 /// 저장된 외관 설정(테마 모드, 기본 글꼴 크기, 고정폭 글꼴 크기, 스크롤바 동작)을 GPUI 전역 테마에 반영한다
-// 통합 환경설정(`UnifiedSettingsView`)에서 쓴다. 그 화면은 아직 앱 틀(app.rs)에 잇지 않았다
-#[allow(dead_code)]
 pub fn apply_appearance(settings: &LocalSettings, window_appearance: Option<WindowAppearance>, cx: &mut App) {
     let target_mode = match settings.ui.theme {
         ThemePreference::Light => ThemeMode::Light,
@@ -684,6 +727,56 @@ mod tests {
         assert!(legacy.policy.auto_checkpoint && legacy.policy.auto_check_after_work);
         assert_eq!(legacy.policy.effective_timeout_mins(), 40);
         assert_eq!(legacy.ui.theme, ThemePreference::System);
+    }
+
+    #[test]
+    fn a_theme_change_preserves_connections_work_and_unknown_preferences() {
+        let dir = fresh("theme");
+        let file = settings_file(&dir);
+        save_theme_in(&dir, ThemePreference::Dark).unwrap();
+        assert_eq!(load_from(&dir).ui.theme, ThemePreference::Dark);
+
+        let mut original = serde_json::json!({
+            "llm": [conn("local", "ollama")],
+            "agents": { "codex": { "model": "example-model", "other": true } },
+            "workspaces": { "server|demo": "/tmp/work" },
+            "ui": { "fontSize": 18, "otherSize": 7 },
+            "other": [1, 2],
+        });
+        std::fs::write(&file, original.to_string()).unwrap();
+        for mode in [ThemePreference::Light, ThemePreference::Dark, ThemePreference::System] {
+            save_theme_in(&dir, mode).unwrap();
+            original["ui"]["theme"] = serde_json::json!(mode);
+            let stored: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!(stored, original);
+            assert_eq!(load_from(&dir).ui.theme, mode);
+        }
+    }
+
+    #[test]
+    fn saving_an_older_workspace_or_policy_does_not_reset_the_theme() {
+        let dir = fresh("theme-stale");
+        let mut opened = load_from(&dir);
+        save_theme_in(&dir, ThemePreference::Dark).unwrap();
+        opened.set_workspace("server", "demo", Some("/tmp/demo".into()));
+        save_to(&dir, &opened).unwrap();
+        let saved = update_in(&dir, |settings| settings.policy.auto_checkpoint = false).unwrap();
+        assert_eq!(saved.ui.theme, ThemePreference::Dark);
+        assert_eq!(saved.workspace_for("server", "demo").as_deref(), Some(Path::new("/tmp/demo")));
+        assert_eq!(load_from(&dir), saved);
+    }
+
+    #[test]
+    fn a_theme_change_leaves_a_broken_settings_file_untouched() {
+        let dir = fresh("theme-invalid");
+        let file = settings_file(&dir);
+        for invalid in ["{", "[]", r#"{"ui":[]}"#, r#"{"ui":{"theme":"invalid"}}"#, r#"{"workspaces":false}"#] {
+            std::fs::write(&file, invalid).unwrap();
+            assert!(save_theme_in(&dir, ThemePreference::Dark).is_err());
+            assert!(save_to(&dir, &LocalSettings::default()).is_err());
+            assert!(update_in(&dir, |s| s.default_agent = "codex".into()).is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), invalid);
+        }
     }
 
     #[test]

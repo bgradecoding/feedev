@@ -4,9 +4,9 @@ use std::{sync::Arc, time::Duration};
 
 use feedev_core::{
     AddProjectRepo, AgentRun, AnalysisReportRecord, ApplyDraftRequest, CheckResult, CheckoutRequest, CreateAgentRun, CreateDesignPr, CreateDesignReview, CreateGitConnection, CreateGitHost,
-    CreateProject, CreateTestRun, CreateUser, DesignReviewRecord, DesignStatus, DiffAndTasksResponse, FigureReport, FileEntry, FinishAgentRun, GenerateTasksRequest, GitHost, ImplTaskRecord,
-    InboxItem, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectGit, ProjectRepo, ProjectSummary, Publication, RemoteRepoSummary, RepoBundle, RepoTreeEntry, Responses, Role,
-    RotateGitToken, RunAnalysisRequest, RunTraceRequest, SetMember, SetupRequest, SubmitWorkPr, TestRunRecord, Ticket, UpdateImplTask, UpdateProject, UpdateUser, User, WorkSubmission,
+    CreateProject, CreateTestRun, CreateUser, DesignReviewRecord, DesignSourceFile, DesignSourceList, DesignStatus, DiffAndTasksResponse, FigureReport, FileEntry, FinishAgentRun, GenerateTasksRequest, GitHost, ImplTaskRecord,
+    InboxItem, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectFolder, ProjectGit, ProjectRepo, ProjectSummary, Publication, RemoteRepoSummary, RepoBundle, RepoTreeEntry, Responses, Role,
+    RotateGitToken, RunAnalysisRequest, RunTraceRequest, SetMember, SetupRequest, SubmitWorkPr, TestRunRecord, Ticket, UpdateImplTask, UpdateProject, UpdateUser, User, WorkSubmission, WriteDesignSourceFile,
     design::{
         analyze::SynthesizedDraft,
         devenv::DevEnvBundle,
@@ -143,6 +143,26 @@ impl Api {
     pub fn project(&self, slug: &str) -> Res<ProjectDetail> {
         self.get(&format!("/api/projects/{slug}"))
     }
+    /// 같은 컴퓨터에서만 경로를 비교한다. 고른 폴더 이름은 서버로 보내지 않는다.
+    pub fn project_folders(&self) -> Res<Vec<ProjectFolder>> {
+        if !self.is_local() {
+            return Err("설계 폴더로 프로젝트를 찾으려면 이 컴퓨터의 서버에 연결하세요.".into());
+        }
+        match self.req("GET", "/api/project-folders").call() {
+            // 따로 띄운 구버전 서버도 프로젝트 설정에서 실제 설계 원본을 확인할 수 있다.
+            Err(ureq::Error::Status(404, _)) => {
+                let mut folders = Vec::new();
+                for p in self.me()?.projects {
+                    let detail = self.project(&p.slug)?;
+                    if detail.design_source == "folder" && let Some(root_path) = detail.root_path {
+                        folders.push(ProjectFolder { slug: p.slug, name: p.name, root_path, archived: p.archived, analysis_count: None });
+                    }
+                }
+                Ok(folders)
+            }
+            result => read(result),
+        }
+    }
     pub fn create_project(&self, body: &CreateProject) -> Res<ProjectSummary> {
         self.send("POST", "/api/projects", body)
     }
@@ -239,6 +259,15 @@ impl Api {
     }
     pub fn design_checkout(&self, slug: &str, id: &str, force: bool) -> Res<DesignStatus> {
         self.send("POST", &format!("/api/projects/{slug}/design/checkout"), &CheckoutRequest { id: id.to_string(), force })
+    }
+    pub fn design_files(&self, slug: &str, version: &str) -> Res<DesignSourceList> {
+        self.get(&format!("/api/projects/{slug}/design/files?version={}", encode(version)))
+    }
+    pub fn design_file(&self, slug: &str, version: &str, path: &str) -> Res<DesignSourceFile> {
+        self.get(&format!("/api/projects/{slug}/design/file?version={}&path={}", encode(version), encode(path)))
+    }
+    pub fn write_design_file(&self, slug: &str, body: &WriteDesignSourceFile) -> Res<DesignSourceFile> {
+        self.send("PUT", &format!("/api/projects/{slug}/design/file"), body)
     }
     pub fn submit_work_pr(&self, slug: &str, body: &SubmitWorkPr) -> Res<WorkSubmission> {
         read(self.req("POST", &format!("/api/projects/{slug}/design/submit-pr")).timeout(Duration::from_secs(300)).send_json(body))
@@ -350,7 +379,7 @@ impl Api {
     pub fn version_infra(&self, slug: &str, version: &str) -> Res<InfraBundle> {
         self.get(&format!("/api/projects/{slug}/versions/{}/infra", encode(version)))
     }
-    /// 개요 5단계 '인프라 · 배포 준비' 요약
+    /// 개요 4단계 '인프라 · 배포 준비' 요약
     pub fn infra_readiness(&self, slug: &str) -> Res<feedev_core::InfraReadiness> {
         self.get(&format!("/api/projects/{slug}/infra/readiness"))
     }

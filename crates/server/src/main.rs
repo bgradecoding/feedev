@@ -262,6 +262,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/users", get(api::users).post(api::create_user))
         .route("/api/users/{id}", patch(api::update_user))
         .route("/api/projects", post(api::create_project))
+        .route("/api/project-folders", get(api::project_folders))
         .route("/api/projects/{slug}", get(api::project).patch(api::update_project))
         .route("/api/projects/{slug}/members", get(api::members).post(api::set_member))
         .route("/api/projects/{slug}/members/{user_id}", delete(api::remove_member))
@@ -273,6 +274,13 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/projects/{slug}/design/versions", post(design::snapshot))
         .route("/api/projects/{slug}/design/checkout", post(design::checkout))
         .route("/api/projects/{slug}/design/verify", get(design::verify))
+        .route("/api/projects/{slug}/design/files", get(design::list_source_files))
+        .route(
+            "/api/projects/{slug}/design/file",
+            get(design::read_source_file)
+                .put(design::write_source_file)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/api/projects/{slug}/design/submit-pr", post(design::submit_pr).layer(DefaultBodyLimit::max(64 * 1024 * 1024)))
         .route("/api/projects/{slug}/design/pr", post(design::create_pr))
         .route("/api/projects/{slug}/runs", get(runs::list_runs).post(runs::create_run))

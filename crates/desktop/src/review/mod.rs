@@ -45,7 +45,8 @@ use crate::{
 
 const LEFT_W: f32 = 280.;
 const RIGHT_W: f32 = 360.;
-const BLANK: &str = "<!doctype html><meta charset=\"utf-8\"><body style=\"margin:0;background:#e9edf1\"></body>";
+const BLANK: &str = r#"<!doctype html><meta charset="utf-8"><body style="margin:0;background:#e9edf1"></body>"#;
+const BLANK_DARK: &str = r#"<!doctype html><meta charset="utf-8"><body style="margin:0;background:#17191d"></body>"#;
 /// 작업본이 보이지 않는 프로젝트에서 가운데 화면이 작업본으로 옮겨 달라고 했을 때의 안내.
 /// 가운데 띠의 알림 칸(한 줄, 360px)에 다 들어가게 짧게 쓴다(웹 검토 화면은 같은 뜻을 길게 쓴다)
 const WORK_HIDDEN: &str = "작업본 보이기가 꺼져 있음(프로젝트 설정)";
@@ -138,6 +139,10 @@ fn open_work_target(state: Option<&ReviewState>, session: &str, has_work_menu: b
 fn page_needs_version(now: Option<&str>, opened: &str, session_version: Option<&str>) -> bool {
     let Some(now) = now else { return false };
     now != opened || session_version.is_some_and(|v| v != now)
+}
+
+fn show_review_webview(tab_active: bool, has_version: bool, reviewing: bool, modal_open: bool) -> bool {
+    tab_active && has_version && !reviewing && !modal_open
 }
 
 /// 코멘트를 달 수 있는지 가리는 데 쓰는 지금 상태
@@ -239,6 +244,9 @@ enum FromPage {
     View(PageView),
     Mode {
         mode: String,
+    },
+    Lint {
+        active: bool,
     },
     /// 코멘트를 달 대상을 골랐다(화면 요소, 문서의 행, 처리 흐름의 단계)
     Target {
@@ -464,7 +472,10 @@ struct Flow {
     _timer: Option<Task<()>>,
 }
 
+pub struct OpenSourceModal(pub crate::source_modal::SourceContext);
+
 impl EventEmitter<OpenMenu> for ReviewView {}
+impl EventEmitter<OpenSourceModal> for ReviewView {}
 
 pub struct ReviewView {
     api: Api,
@@ -489,8 +500,14 @@ pub struct ReviewView {
     right_tab: RightTab,
     show_left: bool,
     show_right: bool,
+    // 검사 중에만 오른쪽 공간을 시연에 준다. 패널을 접어 둔 사용자 설정은 유지한다.
+    linting: bool,
+    /// 설계 작업 탭에 있을 때도 검토 화면과 작성 중인 글은 그대로 둔다
+    tab_active: bool,
     /// 가운데에 검토·확정 표를 보이는 중(웹뷰는 감춘다)
     reviewing: bool,
+    /// 사이드 소스 코드 모달이 열려 있는 중(네이티브 웹뷰가 모달을 가리지 않게 감춘다)
+    modal_open: bool,
     // 웹뷰가 펼침 목록을 가리므로 선택지는 도구 모음이나 코멘트 바로 아래에 펼친다.
     show_states: bool,
     review_meta: Option<String>,
@@ -572,7 +589,7 @@ impl ReviewView {
             })
             // 이 서버의 주소만 연다. 화면 안의 바깥 링크를 눌러도 가운데 영역이 다른 사이트로 가지 않는다
             .with_navigation_handler(move |url| url.starts_with(&origin) || url == "about:blank")
-            .with_html(BLANK);
+            .with_html(if cx.theme().is_dark() { BLANK_DARK } else { BLANK });
         let webview = cx.new(|cx| WebView::build(builder, window, cx).expect("웹뷰를 만들지 못했습니다"));
 
         // 미리 채운 코멘트 글을 입력 칸에 넣으려면 창이 필요하다
@@ -601,6 +618,7 @@ impl ReviewView {
         let menus = project.menu.iter().filter(|m| m.stage == "ready").map(|m| m.id.clone()).collect();
         let left_filter = cx.new(|cx| InputState::new(window, cx).placeholder("프로세스 · 화면 · 문서 검색"));
         let filter_sub = cx.subscribe(&left_filter, |_, _, _: &InputEvent, cx| cx.notify());
+        let theme_sub = cx.observe_global::<gpui_kit::component::theme::Theme>(|this, cx| this.sync_theme(cx));
         let mut this = Self {
             api,
             slug: project.summary.slug.clone(),
@@ -622,7 +640,10 @@ impl ReviewView {
             right_tab: RightTab::Comments,
             show_left: true,
             show_right: true,
+            linting: false,
+            tab_active: true,
             reviewing: false,
+            modal_open: false,
             show_states: false,
             review_meta: None,
             show_presets: false,
@@ -665,9 +686,10 @@ impl ReviewView {
             focus_handle: cx.focus_handle(),
             _toast_timer: None,
             _delete_timer: None,
-            _subs: vec![filter_sub],
+            _subs: vec![filter_sub, theme_sub],
             _tasks: vec![from_page, poll],
         };
+        this.sync_webview_visibility(cx);
         this.load_state(true, cx);
         #[cfg(debug_assertions)]
         this.dev_script(cx);
@@ -789,6 +811,137 @@ impl ReviewView {
 
     // ---- 가운데 화면과 주고받기 ------------------------------------------------
 
+    /// 네이티브 웹뷰는 GPUI 트리에서 빼도 남으므로 탭을 옮길 때 직접 감춘다.
+    pub fn suspend_tab(&mut self, cx: &mut Context<Self>) {
+        self.page(json!({ "type": "lint-close" }), cx);
+        self.tab_active = false;
+        self.sync_webview_visibility(cx);
+        cx.notify();
+    }
+
+    pub fn resume_tab(&mut self, cx: &mut Context<Self>) {
+        if self.tab_active {
+            return;
+        }
+        self.tab_active = true;
+        self.sync_webview_visibility(cx);
+        // 고른 버전과 세션을 유지한다. 작업 중 처음 생긴 버전은 바로 열고, 내용이 바뀔 수 있는 작업본은 다시 읽는다.
+        self.load_state(self.version.is_none(), cx);
+        if self.version.as_deref() == Some("work") {
+            self.load_model(cx);
+        }
+        self.reload_session(false, cx);
+        self.page(json!({ "type": "resume" }), cx);
+        cx.notify();
+    }
+
+    pub fn set_modal_open(&mut self, open: bool, saved_any: bool, cx: &mut Context<Self>) {
+        if self.modal_open == open && !saved_any {
+            return;
+        }
+        self.modal_open = open;
+        if open {
+            self.page(json!({ "type": "lint-close" }), cx);
+        }
+        self.sync_webview_visibility(cx);
+        if !open && saved_any {
+            self.load_state(self.version.is_none(), cx);
+            if self.version.as_deref() == Some("work") {
+                self.load_model(cx);
+            }
+            self.page(json!({ "type": "resume" }), cx);
+        }
+        cx.notify();
+    }
+
+    /// ADE 영역 모달에서 다른 화면·상태를 탐색한 뒤 [검토 화면 맞춤]을 눌렀을 때 가운데 미리보기를 그 위치로 옮긴다.
+    pub fn sync_from_source_modal(&mut self, screen_id: String, state_id: Option<String>, cx: &mut Context<Self>) {
+        if !self.model.as_ref().is_some_and(|m| m.screens.iter().any(|s| s.id == screen_id)) {
+            return;
+        }
+        let st = state_id.unwrap_or_default();
+        if self.showing_screen() && self.screen.as_deref() == Some(screen_id.as_str()) {
+            if !st.is_empty() {
+                self.set_screen_state(st, cx);
+            }
+        } else {
+            self.go_screen(screen_id, st, cx);
+        }
+    }
+
+    /// 지금 보고 있는 화면·상태·문서·프로세스 단계·선택 항목에 맞춘 ADE 영역 코드 렌즈 초점을 만든다.
+    pub fn source_context(&self) -> crate::source_modal::SourceContext {
+        let focused = self
+            .target
+            .as_ref()
+            .map(|t| t.id.clone())
+            .or_else(|| self.focus.clone())
+            .filter(|id| !id.is_empty() && id != "GENERAL");
+        self.build_source_context(focused, self.mode == ReviewMode::Backend)
+    }
+
+    /// 오른쪽 패널(화면 항목 · 호출 흐름)에서 특정 항목 번호의 코드 영역을 바로 열 때 쓴다.
+    pub(super) fn source_context_for_item(
+        &self,
+        target_id: impl Into<String>,
+        backend_mode: bool,
+    ) -> crate::source_modal::SourceContext {
+        self.build_source_context(Some(target_id.into()), backend_mode)
+    }
+
+    fn build_source_context(
+        &self,
+        target_id: Option<String>,
+        backend_mode: bool,
+    ) -> crate::source_modal::SourceContext {
+        let version = self.version.clone().unwrap_or_else(|| "work".into());
+        let (screen_id, screen_state, preferred_path) = if self.showing_screen()
+            && let Some(sc) = self.current_screen()
+        {
+            let eff_state = if !self.screen_state.is_empty() {
+                self.screen_state.clone()
+            } else {
+                sc.states
+                    .first()
+                    .map(|st| st.id.clone())
+                    .unwrap_or_else(|| "normal".into())
+            };
+            let file = sc.file.trim_start_matches('/');
+            let path = if file.is_empty() {
+                None
+            } else if file.starts_with("design/") {
+                Some(file.to_string())
+            } else {
+                Some(format!("design/{file}"))
+            };
+            (Some(sc.id.clone()), eff_state, path)
+        } else {
+            (None, String::new(), None)
+        };
+
+        crate::source_modal::SourceContext {
+            version,
+            screen_id,
+            screen_state,
+            doc_hint: self.doc.clone(),
+            step_id: self.step.clone(),
+            target_id,
+            preferred_path,
+            backend_mode,
+            from_review: true,
+            agent_busy: false,
+        }
+    }
+
+    fn sync_webview_visibility(&mut self, cx: &mut Context<Self>) {
+        let visible = show_review_webview(self.tab_active, self.version.is_some(), self.reviewing, self.modal_open);
+        self.webview.update(cx, |view, _| {
+            if visible != view.visible() {
+                if visible { view.show() } else { view.hide() }
+            }
+        });
+    }
+
     /// 가운데 화면에 일을 시킨다. 아직 뜨지 않았으면 버린다(뜬 뒤에 `sync_page` 가 맞춘다)
     fn page(&self, command: Value, cx: &App) {
         if self.page_ready {
@@ -802,7 +955,7 @@ impl ReviewView {
         // 고른 세션은 기준 버전이 지금 버전과 달라도 넘긴다(작업본을 보며 확정 세션의 코멘트를 읽고, 인스펙터가 그 세션을 반영할 근거로 잡는다).
         // 웹은 세션을 고르면 그 세션의 버전으로 옮겨 가므로, 뜬 뒤 `sync_page` 가 지금 버전으로 되돌리고 세션은 읽기 전용으로 남는다
         let session = self.session.as_ref().map(|s| s.id.clone());
-        let mut path = format!("/p/{}/?embed=1&v={}&view={}", self.slug, encode(&version), if self.internal_view { "internal" } else { "external" });
+        let mut path = format!("/p/{}/?embed=1&v={}&view={}&theme={}", self.slug, encode(&version), if self.internal_view { "internal" } else { "external" }, cx.theme().mode.name());
         if let Some(id) = &session {
             path.push_str(&format!("&s={}", encode(id)));
         }
@@ -821,6 +974,11 @@ impl ReviewView {
             }
             Err(err) => this.fail(err),
         });
+    }
+
+    /// 버전·세션과 작성 중인 코멘트를 유지한 채 웹뷰의 색상만 바꾼다.
+    fn sync_theme(&self, cx: &App) {
+        self.page(json!({ "type": "theme", "dark": cx.theme().is_dark() }), cx);
     }
 
     /// 가운데 화면이 뜨는 사이에 앱에서 바꾼 것(버전, 세션, 보기, 모드)을 맞춘다
@@ -858,6 +1016,8 @@ impl ReviewView {
         match msg {
             FromPage::Ready { empty } => {
                 self.page_ready = true;
+                self.linting = false;
+                self.sync_theme(cx);
                 if empty {
                     self.error = Some("이 프로젝트에는 아직 볼 수 있는 설계 버전이 없습니다".into());
                 } else {
@@ -877,6 +1037,11 @@ impl ReviewView {
                 self.phone = v.width != "pc";
             }
             FromPage::Mode { mode } => self.mode = ReviewMode::from_wire(&mode),
+            FromPage::Lint { active } => {
+                self.linting = active && self.tab_active && !self.modal_open && !self.reviewing && self.can(perm::DESIGN_INTERNAL);
+            }
+            // 감추기 직전 웹뷰에서 보낸 입력이 작업 탭에서 코멘트를 닫거나 탭을 옮기지 않게 한다
+            _ if !self.tab_active => return,
             FromPage::Target { target: None, .. } => self.cancel_draft(window, cx),
             FromPage::Target { target: Some(target), draft } if Self::valid_target(&target) => self.pick_target(target, draft, window, cx),
             // 목록에 있는 버전일 때만 옮긴다(화면에서 온 번호는 믿지 않는다). 없는 버전이면 옮기지 않고 까닭을 알린다
@@ -944,7 +1109,7 @@ impl ReviewView {
                 if idle {
                     self.speaker = self.speaker_default();
                 }
-                if first || gone {
+                if (first && self.version.is_none()) || gone {
                     match session.as_ref().map(|(_, v)| v.clone()).or(last) {
                         Some(version) => self.start(version, session.map(|(id, _)| id), cx),
                         None => {
@@ -954,6 +1119,7 @@ impl ReviewView {
                         }
                     }
                 }
+                self.sync_webview_visibility(cx);
             }
             // 설계 원본이 없거나 아직 준비되지 않은 프로젝트는 빈 화면의 안내가 같은 말을 하므로 오류 띠를 겹쳐 띄우지 않는다
             Err(_) if self.design_known_missing() => {}
@@ -993,7 +1159,9 @@ impl ReviewView {
     fn load_model(&mut self, cx: &mut Context<Self>) {
         let Some(version) = self.version.clone() else { return };
         let (api, slug, internal) = (self.api.clone(), self.slug.clone(), self.internal_view);
-        ui::run(cx, move || api.model(&slug, &version, internal), |this, res, _| match res {
+        let requested = version.clone();
+        ui::run(cx, move || api.model(&slug, &version, internal), move |this, res, _| match res {
+            _ if this.version.as_ref() != Some(&requested) || this.internal_view != internal => {}
             Ok(model) => {
                 if !this.screen.as_ref().is_some_and(|id| model.screens.iter().any(|s| &s.id == id)) {
                     this.screen = model.screens.first().map(|s| s.id.clone());
@@ -1081,13 +1249,15 @@ impl ReviewView {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if !self.tab_active || self.busy {
             return;
         }
         self.reload_session(false, cx);
         let (api, slug) = (self.api.clone(), self.slug.clone());
-        let drafting = self.target.is_some() || self.editing.is_some();
         ui::run(cx, move || api.review_state_and_access(&slug), move |this, res, cx| {
+            if !this.tab_active || this.busy {
+                return;
+            }
             let Ok((state, can_comment)) = res else { return }; // 잠깐 끊긴 것은 다음 차례에 다시 받는다
             this.server_can_comment = can_comment;
             let moved = state.meeting_session.clone().filter(|id| Some(id) != this.state.as_ref().and_then(|s| s.meeting_session.as_ref()));
@@ -1098,6 +1268,7 @@ impl ReviewView {
                 return this.load_state(true, cx);
             }
             // 담당자가 회의 세션을 바꾸면 따라간다. 코멘트를 쓰는 중이거나 세션을 관리하는 사람은 그대로 둔다
+            let drafting = this.target.is_some() || this.editing.is_some();
             if let Some(id) = moved
                 && !drafting && !this.can(perm::SESSION_MANAGE) && this.session.as_ref().map(|s| &s.id) != Some(&id) {
                     this.select_session(Some(id), cx);
@@ -1179,9 +1350,12 @@ impl ReviewView {
             return;
         }
         self.reviewing = on;
+        if on {
+            self.page(json!({ "type": "lint-close" }), cx);
+        }
         self.review_meta = None;
         self.confirm = None;
-        self.webview.update(cx, |view, _| if on { view.hide() } else { view.show() });
+        self.sync_webview_visibility(cx);
         cx.notify();
     }
 
@@ -1195,7 +1369,12 @@ impl ReviewView {
                 self.set_mode(next, cx);
             }
             "[" => self.show_left = !self.show_left,
+            "]" if self.linting => {
+                self.page(json!({ "type": "lint-close" }), cx);
+                self.show_right = true;
+            }
             "]" => self.show_right = !self.show_right,
+            "Escape" | "escape" if self.linting => self.page(json!({ "type": "lint-close" }), cx),
             "Escape" | "escape" if self.target.is_some() => self.cancel_draft(window, cx),
             _ => {}
         }
@@ -1840,7 +2019,7 @@ impl ReviewView {
         let has_version = self.version.is_some();
 
         let left = if self.show_left { (IconName::PanelLeftClose, "왼쪽 패널 접기 ([)") } else { (IconName::PanelLeftOpen, "왼쪽 패널 열기 ([)") };
-        let right = if self.show_right { (IconName::PanelRightClose, "오른쪽 패널 접기 (])") } else { (IconName::PanelRightOpen, "오른쪽 패널 열기 (])") };
+        let right = if self.show_right && !self.linting { (IconName::PanelRightClose, "오른쪽 패널 접기 (])") } else { (IconName::PanelRightOpen, "오른쪽 패널 열기 (])") };
         let mut bar = h_flex()
             .gap_2()
             .flex_wrap()
@@ -1866,6 +2045,19 @@ impl ReviewView {
                     .child(Button::new("view-internal").label("내부용").tooltip("내부 메모와 공유 제외 코멘트 표시").selected(self.internal_view).on_click(cx.listener(|this, _, _, cx| if !this.internal_view { this.toggle_internal_view(cx) }))),
             );
         }
+        if self.can(perm::DESIGN_INTERNAL) && !self.menus.iter().any(|m| m == "work") {
+            bar = bar.child(
+                Button::new("review-top-source")
+                    .small()
+                    .ghost()
+                    .icon(IconName::FileText)
+                    .label("영역 코드")
+                    .tooltip("현재 검토 화면·항목의 코드 영역만 뽑아 탐색·편집합니다")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.emit(OpenSourceModal(this.source_context()));
+                    })),
+            );
+        }
         if self.can(perm::SESSION_MANAGE) && self.session.is_some() {
             bar = bar.child(Button::new("toggle-review").small().primary().label(if self.reviewing { "화면으로" } else { "검토 · 확정" }).on_click(cx.listener(|this, _, _, cx| this.set_reviewing(!this.reviewing, cx))));
         }
@@ -1879,6 +2071,32 @@ impl ReviewView {
                 row = row.child(div().max_w(relative(0.4)).truncate().text_xs().text_color(muted).child(context));
             }
             row = row.child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(self.title()));
+            if self.can(perm::DESIGN_INTERNAL) && self.showing_screen() && self.current_screen().is_some() && self.mode == ReviewMode::Demo {
+                row = row.child(
+                    Button::new("preview-design-lint")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Palette)
+                        .label("디자인 린트")
+                        .selected(self.linting)
+                        .tooltip(if self.linting { "디자인 린트 닫기" } else { "현재 화면을 검사하고 자동 수정 결과와 근거를 확인합니다" })
+                        .disabled(!self.page_ready)
+                        .on_click(cx.listener(|this, _, _, cx| this.page(json!({ "type": if this.linting { "lint-close" } else { "lint" } }), cx))),
+                );
+            }
+            if self.internal_view && self.can(perm::DESIGN_INTERNAL) {
+                row = row.child(
+                    Button::new("preview-open-source")
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::FileText)
+                        .label("영역 코드")
+                        .tooltip("지금 보고 있는 화면 상태·항목·연결 설계 계약 영역만 사이드 모달로 엽니다")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.emit(OpenSourceModal(this.source_context()));
+                        })),
+                );
+            }
             let mut preview = v_flex().border_b_1().border_color(border);
             if self.showing_screen() && self.widths().len() > 1 {
                 let (label, hint) = if self.phone { ("휴대폰", "PC 화면으로 전환") } else { ("PC", "휴대폰 화면으로 전환") };
@@ -1968,6 +2186,12 @@ impl ReviewView {
                         .children(go.map(|(menu, label)| ui::row().child(Button::new("no-version-go").small().primary().label(label).on_click(cx.listener(move |_, _, _, cx| cx.emit(OpenMenu(menu)))))))
                         .children(self.error.as_ref().filter(|e| !e.contains("볼 수 있는 설계 버전이 없습니다")).map(|e| ui::error_banner(e, cx))),
                 )
+                .into_any_element()
+        } else if self.modal_open {
+            div()
+                .flex_1()
+                .p_6()
+                .child(note("사이드 모달에서 설계 소스 코드를 보는 중입니다. 닫으면 화면 시연으로 돌아갑니다.", cx))
                 .into_any_element()
         } else {
             div().flex_1().min_h_0().child(self.webview.clone()).into_any_element()
@@ -2153,7 +2377,7 @@ impl Render for ReviewView {
             }))
             .children(self.show_left.then(|| self.left(cx).into_any_element()))
             .child(center)
-            .children(self.show_right.then(|| self.right(cx).into_any_element()))
+            .children((self.show_right && !self.linting).then(|| self.right(cx).into_any_element()))
     }
 }
 
@@ -2163,9 +2387,18 @@ mod tests {
     use super::{
         CommentFacts, Comment, DraftState, Editing, EmptyFacts, FromPage, OTHER_VERSION_HINT, PageDraft, SPEAKERS, Session, Target, WORK_HIDDEN, backend_texts, basis_ready, basis_target, comment_hint,
         default_speaker_index, delete_warning, draft_differs, draft_speaker, drop_edit_mark, edit_belongs_to, hidden_in_meeting_note, next_draft, no_version_guide, pending_notice, right::as_is_summary,
-        open_work_target, page_needs_version, shown_in_view, stop_writing, take_edit_reset, toast_duration, unsaved_edit,
+        open_work_target, page_needs_version, show_review_webview, shown_in_view, stop_writing, take_edit_reset, toast_duration, unsaved_edit,
     };
     use std::time::Duration;
+
+    #[test]
+    fn the_review_webview_stays_hidden_on_work_and_behind_the_confirmation_table() {
+        assert!(!show_review_webview(true, false, false, false), "아직 설계 버전이 없다");
+        assert!(!show_review_webview(false, true, false, false), "작업 탭에 있는 동안 첫 버전이 도착했다");
+        assert!(show_review_webview(true, true, false, false), "검토 탭에 돌아와 설계를 본다");
+        assert!(!show_review_webview(true, true, true, false), "검토·확정 표를 열어 둔 채 돌아왔다");
+        assert!(!show_review_webview(true, true, false, true), "사이드 소스 코드 모달이 열려 있는 동안에는 네이티브 웹뷰를 감춘다");
+    }
 
     /// 웹 지시문 탭의 [설계 작업으로]: {type:'open-work', session} 을 받아, 이 프로젝트의 확정 세션이고 설계 작업 메뉴가 있을 때만 그 세션을 맡기러 간다
     #[test]

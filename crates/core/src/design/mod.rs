@@ -16,6 +16,8 @@ pub mod infra;
 pub mod json_edit;
 pub mod prose;
 pub mod review_gate;
+pub mod slice;
+pub mod source;
 pub mod spec;
 pub mod trace;
 pub mod version;

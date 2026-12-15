@@ -1,5 +1,6 @@
 /* 설계 검토 화면(바깥 틀). 제품 화면과 구분되도록 무채색 틀과 주황 표식을 쓴다. */
-:root {
+:root,
+html.is-backend[data-theme='light'] :is(.left, .right, .stage-bar, .doc, .empty-card) {
   --bg: #e9edf1;
   --panel: #ffffff;
   --panel-2: #f6f8fa;
@@ -11,6 +12,7 @@
   --top: #1c2632;
   --top-2: #2a3644;
   --accent: #c2410c;
+  --on-accent: #fff;
   --accent-bg: #fff3ea;
   --accent-line: #f3c6a8;
   --blue: #1d5fbf;
@@ -23,6 +25,58 @@
   --danger-bg: #ffecec;
   --font: -apple-system, BlinkMacSystemFont, 'Apple SD Gothic Neo', 'Malgun Gothic', '맑은 고딕', 'Noto Sans KR', sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+}
+html[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101215;
+  --panel: #1b1e22;
+  --panel-2: #25292e;
+  --line: #41474e;
+  --line-2: #30363c;
+  --ink: #f1f4f6;
+  --ink-2: #cbd2d9;
+  --muted: #a7b1bc;
+  --top: #111417;
+  --top-2: #22272d;
+  --accent: #ffa36b;
+  --on-accent: #291507;
+  --accent-bg: #39271e;
+  --accent-line: #915337;
+  --blue: #89beff;
+  --blue-bg: #162f4d;
+  --good: #72d9b5;
+  --good-bg: #16392f;
+  --warn: #ffce76;
+  --warn-bg: #3f3017;
+  --danger: #ff969e;
+  --danger-bg: #46242b;
+}
+/* 검토 도구의 테마가 설계 원본 iframe의 색상 선택에 영향을 주지 않게 한다. */
+.frame iframe {
+  color-scheme: light;
+}
+
+/* 브라우저가 직전 화면을 유지한 채 단추 중심부터 새 색상으로 그린 화면을 드러낸다. */
+html.changing-theme :is(body, .top, .left, .right, .stage, .stage-bar, .frame, .card, .doc, .d-node, .step) {
+  transition: none;
+}
+::view-transition {
+  pointer-events: none;
+}
+::view-transition-group(root),
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+@media (prefers-reduced-motion: no-preference) {
+  ::view-transition-new(root) {
+    animation: reveal-theme 1s cubic-bezier(0.4, 0, 0.6, 1) both;
+  }
+}
+@keyframes reveal-theme {
+  from { clip-path: circle(0px at var(--theme-origin)); }
+  to { clip-path: circle(var(--theme-radius) at var(--theme-origin)); }
 }
 * {
   box-sizing: border-box;
@@ -160,7 +214,7 @@ p {
 .tb.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .tb:disabled {
   opacity: 0.45;
@@ -178,7 +232,7 @@ dialog .tb.primary,
 .right .tb.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .tb.danger {
   color: var(--danger) !important;
@@ -211,6 +265,20 @@ dialog .tb.primary,
 }
 .tb.icon .ui-icon {
   margin: -2px 0 0;
+}
+#btn-theme {
+  border-radius: 50%;
+  height: 30px;
+  width: 30px;
+}
+#btn-theme[aria-pressed='true'] {
+  color: #ffe1a4;
+  background: #383227;
+  border-color: #726044;
+}
+#btn-theme[aria-pressed='true'] .moon,
+#btn-theme:not([aria-pressed='true']) .sun {
+  display: none;
 }
 .tb:enabled:hover,
 .seg button:enabled:hover,
@@ -285,6 +353,10 @@ dialog .tb.primary,
 .seg.small button[aria-pressed='true'] {
   background: var(--top);
   color: #fff;
+}
+html[data-theme='dark'] .seg.small button[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--bg);
 }
 
 /* 본문 3단 */
@@ -503,7 +575,7 @@ dialog .tb.primary,
   padding: 0 5px;
   border-radius: 9px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 11px;
   font-weight: 800;
   text-align: center;
@@ -640,7 +712,7 @@ dialog .tb.primary,
   padding: 2px 8px;
   border-radius: 4px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;
@@ -661,7 +733,7 @@ dialog .tb.primary,
   border: 2px solid #fff;
   border-radius: 50% 50% 50% 4px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-size: 12px;
   font-weight: 800;
   display: grid;
@@ -671,6 +743,7 @@ dialog .tb.primary,
 }
 .pin.is-selected {
   background: var(--top);
+  color: #fff;
 }
 
 /* 오른쪽: 코멘트 */
@@ -761,6 +834,25 @@ button.target:hover {
   border-color: #f3c3c8;
   color: var(--danger);
 }
+html[data-theme='dark'] .actor:is(.환자, .사용자, .고객) {
+  background: var(--good-bg);
+  color: var(--good);
+}
+html[data-theme='dark'] :is(.actor.의료진, .actor.개발자, .actor.담당자, .chip.as-is) {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+html[data-theme='dark'] .actor:is(.관리자, .운영자) {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+html[data-theme='dark'] .actor.시스템 {
+  background: var(--panel-2);
+  color: var(--ink-2);
+}
+html[data-theme='dark'] :is(.actor, .chip, .banner) {
+  border-color: color-mix(in srgb, currentColor 32%, transparent);
+}
 .text {
   white-space: pre-wrap;
   word-break: break-word;
@@ -785,7 +877,7 @@ dialog input,
   width: 100%;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   padding: 7px 9px;
 }
 textarea {
@@ -846,7 +938,7 @@ textarea {
   padding: 5px 6px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   text-align: center;
   font-size: 11px;
   font-weight: 700;
@@ -863,10 +955,10 @@ textarea {
 .d-node.on {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 .d-node.on small {
-  color: #ffe1cf;
+  color: inherit;
 }
 .d-node.done {
   background: var(--accent-bg);
@@ -1105,7 +1197,7 @@ dialog.wide {
 .rv-table select {
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   height: 28px;
   min-width: 82px;
   white-space: nowrap;
@@ -1528,6 +1620,7 @@ html.is-backend {
   --top: #06120e;
   --top-2: #142821;
   --accent: #00e676;
+  --on-accent: #02140a;
   --accent-bg: rgba(0, 230, 118, 0.12);
   --accent-line: rgba(0, 230, 118, 0.46);
   --blue: #22d3ee;
@@ -1539,6 +1632,13 @@ html.is-backend {
   --danger: #fb7185;
   --danger-bg: rgba(251, 113, 133, 0.14);
 }
+/* API 검사기와 X-Ray 무대는 고유의 매트릭스 배색을 유지하고, 바깥 검토 패널은 선택한 모드를 따른다. */
+html.is-backend[data-theme='light'] :is(.left, .right, .stage-bar, .doc, .empty-card) {
+  --accent: #08734a;
+  --accent-bg: #e3f7ec;
+  --accent-line: #8bd2b0;
+  color: var(--ink);
+}
 html.is-backend .top {
   border-bottom: 1px solid #164429;
   box-shadow: 0 2px 18px rgba(0, 230, 118, 0.08);
@@ -1549,14 +1649,14 @@ html.is-backend dialog {
 html.is-backend .top-brand strong {
   color: #00ff88;
 }
-html.is-backend .stage-bar {
+html.is-backend[data-theme='dark'] .stage-bar {
   background: #05140c;
   border-bottom-color: #164429;
 }
-html.is-backend .top-field.dark {
+html.is-backend[data-theme='dark'] .top-field.dark {
   color: #8ce2b1;
 }
-html.is-backend .top-field.dark select {
+html.is-backend[data-theme='dark'] .top-field.dark select {
   background: #041009;
   border-color: #1c5334;
   color: var(--ink);
@@ -1576,9 +1676,11 @@ html.is-backend .right .tb.primary {
   color: #02140a;
   font-weight: 800;
 }
-html.is-backend textarea,
+html.is-backend[data-theme='dark'] textarea,
+html.is-backend .backend-inspector textarea,
+html.is-backend dialog textarea,
 html.is-backend dialog input,
-html.is-backend .composer select,
+html.is-backend[data-theme='dark'] .composer select,
 html.is-backend .rv-table select {
   background: #041009;
   border-color: #1a4d30;
@@ -1588,7 +1690,7 @@ html.is-backend .seg.small button[aria-pressed='true'] {
   background: #00e676;
   color: #02140a;
 }
-html.is-backend .d-node {
+html.is-backend[data-theme='dark'] .d-node {
   background: #06150c;
   border-color: #19482d;
 }

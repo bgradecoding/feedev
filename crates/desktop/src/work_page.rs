@@ -985,6 +985,7 @@ pub struct WorkView {
 }
 
 impl EventEmitter<OpenMenu> for WorkView {}
+impl EventEmitter<crate::review::OpenSourceModal> for WorkView {}
 
 impl WorkView {
     /// `system_admin`: 로그인한 사람이 시스템 관리자인지(앱 틀이 가진 내 정보로 알려 준다. 화면이 따로 묻지 않는다)
@@ -2672,6 +2673,64 @@ impl WorkView {
         self.running.is_some() || self.external.is_some() || self.starting.is_some()
     }
 
+    pub fn is_agent_working(&self) -> bool {
+        self.agent_working()
+    }
+
+    /// 사이드 소스 모달에서 작업본 파일을 저장한 뒤 작업본 상태와 Diff 를 새로 읽는다.
+    pub fn reload_after_source_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(window, cx);
+    }
+
+    /// [설계 작업] 탭에서 상단 [영역 코드] 단추로 열 때 최근 바뀐 설계 항목이나 바뀐 화면으로 초점을 잡는다.
+    pub fn default_source_context(&self) -> crate::source_modal::SourceContext {
+        let changed_item = self
+            .diff
+            .model_items
+            .iter()
+            .find(|e| e.change != "removed")
+            .map(|e| e.id.clone());
+        let changed_path = self
+            .diff
+            .changes
+            .iter()
+            .find(|c| {
+                c.kind != ChangeKind::Deleted
+                    && (c.path.starts_with("design/screens/") || c.path.starts_with("design/docs/"))
+            })
+            .map(|c| c.path.clone());
+        let backend_mode = changed_item.as_deref().is_some_and(|id| {
+            id.starts_with("IF-") || id.starts_with("ENT-") || id.starts_with("ACT-")
+        });
+        crate::source_modal::SourceContext {
+            version: "work".into(),
+            target_id: changed_item,
+            preferred_path: changed_path,
+            backend_mode,
+            agent_busy: self.agent_working(),
+            ..Default::default()
+        }
+    }
+
+    fn emit_open_source_ctx(&self, mut ctx: crate::source_modal::SourceContext, cx: &mut Context<Self>) {
+        ctx.version = "work".into();
+        ctx.agent_busy = self.agent_working();
+        cx.emit(crate::review::OpenSourceModal(ctx));
+    }
+
+    fn emit_open_source(&self, preferred_path: Option<String>, cx: &mut Context<Self>) {
+        let ctx = match preferred_path {
+            Some(path) => crate::source_modal::SourceContext {
+                version: "work".into(),
+                preferred_path: Some(path),
+                agent_busy: self.agent_working(),
+                ..Default::default()
+            },
+            None => self.default_source_context(),
+        };
+        cx.emit(crate::review::OpenSourceModal(ctx));
+    }
+
     fn save_responses(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent_working() {
             return self.fail(RESPONSES_WHILE_RUNNING.into());
@@ -3180,7 +3239,9 @@ impl WorkView {
         // 자주 쓰는 검사와 부가 작업을 구분한다. 메뉴가 열린 뒤 실행 상태가 바뀐 경우에도 조건을 다시 확인한다.
         let mut toolbar = ui::row().flex_wrap()
             .child(Button::new("check").small().icon(IconName::CircleCheck).label("검사").tooltip("작업본 정합성 검사")
-                .disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx))));
+                .disabled(self.busy || self.running.is_some()).on_click(cx.listener(|this, _, _, cx| this.run_check(cx))))
+            .child(Button::new("work-open-source").small().ghost().icon(IconName::FileText).label("영역 코드").tooltip("화면·설계 그래프 단위로 연결된 코드 영역만 뽑아 탐색하고 부분 병합합니다")
+                .on_click(cx.listener(|this, _, _, cx| this.emit_open_source(None, cx))));
         let figures_disabled = self.busy || self.keeps_running();
         if self.active_folder().is_some() {
             let view = cx.weak_entity();
@@ -3213,8 +3274,25 @@ impl WorkView {
             b = b.child(div().text_sm().font_semibold().text_color(if check.passed { cx.theme().success } else { cx.theme().danger }).child(check.summary.clone()));
             if !check.errors.is_empty() {
                 let mut list = v_flex().gap_1();
-                for e in check.errors.iter().take(80) {
-                    list = list.child(div().text_xs().child(format!("· {e}")));
+                for (ix, e) in check.errors.iter().take(80).enumerate() {
+                    let mut row = h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(div().flex_1().min_w_0().text_xs().child(format!("· {e}")));
+                    if let Some(err_ctx) =
+                        crate::source_modal::SourceContext::from_check_error(e, self.agent_working())
+                    {
+                        row = row.child(
+                            Button::new(("check-err-src", ix))
+                                .xsmall()
+                                .ghost()
+                                .label("영역 고치기")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.emit_open_source_ctx(err_ctx.clone(), cx);
+                                })),
+                        );
+                    }
+                    list = list.child(row);
                 }
                 if check.errors.len() > 80 {
                     list = list.child(div().text_xs().text_color(muted).child(format!("그 밖에 {}건", check.errors.len() - 80)));
@@ -3350,11 +3428,50 @@ impl WorkView {
             let all: Vec<String> = d.protected.iter().map(|p: &ProtectedChange| p.path.clone()).collect();
             bx = bx.child(ui::row().child(Button::new("restore-protected-all").xsmall().label("모두 실행 전으로 되돌리기").disabled(self.busy || self.keeps_running()).on_click(cx.listener(move |this, _, _, cx| this.restore_protected(all.clone(), cx)))));
         }
-        // 설계 항목(model.json) 단위 변경
+        // 설계 항목(model.json) 단위 변경 — 항목 알약을 누르면 해당 설계 계약·화면 영역 렌즈로 바로 이동
         if !d.model_items.is_empty() {
-            let shown: Vec<String> = d.model_items.iter().take(12).map(|e| format!("{} {} {}", match e.change.as_str() { "added" => "추가", "removed" => "삭제", _ => "변경" }, e.id, e.summary)).collect();
-            let more = if d.model_items.len() > 12 { format!(" · 그 밖에 {}개", d.model_items.len() - 12) } else { String::new() };
-            bx = bx.child(div().text_xs().child(format!("설계 항목 {}개 바뀜: {}{more}", d.model_items.len(), shown.join(" · "))));
+            let mut item_row = h_flex()
+                .gap_1()
+                .flex_wrap()
+                .items_center()
+                .child(div().text_xs().text_color(muted).child(format!("설계 항목 {}개 바뀜:", d.model_items.len())));
+            for (ix, e) in d.model_items.iter().take(12).enumerate() {
+                let kind_lbl = match e.change.as_str() {
+                    "added" => "추가",
+                    "removed" => "삭제",
+                    _ => "변경",
+                };
+                let label = format!("{kind_lbl} {} {}", e.id, e.summary).trim().to_string();
+                if e.change == "removed" {
+                    item_row = item_row.child(chip(label, cx));
+                } else {
+                    let item_id = e.id.clone();
+                    let backend_mode = item_id.starts_with("IF-")
+                        || item_id.starts_with("ENT-")
+                        || item_id.starts_with("ACT-");
+                    item_row = item_row.child(
+                        Button::new(("diff-model-item", ix))
+                            .xsmall()
+                            .ghost()
+                            .label(label)
+                            .tooltip("이 설계 항목과 연결된 코드 영역 열기")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_open_source_ctx(
+                                    crate::source_modal::SourceContext {
+                                        target_id: Some(item_id.clone()),
+                                        backend_mode,
+                                        ..Default::default()
+                                    },
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+            }
+            if d.model_items.len() > 12 {
+                item_row = item_row.child(div().text_xs().text_color(muted).child(format!("외 {}개", d.model_items.len() - 12)));
+            }
+            bx = bx.child(item_row);
         }
         // 되돌리기 확인: 사라질 것을 먼저 보인다
         if self.ask_rollback.as_deref() == Some(cp.id.as_str()) {
@@ -3382,6 +3499,9 @@ impl WorkView {
         for (ix, ch) in d.changes.iter().take(20).enumerate() {
             let open = self.expanded_diff.contains(&ch.path);
             let path = ch.path.clone();
+            let path_for_src = ch.path.clone();
+            let can_open_src = ch.kind != ChangeKind::Deleted
+                && feedev_core::design::source::is_text_source_path(&ch.path);
             let mut row = v_flex().gap_1().child(
                 h_flex()
                     .gap_2()
@@ -3395,6 +3515,15 @@ impl WorkView {
                             }
                             cx.notify();
                         }))
+                    }))
+                    .children(can_open_src.then(|| {
+                        Button::new(("diff-src", ix))
+                            .xsmall()
+                            .ghost()
+                            .label("영역 보기")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_open_source(Some(path_for_src.clone()), cx);
+                            }))
                     })),
             );
             let body = if open { &ch.full } else { &ch.preview };

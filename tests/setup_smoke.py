@@ -7,6 +7,7 @@
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 from helpers import Client
@@ -38,6 +39,31 @@ expect('계정이 생긴 뒤에는 같은 표로도 또 만들 수 없음', None
 status = expect('다시 물으면', None, 'GET', '/api/setup', 200)
 check('처음 설정이 끝났다고 답함', status['needsSetup'] is False and status['canSetup'] is False, status)
 expect('만든 비밀번호로 로그인', None, 'POST', '/api/auth/login', 200, {'email': 'first@test.example', 'password': new['password'], 'client': 'desktop'})
+
+# ---- 설계 작업 폴더로 이어 열기. 작업본을 저장하기 전에도 서버의 분석 기록을 찾는다.
+folders = '/api/project-folders'
+expect('로그인하지 않으면 설계 폴더를 볼 수 없음', None, 'GET', folders, 401)
+with tempfile.TemporaryDirectory() as design, tempfile.TemporaryDirectory() as code:
+    body = {'name': '주문 관리', 'slug': 'orders', 'rootPath': design}
+    expect('빈 설계 폴더 등록', 'first', 'POST', '/api/projects', 201, body)
+    expect('같은 경로의 다른 프로젝트도 등록', 'first', 'POST', '/api/projects', 201, {**body, 'slug': 'old'})
+    expect('이전 프로젝트 보관', 'first', 'PATCH', '/api/projects/old', 200, {'archived': True})
+    expect('기존 코드 분석 기록 저장', 'first', 'POST', '/api/projects/orders/analysis', 201, {'localCodePaths': [code]})
+    rows = expect('시스템 관리자가 등록한 폴더 조회', 'first', 'GET', folders, 200)
+    check('같은 경로여도 프로젝트마다 분석 건수를 따로 세고 보관한 것은 뒤에 둠', rows == [
+        {**body, 'archived': False, 'analysisCount': 1},
+        {**body, 'slug': 'old', 'archived': True, 'analysisCount': 0},
+    ], rows)
+    expect('보관한 프로젝트의 폴더 연결 해제', 'first', 'PATCH', '/api/projects/old', 200, {'rootPath': ''})
+    members = '/api/projects/orders/members'
+    expect('동료를 프로젝트 관리자로 지정', 'first', 'POST', members, 200, {'email': mate['email'], 'roleId': 'admin'})
+    expect('프로젝트 관리자에게 전체 폴더 목록을 노출하지 않음', 'mate', 'GET', folders, 403)
+    expect('시스템 관리자의 프로젝트 역할을 고객으로 변경', 'first', 'POST', members, 200, {'email': new['email'], 'roleId': 'customer'})
+    rows = expect('고객 역할로 등록한 폴더 조회', 'first', 'GET', folders, 200)
+    check('연결 해제한 폴더는 빼고 고객 역할이면 분석 건수는 숨김', rows == [{**body, 'archived': False, 'analysisCount': None}], rows)
+    expect('시스템 관리자의 프로젝트 역할 해제', 'first', 'DELETE', f'{members}/{made["user"]["id"]}', 200)
+    rows = expect('구성원이 아닌 시스템 관리자도 등록한 폴더 조회', 'first', 'GET', folders, 200)
+    check('구성원이 아닌 시스템 관리자는 분석 건수를 볼 수 있음', rows == [{**body, 'archived': False, 'analysisCount': 1}], rows)
 
 # ---- DB에 붙지 못할 때: 오래 기다리지 않고, 앱이 그대로 보일 할 일을 알린다
 PLATFORM = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

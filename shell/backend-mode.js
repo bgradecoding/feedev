@@ -108,6 +108,7 @@ export function createBackendController(ctx) {
     // 실행 결과·입력값을 둔 열쇠('버전|보기'). 열쇠가 바뀌면 결과를 버리고, 보기가 바뀌면 입력값도 예시로 되돌린다
     // (내부용에서 한 실호출의 주소·응답 본문·차이가 회의용 보기에 남지 않게)
     runKey: '',
+    runViewer: '',
     // 실호출에서 확인할 것: '' 은 성공 경로, 숫자는 일부러 보낸 오류 요청의 기대 상태(계약에 선언한 오류)
     expectError: '',
     // 계약에 없는 쿼리 행([{ name, value }]). 실호출에서만 보낸다
@@ -620,20 +621,27 @@ export function createBackendController(ctx) {
     B.reqBodyText = samp?.body != null ? JSON.stringify(samp.body, null, 2) : '';
   };
 
+  const runnerViewer = () => JSON.stringify([S.viewer?.login, S.viewer?.role, designer()]);
   // 실행 결과는 그 결과를 받은 버전·보기에서만 보인다. 열쇠가 바뀌면 결과를 버린다(다른 버전의 계약으로 판정한 결과, 내부용에서 한 실호출).
   // 보기가 바뀌면(내부용 ↔ 회의용) 친 경로값·쿼리·본문도 그 API 의 예시로 되돌린다(내부용에서 넣은 실제 번호·본문이 회의용 보기에 남지 않게).
   // 같은 보기에서 버전만 바꾸면 입력값은 둔다([작업본에서 계약에 반영]이 같은 요청을 작업본에서 다시 보내게)
   const syncRunKey = () => {
     const key = bundleKey();
-    if (B.runKey === key) return;
+    const viewer = runnerViewer();
+    const changedViewer = B.runViewer !== viewer;
+    if (B.runKey === key && !changedViewer) return;
     const prevView = B.runKey ? B.runKey.split('|').pop() : '';
     B.runKey = key;
+    B.runViewer = viewer;
     B.simResult = null;
     // 동작 비교 결과(이 컴퓨터 주소·실제 응답 본문)도 그 버전·보기의 것만 둔다. 내부용으로 돌아오면 저장된 결과를 다시 받는다
-    if (B.cmp?.key !== key) B.cmp = null;
+    if (changedViewer || B.cmp?.key !== key) B.cmp = null;
     B.cmpTried = '';
     B.cmpError = '';
-    if (prevView && prevView !== S.view && B.selectedIf) syncRunnerDefaults(B.selectedIf);
+    if (changedViewer || (prevView && prevView !== S.view)) {
+      B.authHeader = '';
+      if (B.selectedIf) syncRunnerDefaults(B.selectedIf);
+    }
   };
 
   // 경로 템플릿에 실행 칸의 경로값을 넣는다({id}·:id). 값이 없으면 자리 표시를 그대로 둔다(빈 값을 보낸 것처럼 보이지 않게)
@@ -653,8 +661,28 @@ export function createBackendController(ctx) {
     if (live) for (const row of B.extraQuery) if (row.name.trim()) q[row.name.trim()] = row.value;
     return q;
   };
-  // 예시 머리글은 자동 전송하지 않는다. 사용자가 입력한 현재 API의 허용 머리글만 쓴다.
-  const headerFields = (itf) => (itf.contract?.params ?? []).filter((p) => p.in === 'header' && /^(?:accept-language|x-[a-z0-9-]+)$/i.test(p.name));
+  // 쓰기 요청에는 계약에 빠진 중복 방지 키도 직접 입력할 수 있다. 예시 값은 전송하지 않는다.
+  const idempotencyKey = 'Idempotency-Key';
+  const headerFields = (itf) => {
+    const declared = (itf.contract?.params ?? []).filter((p) => p.in === 'header');
+    const fields = declared.filter((p) => /^(?:accept-language|x-[a-z0-9-]+)$/i.test(p.name));
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(itf.method.toUpperCase())) {
+      const required = declared.some((p) => /^idempotency-key$/i.test(p.name) && p.required);
+      fields.push({ name: idempotencyKey, required });
+    }
+    return fields;
+  };
+  const updateAuthorization = (e) => {
+    const value = e.target.value;
+    // 인증 주체를 바꾼 뒤 이전 사용자의 요청을 재시도하지 않는다.
+    if (value.trim() !== B.authHeader.trim() && B.headerParams[idempotencyKey]) {
+      delete B.headerParams[idempotencyKey];
+      const input = $('backend-inspector')?.querySelector(`[data-fk="rn-header-${idempotencyKey}"]`);
+      if (input) input.value = '';
+      toast('인증 값이 바뀌어 중복 방지 키를 지웠습니다.');
+    }
+    B.authHeader = value;
+  };
   const runHeaders = (itf) => {
     const headers = {};
     for (const { name } of headerFields(itf)) {
@@ -801,6 +829,7 @@ export function createBackendController(ctx) {
   const liveNow = () => B.runMode === 'live' && designer() && Boolean(B.bundle?.liveAllowed);
 
   const executeSimulation = guard(async (itf) => {
+    if (B.selectedIf !== itf.id || B.runViewer !== runnerViewer()) return;
     const live = liveNow();
     let parsedBody = null;
     if (['POST', 'PUT', 'PATCH'].includes(itf.method.toUpperCase()) && B.reqBodyText.trim()) {
@@ -821,9 +850,10 @@ export function createBackendController(ctx) {
     // (다른 API 의 계약에 등록되지 않게, 내부용에서 보낸 실호출 결과가 회의용 보기에 그려지지 않게)
     const iid = itf.id;
     const sentKey = bundleKey();
+    const sentViewer = B.runViewer;
     try {
       const headers = live ? runHeaders(itf) : {};
-      if (B.authHeader.trim()) headers.authorization = B.authHeader.trim();
+      if (live && B.authHeader.trim()) headers.authorization = B.authHeader.trim();
       const res = await api('POST', '/api/backend/simulate', {
         version: S.versionId,
         view: S.view,
@@ -838,7 +868,7 @@ export function createBackendController(ctx) {
         // 실호출에서 일부러 보낸 오류 요청이면 그 기대 상태(없으면 성공 경로를 확인하는 호출)
         expectError: live && B.expectError ? Number(B.expectError) : null,
       });
-      if (B.selectedIf === iid && res.interfaceId === iid && bundleKey() === sentKey) {
+      if (B.selectedIf === iid && res.interfaceId === iid && bundleKey() === sentKey && runnerViewer() === sentViewer) {
         B.simResult = res;
         B.runKey = sentKey;
         // 호출 흐름도 결과를 받아 둘 때만 재생한다(버린 늦은 응답이 지금 고른 API 와 다른 흐름을 띄우고 흐름 기록·앱에 남기지 않게)
@@ -946,6 +976,7 @@ export function createBackendController(ctx) {
     }
     // 물을 때의 열쇠(버전|보기). 묻는 동안 바뀌면 보내지 않는다(아래)
     const askedKey = bundleKey();
+    const askedViewer = B.runViewer;
     // 한 API 의 나란히 비교도 쓰기 요청(GET·HEAD 가 아님)이면 보내기 전에 묻는다. 같은 요청이 두 시스템에 모두 가서 데이터를 바꿀 수 있다
     if (!all && !['GET', 'HEAD'].includes(method)) {
       const answer = await confirmBox({
@@ -967,6 +998,10 @@ export function createBackendController(ctx) {
     // 알림은 내부용 보기에서만(회의 화면에 작업 알림을 두지 않음)
     if (bundleKey() !== askedKey) {
       if (S.view === 'internal') toast('묻는 동안 버전·보기가 바뀌어 보내지 않았습니다. 지금 보는 API 에서 다시 누르십시오', 5000);
+      return;
+    }
+    if (!liveNow() || runnerViewer() !== askedViewer || (!all && B.selectedIf !== itf.id)) {
+      if (S.view === 'internal') toast('API 또는 실행 권한이 바뀌어 보내지 않았습니다.');
       return;
     }
     try {
@@ -994,7 +1029,7 @@ export function createBackendController(ctx) {
         body: parsedBody,
         ignoreFields: ignoreList(),
       });
-      if (bundleKey() !== sentKey) return;
+      if (bundleKey() !== sentKey || runnerViewer() !== askedViewer) return;
       const byIf = { ...(cmpFresh() ? B.cmp.byIf : {}) };
       for (const r of res.results ?? []) if (r.verdict !== 'skipped') byIf[r.interfaceId] = r;
       // 받는 중인 저장 결과(견주기 전의 것)가 늦게 와서 이 결과를 덮지 않게 차례를 올린다
@@ -2105,7 +2140,7 @@ export function createBackendController(ctx) {
               'div',
               { class: 'row' },
               h('span', { class: 'meta bx-label' }, 'Authorization'),
-              h('input', { type: 'password', autocomplete: 'off', style: 'flex:1', placeholder: 'Bearer … 또는 Token …', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: (e) => (B.authHeader = e.target.value) }),
+              h('input', { type: 'password', autocomplete: 'off', style: 'flex:1', placeholder: 'Bearer … 또는 Token …', 'aria-label': 'Authorization 머리글', 'data-fk': 'rn-auth', value: B.authHeader, oninput: updateAuthorization }),
             ),
             ...headerFields(itf).map(({ name, required }) =>
               h(
@@ -2113,13 +2148,14 @@ export function createBackendController(ctx) {
                 { class: 'row' },
                 h('span', { class: 'meta bx-label' }, name),
                 h('input', {
-                  style: 'flex:1', autocomplete: 'off', placeholder: required ? '필수 머리글' : '선택 · 빈 값은 보내지 않음',
+                  style: 'flex:1', autocomplete: 'off',
+                  placeholder: name === idempotencyKey ? `${required ? '필수' : '선택'} · 재시도 시 같은 키 사용` : required ? '필수 머리글' : '선택 · 빈 값은 보내지 않음',
                   'aria-label': `${name} 머리글`, 'data-fk': `rn-header-${name}`,
                   value: B.headerParams[name] ?? '', oninput: (e) => (B.headerParams[name] = e.target.value),
                 }),
               ),
             ),
-            // 서버는 Authorization·Accept·X-* 머리글만 넘긴다. 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없다는 것을 미리 알린다
+            // 세션 쿠키로 로그인하는 레거시는 로그인 상태를 재현할 수 없다는 것을 미리 알린다
             h('div', { class: 'meta', 'data-fk': 'rn-cookie-note' }, '쿠키(Cookie) 머리글은 보내지 않습니다. 인증에는 Authorization을 사용하세요.'),
             // 무엇을 확인하는 호출인지: 성공 경로(기본)인지, 계약에 선언한 오류를 일부러 내는 요청인지. 성공 경로에 온 4xx 는 '선언된 오류와 일치'로 통과시키지 않는다
             h(

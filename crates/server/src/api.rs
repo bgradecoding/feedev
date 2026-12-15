@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use feedev_core::{
-    CreateProject, CreateUser, FileEntry, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectSettings, ProjectSummary, Role, SetMember, SetupRequest, SetupStatus, Ticket, UpdateProject, UpdateUser, User, perm,
+    CreateProject, CreateUser, FileEntry, LoginRequest, LoginResponse, Me, Member, ProjectDetail, ProjectFolder, ProjectSettings, ProjectSummary, Role, SetMember, SetupRequest, SetupStatus, Ticket, UpdateProject, UpdateUser, User, perm,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -173,6 +173,34 @@ async fn projects_of(state: &Shared, user: &AuthUser) -> AppResult<Vec<ProjectSu
             role_name: r.get::<Option<String>, _>("role_name").unwrap_or_else(|| "관리자".into()),
         })
         .collect())
+}
+
+/// 프로젝트 등록 화면에서 고른 폴더와 대조할 목록. Git 설계 저장소가 있으면 기존 폴더는 원본이 아니다.
+/// project_ctx와 같이 시스템 관리자도 프로젝트에 구성원으로 들어가 있으면 그 역할로 분석 이력을 본다.
+pub async fn project_folders(State(state): State<Shared>, user: AuthUser) -> AppResult<Json<Vec<ProjectFolder>>> {
+    user.require_system_admin()?;
+    let rows = sqlx::query(
+        "select p.slug, p.name, p.root_path, p.archived, \
+                case when m.user_id is null or $2 = any(r.permissions) \
+                     then (select count(*) from analysis_reports a where a.project_id = p.id) end as analysis_count \
+         from projects p left join memberships m on m.project_id = p.id and m.user_id = $1 left join roles r on r.id = m.role_id \
+         where p.root_path <> '' and not exists (select 1 from project_repos d where d.project_id = p.id and d.role = 'design') \
+         order by p.archived, p.name, p.slug",
+    )
+    .bind(user.id)
+    .bind(perm::DESIGN_INTERNAL)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows
+        .into_iter()
+        .map(|r| ProjectFolder {
+            slug: r.get("slug"),
+            name: r.get("name"),
+            root_path: r.get("root_path"),
+            archived: r.get("archived"),
+            analysis_count: r.get("analysis_count"),
+        })
+        .collect()))
 }
 
 pub async fn me(State(state): State<Shared>, user: AuthUser) -> AppResult<Json<Me>> {

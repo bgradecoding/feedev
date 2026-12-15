@@ -1,5 +1,10 @@
 //! 로그인 → 프로젝트 고르기 → 프로젝트 안의 메뉴. 메뉴는 서버가 역할에 맞춰 내려 준 것을 그대로 그린다.
 
+mod appearance;
+mod resume;
+mod resume_panel;
+
+use resume::FolderUse;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -17,6 +22,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState},
     sidebar::{Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem},
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -33,8 +39,9 @@ use crate::{
     infra_page::{DevEnvView, InfraView},
     local_server, local_settings,
     pages::{AccountView, FIRST_PASSWORD_NOTICE, FeedbackView, FilesView, MembersView, PasswordChanged, ProjectChanged, ProjectTextField, SettingsView, UsersView, customer_text_problem, design_folder_problem, project_text_field},
-    review::ReviewView,
+    review::{OpenSourceModal, ReviewView},
     settings_pages::{AgentSettingsView, AiReadiness, LlmSettingsView, check_ai_readiness},
+    source_modal::{SourceContext, SourceModalEvent, SourceModalView},
     ui::{self, chip, error_banner, field, note},
     work_page::{RunBand, WorkView},
 };
@@ -111,7 +118,7 @@ pub fn analysis_badges(rep: &AnalysisReportRecord, source: Option<&AnalysisSourc
 }
 
 /// 개요 카드의 칩 가운데 결과를 믿기 전에 볼 것(빨간 칩): 부분 분석, 커밋하지 않은 변경이 있던 상태의 분석.
-/// 3단계의 '버전으로 남기지 않은 변경 있음'처럼 평소 상태를 알리는 칩은 빨갛게 하지 않는다
+/// 2단계의 '버전으로 남기지 않은 변경 있음'처럼 평소 상태를 알리는 칩은 빨갛게 하지 않는다
 pub fn badge_alert(badge: &str) -> bool {
     badge.starts_with("부분 분석") || (badge.starts_with("기준: ") && badge.ends_with("커밋하지 않은 변경 있음"))
 }
@@ -126,6 +133,17 @@ pub fn menu_entry_label(menu: &MenuItem, numbered: bool) -> String {
         _ => menu.label.clone(),
     };
     if menu.stage == "ready" { base } else { format!("{base} · 준비 중") }
+}
+
+/// 서버의 두 화면 권한은 각각 확인한다. 둘 다 열 수 있는 사람에게만 검토 안에 작업 탭을 둔다.
+fn design_tabs(menu: &[MenuItem]) -> Option<[&MenuItem; 2]> {
+    let ready = |id: &str| menu.iter().find(|m| m.id == id && m.stage == "ready");
+    Some([ready("review")?, ready("work")?])
+}
+
+/// 작업 탭에서도 왼쪽 메뉴와 개요는 같은 검토 항목을 가리킨다.
+fn stage_parent(id: &str, grouped: bool) -> &str {
+    if grouped && id == "work" { "review" } else { id }
 }
 
 /// 처음 비밀번호로 들어온 사람이 다른 곳을 열려고 할 때 [내 계정]으로 돌려보낼지. 이번 실행에서 바꿨으면 돌려보내지 않는다(서버의 내 정보를 다시 받기 전에도)
@@ -144,10 +162,10 @@ pub fn rebuild_reply_can_move(sent_seq: u64, wizard_now: Option<u64>, open_befor
     wizard_now == Some(sent_seq) && open_before == open_now
 }
 
-/// 메뉴를 옮길 때 설계 작업 화면을 붙들어 둘지: 설계 작업으로 가거나(다시 쓴다), 에이전트·밖의 도구가 일하는 중이거나(실행이 이어진다),
+/// 탭을 전환할 때 작업 입력을 유지한다. 다른 메뉴에서도 에이전트·밖의 도구가 일하는 중이거나(실행이 이어진다),
 /// 다른 메뉴에 가 있는 동안 끝나 아직 결과를 보지 않았으면 붙들어 둔다. 아니면 버린다(다음에 열 때 새로 받는다)
 pub fn keep_work_view(next_menu: &str, keeps_running: bool, unseen_result: bool) -> bool {
-    next_menu == "work" || keeps_running || unseen_result
+    matches!(next_menu, "review" | "work") || keeps_running || unseen_result
 }
 
 /// 위쪽 띠를 다시 그릴지 가리는 띠의 종류(경과 분이 바뀌는 것은 시계가 다시 그린다)
@@ -199,9 +217,9 @@ pub fn leave_question(develop_warning: Option<&str>, develop_stopping: bool, wor
     }
 }
 
-// ---- 개요 5단계: 인프라 · 배포 준비 -------------------------------------------------
+// ---- 개요 4단계: 인프라 · 배포 준비 -------------------------------------------------
 
-/// 개요 5단계 카드에 보일 것: 현황 · 다음 할 일 · 마지막 PR(단추 글, 주소)
+/// 개요 4단계 카드에 보일 것: 현황 · 다음 할 일 · 마지막 PR(단추 글, 주소)
 #[derive(Debug, Clone, PartialEq)]
 pub struct InfraCardText {
     pub badges: Vec<(String, bool)>,
@@ -286,7 +304,7 @@ fn infra_pr_state(pr: &InfraSubmission, r: &InfraReadiness) -> (String, bool) {
 /// 서버가 알린 인프라 · 배포 준비 요약(`InfraReadiness`)을 카드 글로 바꾼다. `infra` · `repos` 는 메뉴 이름이다
 pub fn infra_card_text(r: &InfraReadiness, infra: &str, repos: &str) -> InfraCardText {
     if r.version.is_empty() {
-        return InfraCardText { badges: Vec::new(), next: "1~3단계에서 설계 버전을 먼저 만들어 주세요.".into(), pr: None };
+        return InfraCardText { badges: Vec::new(), next: "1~2단계에서 설계 버전을 먼저 만들어 주세요.".into(), pr: None };
     }
     let [p0, p1, p2] = r.audit_counts;
     let mut badges = vec![(format!("기준 {}", version_name(&r.version)), false), (format!("감사 P0 {p0} · P1 {p1} · P2 {p2}"), p0 > 0)];
@@ -417,7 +435,7 @@ pub struct WizardValues {
 }
 
 /// 기존 코드 폴더로 적은 곳의 문제(이 컴퓨터의 폴더다)
-fn legacy_folder_problem(path: &str) -> Option<String> {
+fn legacy_folder_problem(path: &str, local: bool) -> Option<String> {
     let path = path.trim();
     if path.is_empty() {
         return Some("기존 코드 폴더를 [폴더 고르기]로 고르거나 전체 경로를 적으십시오.".into());
@@ -429,8 +447,15 @@ fn legacy_folder_problem(path: &str) -> Option<String> {
     if !dir.is_dir() {
         return Some("그 폴더가 없습니다. [폴더 고르기]로 이 컴퓨터의 기존 코드 폴더를 고르십시오.".into());
     }
+    if resume::saved_design(dir).is_some() {
+        return Some(if local {
+            "저장된 설계가 있습니다. 2단계에서 폴더를 다시 확인하고 이어서 작업하세요."
+        } else {
+            "팀 서버에서는 이 컴퓨터의 설계 폴더를 직접 열 수 없습니다. 프로젝트 목록에서 기존 프로젝트를 열거나 이 컴퓨터의 서버에 로그인하세요."
+        }.into());
+    }
     if dir.join("design").is_dir() && dir.join("versions").is_dir() {
-        return Some("이 폴더는 FEEDEV 설계 작업 폴더입니다(design/·versions/가 있음). 분석할 기존 시스템의 코드 폴더를 고르십시오.".into());
+        return Some("이 FEEDEV 설계 작업 폴더에는 저장된 작업본이나 버전이 없습니다. 기존 코드 폴더를 고르거나 [빈 프로젝트 만들기]에서 이 폴더를 연결하세요.".into());
     }
     None
 }
@@ -491,7 +516,7 @@ pub fn wizard_problem(step: WizardStep, v: &WizardValues, local: bool) -> Option
             customer_text_problem(v.name.trim(), "프로젝트 이름").or_else(|| slug_problem(v.slug.trim()).map(str::to_string))
         }
         WizardStep::Legacy => match v.legacy {
-            LegacyKind::Folder => legacy_folder_problem(&v.folder),
+            LegacyKind::Folder => legacy_folder_problem(&v.folder, local),
             LegacyKind::Git => {
                 let Some((_, provider)) = &v.git_host else { return Some("Git 호스트를 고르십시오. 목록이 비어 있으면 시스템 관리자가 [Git 호스트]에서 먼저 넣어야 합니다.".into()) };
                 if v.git_token.trim().is_empty() {
@@ -723,12 +748,28 @@ enum Screen {
 pub struct AppView {
     screen: Screen,
     _subscription: Subscription,
+    theme: local_settings::ThemePreference,
+    _appearance: Subscription,
+    #[cfg(target_os = "macos")]
+    reveal: Option<Task<()>>,
 }
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = local_settings::load();
+        let theme = settings.ui.theme;
+        local_settings::apply_appearance(&settings, Some(window.appearance()), cx);
+        let _appearance = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.theme == local_settings::ThemePreference::System {
+                this.apply_theme(window, cx);
+            }
+        });
         let (screen, _subscription) = Self::login_screen(window, cx);
-        Self { screen, _subscription }
+        Self {
+            screen, _subscription, theme, _appearance,
+            #[cfg(target_os = "macos")]
+            reveal: None,
+        }
     }
 
     fn login_screen(window: &mut Window, cx: &mut Context<Self>) -> (Screen, Subscription) {
@@ -755,7 +796,9 @@ impl Render for AppView {
             Screen::Login(view) => view.clone().into_any_element(),
             Screen::Main(view) => view.clone().into_any_element(),
         };
-        div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(body)
+        v_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground)
+            .child(self.theme_title_bar(cx))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -1095,7 +1138,8 @@ enum Page {
     Overview,
     Review(Entity<ReviewView>),
     Feedback(Entity<FeedbackView>),
-    Work(Entity<WorkView>),
+    /// 검토에서 작업으로 전환할 때만 이전 검토 화면을 잠시 보관한다. 다른 메뉴로 떠나면 함께 닫힌다.
+    Work { view: Entity<WorkView>, review: Option<Entity<ReviewView>> },
     Files(Entity<FilesView>),
     Analysis(Entity<AnalysisView>),
     Develop(Entity<DevelopView>),
@@ -1135,6 +1179,9 @@ struct RebuildWizard {
     legacy: LegacyKind,
     /// 이 컴퓨터의 기존 코드 폴더. [폴더 고르기]로 채우거나 직접 적는다(자동화 · 접근성용)
     folder: Entity<InputState>,
+    /// 2단계에서 선택한 폴더와 일치하는 프로젝트 또는 저장된 설계. 현재 경로의 결과만 표시한다.
+    folder_checked: Option<(String, client::Res<FolderUse>)>,
+    folder_checking: bool,
     /// 쓸 수 있는 Git 호스트(시스템 관리자가 정한 것)와 고른 것
     hosts: Vec<GitHost>,
     host: usize,
@@ -1218,6 +1265,8 @@ pub fn drafted_from_analysis(model: &serde_json::Value) -> bool {
 /// 개요의 '다음 할 일' 단계를 정하는 현황
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StageFacts {
+    /// 폴더에서 설계만 불러온 프로젝트에는 서버의 분석 이력이 없을 수 있다.
+    pub has_analysis: bool,
     pub has_design: bool,
     /// 설계 원본이 설계 작업 폴더다(첫 버전을 [분석 · 설계]에서 만든다)
     pub folder_source: bool,
@@ -1230,26 +1279,21 @@ pub struct StageFacts {
     pub tasks_done: usize,
 }
 
-/// 개요에서 '다음 할 일'로 강조할 단계. 첫 버전 전에는 1단계(폴더가 아닌 설계 원본은 3단계)이고, 그 뒤에는 받아 둔 현황을 따른다:
-/// 덜 끝낸 구현 태스크가 있으면 4, 확정한 피드백을 아직 반영하지 않았거나 작업본에 버전으로 남기지 않은 변경이 있으면 3,
-/// 태스크를 다 끝냈으면 5, 그 밖에는 2(버전을 팀·고객과 검토)
-pub fn overview_next_step(f: &StageFacts) -> u8 {
-    if !f.has_design {
-        return 1;
-    }
+/// 개요에서 바로 열 화면. 같은 2단계라도 미반영 피드백·작업본 변경이 있으면 설계 작업 탭을 연다.
+pub fn overview_next_menu(f: &StageFacts) -> &'static str {
     if f.versions == 0 {
-        return if f.folder_source { 1 } else { 3 };
+        return if !f.has_design || (f.folder_source && f.has_analysis) { "analysis" } else { "work" };
     }
     if f.tasks_total > f.tasks_done {
-        return 4;
+        return "develop";
     }
     if f.feedback_waiting > 0 || f.work_changed {
-        return 3;
+        return "work";
     }
     if f.tasks_total > 0 {
-        return 5;
+        return "infra";
     }
-    2
+    "review"
 }
 
 /// 작업본에 버전으로 남기지 않은 변경이 있는지. 설계 작업 폴더에서만 안다(Git 설계 저장소는 서버가 작업본과 버전을 견주지 않아 `same_as` 가 늘 비므로, 그것을 변경으로 보지 않는다)
@@ -1257,13 +1301,13 @@ pub fn work_copy_changed(ds: &DesignStatus) -> bool {
     ds.source == "folder" && ds.has_design && !ds.versions.is_empty() && ds.same_as.is_none()
 }
 
-/// 개요의 단계 카드가 '다음 할 일'인지. 1~5단계 모두 될 수 있다(구현 태스크를 다 끝냈으면 5단계 인프라 · 배포 준비)
-pub fn stage_is_next(step: u8, next_step: Option<u8>) -> bool {
-    next_step == Some(step)
+/// 검토와 작업을 묶어 보여 줄 때 두 탭은 같은 단계의 현황과 안내를 공유한다.
+fn stage_is_next(menu: &str, next: Option<&str>, grouped: bool) -> bool {
+    next.is_some_and(|id| stage_parent(id, grouped) == stage_parent(menu, grouped))
 }
 
 /// 개요의 자동 시험 현황. 시험 대상마다 가장 최근 기록만 본다(실패한 뒤 고쳐 통과했으면 실패로 세지 않는다).
-/// 4단계 카드의 '자동 시험 통과'와 '확인 필요'의 '시험 실패'가 이 한 값에서 나와 서로 어긋나지 않는다
+/// 3단계 카드의 '자동 시험 통과'와 '확인 필요'의 '시험 실패'가 이 한 값에서 나와 서로 어긋나지 않는다
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TestTally {
     /// 시험한 대상 수
@@ -1278,7 +1322,7 @@ impl TestTally {
         self.targets.saturating_sub(self.passing)
     }
 
-    /// 4단계 카드의 칩
+    /// 3단계 카드의 칩
     pub fn pass_chip(&self) -> String {
         format!("자동 시험 통과 {}/{}", self.passing, self.targets)
     }
@@ -1328,9 +1372,11 @@ pub fn refresh_design_fields(project: &mut ProjectDetail, fresh: &ProjectDetail)
     true
 }
 
-/// 개요 3단계(설계 작업) 카드의 글과 칩. Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 '버전으로 남기지 않은 변경'이라고 하지 않고, 내 작업 공간에서 병합 요청으로 올리는 길을 적는다
+/// 개요 2단계(설계 작업) 카드의 글과 칩. Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 '버전으로 남기지 않은 변경'이라고 하지 않고, 내 작업 공간에서 병합 요청으로 올리는 길을 적는다
 pub fn work_stage_text(ds: &DesignStatus, label: &dyn Fn(&str) -> String) -> (String, Vec<(String, bool)>) {
-    let state_txt = if !ds.has_design {
+    let state_txt = if !ds.has_design && !ds.versions.is_empty() {
+        format!("저장된 버전을 [{}]에서 확인하세요.", label("review"))
+    } else if !ds.has_design {
         format!("[{}]에서 초안을 만들거나 [{}]에서 설계 원본을 만드세요.", label("analysis"), label("work"))
     } else if ds.source == "git" {
         // Git 설계 저장소는 서버가 작업본과 버전을 견주지 않는다(같은지 모르므로 '남기지 않은 변경'이라고 하지 않는다)
@@ -1340,7 +1386,7 @@ pub fn work_stage_text(ds: &DesignStatus, label: &dyn Fn(&str) -> String) -> (St
     } else {
         "작업본을 검사한 뒤 새 버전을 만드세요.".into()
     };
-    let mut b = vec![(format!("버전 {}개", ds.versions.len()), false)];
+    let mut b = Vec::new();
     if let Some(same) = &ds.same_as {
         b.push((format!("작업본 = {same}"), false));
     } else if ds.has_design && ds.source == "folder" {
@@ -1409,7 +1455,6 @@ fn tool_summary(ai: &AiReadiness) -> String {
 
 /// 개요의 단계 카드 하나
 struct StageCard {
-    step: u8,
     menu: &'static str,
     button_id: &'static str,
     summary: String,
@@ -1424,7 +1469,7 @@ struct StageCard {
 pub struct MainView {
     /// 왼쪽 아래 [이름 · 설정] 패널(구성원 · 프로젝트 설정 · 계정 관리 · Git 호스트 · 이 컴퓨터의 연결 · 내 계정 · 로그아웃)이 펼쳐져 있는지
     settings_open: bool,
-    /// 개요에서 [단계별 현황 보기]로 1~5단계 카드를 모두 펼쳤는지(접혀 있으면 다음 할 일 카드만)
+    /// 개요에서 [단계별 현황 보기]로 1~4단계 카드를 모두 펼쳤는지(접혀 있으면 다음 할 일 카드만)
     overview_details: bool,
     /// 도구 버전과 설치 경로, 연결 설정은 필요할 때만 펼친다.
     tools_open: bool,
@@ -1451,7 +1496,7 @@ pub struct MainView {
     work: Option<HeldWork>,
     /// 마법사로 만든 프로젝트의 첫 분석
     first_run: Option<FirstAnalysis>,
-    /// 개요 5단계의 인프라 · 배포 준비 요약(프로젝트 주소, 받은 결과). 받기 전에는 '확인하는 중…'
+    /// 개요 4단계의 인프라 · 배포 준비 요약(프로젝트 주소, 받은 결과). 받기 전에는 '확인하는 중…'
     infra: Option<(String, Result<InfraReadiness, String>)>,
     /// 이번 앱 실행에서 처음 비밀번호를 바꿨다(서버의 내 정보를 다시 받기 전에도 다른 메뉴를 연다)
     password_changed: bool,
@@ -1459,6 +1504,8 @@ pub struct MainView {
     wizard_seq: u64,
     /// 오류가 아닌 알림(예: 기다리는 사이 다른 화면을 열어 새 프로젝트를 열지 않고 목록에만 넣었음). 메뉴를 옮기면 지운다
     notice: Option<String>,
+    /// 2번 메뉴([설계 검토] · [설계 작업])에서 오른쪽으로부터 열리는 설계 소스 코드 사이드 모달
+    source_modal: Option<(Entity<SourceModalView>, Subscription)>,
     /// 위쪽 띠의 경과 시간과 첫 분석의 진행을 다시 그리는 시계
     _tick: Task<()>,
 }
@@ -1529,6 +1576,7 @@ impl MainView {
             password_changed: false,
             wizard_seq: 0,
             notice: None,
+            source_modal: None,
             _tick,
         };
         // 처음 비밀번호로 들어왔으면 로그인 직후 [내 계정]으로 보낸다
@@ -1540,7 +1588,7 @@ impl MainView {
 
     /// 시계가 다시 그려야 하는지: 설계 작업 띠가 보이거나(경과 시간), 개요에서 첫 분석이 도는 중
     fn needs_tick(&self) -> bool {
-        let band = self.work.is_some() && self.active != "work";
+        let band = self.active != "work" && self.work.as_ref().is_some_and(|w| w.band != 0);
         let analyzing = self.active == "overview" && self.first_run.as_ref().is_some_and(|r| matches!(r.phase, FirstPhase::Running));
         band || analyzing
     }
@@ -1588,7 +1636,7 @@ impl MainView {
 
     fn load_overview(&mut self, slug: String, cx: &mut Context<Self>) {
         let api = self.api.clone();
-        // 인프라 · 배포 준비(5단계)는 따로 받는다(그 메뉴가 있는 사람만, 늦어도 나머지 카드를 붙잡지 않게)
+        // 인프라 · 배포 준비(4단계)는 따로 받는다(그 메뉴가 있는 사람만, 늦어도 나머지 카드를 붙잡지 않게)
         if self.project.as_ref().is_some_and(|p| p.menu.iter().any(|m| m.id == "infra" && m.stage == "ready")) {
             self.load_infra(slug.clone(), cx);
         }
@@ -1644,7 +1692,7 @@ impl MainView {
         );
     }
 
-    /// 개요 5단계의 인프라 · 배포 준비 요약을 받는다. 다른 프로젝트의 것을 보이고 있었으면 받는 동안 '확인하는 중…'을 보인다
+    /// 개요 4단계의 인프라 · 배포 준비 요약을 받는다. 다른 프로젝트의 것을 보이고 있었으면 받는 동안 '확인하는 중…'을 보인다
     fn load_infra(&mut self, slug: String, cx: &mut Context<Self>) {
         if self.infra.as_ref().is_some_and(|(s, _)| *s != slug) {
             self.infra = None;
@@ -1712,6 +1760,7 @@ impl MainView {
         self.settings_open = false;
         self.overview_details = false;
         self.tools_open = false;
+        self.source_modal = None;
         self.project = None;
         self.work = None;
         self.infra = None;
@@ -1808,7 +1857,7 @@ impl MainView {
         crate::develop_page::ask_before_leaving(view.clone(), window, cx, go)
     }
 
-    /// 메뉴를 옮길 때 붙들어 둔 설계 작업 화면을 계속 둘지 정한다: 설계 작업으로 가거나 실행 중이면 두고, 아니면 버린다
+    /// 검토와 작업 탭 사이에서는 입력을 유지하고, 다른 메뉴로 나가면 실행 중이거나 확인할 결과가 있을 때만 남긴다.
     fn release_work(&mut self, next: &str, cx: &mut Context<Self>) {
         let keep = self.work.as_ref().is_some_and(|w| keep_work_view(next, w.view.read(cx).keeps_running(), w.unseen));
         if !keep {
@@ -1829,8 +1878,15 @@ impl MainView {
         let view = cx.new(|cx| WorkView::new(api, project, system_admin, window, cx));
         let _subs = vec![
             cx.subscribe_in(&view, window, |this, _, ev: &OpenMenu, window, cx| this.open_menu(ev.0, window, cx)),
+            cx.subscribe_in(&view, window, |this, _, ev: &OpenSourceModal, window, cx| {
+                this.open_source_modal(Some(ev.0.clone()), window, cx);
+            }),
             // 실행이 시작되거나 끝나면 위쪽 띠를 다시 그린다(로그 한 줄마다 그리지는 않는다)
             cx.observe(&view, |this, view, cx| {
+                let busy = view.read(cx).is_agent_working();
+                if let Some((modal, _)) = &this.source_modal {
+                    modal.update(cx, |m, cx| m.set_agent_busy(busy, cx));
+                }
                 let kind = band_kind(view.read(cx).run_band().as_ref());
                 let away = this.active != "work";
                 if let Some(held) = this.work.as_mut()
@@ -1858,6 +1914,7 @@ impl MainView {
             return;
         }
         self.error = None;
+        self.dismiss_source_modal_now(cx);
         self.release_work(id, cx);
         self.page = match id {
             "local-agents" => Page::LocalAgents(cx.new(|cx| AgentSettingsView::new(window, cx))),
@@ -1875,6 +1932,10 @@ impl MainView {
         }
         if self.password_gate(id, window, cx) {
             return;
+        }
+        // 선택한 검토 메뉴를 다시 눌러도 쓰던 코멘트와 선택한 버전을 잃지 않는다.
+        if id == "review" && matches!(self.page, Page::Review(_)) {
+            return cx.notify();
         }
         if id != "develop" {
             let next = id.to_string();
@@ -1903,6 +1964,7 @@ impl MainView {
         }
         self.error = None;
         self.notice = None;
+        self.dismiss_source_modal_now(cx);
         self._page_sub = None;
         self._page_sub2 = None;
         let api = self.api.clone();
@@ -1916,8 +1978,17 @@ impl MainView {
             } else {
                 match id {
                     "review" => {
-                        let view = cx.new(|cx| ReviewView::new(api, project, system_admin, window, cx));
+                        let view = match &self.page {
+                            Page::Work { review: Some(view), .. } if design_tabs(&project.menu).is_some() => {
+                                view.update(cx, |v, cx| v.resume_tab(cx));
+                                view.clone()
+                            }
+                            _ => cx.new(|cx| ReviewView::new(api, project, system_admin, window, cx)),
+                        };
                         self._page_sub = Some(cx.subscribe_in(&view, window, |this, _, ev: &OpenMenu, window, cx| this.open_menu(ev.0, window, cx)));
+                        self._page_sub2 = Some(cx.subscribe_in(&view, window, |this, _, ev: &OpenSourceModal, window, cx| {
+                            this.open_source_modal(Some(ev.0.clone()), window, cx);
+                        }));
                         Page::Review(view)
                     }
                     "feedback" => {
@@ -1926,8 +1997,17 @@ impl MainView {
                         self._page_sub = Some(cx.subscribe_in(&view, window, |this, _, ev: &OpenMenu, window, cx| this.open_menu(ev.0, window, cx)));
                         Page::Feedback(view)
                     }
-                    // 실행 중이면 붙들어 둔 화면을 다시 쓴다(실행은 메뉴를 옮겨도 이어진다)
-                    "work" => Page::Work(self.work_view(project, window, cx)),
+                    "work" => {
+                        let review = match &self.page {
+                            Page::Review(view) => {
+                                view.update(cx, |v, cx| v.suspend_tab(cx));
+                                Some(view.clone())
+                            }
+                            Page::Work { review, .. } => review.clone(),
+                            _ => None,
+                        };
+                        Page::Work { view: self.work_view(project, window, cx), review }
+                    }
                     "files" => Page::Files(cx.new(|cx| FilesView::new(api, project, cx))),
                     "repos" => {
                         let view = cx.new(|cx| ReposView::new(api, project, window, cx));
@@ -2009,6 +2089,7 @@ impl MainView {
         let (api, me) = (self.api.clone(), self.me.user.clone());
         let first = self.me.must_change_password && !self.password_changed;
         self.error = None;
+        self.dismiss_source_modal_now(cx);
         self.release_work("account", cx);
         self._page_sub = None;
         self._page_sub2 = None;
@@ -2056,7 +2137,7 @@ impl MainView {
         let input = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let name = input("프로젝트 이름. 예: 주문 관리 리빌드(Order Admin)", window, cx);
         let slug = input("영문 소문자·숫자·붙임표. 이름에 영문이 있으면 알아서 채웁니다", window, cx);
-        let folder = input("기존 코드 폴더의 전체 경로. 예: /Users/나/legacy/order-admin", window, cx);
+        let folder = input(if self.api.is_local() { "기존 코드 또는 FEEDEV 설계 폴더의 전체 경로" } else { "기존 코드 폴더의 전체 경로" }, window, cx);
         let git_token = cx.new(|cx| InputState::new(window, cx).placeholder("저장소를 읽을 수 있는 토큰").masked(true));
         let git_email = input("Bitbucket 토큰일 때만: Atlassian 계정 이메일", window, cx);
         let git_path = input("소유자/이름. 예: acme/order-admin", window, cx);
@@ -2067,6 +2148,7 @@ impl MainView {
                 if let Some(w) = &mut this.wizard {
                     w.problem = None;
                 }
+                this.check_resume_folder(cx);
                 // 3단계의 설계 작업 폴더(와 겹침을 볼 기존 코드 폴더)가 바뀌었으면 뒤에서 다시 본다(그리는 동안에는 폴더를 읽지 않는다)
                 this.check_wizard_design(cx);
                 cx.notify();
@@ -2110,6 +2192,8 @@ impl MainView {
             slug_touched: false,
             legacy: LegacyKind::Folder,
             folder,
+            folder_checked: None,
+            folder_checking: false,
             hosts: Vec::new(),
             host: 0,
             git_token,
@@ -2173,6 +2257,9 @@ impl MainView {
     fn wizard_next(&mut self, cx: &mut Context<Self>) {
         let local = self.api.is_local();
         let Some(w) = &mut self.wizard else { return };
+        if self.busy || (local && w.needs_folder_check(cx) && !matches!(w.folder_result(cx), Some(Ok(FolderUse::Code)))) {
+            return;
+        }
         let values = w.values(cx);
         w.problem = wizard_problem(w.step, &values, local);
         if w.problem.is_none()
@@ -2180,6 +2267,7 @@ impl MainView {
         {
             w.step = next;
         }
+        self.check_resume_folder(cx);
         cx.notify();
     }
 
@@ -2190,23 +2278,27 @@ impl MainView {
                 w.step = prev;
             }
         }
+        self.check_resume_folder(cx);
         cx.notify();
     }
 
     /// 마법사의 폴더 고르기: 기존 코드 폴더(`design` 거짓) 또는 설계 작업 폴더
     fn pick_wizard_folder(&mut self, design: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = if design { "설계 작업 폴더로" } else { "기존 코드(AS-IS) 폴더로" };
+        let Some(seq) = self.wizard.as_ref().map(|w| w.seq) else { return };
+        let prompt = if design { "설계 작업 폴더로" } else if self.api.is_local() { "이 폴더 선택" } else { "기존 코드(AS-IS) 폴더로" };
         let picked = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(prompt.into()) });
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             this.update_in(cx, |this, window, cx| {
-                if let Some(w) = &mut this.wizard {
+                if let Some(w) = this.wizard.as_mut().filter(|w| w.seq == seq) {
                     let input = if design { &w.design_folder } else { &w.folder };
                     input.update(cx, |state, cx| state.set_value(path.to_string_lossy().into_owned(), window, cx));
                     w.problem = None;
+                    w.folder_checked = None;
                 }
                 // 값을 넣는 것은 입력 사건을 내지 않으므로 여기서 다시 본다
+                this.check_resume_folder(cx);
                 this.check_wizard_design(cx);
                 cx.notify();
             })
@@ -2224,6 +2316,8 @@ impl MainView {
         if let Some((step, problem)) = wizard_first_problem(&v, local) {
             w.step = step;
             w.problem = Some(problem);
+            w.folder_checked = None;
+            self.check_resume_folder(cx);
             return cx.notify();
         }
         // 응답이 왔을 때 견줄 것: 보낼 때의 마법사와 열려 있던 프로젝트
@@ -2524,6 +2618,8 @@ impl MainView {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let menu: &[MenuItem] = self.project.as_ref().map(|p| p.menu.as_slice()).unwrap_or(&self.me.menu);
+        let grouped = design_tabs(menu).is_some();
+        let active = stage_parent(&self.active, grouped);
         // 리빌드 단계 메뉴에는 단계 번호를 붙인다(1단계가 보이는 사람에게만)
         let numbered = self.project.is_some() && feedev_core::shows_step_numbers(menu);
         let item = |menu: &MenuItem, active: &str, cx: &mut Context<Self>| {
@@ -2533,8 +2629,8 @@ impl MainView {
         // 묶음 제목이 처음 나온 순서대로 묶는다
         let mut sections: Vec<(String, Vec<SidebarMenuItem>)> = Vec::new();
         let is_setting = |m: &MenuItem| matches!(m.id.as_str(), "members" | "users" | "git-hosts" | "settings");
-        for m in menu.iter().filter(|m| !is_setting(m)) {
-            let built = item(m, &self.active, cx);
+        for m in menu.iter().filter(|m| !is_setting(m) && stage_parent(&m.id, grouped) == m.id) {
+            let built = item(m, active, cx);
             match sections.iter_mut().find(|(name, _)| *name == m.section) {
                 Some((_, list)) => list.push(built),
                 None => sections.push((m.section.clone(), vec![built])),
@@ -2581,6 +2677,155 @@ impl MainView {
                     }))),
             ),
         )
+    }
+
+    fn dismiss_source_modal_now(&mut self, cx: &mut Context<Self>) {
+        if self.source_modal.take().is_some()
+            && let Page::Review(rv) = &self.page
+        {
+            rv.update(cx, |v, cx| v.set_modal_open(false, false, cx));
+        }
+    }
+
+    /// 2번 메뉴 상단 [소스 코드] 단추: 닫혀 있으면 현재 맥락으로 오른쪽에서 열고, 열려 있으면 오른쪽으로 닫는다.
+    fn toggle_source_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((modal, _)) = &self.source_modal
+            && !modal.read(cx).is_closing()
+        {
+            modal.update(cx, |m, cx| m.request_close(cx));
+            return;
+        }
+        self.open_source_modal(None, window, cx);
+    }
+
+    /// 2번 메뉴([설계 검토] · [설계 작업])에서 설계 소스 코드 사이드 모달을 연다.
+    fn open_source_modal(
+        &mut self,
+        custom: Option<SourceContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project.clone() else { return };
+        if !feedev_core::has(&project.permissions, feedev_core::perm::DESIGN_INTERNAL) {
+            return;
+        }
+        if !matches!(self.page, Page::Review(_) | Page::Work { .. }) {
+            return;
+        }
+        if let Some((existing, _)) = &self.source_modal
+            && !existing.read(cx).is_closing()
+            && custom.is_none()
+        {
+            return;
+        }
+
+        let agent_busy = self
+            .work
+            .as_ref()
+            .is_some_and(|w| w.view.read(cx).is_agent_working());
+
+        let mut target = custom.unwrap_or_else(|| match &self.page {
+            Page::Review(rv) => rv.read(cx).source_context(),
+            Page::Work { view, .. } => view.read(cx).default_source_context(),
+            _ => SourceContext {
+                version: "work".into(),
+                ..Default::default()
+            },
+        });
+        target.agent_busy |= agent_busy;
+
+        if let Page::Review(rv) = &self.page {
+            rv.update(cx, |v, cx| v.set_modal_open(true, false, cx));
+        }
+
+        let api = self.api.clone();
+        let modal = cx.new(|cx| SourceModalView::new(api, &project, target, window, cx));
+        let sub = cx.subscribe_in(&modal, window, |this, _, ev: &SourceModalEvent, window, cx| {
+            match ev {
+                SourceModalEvent::Saved => {
+                    if let Some(held) = &this.work {
+                        let w = held.view.clone();
+                        w.update(cx, |v, cx| v.reload_after_source_edit(window, cx));
+                    }
+                }
+                SourceModalEvent::SyncReview {
+                    screen_id,
+                    state_id,
+                } => {
+                    if let Page::Review(rv) = &this.page {
+                        let rv = rv.clone();
+                        let sc = screen_id.clone();
+                        let st = state_id.clone();
+                        rv.update(cx, |v, cx| v.sync_from_source_modal(sc, st, cx));
+                    }
+                }
+                SourceModalEvent::Closed { saved_any } => {
+                    let saved = *saved_any;
+                    this.source_modal = None;
+                    match &this.page {
+                        Page::Review(rv) => {
+                            let rv = rv.clone();
+                            rv.update(cx, |v, cx| v.set_modal_open(false, saved, cx));
+                        }
+                        Page::Work { view, .. } if saved => {
+                            let view = view.clone();
+                            view.update(cx, |v, cx| v.reload_after_source_edit(window, cx));
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                }
+            }
+        });
+        self.source_modal = Some((modal, sub));
+        cx.notify();
+    }
+
+    fn design_tab_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if !matches!(self.page, Page::Review(_) | Page::Work { .. }) {
+            return None;
+        }
+        let project = self.project.as_ref()?;
+        let tabs = design_tabs(&project.menu)?;
+        let can_view_source =
+            feedev_core::has(&project.permissions, feedev_core::perm::DESIGN_INTERNAL);
+        let modal_open = self
+            .source_modal
+            .as_ref()
+            .is_some_and(|(m, _)| !m.read(cx).is_closing());
+        let mut bar = TabBar::new("design-tabs")
+            .underline()
+            .prefix(div().w_3())
+            .selected_index(usize::from(self.active == "work"))
+            .children(tabs.map(|m| Tab::new().prefix(Icon::new(icon_of(&m.id)).size_4()).label(m.label.clone())))
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                let target = if *index == 0 { "review" } else { "work" };
+                if this.active != target {
+                    this.open_menu(target, window, cx);
+                }
+            }));
+        if can_view_source {
+            let toggle = Button::new("menu2-toggle-source")
+                .small()
+                .ghost()
+                .selected(modal_open)
+                .icon(if modal_open {
+                    IconName::PanelRightClose
+                } else {
+                    IconName::FileText
+                })
+                .label(if modal_open { "영역 닫기" } else { "영역 코드" })
+                .tooltip(if modal_open {
+                    "설계 영역 코드 사이드 창 닫기 (Esc)"
+                } else {
+                    "현재 검토 화면·항목의 연결 코드 영역만 뽑아 탐색·편집합니다"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_source_modal(window, cx);
+                }));
+            bar = bar.suffix(h_flex().items_center().pr_3().child(toggle));
+        }
+        Some(div().w_full().flex_shrink_0().child(bar))
     }
 
     /// 위쪽 띠: 설계 작업 화면을 떠나 있는 동안 그 실행이 어떤지와 [보기] · [멈추기]
@@ -2656,16 +2901,18 @@ impl MainView {
     fn wizard_box(&self, w: &RebuildWizard, cx: &mut Context<Self>) -> Div {
         let local = self.api.is_local();
         let danger = cx.theme().danger;
-        let choice = |id: &'static str, label: &'static str, on: bool| Button::new(id).small().label(label).selected(on).toggled(on);
+        let check_folder = local && w.needs_folder_check(cx);
+        let folder_result = w.folder_result(cx);
+        let choice = |id: &'static str, label: &'static str, on: bool| Button::new(id).small().label(label).selected(on).toggled(on).disabled(self.busy);
         let folder_field = |design: bool, cx: &mut Context<Self>| {
             let (id, title, input) = if design {
                 ("wz-pick-design", "빈 폴더 또는 기존 FEEDEV 설계 폴더", &w.design_folder)
             } else {
-                ("wz-pick-legacy", "기존 코드 폴더 경로", &w.folder)
+                ("wz-pick-legacy", if local { "기존 코드 또는 FEEDEV 설계 폴더" } else { "기존 코드 폴더 경로" }, &w.folder)
             };
-            let pick = Button::new(id).small().icon(IconName::FolderOpen).label("폴더 고르기")
+            let pick = Button::new(id).small().icon(IconName::FolderOpen).label("폴더 고르기").disabled(self.busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_wizard_folder(design, window, cx)));
-            field(title, ui::row().child(div().flex_1().min_w_0().child(Input::new(input))).child(pick), cx)
+            field(title, ui::row().child(div().flex_1().min_w_0().child(Input::new(input).disabled(self.busy))).child(pick), cx)
         };
         let mut b = v_flex()
             .max_w(px(720.))
@@ -2687,16 +2934,31 @@ impl MainView {
             }
             WizardStep::Legacy => {
                 b = b
-                    .child(note("기존 코드는 읽기 전용으로 분석합니다.", cx))
+                    .child(note(if local && w.legacy == LegacyKind::Folder { "기존 코드는 읽기 전용으로 분석합니다. 설계 폴더를 고르면 이전 작업을 이어갈 수 있습니다." } else { "기존 코드는 읽기 전용으로 분석합니다." }, cx))
                     .child(
                         ui::row()
                             .child(choice("wz-legacy-folder", "이 컴퓨터 폴더", w.legacy == LegacyKind::Folder).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Folder, cx))))
                             .child(choice("wz-legacy-git", "Git 저장소", w.legacy == LegacyKind::Git).on_click(cx.listener(|this, _, _, cx| this.set_wizard_legacy(LegacyKind::Git, cx)))),
                     );
                 b = match w.legacy {
-                    LegacyKind::Folder => b
-                        .child(folder_field(false, cx))
-                        .child(note(if local { "[분석 · 설계]의 AS-IS 폴더로 저장됩니다." } else { "로컬에서 분석하고 결과만 서버로 보냅니다. [분석 · 설계]의 AS-IS 폴더로 저장됩니다." }, cx)),
+                    LegacyKind::Folder => {
+                        let b = b.child(folder_field(false, cx));
+                        match folder_result {
+                            _ if !local => b.child(note("로컬에서 분석하고 결과만 서버로 보냅니다. [분석 · 설계]의 AS-IS 폴더로 저장됩니다.", cx)),
+                            _ if !check_folder => b,
+                            None => b.child(note("등록된 프로젝트와 저장된 설계를 확인하는 중…", cx)),
+                            Some(Ok(FolderUse::Code)) => b.child(note("기존 코드를 분석하면 [분석 · 설계]의 AS-IS 폴더로 저장됩니다.", cx)),
+                            Some(Ok(selection)) => b.child(self.resume_panel(selection, w, cx)),
+                            Some(Err(err)) => b.child(error_banner(&format!("기존 프로젝트를 확인할 수 없습니다. {err}"), cx))
+                                .child(ui::row().child(Button::new("wz-retry-folder").small().label("다시 확인").on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(w) = &mut this.wizard {
+                                        w.folder_checked = None;
+                                    }
+                                    this.check_resume_folder(cx);
+                                    cx.notify();
+                                })))),
+                        }
+                    }
                     LegacyKind::Git => {
                         let can_add_hosts = feedev_core::has(&self.me.system_permissions, sysperm::GIT_HOSTS);
                         let hosts = if w.hosts.is_empty() && can_add_hosts {
@@ -2778,6 +3040,8 @@ impl MainView {
         let mut nav = ui::row().children(w.step.prev().map(|_| Button::new("wz-back").small().ghost().label("이전").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| this.wizard_back(cx)))));
         nav = if w.step == WizardStep::Start {
             nav.child(Button::new("wz-start").small().primary().label("만들고 분석 시작").loading(self.busy).disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.start_rebuild(window, cx))))
+        } else if check_folder && !matches!(folder_result, Some(Ok(FolderUse::Code))) {
+            nav
         } else {
             nav.child(Button::new("wz-next").small().primary().label("다음").on_click(cx.listener(|this, _, _, cx| this.wizard_next(cx))))
         };
@@ -2789,6 +3053,7 @@ impl MainView {
             w.legacy = legacy;
             w.problem = None;
         }
+        self.check_resume_folder(cx);
         self.check_wizard_design(cx);
         cx.notify();
     }
@@ -2926,8 +3191,10 @@ impl MainView {
 
     /// 다음 단계만 주 동작으로 강조한다. 다른 단계는 같은 순서와 이름의 간단한 행으로 보여 준다.
     fn stage_card(&self, card: StageCard, is_next: bool, numbered: bool, cx: &mut Context<Self>) -> Div {
-        let Some(item) = self.project.as_ref().and_then(|p| p.menu.iter().find(|m| m.id == card.menu && m.stage == "ready")) else { return div() };
-        let title = menu_entry_label(item, numbered);
+        let Some(project) = &self.project else { return div() };
+        let Some(item) = project.menu.iter().find(|m| m.id == card.menu && m.stage == "ready") else { return div() };
+        let parent = stage_parent(card.menu, design_tabs(&project.menu).is_some());
+        let title = menu_entry_label(project.menu.iter().find(|m| m.id == parent).unwrap_or(item), numbered);
         let menu = card.menu;
         let open = format!("{} 열기", item.label);
         let button = Button::new(card.button_id).tooltip(open.clone()).on_click(cx.listener(move |this, _, window, cx| this.open_menu(menu, window, cx)));
@@ -3012,12 +3279,14 @@ impl MainView {
         let local_admin = self.api.is_local() && self.me.user.system_admin;
         let needs_source = p.design_source == "none" && !local_admin;
         // 다음 할 일: 받아 둔 현황(설계 원본 · 버전 · 확정한 피드백 · 구현 태스크)으로 정한다. 현황을 받기 전에는 정하지 않는다
-        let next_step: Option<u8> = ov.map(|o| {
+        let grouped = design_tabs(&p.menu).is_some();
+        let next_menu = ov.map(|o| {
             let ds = o.design.as_ref();
             // 가장 최근 버전으로 확정해 공유했는데 아직 처리 결과가 없는 세션(설계 작업에서 반영할 것)
             let latest = o.review.as_ref().and_then(|rv| rv.versions.iter().rev().find(|v| !v.work).map(|v| v.id.clone())).or_else(|| ds.and_then(|d| d.versions.last()).map(|m| m.id.clone()));
             let feedback_waiting = o.review.as_ref().map(|rv| rv.sessions.iter().filter(|s| s.status == "shared" && !s.has_response && Some(&s.version_id) == latest.as_ref()).count()).unwrap_or(0);
-            overview_next_step(&StageFacts {
+            overview_next_menu(&StageFacts {
+                has_analysis: o.latest_analysis.is_some(),
                 has_design: has_design_live,
                 folder_source: p.design_source == "folder",
                 versions: version_count,
@@ -3070,7 +3339,6 @@ impl MainView {
 
         // 1단계: 분석 · 설계
         let mut s1 = StageCard {
-            step: 1,
             menu: "analysis",
             button_id: "go-analysis",
             summary: "기존 코드와 문서를 분석해 첫 설계 초안을 만드세요.".into(),
@@ -3104,13 +3372,16 @@ impl MainView {
             } else {
                 rep.summary.clone()
             };
+        } else if ov.is_some_and(|o| o.design.as_ref().is_some_and(|d| d.has_design || !d.versions.is_empty())) {
+            s1.summary = "저장된 설계를 불러왔습니다. 기존 코드를 다시 분석하지 않고 작업을 이어갈 수 있습니다.".into();
         }
         // 마법사가 첫 분석을 돌리는 중이면 1단계 카드도 그렇다고 보인다(그동안 [분석 실행]을 또 누르지 않게)
         if first_run.is_some_and(|r| matches!(r.phase, FirstPhase::Running)) {
             s1.summary = "기존 코드 분석 중…".into();
         }
 
-        let s2 = match ov.and_then(|o| o.review.as_ref()) {
+        let review = ov.and_then(|o| o.review.as_ref()).filter(|_| has_menu("review"));
+        let (mut summary, mut badges) = match review {
             Some(rv) => {
                 let vers = rv.versions.iter().filter(|v| !v.work).count();
                 let open_s = rv.sessions.iter().filter(|s| s.status == "open").count();
@@ -3125,12 +3396,32 @@ impl MainView {
             None => ("화면과 설계 문서를 함께 검토하세요.".into(), Vec::new()),
         };
 
-        let s3 = match ov.and_then(|o| o.design.as_ref()) {
-            Some(ds) => work_stage_text(ds, &label),
-            None => ("확정된 피드백을 반영해 새 버전을 만드세요.".into(), Vec::new()),
+        let open_work = has_menu("work") && (!has_menu("review") || next_menu == Some("work"));
+        if has_menu("work") {
+            let (work_summary, work_badges) = match ov.and_then(|o| o.design.as_ref()) {
+                Some(ds) => {
+                    if review.is_none() {
+                        badges.push((format!("버전 {}개", ds.versions.len()), false));
+                    }
+                    work_stage_text(ds, &label)
+                }
+                None => ("확정된 피드백을 반영해 새 버전을 만드세요.".into(), Vec::new()),
+            };
+            if open_work {
+                summary = work_summary;
+            }
+            badges.extend(work_badges);
+        }
+        let design = StageCard {
+            menu: if open_work { "work" } else { "review" },
+            button_id: if open_work { "go-work" } else { "go-review" },
+            summary,
+            badges,
+            button: None,
+            extra: None,
         };
 
-        let s4 = match ov {
+        let develop = match ov {
             Some(o) if o.tasks_total > 0 || o.tests.targets > 0 => (
                 String::new(),
                 vec![
@@ -3142,11 +3433,10 @@ impl MainView {
             _ => ("구현 태스크를 만들고 기존 코드와 동작을 비교하세요.".into(), ov.filter(|o| o.code_repos > 0).map(|o| vec![(format!("코드 Git {}개", o.code_repos), false)]).unwrap_or_default()),
         };
 
-        // 5단계: 인프라 · 배포 준비(받기 전에는 '확인하는 중…')
-        let s5 = match self.infra.as_ref().filter(|(slug, _)| *slug == p.summary.slug).map(|(_, r)| r) {
-            None => StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: "확인하는 중…".into(), badges: Vec::new(), button: None, extra: None },
+        // 4단계: 인프라 · 배포 준비(받기 전에는 '확인하는 중…')
+        let infra = match self.infra.as_ref().filter(|(slug, _)| *slug == p.summary.slug).map(|(_, r)| r) {
+            None => StageCard { menu: "infra", button_id: "go-infra", summary: "확인하는 중…".into(), badges: Vec::new(), button: None, extra: None },
             Some(Err(err)) => StageCard {
-                step: 5,
                 menu: "infra",
                 button_id: "go-infra",
                 summary: format!("배포 준비 상태를 불러오지 못했습니다. {err}"),
@@ -3159,31 +3449,30 @@ impl MainView {
                 let extra = text.pr.map(|(pr_label, url)| {
                     ui::row().child(Button::new("infra-pr-open").small().ghost().icon(IconName::ExternalLink).label(pr_label).tooltip(url.clone()).on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))))
                 });
-                StageCard { step: 5, menu: "infra", button_id: "go-infra", summary: text.next, badges: text.badges, button: None, extra }
+                StageCard { menu: "infra", button_id: "go-infra", summary: text.next, badges: text.badges, button: None, extra }
             }
         };
 
         // 이 사람이 열 수 있는 단계만 보인다(고객은 설계 검토만)
-        // 구현 태스크를 다 끝냈으면 5단계(인프라 · 배포 준비)도 '다음 할 일'이 된다
+        // 구현 태스크를 다 끝냈으면 4단계(인프라 · 배포 준비)도 '다음 할 일'이 된다
         let cards: Vec<StageCard> = [
             s1,
-            StageCard { step: 2, menu: "review", button_id: "go-review", summary: s2.0, badges: s2.1, button: None, extra: None },
-            StageCard { step: 3, menu: "work", button_id: "go-work", summary: s3.0, badges: s3.1, button: None, extra: None },
-            StageCard { step: 4, menu: "develop", button_id: "go-develop", summary: s4.0, badges: s4.1, button: None, extra: None },
-            s5,
+            design,
+            StageCard { menu: "develop", button_id: "go-develop", summary: develop.0, badges: develop.1, button: None, extra: None },
+            infra,
         ]
         .into_iter()
         .filter(|c| has_menu(c.menu))
         .collect();
         // 첫 분석이나 원본 연결이 우선인 동안에는 같은 작업을 단계 카드에서 또 권하지 않는다.
         let setup = first_run.is_some() || p.design_source == "none";
-        let next_shown = cards.iter().any(|c| stage_is_next(c.step, next_step));
+        let next_shown = cards.iter().any(|c| stage_is_next(c.menu, next_menu, grouped));
         let can_fold = (setup || next_shown) && cards.len() > 1;
         let show_all = self.overview_details || !can_fold;
-        let stage_visible = |step| show_all || (!setup && stage_is_next(step, next_step));
+        let stage_visible = |menu: &str| show_all || (!setup && stage_is_next(menu, next_menu, grouped));
         let mut details = v_flex();
         for card in cards {
-            if !setup && stage_is_next(card.step, next_step) {
+            if !setup && stage_is_next(card.menu, next_menu, grouped) {
                 page = page.child(self.stage_card(card, true, numbered, cx));
             } else if show_all {
                 details = details.child(self.stage_card(card, false, numbered, cx));
@@ -3204,14 +3493,14 @@ impl MainView {
                 }
             }
             if has_menu("develop") {
-                if o.tasks_review > 0 && !stage_visible(4) {
+                if o.tasks_review > 0 && !stage_visible("develop") {
                     attention.push(format!("리뷰 대기 {}건", o.tasks_review));
                 }
-                // 지금도 실패 중인 것만 센다(4단계 카드의 '자동 시험 통과'와 같은 값)
+                // 지금도 실패 중인 것만 센다(3단계 카드의 '자동 시험 통과'와 같은 값)
                 attention.extend(o.tests.failing_chip());
             }
             // Git 설계 저장소는 서버가 작업본과 버전을 견주지 않으므로 보지 않는다(work_copy_changed)
-            if has_menu("work") && !stage_visible(3) && o.design.as_ref().is_some_and(work_copy_changed) {
+            if has_menu("work") && !stage_visible("work") && o.design.as_ref().is_some_and(work_copy_changed) {
                 attention.push("버전으로 남기지 않은 변경 있음".into());
             }
             if !attention.is_empty() {
@@ -3230,7 +3519,7 @@ impl MainView {
                 }));
             let mut row = ui::row().child(toggle);
             // 설계 검토 행이 접혀 있을 때만 바로 가기를 보인다.
-            if !stage_visible(2) && has_design_live && has_menu("review") {
+            if !stage_visible("review") && has_design_live && has_menu("review") {
                 row = row.child(div().flex_1()).child(Button::new("review-current").small().ghost().icon(IconName::Frame).label(label("review")).on_click(cx.listener(|this, _, window, cx| this.open_menu("review", window, cx))));
             }
             page = page.child(row);
@@ -3279,7 +3568,7 @@ impl Render for MainView {
             Page::Repos(v) => v.clone().into_any_element(),
             Page::Review(v) => v.clone().into_any_element(),
             Page::Feedback(v) => v.clone().into_any_element(),
-            Page::Work(v) => v.clone().into_any_element(),
+            Page::Work { view, .. } => view.clone().into_any_element(),
             Page::Files(v) => v.clone().into_any_element(),
             Page::Analysis(v) => v.clone().into_any_element(),
             Page::Develop(v) => v.clone().into_any_element(),
@@ -3292,10 +3581,26 @@ impl Render for MainView {
 
                 .into_any_element(),
         };
+        let tabs = self.design_tab_bar(cx);
         let band = self.work_band(cx);
         let notice = self.notice.as_ref().map(|n| div().p_3().child(div().px_3().py_2().rounded(cx.theme().radius).border_1().border_color(cx.theme().border).text_sm().child(n.clone())));
         h_flex().size_full().items_start().child(self.sidebar(cx)).child(
-            v_flex().flex_1().min_w_0().h_full().children(band).children(self.error.as_ref().map(|e| div().p_3().child(error_banner(e, cx)))).children(notice).child(div().flex_1().min_h_0().child(content)),
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .children(tabs)
+                .children(band)
+                .children(self.error.as_ref().map(|e| div().p_3().child(error_banner(e, cx))))
+                .children(notice)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .child(content)
+                        .children(self.source_modal.as_ref().map(|(m, _)| m.clone())),
+                ),
         )
     }
 }
@@ -3306,13 +3611,13 @@ mod tests {
     use super::{
         DesignChoice, InfraStale, LEAVE_BOTH_DETAIL, LOCAL_AGENTS_LABEL, LOCAL_LLM_LABEL, LeaveAsk, LegacyKind, StageFacts, WORK_LEAVE_ANSWERS, WizardStep, WizardValues, analysis_badges, badge_alert, cached_design_warning,
         design_check_key, design_source_chip, design_source_hint, drafted_from_analysis, first_password_redirect, infra_already_applied, infra_card_text, infra_pr_stale, keep_work_view, leave_question, menu_entry_label,
-        menu_label, missing_design_hint, overview_next_step, rebuild_reply_can_move, refresh_design_fields, repo_wait_step, same_project, setup_problem, slug_from_name, slug_problem, slug_touched, stage_is_next, widened_path,
+        menu_label, missing_design_hint, overview_next_menu, rebuild_reply_can_move, refresh_design_fields, repo_wait_step, same_project, setup_problem, slug_from_name, slug_problem, slug_touched, stage_is_next, widened_path,
         wizard_first_problem, wizard_problem, wizard_retry_problem, wizard_root_path, wizard_step_for_error, work_copy_changed, work_stage_text,
     };
     use feedev_core::{InfraReadiness, InfraSubmission, MenuItem, ProjectRepo};
     use std::path::PathBuf;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    pub(super) fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("feedev-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -3377,7 +3682,7 @@ mod tests {
         assert_eq!(LOCAL_LLM_LABEL, "LLM 연결");
     }
 
-    /// 왼쪽 메뉴는 리빌드 단계 차례다: 개요 → 1~5단계 → 보조 → 관리. 메뉴 번호(id)는 그대로다
+    /// 왼쪽 메뉴는 리빌드 단계 차례다: 개요 → 1~4단계 → 보조 → 관리. 메뉴 번호(id)는 그대로다
     #[test]
     fn the_menu_follows_the_rebuild_steps() {
         let all: Vec<String> = feedev_core::perm::ALL.iter().map(|p| p.to_string()).collect();
@@ -3389,15 +3694,17 @@ mod tests {
         assert_eq!(sections[6..10], ["보조"; 4]);
         assert_eq!(sections[10..], ["관리"; 2]);
         assert!(feedev_core::shows_step_numbers(&menu));
-        let labels: Vec<String> = menu.iter().map(|m| menu_entry_label(m, true)).collect();
-        assert_eq!(labels[..6], ["개요", "1 분석 · 설계", "2 설계 검토", "3 설계 작업", "4 구현 · 추적", "5 인프라 · 배포 준비"]);
-        assert_eq!(labels[6..], ["확정된 피드백", "자료실", "저장소", "개발환경", "구성원", "프로젝트 설정"]);
+        let tabs = super::design_tabs(&menu).unwrap();
+        assert_eq!(tabs.map(|m| m.label.as_str()), ["설계 검토", "설계 작업"]);
+        let labels: Vec<String> = menu.iter().filter(|m| super::stage_parent(&m.id, true) == m.id).map(|m| menu_entry_label(m, true)).collect();
+        assert_eq!(labels[..5], ["개요", "1 분석 · 설계", "2 설계 검토", "3 구현 · 추적", "4 인프라 · 배포 준비"]);
+        assert_eq!(labels[5..], ["확정된 피드백", "자료실", "저장소", "개발환경", "구성원", "프로젝트 설정"]);
         // 단계 번호는 코어 한 곳에서 정한다(개요 카드도 같은 번호)
-        assert_eq!(feedev_core::REBUILD_STEPS.map(|id| feedev_core::rebuild_step(id).unwrap()), [1, 2, 3, 4, 5]);
+        assert_eq!(feedev_core::REBUILD_STEPS.map(|id| feedev_core::rebuild_step(id).unwrap()), [1, 2, 3, 4]);
         assert_eq!((feedev_core::rebuild_step("overview"), feedev_core::rebuild_step("repos")), (None, None));
         // 준비 중인 메뉴는 그렇다고 적는다
         let planned = MenuItem { id: "work".into(), label: "설계 작업".into(), section: "리빌드 단계".into(), stage: "planned".into() };
-        assert_eq!(menu_entry_label(&planned, true), "3 설계 작업 · 준비 중");
+        assert_eq!(menu_entry_label(&planned, true), "2 설계 작업 · 준비 중");
     }
 
     /// 고객(내부용 보기 없음)은 개요와 설계 검토만 본다. '리빌드 단계' 묶음과 '2' 같은 번호 없이 보인다
@@ -3409,9 +3716,11 @@ mod tests {
         assert!(menu.iter().all(|m| m.section == "프로젝트"), "{menu:?}");
         assert!(!feedev_core::shows_step_numbers(&menu));
         assert_eq!(menu.iter().map(|m| menu_entry_label(m, false)).collect::<Vec<_>>(), ["개요", "설계 검토"]);
-        // 개발자는 다섯 단계를 모두 본다
+        assert!(super::design_tabs(&menu).is_none());
+        // 개발자는 네 단계와 설계 작업 탭을 모두 본다
         let developer = feedev_core::builtin_roles().into_iter().find(|r| r.id == "developer").unwrap();
         let menu = feedev_core::project_menu(&developer.permissions);
+        assert!(super::design_tabs(&menu).is_some());
         assert!(feedev_core::REBUILD_STEPS.iter().all(|id| menu.iter().any(|m| m.id == *id)) && feedev_core::shows_step_numbers(&menu));
     }
 
@@ -3468,7 +3777,7 @@ mod tests {
         assert_eq!(badges.last().map(String::as_str), Some("기준: legacy-order@a5ac5b2 (main) · 커밋하지 않은 변경 있음"));
         assert!(badges.contains(&"파일 40개".to_string()));
         assert!(badge_alert(&badges[0]) && badge_alert(badges.last().unwrap()));
-        // 다 읽었고 깨끗한 원천이면 빨간 칩이 없다. 3단계의 평소 상태 칩도 빨갛게 하지 않는다
+        // 다 읽었고 깨끗한 원천이면 빨간 칩이 없다. 2단계의 평소 상태 칩도 빨갛게 하지 않는다
         let clean = AnalysisReportRecord { as_is: AsIsReport { files_scanned: 40, ..Default::default() }, ..rep };
         let badges = analysis_badges(&clean, Some(&AnalysisSource { dirty: false, ..src }));
         assert!(!badges.iter().any(|b| badge_alert(b)), "{badges:?}");
@@ -3498,7 +3807,8 @@ mod tests {
     fn the_work_view_is_held_while_it_runs() {
         assert!(keep_work_view("review", true, false), "실행 중이면 다른 메뉴로 가도 붙들어 둔다");
         assert!(keep_work_view("local-agents", true, false) && keep_work_view("account", true, false));
-        assert!(!keep_work_view("review", false, false), "일이 없으면 버린다");
+        assert!(keep_work_view("review", false, false), "검토 탭에서 작업 입력을 유지한다");
+        assert!(!keep_work_view("overview", false, false), "단계를 벗어나고 일이 없으면 버린다");
         assert!(keep_work_view("work", false, false), "설계 작업으로 돌아오면 그것을 다시 쓴다");
         assert!(keep_work_view("files", false, true), "가 있는 동안 끝난 결과는 볼 때까지 둔다");
     }
@@ -3610,13 +3920,13 @@ mod tests {
         InfraReadiness { version: "v0.2".into(), tree_hash: "1d3284f8".into(), audit_counts: [0, 2, 1], missing_ops: vec![], local_smoke: "passed".into(), code_repo_ready: true, last_pr: None, ..Default::default() }
     }
 
-    /// 개요 5단계 '인프라 · 배포 준비': 감사 · 빠진 운영 의존성 · 로컬 AWS · 개발 코드 저장소 · 마지막 PR과 다음 할 일
+    /// 개요 4단계 '인프라 · 배포 준비': 감사 · 빠진 운영 의존성 · 로컬 AWS · 개발 코드 저장소 · 마지막 PR과 다음 할 일
     #[test]
     fn the_infra_stage_card_says_what_to_do_next() {
         let (infra, repos) = ("인프라 · 배포 준비", "저장소");
         // 설계 원본이 없으면 먼저 설계를 만든다
         let none = infra_card_text(&InfraReadiness::default(), infra, repos);
-        assert!(none.badges.is_empty() && none.next.contains("1~3단계"), "{none:?}");
+        assert!(none.badges.is_empty() && none.next.contains("1~2단계"), "{none:?}");
         // 모두 갖췄고 PR이 없으면 PR로 올린다
         let ready = infra_card_text(&readiness(), infra, repos);
         let badges: Vec<&str> = ready.badges.iter().map(|(b, _)| b.as_str()).collect();
@@ -3783,25 +4093,29 @@ mod tests {
     /// journey-7: 첫 버전 뒤의 '다음 할 일'은 받아 둔 현황(확정한 피드백 · 작업본 변경 · 구현 태스크)을 따라간다
     #[test]
     fn the_next_step_follows_the_rebuild_after_the_first_version() {
-        let base = StageFacts { has_design: true, folder_source: true, versions: 1, ..Default::default() };
-        assert_eq!(overview_next_step(&StageFacts { has_design: false, ..base.clone() }), 1);
-        assert_eq!(overview_next_step(&StageFacts { versions: 0, ..base.clone() }), 1, "폴더 프로젝트는 [분석 · 설계]에서 첫 버전을 만든다");
-        assert_eq!(overview_next_step(&StageFacts { versions: 0, folder_source: false, ..base.clone() }), 3);
+        let base = StageFacts { has_design: true, has_analysis: true, folder_source: true, versions: 1, ..Default::default() };
+        assert_eq!(overview_next_menu(&StageFacts { has_design: false, versions: 0, ..base.clone() }), "analysis");
+        assert_eq!(overview_next_menu(&StageFacts { has_design: false, has_analysis: false, ..base.clone() }), "review", "버전만 남은 폴더는 저장된 버전을 검토한다");
+        assert_eq!(overview_next_menu(&StageFacts { versions: 0, has_analysis: false, ..base.clone() }), "work", "작업본만 연결하면 설계 작업에서 이어 간다");
+        assert_eq!(overview_next_menu(&StageFacts { versions: 0, ..base.clone() }), "analysis", "폴더 프로젝트는 [분석 · 설계]에서 첫 버전을 만든다");
+        assert_eq!(overview_next_menu(&StageFacts { versions: 0, folder_source: false, ..base.clone() }), "work");
         // v0.1만 있으면 검토(2)
-        assert_eq!(overview_next_step(&base), 2);
+        assert_eq!(overview_next_menu(&base), "review");
         // v0.1 세션을 확정해 공유했고 아직 반영하지 않았다: 설계 작업(3)
-        assert_eq!(overview_next_step(&StageFacts { feedback_waiting: 1, ..base.clone() }), 3);
-        assert_eq!(overview_next_step(&StageFacts { work_changed: true, ..base.clone() }), 3, "작업본에 버전으로 남기지 않은 변경");
+        assert_eq!(overview_next_menu(&StageFacts { feedback_waiting: 1, ..base.clone() }), "work");
+        assert_eq!(overview_next_menu(&StageFacts { work_changed: true, ..base.clone() }), "work", "작업본에 버전으로 남기지 않은 변경");
         // 구현 태스크가 덜 끝났으면 구현(4), 다 끝냈으면 인프라 · 배포 준비(5)
-        assert_eq!(overview_next_step(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 3, ..base.clone() }), 4);
-        assert_eq!(overview_next_step(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 5, ..base.clone() }), 5);
+        assert_eq!(overview_next_menu(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 3, ..base.clone() }), "develop");
+        assert_eq!(overview_next_menu(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 5, ..base.clone() }), "infra");
         // 다 끝낸 뒤 새 버전에 확정한 피드백이 생기면 다음 차례(3)
-        assert_eq!(overview_next_step(&StageFacts { versions: 3, tasks_total: 5, tasks_done: 5, feedback_waiting: 1, ..base.clone() }), 3);
-        // 5단계 카드도 '다음 할 일'로 강조된다(전에는 5단계만 강조하지 않아 태스크를 다 끝내면 강조된 카드가 없었다)
-        let all_done = overview_next_step(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 5, ..base.clone() });
-        assert!(stage_is_next(5, Some(all_done)) && !stage_is_next(2, Some(all_done)));
-        assert!(!stage_is_next(1, None), "현황을 받기 전에는 강조하지 않는다");
-        // 작업본의 버전 밖 변경은 설계 작업 폴더에서만 안다. Git 설계 저장소는 서버가 견주지 않아(same_as 가 늘 빔) 변경으로 보지 않는다(늘 3단계에 머물지 않게)
+        assert_eq!(overview_next_menu(&StageFacts { versions: 3, tasks_total: 5, tasks_done: 5, feedback_waiting: 1, ..base.clone() }), "work");
+        // 4단계 카드도 '다음 할 일'로 강조된다(전에는 4단계만 강조하지 않아 태스크를 다 끝내면 강조된 카드가 없었다)
+        let all_done = overview_next_menu(&StageFacts { versions: 2, tasks_total: 5, tasks_done: 5, ..base.clone() });
+        assert!(stage_is_next("infra", Some(all_done), true) && !stage_is_next("review", Some(all_done), true));
+        assert!(stage_is_next("review", Some("work"), true) && stage_is_next("work", Some("review"), true));
+        assert!(!stage_is_next("review", Some("work"), false));
+        assert!(!stage_is_next("analysis", None, true), "현황을 받기 전에는 강조하지 않는다");
+        // 작업본의 버전 밖 변경은 설계 작업 폴더에서만 안다. Git 설계 저장소는 서버가 견주지 않아(same_as 가 늘 빔) 변경으로 보지 않는다(늘 설계 작업에 머물지 않게)
         let status = |source: &str, same_as: Option<&str>| -> feedev_core::DesignStatus {
             serde_json::from_value(serde_json::json!({ "source": source, "canWork": source == "folder", "hasDesign": true, "sameAs": same_as, "versions": [{ "id": "v0.1" }], "showWork": false, "canInit": false })).unwrap()
         };
@@ -3809,8 +4123,8 @@ mod tests {
         assert!(!work_copy_changed(&status("folder", Some("v0.1"))));
         assert!(!work_copy_changed(&status("git", None)), "Git 설계 저장소는 작업본과 버전을 견주지 않는다");
         let git = StageFacts { folder_source: false, work_changed: work_copy_changed(&status("git", None)), ..base.clone() };
-        assert_eq!(overview_next_step(&git), 2, "Git 설계 저장소의 새 버전은 검토로 간다");
-        // 3단계 카드도 같은 기준: Git 설계 저장소에 '버전으로 남기지 않은 변경'이라고 하지 않고 병합 요청으로 올리는 길을 적는다
+        assert_eq!(overview_next_menu(&git), "review", "Git 설계 저장소의 새 버전은 검토로 간다");
+        // 2단계 카드도 같은 기준: Git 설계 저장소에 '버전으로 남기지 않은 변경'이라고 하지 않고 병합 요청으로 올리는 길을 적는다
         let (git_text, git_chips) = work_stage_text(&status("git", None), &menu_label);
         assert!(git_text.contains("병합 요청") && !git_text.contains("남기지 않은 변경"), "{git_text}");
         assert!(!git_chips.iter().any(|(c, _)| c.contains("남기지 않은 변경")), "{git_chips:?}");
@@ -3821,7 +4135,7 @@ mod tests {
     }
 
     /// 개요 '확인 필요'의 '시험 실패'는 지금도 실패 중인 것만 센다: 태스크마다 가장 최근 기록을 보고, 태스크에 잇지 않은 기록은 뒤에 새 기록이 생기면 그 기록이 대신한다.
-    /// 4단계 카드의 '자동 시험 통과 M/N'도 같은 값에서 나와 두 표시가 어긋나지 않는다. 태스크에 잇지 않은 가장 최근 기록은 실패이거나 태스크 검증이 없을 때만 대상이라
+    /// 3단계 카드의 '자동 시험 통과 M/N'도 같은 값에서 나와 두 표시가 어긋나지 않는다. 태스크에 잇지 않은 가장 최근 기록은 실패이거나 태스크 검증이 없을 때만 대상이라
     /// 통과한 [검증 명령만 실행] 한 번으로 N이 늘었다 줄었다 하지 않는다
     #[test]
     fn the_overview_counts_only_tests_that_still_fail() {
@@ -3843,7 +4157,7 @@ mod tests {
         assert_eq!(latest_test_tally(&[]), TestTally::default());
         assert_eq!(TestTally::default().failing_chip(), None);
 
-        // 태스크 T-1의 첫 검증이 실패하고, 따로 다시 돌린 검증이 통과했다(서버는 최근 것부터 준다). 태스크를 다 끝내 다음 할 일이 5단계여도 '시험 실패'를 띄우지 않는다
+        // 태스크 T-1의 첫 검증이 실패하고, 따로 다시 돌린 검증이 통과했다(서버는 최근 것부터 준다). 태스크를 다 끝내 다음 할 일이 4단계여도 '시험 실패'를 띄우지 않는다
         let fixed = vec![run("r2", Some("t1"), "mvn -q test", true, "2026-12-07T10:05:00.250+00:00"), run("r1", Some("t1"), "mvn -q test", false, "2026-12-07T10:00:00+00:00")];
         let tally = latest_test_tally(&fixed);
         assert_eq!(tally, TestTally { targets: 1, passing: 1 });

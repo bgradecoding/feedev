@@ -93,13 +93,13 @@ struct MenuDef {
     stage: &'static str,
 }
 
-/// 리빌드 단계 묶음의 제목. 개요 다음에 1~5단계를 차례대로 둔다
+/// 리빌드 단계 묶음의 제목. 개요 다음에 1~4단계를 차례대로 둔다
 const STEP_SECTION: &str = "리빌드 단계";
 /// 1단계(분석 · 설계)를 볼 수 없는 사람(고객 등)의 묶음 제목. 설계 검토 하나만 보이는데 '리빌드 단계'로 묶으면 어색하다
 const PLAIN_SECTION: &str = "프로젝트";
 
-/// 메뉴 차례가 리빌드 단계 차례다: 개요 → 1 분석 · 설계 → 2 설계 검토 → 3 설계 작업 → 4 구현 · 추적 → 5 인프라 · 배포 준비.
-/// 그 아래 보조 묶음과 관리 묶음을 둔다. 메뉴 번호(id)는 화면 연결에 쓰므로 바꾸지 않는다
+/// 2단계의 설계 검토와 설계 작업은 탭마다 권한이 달라 각각의 메뉴 id를 유지한다.
+/// 리빌드 단계 아래에 보조 묶음과 관리 묶음을 둔다.
 const PROJECT_MENU: &[MenuDef] = &[
     MenuDef { id: "overview", label: "개요", section: STEP_SECTION, any_of: &[perm::PROJECT_VIEW], stage: "ready" },
     MenuDef { id: "analysis", label: "분석 · 설계", section: STEP_SECTION, any_of: &[perm::DESIGN_INTERNAL], stage: "ready" },
@@ -115,11 +115,12 @@ const PROJECT_MENU: &[MenuDef] = &[
     MenuDef { id: "settings", label: "프로젝트 설정", section: "관리", any_of: &[perm::PROJECT_SETTINGS], stage: "ready" },
 ];
 
-/// 리빌드 단계의 메뉴(차례가 단계 번호다): 1 분석 · 설계, 2 설계 검토, 3 설계 작업, 4 구현 · 추적, 5 인프라 · 배포 준비
-pub const REBUILD_STEPS: [&str; 5] = ["analysis", "review", "work", "develop", "infra"];
+/// 단계별 대표 메뉴. 배열의 순서대로 번호를 붙인다.
+pub const REBUILD_STEPS: [&str; 4] = ["analysis", "review", "develop", "infra"];
 
 /// 그 메뉴가 몇 번째 리빌드 단계인지. 단계 메뉴가 아니면(개요·보조·관리) 없다
 pub fn rebuild_step(menu_id: &str) -> Option<u8> {
+    let menu_id = if menu_id == "work" { "review" } else { menu_id };
     REBUILD_STEPS.iter().position(|id| *id == menu_id).map(|ix| ix as u8 + 1)
 }
 
@@ -201,6 +202,18 @@ pub struct ProjectSummary {
     /// 이 사람의 이 프로젝트 역할. 시스템 관리자가 구성원이 아닌 프로젝트를 볼 때는 `admin`
     pub role_id: String,
     pub role_name: String,
+}
+
+/// 시스템 관리자가 설계 작업 폴더로 기존 프로젝트를 찾을 때 쓰는 정보
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFolder {
+    pub slug: String,
+    pub name: String,
+    pub root_path: String,
+    pub archived: bool,
+    /// 이 프로젝트에서 내부용 보기 권한이 없으면 건수도 보이지 않는다
+    pub analysis_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +571,10 @@ pub struct CheckoutRequest {
     pub force: bool,
 }
 
+pub use design::source::{
+    DesignSourceFile, DesignSourceFileEntry, DesignSourceList, WriteDesignSourceFile,
+};
+
 // ---- 저장소 묶음 · 작업 PR · 실행 이력 · 독립 리뷰 --------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -648,7 +665,7 @@ pub struct SubmitInfraPr {
     pub tree_hash: String,
 }
 
-/// 개요 5단계 '인프라 · 배포 준비'에 보일 요약
+/// 개요 4단계 '인프라 · 배포 준비'에 보일 요약
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct InfraReadiness {
@@ -1155,6 +1172,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_and_work_share_a_step_but_have_separate_permissions() {
+        assert_eq!(REBUILD_STEPS, ["analysis", "review", "develop", "infra"]);
+        assert_eq!(REBUILD_STEPS.map(rebuild_step), [Some(1), Some(2), Some(3), Some(4)]);
+        assert_eq!(rebuild_step("work"), Some(2));
+        assert_eq!(rebuild_step("overview"), None);
+        assert_eq!(rebuild_step("feedback"), None);
+
+        let tabs = |permission: &str| {
+            project_menu(&[permission.to_string()]).into_iter().filter(|m| rebuild_step(&m.id) == Some(2)).map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(tabs(perm::PROJECT_VIEW), ["review"]);
+        assert_eq!(tabs(perm::DESIGN_WORK), ["work"]);
+    }
+
+    #[test]
     fn workflow_menus_preserve_role_boundaries_and_pipeline_order() {
         let roles = builtin_roles();
         let perms = |id: &str| roles.iter().find(|r| r.id == id).unwrap().permissions.clone();
@@ -1163,7 +1195,7 @@ mod tests {
         // 고객은 개요와 설계 검토만 본다
         assert_eq!(ids(project_menu(&perms("customer"))), vec!["overview", "review"]);
 
-        // 개발자는 리빌드 단계 차례(개요 → 1 분석 · 설계 → 2 설계 검토 → 3 설계 작업 → 4 구현 · 추적 → 5 인프라 · 배포 준비)대로 보고 관리 메뉴는 보지 않는다
+        // 개발자는 2단계의 두 탭을 모두 보고 관리 메뉴는 보지 않는다
         let dev_menu = project_menu(&perms("developer"));
         let dev_ids = ids(dev_menu.clone());
         assert_eq!(&dev_ids[..6], &["overview", "analysis", "review", "work", "develop", "infra"]);
