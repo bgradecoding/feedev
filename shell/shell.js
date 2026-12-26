@@ -368,28 +368,38 @@ const reloadScreen = () => {
 const fit = () => {
   const d = DEVICES[S.width];
   const area = $('stage-area');
-  const pad = lint?.active() ? (S.width === 'phone' ? 40 : 24) : S.width === 'phone' ? 64 : 40;
-  const availW = Math.max(200, area.clientWidth - pad);
-  // 진입 API 버튼이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
-  const availH = Math.max(120, area.clientHeight - pad - (S.mode === 'backend' ? 30 : 0));
+  const inBackend = S.mode === 'backend';
+  const phone = S.width === 'phone';
+  const areaW = area.clientWidth;
+  // API 패널을 넓혀 무대가 접혔으면 다시 펼 때 맞춘다
+  if (inBackend && areaW < 60) return;
+  const pad = lint?.active() ? (phone ? 40 : 24) : phone ? 64 : 40;
+  // 무대가 좁으면(앱 기본 창) 옆 여백을 기기 테두리와 강조 테두리만큼만 남긴다
+  const availW = inBackend && areaW < 400 ? areaW - (phone ? 34 : 16) : Math.max(200, areaW - pad);
+  // 화면 진입 단추와 강조한 API 의 설명 줄이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
+  const below = inBackend ? backend?.roomBelow(areaW, $('stage-split').clientWidth) ?? 0 : 0;
+  const availH = Math.max(120, area.clientHeight - pad - below);
   let height = d.h;
   if (lint?.active()) {
     // 검사 목록을 펼칠 때 원래의 기기 뷰포트를 유지한다. 표시 배율만 줄여 반응형 분기를 바꾸지 않는다.
     height = lint.height();
     S.scale = Math.min(1, availW / d.w, availH / height);
-  } else if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
+  } else if (phone) S.scale = Math.min(1, availW / d.w, availH / d.h);
   else {
-    S.scale = Math.min(1, availW / d.w);
+    // 무대가 위쪽 띠로 줄어든 백엔드 모드에서는 PC 폭의 가장 낮은 높이도 다 들어오게 줄인다(강조한 곳이 무대 밖이면 카드에 마우스를 올린 채로는 굴려 볼 수 없다)
+    S.scale = Math.min(1, availW / d.w, inBackend ? availH / 600 : 1);
     height = Math.max(600, Math.round(availH / S.scale)); // PC 폭은 세로를 남는 높이에 맞춘다
   }
   const fr = $('frame');
-  fr.classList.toggle('phone', S.width === 'phone');
+  fr.classList.toggle('phone', phone);
   fr.style.width = `${d.w}px`;
   fr.style.height = `${height}px`;
   fr.style.transform = `scale(${S.scale})`;
   $('frame-box').style.width = `${d.w * S.scale}px`;
   $('frame-box').style.height = `${height * S.scale}px`;
   lastPins = '';
+  // 움직임을 줄인 환경에서는 크기가 한 번에 바뀐다. 0.25초마다 맞추는 것을 기다리지 않고 다음 프레임에 X-Ray 상자를 함께 옮긴다
+  if (inBackend) requestAnimationFrame(() => backend?.tickLayout());
 };
 
 const targetOfElement = (rid) => {
@@ -2055,6 +2065,7 @@ backend = createBackendController({
   findVisible,
   currentState,
   setState,
+  go,
   setTarget,
   focusTarget,
   playAction,
