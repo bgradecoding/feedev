@@ -68,7 +68,7 @@ const today = () => {
 };
 
 export function createBackendController(ctx) {
-  const { $, h, icon, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
+  const { $, h, icon, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectPickedVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
 
   const B = {
     bundle: null,
@@ -760,7 +760,8 @@ export function createBackendController(ctx) {
       return true;
     }
     try {
-      await selectVersion('work', true);
+      // 사람이 버전을 고른 것으로 센다(세션을 받는 사이 눌러도 세션 고르기가 그 세션의 버전으로 되돌리지 않게)
+      await selectPickedVersion('work');
       return true;
     } catch (err) {
       // 버전을 옮기지 못하면 보던 버전에 그대로 있다(selectVersion 이 되돌린다). 작업본 보이기가 막 꺼진 때 등

@@ -2049,6 +2049,8 @@ export default router;
             cdp = MiniCdpClient(ws_url)
             cdp.send('Page.enable')
             cdp.send('Runtime.enable')
+            # 처음 테마는 운영체제 설정을 따른다. 시험하는 기기가 어두운 모드여도 같은 화면을 보게 밝은 쪽으로 고정한다
+            cdp.send('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-color-scheme', 'value': 'light'}]})
             cdp.send('Page.navigate', {'url': entry_url})
             for _ in range(60):
                 try:
@@ -5672,28 +5674,86 @@ export default router;
             #  회의 세션이 있으면 그 세션을 고른다(구성원 화면과 같은 줄). 앞지른 받기가 다른 버전을 그렸으면(위의 [버전]에서 고름) 고른 버전을 그대로 두고 세션을 고르지 않는다.
             #  앞지른 받기가 그린 화면에서 사람이 세션을 골랐으면 그 세션을 그대로 둔다(회의 세션으로 바꾸지 않음).
             #  앱 안(끼워 넣기): 앱이 다른 버전(v0.1)의 세션을 넘겨 연 화면에서 그 버전 원본을 받지 못해 세션을 고르지 못해도, 연 버전(작업본)으로 ready(볼 버전 있음)를
-            #  보내 앱의 명령이 닿게 한다. 주소의 e2e-* 는 아래 글이 읽는다: e2e-prefs(저장값을 넣고 엶), e2e-hold(원본 요청 n개를 붙잡음),
-            #  e2e-fail(그 버전 원본만 503), e2e-no-meeting(검토 기록의 회의 세션을 비워 저장값의 세션으로 고르게 함)
+            #  보내 앱의 명령이 닿게 한다. 끝에는 세션 고르기의 '나중에 고른 것만 반영'(처음 열기와 사람의 고르기, 앱의 세션 명령 뒤 버전 명령)과
+            #  ready 에 싣는 웹이 고른 세션을 본다. 주소의 e2e-* 는 아래 글이 읽는다: e2e-prefs(저장값을 넣고 엶), e2e-hold(원본 요청 n개를 붙잡음),
+            #  e2e-fail(그 버전 원본만 503), e2e-no-meeting(검토 기록의 회의 세션을 비워 저장값의 세션으로 고르게 함),
+            #  e2e-hold-session(그 세션의 첫 요청을 붙잡아 시험이 __sessGate 로 놓음), e2e-fail-session(그 세션 요청을 503 으로),
+            #  e2e-manual-poll(받아 오기를 시험이 __poll 로 돌림), e2e-app(앱의 ready 처리 가운데 세션 판단을 흉내 냄), e2e-member(보는 사람을 구성원으로 바꿈).
+            #  검토 기록 요청은 __holdState 로 하나 붙잡는다.
+            #  맨 끝에는 세션을 받는 사이의 [버전] 고르기, 세션을 다시 받는 사이의 고르기(코멘트 등록 뒤·앱의 refresh 명령), 처음 열기 동안 세션을 골랐다 빼기,
+            #  받는 중인 같은 버전을 다시 받기, 앱이 세션을 다시 보낸 뒤의 모드 명령, ready 의 첫 ready 표시를 본다.
+            #  이어서 모드 명령 뒤 앱이 다른 세션을 보낸 때(진행 중·세션 빼기·받지 못함·폐기한 세션), 먼저 시작한 고르기가 다시 받는 사이 끝난 때(다시 받기의 성공·실패),
+            #  세션을 받는 사이 인스펙터의 작업본 열기, 세션의 버전으로 옮기는 사이 다른 버전 고르기(고정 버전 셋이 있는 notice-hv 프로젝트를 따로 만듦)를 본다.
+            #  마지막으로 다시 받는 사이 고른 세션을 받지 못한 때(등록·삭제 뒤, 받아 오기의 회의 세션 따라가기), 앞 고르기를 붙잡은 채 뒤 고르기가 실패한 때, 세션의 버전으로 옮기는 사이 세션을 빼고
+            #  그 받기가 실패한 때(브라우저·앱 안), 처음 열기에 실패한 화면이 받아 오기와 [다시 시도]로 ready 를 두 번 보낼 때 앱이 다시 보낸 세션이 남는지,
+            #  [버전]이나 앱의 버전 명령으로 고른 버전을 받는 사이 세션 고르기가 실패할 때 모드·코멘트 칸을 그 받기가 끝난 뒤의 버전으로 맞추는지(브라우저·앱 안)를 본다
             H13B_SCRIPT = r'''
-                if (window === window.top && location.pathname.startsWith('/p/notice-h/')) {
+                if (window === window.top && /^\/p\/notice-hv?\//.test(location.pathname)) {
                   const q = new URLSearchParams(location.search);
                   if (q.has('e2e-prefs')) { try { localStorage.setItem('rv-prefs', q.get('e2e-prefs')); } catch (e) {} }
                   const noMeeting = q.has('e2e-no-meeting');
+                  // e2e-member: 검토 기록의 보는 사람을 구성원으로 바꿔 받아 오기가 회의 세션을 따라가게 한다(서버 권한은 그대로)
+                  const asMember = q.has('e2e-member');
                   window.__hold = Number(q.get('e2e-hold') || 0);
                   window.__failFor = q.get('e2e-fail') || '';
+                  window.__holdSession = q.get('e2e-hold-session') || '';
+                  window.__failSession = q.get('e2e-fail-session') || '';
                   window.__gate = [];
+                  window.__sessGate = [];
                   window.__modelReqs = [];
                   window.__toasts = [];
                   window.__ipc = [];
-                  window.ipc = { postMessage: (m) => { try { window.__ipc.push(JSON.parse(m)); } catch (e) {} } };
+                  window.__holdState = false;
+                  window.__stateGate = [];
+                  // e2e-manual-poll: 받아 오기(10초)를 저절로 돌리지 않고 시험이 window.__poll() 로 한 차례씩 돌린다
+                  if (q.has('e2e-manual-poll')) {
+                    const every = window.setInterval.bind(window);
+                    window.setInterval = (fn, ms, ...rest) => (ms === 10000 && !window.__poll ? ((window.__poll = fn), 0) : every(fn, ms, ...rest));
+                  }
+                  // e2e-app: 앱의 ready 처리 가운데 세션 판단을 흉내 낸다(앱이 주소에 적어 연 세션은 s, 앱이 지금 고른 세션은 이 값이고 빈 값이면 세션 없음.
+                  // 화면을 새로 읽은 첫 ready 면 다시 보낸 기록을 비우고, 같은 세션은 한 번만 다시 보낸다). 다시 보낼 세션 명령은 조금 뒤에 보내고,
+                  // window.__appHold 면 window.__appGate 에 두었다가 시험이 놓는다
+                  const appNow = q.has('e2e-app') ? (q.get('e2e-app') || null) : undefined;
+                  let appResent;
+                  window.__appDecisions = [];
+                  window.__appHold = false;
+                  window.__appGate = [];
+                  window.ipc = { postMessage: (m) => {
+                    let msg;
+                    try { msg = JSON.parse(m); } catch (e) { return; }
+                    window.__ipc.push(msg);
+                    if (appNow === undefined || msg.type !== 'ready') return;
+                    if (msg.first === true) appResent = undefined;
+                    if (msg.empty) return;
+                    const needs = 'session' in msg ? msg.session !== appNow && appResent !== appNow : (q.get('s') || null) !== appNow;
+                    window.__appDecisions.push({ session: msg.session, first: msg.first, sent: needs });
+                    if (!needs) return;
+                    appResent = appNow;
+                    const send = () => window.__feedev.cmd({ type: 'session', id: appNow });
+                    if (window.__appHold) window.__appGate.push(send); else setTimeout(send, 5);
+                  } };
                   const orig = window.fetch.bind(window);
                   window.fetch = async (url, opts) => {
                     const u = String(url);
-                    if (noMeeting && u.includes('/api/state')) {
+                    if (window.__holdState && u.includes('/api/state')) {
+                      window.__holdState = false;
+                      await new Promise((r) => window.__stateGate.push(r));
+                    }
+                    if ((noMeeting || asMember) && u.includes('/api/state')) {
                       const res = await orig(url, opts);
                       if (!res.ok) return res;
                       const state = await res.json();
-                      return new Response(JSON.stringify({ ...state, meetingSession: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+                      if (noMeeting) state.meetingSession = null;
+                      if (asMember && state.viewer) state.viewer = { ...state.viewer, role: 'member' };
+                      return new Response(JSON.stringify(state), { status: 200, headers: { 'content-type': 'application/json' } });
+                    }
+                    const sm = (!opts || !opts.method) && u.match(/\/api\/sessions\/([^/?]+)$/);
+                    if (sm) {
+                      if (window.__holdSession === sm[1]) {
+                        window.__holdSession = '';
+                        await new Promise((r) => window.__sessGate.push(r));
+                      }
+                      if (window.__failSession === sm[1]) return new Response(JSON.stringify({ error: '세션을 잠시 읽지 못했습니다' }), { status: 503, headers: { 'content-type': 'application/json' } });
                     }
                     const m = u.match(/\/api\/versions\/([^/]+)\/model\?view=(\w+)/);
                     if (m) {
@@ -5712,12 +5772,20 @@ export default router;
                   });
                 }
             '''
-            # 고른 버전·세션·보기, 띄운 화면, 저장값(rv-prefs), 붙잡힌 원본 요청 수, 원본 요청(버전:보기), 알림, 앱에 보낸 ready(볼 버전 없음 여부)
+            # 고른 버전·세션·보기, 띄운 화면, 저장값(rv-prefs), 붙잡힌 원본 요청 수, 원본 요청(버전:보기), 알림, 앱에 보낸 ready(볼 버전 없음 여부),
+            # ready 에 실린 웹이 고른 세션(칸이 없으면 '(칸 없음)'), 붙잡힌 세션 요청 수, 세션 칸의 글, ready 의 첫 ready 표시(칸이 없으면 '(칸 없음)'),
+            # 눌린 모드, 코멘트 칸의 글, 앱에 마지막으로 알린 지금 세션(view 알림)
             H13B_STATE = '''
                 return { version: $('sel-version').value, session: $('sel-session').value, internal: $('view-internal').getAttribute('aria-pressed') === 'true',
                          screen: $('screen').contentDocument?.body?.dataset.screen || '', prefs: JSON.parse(localStorage.getItem('rv-prefs') || 'null'),
                          held: window.__gate.length, modelReqs: window.__modelReqs.slice(), toasts: window.__toasts.slice(),
-                         ready: window.__ipc.filter((m) => m.type === 'ready').map((m) => m.empty) };
+                         ready: window.__ipc.filter((m) => m.type === 'ready').map((m) => m.empty),
+                         readySessions: window.__ipc.filter((m) => m.type === 'ready').map((m) => ('session' in m ? m.session : '(칸 없음)')),
+                         sessHeld: window.__sessGate.length, sessionText: $('sel-session').selectedOptions[0]?.textContent || '',
+                         readyFirsts: window.__ipc.filter((m) => m.type === 'ready').map((m) => ('first' in m ? m.first : '(칸 없음)')),
+                         mode: ['demo', 'comment', 'backend'].find((m) => $('mode-' + m)?.getAttribute('aria-pressed') === 'true') || '',
+                         composer: $('composer').innerText.slice(0, 240),
+                         viewSession: (window.__ipc.filter((m) => m.type === 'view').at(-1) || { session: '(알림 없음)' }).session };
             '''
             H13B_VIEW = "document.getElementById('view-internal')"
             h13b_prefs = lambda sid: urllib.parse.quote(json.dumps({'versionId': 'v0.1', 'sessionId': sid, 'owner': ''}), safe='')
@@ -5802,6 +5870,810 @@ export default router;
                     await untilVersion('v0.1', before);
                     await wait(300);
                 ''' + H13B_STATE)
+                # 세션 고르기는 나중에 고른 것만 반영한다. v0.1 세션 둘(앞 장면이 둘째 세션을 열었다)을 두고 저장값(rv-prefs)으로 첫 세션을 열게 한 뒤,
+                # 처음 열기의 세션 요청을 붙잡은 사이 사람이 [피드백 세션]에서 둘째 세션을 고르고 놓는다. 헤드리스 크롬은 펼침 목록의 메뉴를 마우스로
+                # 누를 수 없어, 실제 마우스로 펼침 목록을 누른 뒤 실제 키(앞 글자로 찾기)로 둘째 세션을 고른다(첫 글자에서 첫 세션을 잠깐 거친다)
+                h13b_sid2 = next((s['id'] for s in reversed((c.call('admin', 'GET', '/p/notice-h/api/state')[1] or {}).get('sessions', []))
+                                  if s.get('versionId') == 'v0.1' and s.get('id') != h_sid), '')
+                H13B_HELD = f"return Boolean(await until(() => window.__sessGate.length === 1 && [...$('sel-session').options].some((o) => o.value === {json.dumps(h13b_sid2)}), 8000));"
+
+                def h13b_pick_sid2():
+                    """[피드백 세션]을 실제 마우스로 누르고 실제 키로 둘째 세션을 고른다. 고른 세션이 보이고 저장값에 남을 때까지 기다린다"""
+                    clicked = real_click(cdp, "document.getElementById('sel-session')")
+                    press_key(cdp, 'Escape', 'Escape', 27)
+                    type_keys(cdp, h13b_sid2)
+                    return clicked and bool(page_js(cdp, f"return Boolean(await until(() => $('sel-session').value === {json.dumps(h13b_sid2)} && JSON.parse(localStorage.getItem('rv-prefs') || 'null')?.sessionId === {json.dumps(h13b_sid2)}, 6000));"))
+
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-hold-session={urllib.parse.quote(h_sid)}&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['raceHeld'] = page_js(cdp, H13B_HELD)
+                h13b['racePicked'] = h13b_pick_sid2()
+                h13b['racePickedState'] = page_js(cdp, 'await wait(300);' + H13B_STATE)
+                h13b['raceReleased'] = page_js(cdp, 'window.__sessGate.splice(0).forEach((f) => f()); await wait(1500);' + H13B_STATE)
+                # 같은 겹침에서 늦게 진 처음 열기의 세션 요청이 실패해도(503) 사람에게 실패를 알리지 않는다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-hold-session={urllib.parse.quote(h_sid)}&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['loseHeld'] = page_js(cdp, H13B_HELD)
+                h13b['losePicked'] = h13b_pick_sid2()
+                h13b['loseReleased'] = page_js(cdp, f'''
+                    const n0 = window.__toasts.length;
+                    window.__failSession = {json.dumps(h_sid)};
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {{''' + H13B_STATE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                # 앱 안: ready 뒤 앱이 다른 버전(v0.1)의 세션을 보내고 곧바로 지금 버전(작업본) 명령을 보내면(앱이 ready 뒤에 맞추는 차례),
+                # 세션 요청이 늦게 끝나도 웹은 작업본에 남고 그 세션을 읽기 전용으로 고른다(나중에 온 버전 명령을 지킨다)
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1&v=work')
+                h13b['orderReady'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && $('screen').contentDocument?.body?.dataset.screen, 8000); await wait(300);" + H13B_STATE)
+                h13b['orderSent'] = page_js(cdp, f'''
+                    window.__holdSession = {json.dumps(h_sid)};
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                    await until(() => window.__sessGate.length === 1, 4000);
+                    await wait(800);
+                ''' + H13B_STATE)
+                h13b['orderReleased'] = page_js(cdp, '''
+                    const m0 = window.__modelReqs.length;
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(2000);
+                    const r = (() => {''' + H13B_STATE + '''})();
+                    r.newModelReqs = window.__modelReqs.slice(m0);
+                    return r;
+                ''')
+                # 앱 안: ready 에 웹이 실제로 고른 세션을 싣는다. 주소의 세션(s)을 받지 못하면 null 이고, 앱이 다시 보낸 세션 명령이 닿으면 고른다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}&e2e-fail-session={urllib.parse.quote(h_sid)}')
+                h13b['readyFail'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && window.__toasts.length > 0, 8000); await wait(400);" + H13B_STATE)
+                h13b['readyResent'] = page_js(cdp, f'''
+                    window.__failSession = '';
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 6000);
+                    await wait(300);
+                ''' + H13B_STATE)
+                # 주소의 세션을 고르면 ready 에 그 번호를 싣는다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}')
+                h13b['readyPicked'] = page_js(cdp, f"await until(() => window.__ipc.some((m) => m.type === 'ready') && $('sel-session').value === {json.dumps(h_sid)}, 8000); await wait(300);" + H13B_STATE)
+                # 앞 장면이 [피드백 세션] 칸을 실제 마우스로 눌러 연 목록 때문에 탭이 가려진(hidden) 채로 남으면 페이지 타이머가 1초 단위로 늦어져,
+                # 원본을 붙잡은 채 여는 장면에서 화면을 기다리는 동안 CDP 응답 시간(60초)을 넘긴다. 아래 장면은 탭을 앞으로 가져와 보이는 채로 연다
+                def h13b_front():
+                    cdp.send('Page.bringToFront')
+                    return page_js(cdp, 'return document.visibilityState;')
+
+                h13b['front'] = h13b_front()
+                # 세션을 받는 사이 위의 [버전]에서 작업본을 고른 때: 세션 고르기는 작업본 받기가 끝난 뒤의 버전으로 모드·코멘트 칸·저장값을 정한다.
+                # A1: 작업본 원본이 실패(503)해 v0.1 로 되돌아가면 둘째 세션(진행 중)과 코멘트 모드가 남고 저장값도 v0.1·둘째 세션이다.
+                # A2: 작업본 원본을 받으면 작업본에 남고 둘째 세션은 읽기 전용이다
+                for h13b_case, h13b_fail in (('A1', 'work'), ('A2', '')):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                    h13b[h13b_case + 'opened'] = page_js(cdp, f"await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000); $('mode-comment').click(); await wait(400);" + H13B_STATE)
+                    h13b[h13b_case + 'sessHeld'] = page_js(cdp, f'''
+                        window.__holdSession = {json.dumps(h13b_sid2)};
+                        const ss = $('sel-session'); ss.value = {json.dumps(h13b_sid2)}; ss.dispatchEvent(new Event('change'));
+                        return Boolean(await until(() => window.__sessGate.length === 1, 4000));
+                    ''')
+                    h13b[h13b_case + 'verHeld'] = page_js(cdp, f'''
+                        window.__hold = 1; window.__failFor = {json.dumps(h13b_fail)};
+                        const sv = $('sel-version'); sv.value = 'work'; sv.dispatchEvent(new Event('change'));
+                        return Boolean(await until(() => window.__gate.length === 1, 4000));
+                    ''')
+                    h13b[h13b_case + 'sessReleased'] = page_js(cdp, 'window.__sessGate.splice(0).forEach((f) => f()); await wait(800);' + H13B_STATE)
+                    h13b[h13b_case + 'verReleased'] = page_js(cdp, "window.__gate.splice(0).forEach((f) => f()); await wait(1500); window.__failFor = '';" + H13B_STATE)
+                # 코멘트를 등록한 뒤 세션을 다시 받는 사이 [피드백 세션]에서 다른 세션을 고르면, 늦게 온 옛 세션이 고른 세션을 덮지 않고 저장값(rv-prefs)과 맞는다.
+                # 받아 오기(10초)가 같은 세션 요청을 먼저 붙잡히지 않게 이 장면 동안 받아 오기를 쉬게 한다(document.hidden)
+                H13B_RELOAD_TEXT = '세션을 다시 받는 사이 다른 세션을 고르는 회귀 시험'
+                H13B_POLL_OFF = "Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });"
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['reloadHeld'] = page_js(cdp, f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    $('mode-comment').click();
+                    const btn = (t) => [...$('composer').querySelectorAll('button')].find((b) => b.textContent === t);
+                    await until(() => btn('전체 의견'), 4000);
+                    btn('전체 의견').click();
+                    const ta = await until(() => $('composer').querySelector('textarea'), 4000);
+                    ta.value = {json.dumps(H13B_RELOAD_TEXT)};
+                    ta.dispatchEvent(new Event('input'));
+                    {H13B_POLL_OFF}
+                    window.__holdSession = {json.dumps(h_sid)};
+                    btn('등록').click();
+                    return Boolean(await until(() => window.__sessGate.length === 1, 6000));
+                ''')
+                h13b['reloadPicked'] = page_js(cdp, f'''
+                    const ss = $('sel-session'); ss.value = {json.dumps(h13b_sid2)}; ss.dispatchEvent(new Event('change'));
+                    await until(() => JSON.parse(localStorage.getItem('rv-prefs') || 'null')?.sessionId === {json.dumps(h13b_sid2)}, 6000);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['reloadReleased'] = page_js(cdp, '''
+                    const n0 = window.__toasts.length;
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {''' + H13B_STATE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                h13b_posted = [cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13B_RELOAD_TEXT]
+                h13b['reloadPosted'] = len(h13b_posted)
+                # 이 장면이 단 코멘트는 지워 둔다(뒤 장면이 보는 세션 내용이 달라지지 않게)
+                h13b['reloadCleaned'] = all(c.call('admin', 'DELETE', f"/p/notice-h/api/sessions/{h_sid}/comments/{cm['id']}")[0] == 200 for cm in h13b_posted)
+                # 앱 안: 앱의 refresh 명령이 세션을 다시 받는 사이 앱이 다른 세션을 보내면, 늦게 온 옛 세션이 고른 세션을 덮지 않는다(앱에 알리는 지금 세션도 고른 세션)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}')
+                h13b['refreshHeld'] = page_js(cdp, f'''
+                    await until(() => window.__ipc.some((m) => m.type === 'ready') && $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    {H13B_POLL_OFF}
+                    window.__holdSession = {json.dumps(h_sid)};
+                    window.__feedev.cmd({{ type: 'refresh' }});
+                    return Boolean(await until(() => window.__sessGate.length === 1, 6000));
+                ''')
+                h13b['refreshReleased'] = page_js(cdp, f'''
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)}, 6000);
+                    await wait(300);
+                    const n0 = window.__toasts.length;
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {{''' + H13B_STATE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                # 처음 열기가 보기 받기에 앞질린 사이 사람이 세션을 골랐다가 다시 빼면(세션 고르기 칸을 비움), 처음 받기가 끝나도 저장해 둔 세션을 되살리지 않고
+                # 세션 없이 두며 저장값(rv-prefs)의 세션도 비운다
+                h_collect_errors()
+                h13b['unpickFront'] = h13b_front()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-hold=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['unpickHeld'] = page_js(cdp, 'return Boolean(await until(() => window.__gate.length === 1, 8000));')
+                h13b['unpickViewClicked'] = real_click(cdp, H13B_VIEW)
+                h13b['unpicked'] = page_js(cdp, f'''
+                    await until(() => $('screen').contentDocument?.body?.dataset.screen && $('view-internal').getAttribute('aria-pressed') === 'true', 8000);
+                    await wait(300);
+                    const ss = $('sel-session');
+                    ss.value = {json.dumps(h13b_sid2)}; ss.dispatchEvent(new Event('change'));
+                    await until(() => !$('session-status').hidden && $('sel-session').value === {json.dumps(h13b_sid2)}, 6000);
+                    await wait(200);
+                    ss.value = ''; ss.dispatchEvent(new Event('change'));
+                    await until(() => $('session-status').hidden, 6000);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['unpickReleased'] = page_js(cdp, 'window.__gate.splice(0).forEach((f) => f()); await wait(2000);' + H13B_STATE)
+                # 앱 안: 작업본을 보는 중 앱이 v0.1 세션 둘을 잇달아 보내면, 앞 고르기가 시작해 아직 받는 중인 v0.1 원본을 뒤 고르기가 다시 받는다.
+                # 앞 받기가 늦게 실패(503)해도 뒤 세션이 v0.1 에 진행 중으로 남고 실패를 알리지 않는다(다시 받지 않으면 작업본으로 되돌아가 세션이 읽기 전용으로 남는다)
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1&v=work')
+                h13b['refetchReady'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && $('screen').contentDocument?.body?.dataset.screen, 8000); await wait(300);" + H13B_STATE)
+                h13b['refetchHeld'] = page_js(cdp, f'''
+                    window.__hold = 1; window.__failFor = '';
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    return Boolean(await until(() => window.__gate.length === 1, 6000));
+                ''')
+                h13b['refetchSecond'] = page_js(cdp, f'''
+                    const before = $('screen').contentDocument;
+                    const m0 = window.__modelReqs.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    await untilVersion('v0.1', before, 6000);
+                    await wait(500);
+                    const r = (() => {{''' + H13B_STATE + '''})();
+                    r.newModelReqs = window.__modelReqs.slice(m0);
+                    return r;
+                ''')
+                h13b['refetchReleased'] = page_js(cdp, '''
+                    const n0 = window.__toasts.length;
+                    window.__failFor = 'v0.1';
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    window.__failFor = '';
+                    const r = (() => {''' + H13B_STATE + '''})();
+                    r.newToasts = window.__toasts.slice(n0);
+                    return r;
+                ''')
+                # 앱 안: 앱이 코멘트 모드일 때 ready 뒤 주소의 세션을 고르지 못한 화면에 세션을 다시 보내고 곧바로 코멘트 모드를 보내면(앱이 ready 뒤에 맞추는 차례),
+                # 모드 명령은 세션을 고른 뒤에 적용해 그 세션·코멘트 모드로 끝난다(세션이 없다는 안내를 띄우고 시연으로 바꾸지 않는다).
+                # 이어서 다른 세션을 받는 사이 모드 명령이 둘 오면 나중 것만 적용한다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}&e2e-fail-session={urllib.parse.quote(h_sid)}')
+                h13b['modeReady'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && window.__toasts.length > 0, 8000); await wait(400);" + H13B_STATE)
+                H13B_SINCE = '''
+                    r.newToasts = window.__toasts.slice(window.__n0);
+                    r.newModes = window.__ipc.slice(window.__i0).filter((m) => m.type === 'mode').map((m) => m.mode);
+                    return r;
+                '''
+                h13b['modeSent'] = page_js(cdp, f'''
+                    window.__failSession = '';
+                    window.__holdSession = {json.dumps(h_sid)};
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    await until(() => window.__sessGate.length === 1, 4000);
+                    await wait(600);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE)
+                h13b['modeReleased'] = page_js(cdp, '''
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await until(() => $('mode-comment').getAttribute('aria-pressed') === 'true', 4000);
+                    await wait(600);
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE)
+                h13b['modeLater'] = page_js(cdp, f'''
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'demo' }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    await until(() => window.__sessGate.length === 1, 4000);
+                    await wait(300);
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)}, 4000);
+                    await wait(800);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE)
+                # 앱 안: 세션을 받는 사이 모드 명령 뒤에 앱이 다른 세션을 보내면(앱은 나중에 고른 세션을 두고 모드를 정해 두었다) 모드 명령을 버리지 않고
+                # 앱의 마지막 세션 고르기가 끝난 뒤 다시 판단한다. 나중 세션에서 코멘트를 달 수 있으면 적용하고(m1), 달 수 없으면(세션을 뺌 m2·세션을 받지 못함 m3·
+                # 폐기한 세션 m4) 코멘트를 달 수 없다는 안내 없이 웹의 지금 모드를 앱에 알린다. m4 는 나중 고르기가 앞 고르기보다 늦게 끝나는 차례다.
+                # 폐기한 셋째 세션을 하나 만든다(새 세션이 회의 세션이 되므로 회의 세션은 되돌린다)
+                h13b_sid3 = expect('회귀 시험 v0.1 셋째 세션 열기(폐기할 세션)', 'admin', 'POST', '/p/notice-h/api/sessions', 201, {
+                    'versionId': 'v0.1', 'title': '회귀 시험 폐기 세션', 'date': '2026-12-09', 'owner': '시험 관리자',
+                })['id']
+                try:
+                    expect('회귀 시험 셋째 세션 폐기', 'admin', 'POST', f'/p/notice-h/api/sessions/{h13b_sid3}/discard', 200, {'reason': '모드 명령 회귀 시험'})
+                finally:
+                    if h13b_meeting_sid:
+                        expect('회귀 시험 회의 세션 되돌리기(셋째 세션 뒤)', 'admin', 'POST', '/p/notice-h/api/meeting-session', 200, {'sessionId': h13b_meeting_sid})
+                H13B_SINCE_TOLD = '''
+                    r.newToasts = window.__toasts.slice(window.__n0);
+                    r.newModes = window.__ipc.slice(window.__i0).filter((m) => m.type === 'mode').map((m) => m.mode);
+                    r.newTold = window.__ipc.slice(window.__i0).filter((m) => m.type === 'toast').map((m) => m.text);
+                    return r;
+                '''
+                h_collect_errors()
+                h13b['mFront'] = h13b_front()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}')
+                h13b['mReady'] = page_js(cdp, f"await until(() => window.__ipc.some((m) => m.type === 'ready') && $('sel-session').value === {json.dumps(h_sid)}, 8000); await wait(300);" + H13B_STATE)
+                h13b['m1Sent'] = page_js(cdp, f'''
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    await until(() => window.__sessGate.length === 1, 4000);
+                    await wait(600);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                h13b['m1Released'] = page_js(cdp, '''
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await until(() => $('mode-comment').getAttribute('aria-pressed') === 'true', 3000);
+                    await wait(600);
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                h13b['m2'] = page_js(cdp, f'''
+                    window.__feedev.cmd({{ type: 'mode', mode: 'demo' }});
+                    await until(() => $('mode-demo').getAttribute('aria-pressed') === 'true', 3000);
+                    await wait(200);
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    window.__feedev.cmd({{ type: 'session', id: null }});
+                    await until(() => window.__sessGate.length === 1, 4000);
+                    await wait(400);
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1000);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                h13b['m3'] = page_js(cdp, f'''
+                    window.__failSession = {json.dumps(h_sid)};
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    await until(() => window.__toasts.length > window.__n0, 4000);
+                    await wait(800);
+                    window.__failSession = '';
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                h13b['m4Sent'] = page_js(cdp, f'''
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 4000);
+                    await wait(300);
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    window.__holdSession = {json.dumps(h13b_sid3)};
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid3)} }});
+                    await until(() => window.__sessGate.length === 2, 4000);
+                    await wait(300);
+                    window.__sessGate.shift()();
+                    await wait(800);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                h13b['m4Released'] = page_js(cdp, f'''
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid3)}, 4000);
+                    await wait(800);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                # 브라우저: 세션 고르기가 다시 받기보다 먼저 시작해 다시 받는 사이 끝난 때. 첫 세션에 코멘트를 쓰는 중 [피드백 세션]에서 둘째 세션을 고르고(요청을 붙잡음)
+                # 아직 첫 세션의 코멘트 칸에서 [등록]을 누른 뒤(다시 받기의 세션 요청도 붙잡음) 고르기를 먼저 놓고 다시 받기를 놓는다. 다시 받기가 성공하든(pfOk)
+                # 실패하든(pfFail) 고른 둘째 세션을 덮거나 옛 세션을 읽지 못했다고 알리지 않는다. rf 는 다시 받기가 먼저 시작하고 고르기가 끝나기 전에 실패하는 차례다
+                H13B_RELOAD2_TEXT = '먼저 시작한 세션 고르기와 다시 받기가 겹치는 회귀 시험'
+                H13B_COMPOSE = f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    $('mode-comment').click();
+                    const btn = (t) => [...$('composer').querySelectorAll('button')].find((b) => b.textContent === t);
+                    await until(() => btn('전체 의견'), 4000);
+                    btn('전체 의견').click();
+                    const ta = await until(() => $('composer').querySelector('textarea'), 4000);
+                    ta.value = {json.dumps(H13B_RELOAD2_TEXT)};
+                    ta.dispatchEvent(new Event('input'));
+                    {H13B_POLL_OFF}
+                    window.__n0 = window.__toasts.length;
+                '''
+                H13B_PICK_SID2 = f"const ss = $('sel-session'); ss.value = {json.dumps(h13b_sid2)}; ss.dispatchEvent(new Event('change'));"
+                H13B_SINCE_TOASTS = '''
+                    r.newToasts = window.__toasts.slice(window.__n0);
+                    return r;
+                '''
+                for h13b_case, h13b_fail in (('pfOk', ''), ('pfFail', h_sid)):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                    h13b[h13b_case + 'Held'] = page_js(cdp, H13B_COMPOSE + f'''
+                        window.__holdSession = {json.dumps(h13b_sid2)};
+                        {H13B_PICK_SID2}
+                        await until(() => window.__sessGate.length === 1, 4000);
+                        window.__holdSession = {json.dumps(h_sid)};
+                        btn('등록').click();
+                        return Boolean(await until(() => window.__sessGate.length === 2, 6000));
+                    ''')
+                    h13b[h13b_case + 'Picked'] = page_js(cdp, f'''
+                        window.__sessGate.shift()();
+                        await until(() => JSON.parse(localStorage.getItem('rv-prefs') || 'null')?.sessionId === {json.dumps(h13b_sid2)}, 6000);
+                        await wait(300);
+                    ''' + H13B_STATE)
+                    h13b[h13b_case + 'Released'] = page_js(cdp, f'''
+                        window.__failSession = {json.dumps(h13b_fail)};
+                        window.__sessGate.splice(0).forEach((f) => f());
+                        await wait(1500);
+                        window.__failSession = '';
+                        const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOASTS)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['rfHeld'] = page_js(cdp, H13B_COMPOSE + f'''
+                    window.__holdSession = {json.dumps(h_sid)};
+                    btn('등록').click();
+                    await until(() => window.__sessGate.length === 1, 6000);
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    {H13B_PICK_SID2}
+                    return Boolean(await until(() => window.__sessGate.length === 2, 4000));
+                ''')
+                h13b['rfReloadFailed'] = page_js(cdp, f'''
+                    window.__failSession = {json.dumps(h_sid)};
+                    window.__sessGate.shift()();
+                    await wait(1000);
+                    window.__failSession = '';
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOASTS)
+                h13b['rfReleased'] = page_js(cdp, f'''
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)}, 6000);
+                    await wait(800);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOASTS)
+                h13b_posted2 = [cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13B_RELOAD2_TEXT]
+                h13b['reload2Posted'] = len(h13b_posted2)
+                # 이 장면이 단 코멘트는 지워 둔다(뒤 장면이 보는 세션 내용이 달라지지 않게)
+                h13b['reload2Cleaned'] = all(c.call('admin', 'DELETE', f"/p/notice-h/api/sessions/{h_sid}/comments/{cm['id']}")[0] == 200 for cm in h13b_posted2)
+                # 브라우저: 세션을 받는 사이 백엔드 인스펙터의 [작업본 편집](작업본 열기)을 누르면 사람이 버전을 고른 것으로 세어, 세션 요청이 늦게 끝나도
+                # 세션 고르기가 그 세션의 버전(v0.1)으로 되돌리지 않고 작업본에 남으며 세션은 읽기 전용이다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(None)}')
+                h13b['workReady'] = page_js(cdp, '''
+                    if ($('view-internal').getAttribute('aria-pressed') !== 'true') { $('view-internal').click(); await wait(700); }
+                    if ($('mode-backend').getAttribute('aria-pressed') !== 'true') $('mode-backend').click();
+                    return Boolean(await until(() => insp().querySelector('[data-fk="head-work"]'), 10000));
+                ''')
+                h13b['workHeld'] = page_js(cdp, f'''
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    {H13B_PICK_SID2}
+                    return Boolean(await until(() => window.__sessGate.length === 1, 4000));
+                ''')
+                h13b['workOpened'] = page_js(cdp, '''
+                    const before = $('screen').contentDocument;
+                    insp().querySelector('[data-fk="head-work"]').click();
+                    await untilVersion('work', before);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['workReleased'] = page_js(cdp, '''
+                    const m0 = window.__modelReqs.length;
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(2000);
+                    const r = (() => {''' + H13B_STATE + '''})();
+                    r.newModelReqs = window.__modelReqs.slice(m0);
+                    return r;
+                ''')
+                # 브라우저: 세션의 버전으로 옮기는 사이 위의 [버전]에서 다른 버전을 고른 때(보던 v0.2 · 세션의 v0.1 · 고른 v0.3 이 모두 다름). 고정 버전 셋이 있는
+                # 프로젝트를 따로 만들어, v0.2 에서 읽기 전용으로 보던 v0.1 세션의 [v0.1 버전으로 돌아가 코멘트 달기]를 누르고 v0.1 원본을 받는 사이 v0.3 을 고른다.
+                # 세션 고르기는 고른 버전의 받기가 끝난 뒤의 버전으로 코멘트 칸·저장값을 정한다. B1: v0.3 원본이 실패(503)해 v0.2 로 되돌아가면 v0.2 다
+                # (받는 동안에도 받는 중인 v0.3 을 저장하지 않는다). B2: v0.3 을 받으면 v0.3 이다
+                hv_dir = os.path.join(WORK, 'notice-hv-design')
+                os.makedirs(hv_dir, exist_ok=True)
+                expect('버전 셋 회귀 시험 프로젝트 생성(고정 버전 셋)', 'admin', 'POST', '/api/projects', 201, {
+                    'slug': 'notice-hv', 'name': '버전 셋 회귀 시험', 'rootPath': hv_dir, 'description': '고정 버전 셋을 오가는 세션 고르기 회귀 시험',
+                })
+                expect('버전 셋 회귀 시험 프로젝트에 템플릿 놓기', 'admin', 'POST', '/api/projects/notice-hv/design/init', 201, {})
+                expect('버전 셋 회귀 시험 v0.1 발행', 'admin', 'POST', '/api/projects/notice-hv/design/versions', 201, {'id': 'v0.1', 'title': '버전 셋 시험 기준'})
+                hv_model_path = os.path.join(hv_dir, 'design', 'model.json')
+                hv_model = json.loads(read_text(hv_model_path))
+                hv_model['interfaces'].append(H_SUB_IF)
+                for hv_act in hv_model['actions']:
+                    if hv_act['id'] == 'ACT-EX-02':
+                        hv_act['interface'] = 'IF-EX-02'
+                write_text(hv_model_path, json.dumps(hv_model, ensure_ascii=False, indent=2) + '\n')
+                expect('버전 셋 회귀 시험 v0.2 발행(알림 구독 목록을 더함)', 'admin', 'POST', '/api/projects/notice-hv/design/versions', 201, {'id': 'v0.2', 'title': '버전 셋 시험 둘째'})
+                for hv_if in hv_model['interfaces']:
+                    if hv_if['id'] == 'IF-EX-02':
+                        hv_if['name'] = '알림 구독자 목록'
+                write_text(hv_model_path, json.dumps(hv_model, ensure_ascii=False, indent=2) + '\n')
+                expect('버전 셋 회귀 시험 v0.3 발행(구독 목록 이름을 바꿈)', 'admin', 'POST', '/api/projects/notice-hv/design/versions', 201, {'id': 'v0.3', 'title': '버전 셋 시험 셋째'})
+                hv_sid = expect('버전 셋 회귀 시험 v0.1 세션 열기', 'admin', 'POST', '/p/notice-hv/api/sessions', 201, {
+                    'versionId': 'v0.1', 'title': '버전 셋 시험 세션', 'date': '2026-12-10', 'owner': '시험 관리자',
+                })['id']
+                for h13b_case, h13b_fail in (('B1', 'v0.3'), ('B2', '')):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-hv/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(hv_sid)}')
+                    h13b[h13b_case + 'opened'] = page_js(cdp, f'''
+                        await until(() => $('sel-session').value === {json.dumps(hv_sid)}, 8000);
+                        {H13B_POLL_OFF}
+                        await selectVersion('v0.2');
+                        await until(() => $('composer').querySelector('[data-fk="session-back"]'), 4000);
+                        await wait(300);
+                    ''' + H13B_STATE)
+                    h13b[h13b_case + 'backHeld'] = page_js(cdp, f'''
+                        window.__hold = 2; window.__failFor = {json.dumps(h13b_fail)};
+                        $('composer').querySelector('[data-fk="session-back"]').click();
+                        return Boolean(await until(() => window.__gate.length === 1, 6000));
+                    ''')
+                    h13b[h13b_case + 'verHeld'] = page_js(cdp, '''
+                        const sv = $('sel-version'); sv.value = 'v0.3'; sv.dispatchEvent(new Event('change'));
+                        return Boolean(await until(() => window.__gate.length === 2, 4000));
+                    ''')
+                    h13b[h13b_case + 'firstReleased'] = page_js(cdp, 'window.__gate.shift()(); await wait(1000);' + H13B_STATE)
+                    h13b[h13b_case + 'verReleased'] = page_js(cdp, "window.__gate.splice(0).forEach((f) => f()); await wait(1500); window.__failFor = '';" + H13B_STATE)
+                # 브라우저: 코멘트를 등록·삭제한 뒤 첫 세션을 다시 받는 사이(요청을 붙잡음) [피드백 세션]에서 고른 둘째 세션을 받지 못하면(503),
+                # 세션 칸·코멘트 칸을 지금 세션(첫 세션)으로 맞추고, 다시 받기를 놓으면 받은 첫 세션을 반영해 등록한 코멘트가 보이거나 지운 코멘트가 빠진다
+                H13B_W1_TEXT = '다시 받는 사이 고른 세션을 받지 못하는 회귀 시험'
+                H13B_W1D_TEXT = '지운 뒤 다시 받는 사이 고른 세션을 받지 못하는 회귀 시험'
+                H13B_LIST = '''
+                    r.listTexts = [...$('comment-list').querySelectorAll('article .text')].map((e) => e.textContent);
+                    r.selected = $('comment-list').querySelector('article.is-selected')?.dataset.target || '';
+                    r.textarea = Boolean($('composer').querySelector('textarea'));
+                    r.pill = $('session-status').hidden ? '' : $('session-status').textContent;
+                    r.newToasts = window.__toasts.slice(window.__n0);
+                    return r;
+                '''
+                H13B_W1_FAIL = f'''
+                    window.__failSession = {json.dumps(h13b_sid2)};
+                    {H13B_PICK_SID2}
+                    await until(() => window.__toasts.length > window.__n0, 4000);
+                    await wait(400);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_LIST
+                H13B_W1_RELEASE = '''
+                    window.__failSession = '';
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_LIST
+                h13b['w1Front'] = h13b_front()
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['w1Held'] = page_js(cdp, f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    $('mode-comment').click();
+                    // 화면에 묶이지 않은 의견은 '전체' 범위에서 보인다
+                    document.querySelector('[data-scope="all"]').click();
+                    const btn = (t) => [...$('composer').querySelectorAll('button')].find((b) => b.textContent === t);
+                    const general = await until(() => btn('전체 의견'), 4000);
+                    if (!general) return false;
+                    general.click();
+                    const ta = await until(() => $('composer').querySelector('textarea'), 4000);
+                    if (!ta) return false;
+                    ta.value = {json.dumps(H13B_W1_TEXT)};
+                    ta.dispatchEvent(new Event('input'));
+                    {H13B_POLL_OFF}
+                    window.__n0 = window.__toasts.length;
+                    window.__holdSession = {json.dumps(h_sid)};
+                    btn('등록').click();
+                    return Boolean(await until(() => window.__sessGate.length === 1, 6000));
+                ''')
+                h13b['w1Failed'] = page_js(cdp, H13B_W1_FAIL)
+                h13b['w1Released'] = page_js(cdp, H13B_W1_RELEASE)
+                h13b_w1_posted = [cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13B_W1_TEXT]
+                h13b['w1Posted'] = len(h13b_w1_posted)
+                # 이 장면이 단 코멘트는 지워 둔다(뒤 장면이 보는 세션 내용이 달라지지 않게)
+                h13b['w1Cleaned'] = all(c.call('admin', 'DELETE', f"/p/notice-h/api/sessions/{h_sid}/comments/{cm['id']}")[0] == 200 for cm in h13b_w1_posted)
+                expect('회귀 시험 첫 세션에 지울 코멘트 등록', 'admin', 'POST', f'/p/notice-h/api/sessions/{h_sid}/comments', 201, {
+                    'target': {'type': 'general', 'id': 'GENERAL', 'label': '화면에 속하지 않는 의견', 'screen': '', 'state': ''},
+                    'kind': '의견', 'speaker': '우리', 'internal': False, 'text': H13B_W1D_TEXT,
+                })
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['w1dHeld'] = page_js(cdp, f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    // 화면에 묶이지 않은 의견은 '전체' 범위에서 보인다
+                    document.querySelector('[data-scope="all"]').click();
+                    const card = await until(() => [...$('comment-list').querySelectorAll('article')].find((a) => a.querySelector('.text')?.textContent === {json.dumps(H13B_W1D_TEXT)}), 8000);
+                    const del = card && [...card.querySelectorAll('button')].find((b) => b.textContent === '삭제');
+                    if (!del) return false;
+                    {H13B_POLL_OFF}
+                    window.__n0 = window.__toasts.length;
+                    del.click();
+                    await until(() => $('dlg-confirm').open, 3000);
+                    window.__holdSession = {json.dumps(h_sid)};
+                    $('cf-ok').click();
+                    return Boolean(await until(() => window.__sessGate.length === 1, 6000));
+                ''')
+                h13b['w1dFailed'] = page_js(cdp, H13B_W1_FAIL)
+                h13b['w1dReleased'] = page_js(cdp, H13B_W1_RELEASE)
+                h13b['w1dLeft'] = len([cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13B_W1D_TEXT])
+                # 브라우저(구성원): 회의 세션(첫 세션)에 코멘트를 등록한 뒤 다시 받는 사이(요청을 붙잡음) 담당자가 회의 세션을 둘째 세션으로 바꾸고, 받아 오기가 그 세션을
+                # 따라가다 받지 못하면(503) 세션 칸·코멘트 칸을 지금 세션(첫 세션)으로 맞춘다. 받아 오기가 이어 받는 첫 세션 요청도 붙잡아 다시 받기만 목록을 맞추게 하고,
+                # 놓으면 등록한 코멘트가 강조된 채 곧바로 보인다. 받아 오기는 시험이 한 차례 돌린다(e2e-manual-poll). 회의 세션은 이 장면 끝에 되돌린다
+                H13B_W1P_TEXT = '다시 받는 사이 회의 세션 따라가기가 실패하는 회귀 시험'
+                try:
+                    expect('회귀 시험 회의 세션을 첫 세션으로(따라가기 장면)', 'admin', 'POST', '/p/notice-h/api/meeting-session', 200, {'sessionId': h_sid})
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?e2e-member=1&e2e-manual-poll=1&e2e-prefs={h13b_prefs(None)}')
+                    h13b['w1pHeld'] = page_js(cdp, f'''
+                        await until(() => $('sel-session').value === {json.dumps(h_sid)} && $('screen').contentDocument?.body?.dataset.screen, 8000);
+                        $('mode-comment').click();
+                        document.querySelector('[data-scope="all"]').click();
+                        const btn = (t) => [...$('composer').querySelectorAll('button')].find((b) => b.textContent === t);
+                        const general = await until(() => btn('전체 의견'), 4000);
+                        if (!general) return false;
+                        general.click();
+                        const ta = await until(() => $('composer').querySelector('textarea'), 4000);
+                        if (!ta) return false;
+                        ta.value = {json.dumps(H13B_W1P_TEXT)};
+                        ta.dispatchEvent(new Event('input'));
+                        window.__n0 = window.__toasts.length;
+                        window.__holdSession = {json.dumps(h_sid)};
+                        btn('등록').click();
+                        const held = Boolean(await until(() => window.__sessGate.length === 1, 6000));
+                        return held && typeof window.__poll === 'function' && $('viewer').hidden === false;
+                    ''')
+                    expect('회귀 시험 회의 세션을 둘째 세션으로(받아 오기가 따라감)', 'admin', 'POST', '/p/notice-h/api/meeting-session', 200, {'sessionId': h13b_sid2})
+                    h13b['w1pFollowFailed'] = page_js(cdp, f'''
+                        window.__failSession = {json.dumps(h13b_sid2)};
+                        window.__holdSession = {json.dumps(h_sid)};
+                        window.__poll();
+                        await until(() => window.__sessGate.length === 2, 6000);
+                        await wait(400);
+                        const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_LIST)
+                    h13b['w1pReleased'] = page_js(cdp, H13B_W1_RELEASE)
+                finally:
+                    if h13b_meeting_sid:
+                        expect('회귀 시험 회의 세션 되돌리기(따라가기 장면 뒤)', 'admin', 'POST', '/p/notice-h/api/meeting-session', 200, {'sessionId': h13b_meeting_sid})
+                h13b_w1p_posted = [cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13B_W1P_TEXT]
+                h13b['w1pPosted'] = len(h13b_w1p_posted)
+                # 이 장면이 단 코멘트는 지워 둔다(뒤 장면이 보는 세션 내용이 달라지지 않게)
+                h13b['w1pCleaned'] = all(c.call('admin', 'DELETE', f"/p/notice-h/api/sessions/{h_sid}/comments/{cm['id']}")[0] == 200 for cm in h13b_w1p_posted)
+                # 브라우저: [피드백 세션]에서 둘째 세션을 고르고(요청을 붙잡음) 이어 폐기 세션을 고르다 받지 못하면(503), 세션 칸·저장값을 지금 세션(첫 세션)으로 맞추고
+                # 늦게 끝난 둘째 세션 요청은 버린다(앞질린 고르기를 되살리지 않는다)
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13b['w2Held'] = page_js(cdp, f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    {H13B_POLL_OFF}
+                    window.__n0 = window.__toasts.length;
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    {H13B_PICK_SID2}
+                    return Boolean(await until(() => window.__sessGate.length === 1, 4000));
+                ''')
+                h13b['w2Failed'] = page_js(cdp, f'''
+                    window.__failSession = {json.dumps(h13b_sid3)};
+                    const ss = $('sel-session'); ss.value = {json.dumps(h13b_sid3)}; ss.dispatchEvent(new Event('change'));
+                    await until(() => window.__toasts.length > window.__n0, 4000);
+                    await wait(400);
+                    const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_LIST)
+                h13b['w2Released'] = page_js(cdp, '''
+                    window.__sessGate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    window.__failSession = '';
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_LIST)
+                # 브라우저: v0.2 에서 읽기 전용으로 보던 v0.1 세션의 [v0.1 버전으로 돌아가 코멘트 달기]로 v0.1 원본을 받는 사이(붙잡음) 세션을 빼면,
+                # 이미 시작한 받기는 이어 간다. W3fail: 그 받기가 실패(503)하면 v0.2 로 되돌아가 세션 없이 두고 까닭을 알린다. W3ok: 받으면 v0.1 로 옮긴다
+                for h13b_case, h13b_fail in (('W3fail', 'v0.1'), ('W3ok', '')):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-hv/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(hv_sid)}')
+                    h13b[h13b_case + 'opened'] = page_js(cdp, f'''
+                        await until(() => $('sel-session').value === {json.dumps(hv_sid)}, 8000);
+                        {H13B_POLL_OFF}
+                        await selectVersion('v0.2');
+                        await until(() => $('composer').querySelector('[data-fk="session-back"]'), 4000);
+                        await wait(300);
+                    ''' + H13B_STATE)
+                    h13b[h13b_case + 'backHeld'] = page_js(cdp, f'''
+                        const back = $('composer').querySelector('[data-fk="session-back"]');
+                        if (!back) return false;
+                        window.__hold = 1; window.__failFor = {json.dumps(h13b_fail)};
+                        back.click();
+                        return Boolean(await until(() => window.__gate.length === 1, 6000));
+                    ''')
+                    h13b[h13b_case + 'unpicked'] = page_js(cdp, '''
+                        window.__n0 = window.__toasts.length;
+                        const ss = $('sel-session'); ss.value = ''; ss.dispatchEvent(new Event('change'));
+                        await until(() => $('session-status').hidden, 4000);
+                        await wait(300);
+                        const r = (() => {''' + H13B_STATE + '''})();
+                        r.newToasts = window.__toasts.slice(window.__n0);
+                        return r;
+                    ''')
+                    h13b[h13b_case + 'released'] = page_js(cdp, '''
+                        window.__gate.splice(0).forEach((f) => f());
+                        await wait(1500);
+                        window.__failFor = '';
+                        const r = (() => {''' + H13B_STATE + '''})();
+                        r.newToasts = window.__toasts.slice(window.__n0);
+                        return r;
+                    ''')
+                # 앱 안: 작업본을 보는 중 앱의 세션 명령이 그 세션의 버전(v0.1)으로 옮기는 사이(원본 요청을 붙잡음) 앱이 세션을 빼고 v0.1 원본이 실패(503)하면,
+                # 작업본에 남아 세션 없이 두고 받지 못한 까닭을 알리며 앱에도 알린다
+                h_collect_errors()
+                open_as(cdp, 'admin', '/p/notice-h/?embed=1&v=work')
+                h13b['w3eReady'] = page_js(cdp, "await until(() => window.__ipc.some((m) => m.type === 'ready') && $('screen').contentDocument?.body?.dataset.screen, 8000); await wait(300);" + H13B_STATE)
+                h13b['w3eHeld'] = page_js(cdp, f'''
+                    {H13B_POLL_OFF}
+                    window.__hold = 1; window.__failFor = 'v0.1';
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    return Boolean(await until(() => window.__gate.length === 1, 6000));
+                ''')
+                h13b['w3eReleased'] = page_js(cdp, '''
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({ type: 'session', id: null });
+                    await until(() => $('session-status').hidden, 4000);
+                    await wait(300);
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    window.__failFor = '';
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                # 앱 안: 앱이 첫 세션을 넘겨 연 화면(s)이 처음 열기에 실패한 뒤, 받아 오기의 다시 열기(원본 요청을 붙잡음)와 [다시 시도](검토 기록 요청을 붙잡음)가 겹친다.
+                # 앱은 ready 전에 세션을 바꿨다(D2a·D2b: 둘째 세션, D2c: 세션 없음). 원본을 놓으면 첫 ready 에 앱이 그 세션을 다시 보내고, 그 뒤 [다시 시도]의 열기가
+                # 둘째 ready 를 보낸다. D2a 는 앱 명령이 둘째 열기를 시작하기 전에 닿고, D2b 는 둘째 열기를 시작한 뒤(그 원본 요청을 붙잡은 사이) 닿는다
+                h13b['d2Front'] = h13b_front()
+                for h13b_case, h13b_now, h13b_late in (('D2a', h13b_sid2, False), ('D2b', h13b_sid2, True), ('D2c', '', False)):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}&e2e-fail=v0.1&e2e-manual-poll=1&e2e-app={urllib.parse.quote(h13b_now)}')
+                    h13b[h13b_case + 'failed'] = page_js(cdp, '''await until(() => document.querySelector('[data-fk="empty-retry"]'), 8000); await wait(300);''' + H13B_STATE)
+                    h13b[h13b_case + 'held'] = page_js(cdp, '''
+                        window.__failFor = ''; window.__hold = 1;
+                        window.__poll();
+                        const model = await until(() => window.__gate.length === 1, 6000);
+                        const retry = document.querySelector('[data-fk="empty-retry"]');
+                        if (!retry) return false;
+                        window.__holdState = true;
+                        retry.click();
+                        const state = await until(() => window.__stateGate.length === 1, 6000);
+                        return Boolean(model && state);
+                    ''')
+                    h13b[h13b_case + 'first'] = page_js(cdp, f'''
+                        window.__appHold = {json.dumps(h13b_late)};
+                        window.__gate.splice(0).forEach((f) => f());
+                        await until(() => window.__ipc.some((m) => m.type === 'ready'), 6000);
+                        if (!window.__appHold) await until(() => $('sel-session').value === {json.dumps(h13b_now)}, 6000);
+                        await wait(300);
+                        const r = (() => {{''' + H13B_STATE + '''})();
+                        r.appQueued = window.__appGate.length;
+                        return r;
+                    ''')
+                    h13b[h13b_case + 'second'] = page_js(cdp, f'''
+                        const late = {json.dumps(h13b_late)};
+                        let secondHeld = null;
+                        if (late) window.__hold = 1;
+                        window.__stateGate.splice(0).forEach((f) => f());
+                        if (late) {{
+                          secondHeld = Boolean(await until(() => window.__gate.length === 1, 6000));
+                          window.__appGate.splice(0).forEach((f) => f());
+                          await until(() => $('sel-session').value === {json.dumps(h13b_now)}, 6000);
+                          await wait(300);
+                          window.__gate.splice(0).forEach((f) => f());
+                        }}
+                        await until(() => window.__ipc.filter((m) => m.type === 'ready').length === 2, 6000);
+                        await wait(1000);
+                        const r = (() => {{''' + H13B_STATE + '''})();
+                        r.secondHeld = secondHeld;
+                        r.appDecisions = window.__appDecisions.slice();
+                        return r;
+                    ''')
+                # 브라우저: 진행 중인 첫 세션(v0.1)의 코멘트 모드에서 위의 [버전]으로 고른 작업본을 받는 사이(원본 요청을 붙잡음) [피드백 세션]의 둘째 세션 고르기가
+                # 실패(503)하면 세션 칸은 곧바로 지금 세션(첫 세션)으로 맞추고, 모드·코멘트 칸은 받는 중인 작업본이 아니라 그 받기가 끝난 뒤의 버전으로 맞춘다.
+                # V1: [버전]을 먼저 고르고 둘째 세션을 고름. V2: 둘째 세션 요청을 붙잡은 채 [버전]을 고른 뒤 그 요청이 실패함. 둘 다 작업본 받기도 실패해 v0.1 로 되돌아간다.
+                # V3: V1 과 같은 차례에서 작업본을 받으면 작업본에 남고 첫 세션은 읽기 전용이다
+                h13b['vFront'] = h13b_front()
+                for h13b_case, h13b_fail, h13b_sess_first in (('V1', 'work', False), ('V2', 'work', True), ('V3', '', False)):
+                    h_collect_errors()
+                    open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-prefs={h13b_prefs(h_sid)}')
+                    h13b[h13b_case + 'opened'] = page_js(cdp, f'''
+                        await until(() => $('sel-session').value === {json.dumps(h_sid)} && $('screen').contentDocument?.body?.dataset.screen, 8000);
+                        {H13B_POLL_OFF}
+                        $('mode-comment').click();
+                        await wait(300);
+                        window.__n0 = window.__toasts.length;
+                    ''' + H13B_STATE)
+                    h13b[h13b_case + 'held'] = page_js(cdp, f'''
+                        const sessFirst = {json.dumps(h13b_sess_first)};
+                        let sessHeld = null;
+                        if (sessFirst) {{
+                          window.__holdSession = {json.dumps(h13b_sid2)};
+                          {H13B_PICK_SID2}
+                          sessHeld = Boolean(await until(() => window.__sessGate.length === 1, 4000));
+                        }}
+                        window.__hold = 1; window.__failFor = {json.dumps(h13b_fail)};
+                        const sv = $('sel-version'); sv.value = 'work'; sv.dispatchEvent(new Event('change'));
+                        const modelHeld = Boolean(await until(() => window.__gate.length === 1, 6000));
+                        window.__failSession = {json.dumps(h13b_sid2)};
+                        if (sessFirst) window.__sessGate.splice(0).forEach((f) => f());
+                        else {{ {H13B_PICK_SID2} }}
+                        return {{ sessHeld, modelHeld }};
+                    ''')
+                    h13b[h13b_case + 'failed'] = page_js(cdp, f'''
+                        await until(() => $('sel-session').value === {json.dumps(h_sid)}, 4000);
+                        await wait(600);
+                        window.__failSession = '';
+                        const r = (() => {{''' + H13B_STATE + '''})();''' + H13B_SINCE_TOASTS)
+                    h13b[h13b_case + 'released'] = page_js(cdp, '''
+                        window.__gate.splice(0).forEach((f) => f());
+                        await wait(1500);
+                        window.__failFor = '';
+                        const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE_TOASTS)
+                # 앱 안: 앱이 코멘트 모드로 둔 진행 중 첫 세션(v0.1)에서 앱의 버전 명령(작업본)이 원본을 받는 사이(붙잡음) 앱의 세션 명령(둘째 세션)이 실패(503)하고
+                # 작업본 받기도 실패해 v0.1 로 되돌아가면, 받는 중인 작업본으로 시연 모드를 정해 앱에 알리지 않고 코멘트 모드로 남으며 두 실패를 앱에 알린다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}')
+                h13b['VeReady'] = page_js(cdp, f'''
+                    await until(() => window.__ipc.some((m) => m.type === 'ready') && $('sel-session').value === {json.dumps(h_sid)} && $('screen').contentDocument?.body?.dataset.screen, 8000);
+                    {H13B_POLL_OFF}
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    await until(() => $('mode-comment').getAttribute('aria-pressed') === 'true', 4000);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['VeHeld'] = page_js(cdp, f'''
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__hold = 1; window.__failFor = 'work';
+                    window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                    const modelHeld = Boolean(await until(() => window.__gate.length === 1, 6000));
+                    window.__failSession = {json.dumps(h13b_sid2)};
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    await wait(800);
+                    window.__failSession = '';
+                    const r = (() => {{''' + H13B_STATE + '''})();
+                    r.modelHeld = modelHeld;''' + H13B_SINCE_TOLD)
+                h13b['VeReleased'] = page_js(cdp, '''
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    window.__failFor = '';
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
+                # V4(앱 안): Ve 와 같은 차례에서 세션 명령이 실패해 작업본 받기가 끝나기를 기다리는 사이 앱이 둘째 세션을 다시 보내 받으면, 다시 고른 세션(v0.1)과
+                # 코멘트 모드가 곧바로 반영되고, 앞질린 먼저 고르기는 작업본 받기가 끝난 뒤에도 화면·모드를 바꾸거나 실패를 알리지 않는다(알림은 다시 보낸 뒤부터 셈).
+                # 브라우저의 [피드백 세션]은 받는 중인 작업본의 세션만 보여 이 차례를 만들 수 없다
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&v=v0.1&s={urllib.parse.quote(h_sid)}')
+                h13b['V4ready'] = page_js(cdp, f'''
+                    await until(() => window.__ipc.some((m) => m.type === 'ready') && $('sel-session').value === {json.dumps(h_sid)} && $('screen').contentDocument?.body?.dataset.screen, 8000);
+                    {H13B_POLL_OFF}
+                    window.__feedev.cmd({{ type: 'mode', mode: 'comment' }});
+                    await until(() => $('mode-comment').getAttribute('aria-pressed') === 'true', 4000);
+                    await wait(300);
+                ''' + H13B_STATE)
+                h13b['V4repicked'] = page_js(cdp, f'''
+                    window.__hold = 1; window.__failFor = 'work';
+                    window.__feedev.cmd({{ type: 'version', id: 'work' }});
+                    const modelHeld = Boolean(await until(() => window.__gate.length === 1, 6000));
+                    window.__failSession = {json.dumps(h13b_sid2)};
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    await wait(600);
+                    window.__failSession = '';
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__feedev.cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)} && $('sel-version').value === 'v0.1', 6000);
+                    await wait(600);
+                    const r = (() => {{''' + H13B_STATE + '''})();
+                    r.modelHeld = modelHeld;''' + H13B_SINCE_TOLD)
+                h13b['V4released'] = page_js(cdp, '''
+                    window.__gate.splice(0).forEach((f) => f());
+                    await wait(1500);
+                    window.__failFor = '';
+                    const r = (() => {''' + H13B_STATE + '''})();''' + H13B_SINCE_TOLD)
                 h_collect_errors()
             finally:
                 cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': h13b_script})
@@ -5846,6 +6718,675 @@ export default router;
                   and '설계 원본을 잠시 읽지 못했습니다' in h13b['embed']['toasts'] and not any('열지 못했습니다' in t for t in h13b['embed']['toasts'])
                   and h13b['embedCmd']['version'] == 'v0.1' and h13b['embedCmd']['screen'] != '' and h13b['embedCmd']['ready'] == [False],
                   {'embed': h13b['embed'], 'embedCmd': h13b['embedCmd']})
+            check("처음 열기가 저장해 둔 첫 세션을 받는 사이 [피드백 세션]에서 실제 마우스·키로 둘째 세션을 고르면, 처음 열기의 요청이 늦게 끝나도 둘째 세션이 골라져 남고 "
+                  "저장값(rv-prefs)의 세션도 둘째 세션이며 실패를 알리지 않음",
+                  h13b_sid2 != '' and h13b['raceHeld'] is True and h13b['racePicked'] is True
+                  and h13b['racePickedState']['sessHeld'] == 1 and h13b['racePickedState']['session'] == h13b_sid2
+                  and h13b['raceReleased']['sessHeld'] == 0 and h13b['raceReleased']['session'] == h13b_sid2 and h13b['raceReleased']['version'] == 'v0.1'
+                  and (h13b['raceReleased']['prefs'] or {}).get('sessionId') == h13b_sid2 and (h13b['raceReleased']['prefs'] or {}).get('versionId') == 'v0.1'
+                  and h13b_no_fail(h13b['raceReleased']),
+                  {'sid2': h13b_sid2, 'racePickedState': h13b['racePickedState'], 'raceReleased': h13b['raceReleased']})
+            check("같은 겹침에서 늦게 진 처음 열기의 세션 요청이 실패(503)해도 그 실패를 알리지 않고, 사람이 고른 둘째 세션과 저장값을 그대로 둠",
+                  h13b_sid2 != '' and h13b['loseHeld'] is True and h13b['losePicked'] is True
+                  and h13b['loseReleased']['newToasts'] == [] and h13b['loseReleased']['session'] == h13b_sid2 and h13b['loseReleased']['sessHeld'] == 0
+                  and (h13b['loseReleased']['prefs'] or {}).get('sessionId') == h13b_sid2,
+                  h13b['loseReleased'])
+            check("앱 안에서 ready 뒤 앱이 다른 버전(v0.1)의 세션 명령을 보내고 곧바로 작업본 명령을 보내면, 세션 요청이 늦게 끝나도 웹은 작업본에 남고(v0.1 원본을 받지 않음) "
+                  "그 세션을 읽기 전용으로 고름",
+                  h13b['orderReady']['version'] == 'work' and h13b['orderSent']['sessHeld'] == 1
+                  and h13b['orderReleased']['version'] == 'work' and h13b['orderReleased']['session'] == h_sid and '읽기 전용' in h13b['orderReleased']['sessionText']
+                  and h13b['orderReleased']['screen'] != '' and h13b['orderReleased']['sessHeld'] == 0
+                  and not any(r.startswith('v0.1:') for r in h13b['orderReleased']['newModelReqs']) and h13b_no_fail(h13b['orderReleased']),
+                  {'orderSent': h13b['orderSent'], 'orderReleased': h13b['orderReleased']})
+            check("앱 안에서 주소의 세션(s)을 받지 못하면(세션 요청 503) ready 의 세션이 null 이라 앱이 다시 보낼 수 있고, 다시 보낸 세션 명령이 닿으면 그 세션을 고름(ready 는 한 번)",
+                  h13b['readyFail']['ready'] == [False] and h13b['readyFail']['readySessions'] == [None] and h13b['readyFail']['session'] == ''
+                  and h13b['readyFail']['version'] == 'v0.1' and h13b['readyFail']['screen'] != '' and '세션을 잠시 읽지 못했습니다' in h13b['readyFail']['toasts']
+                  and h13b['readyResent']['session'] == h_sid and h13b['readyResent']['readySessions'] == [None],
+                  {'readyFail': h13b['readyFail'], 'readyResent': h13b['readyResent']})
+            check("앱 안에서 주소의 세션을 고르면 ready 에 그 세션 번호를 싣고, 다른 버전 세션이라 그 원본을 받지 못해 읽기 전용으로 둔 때도 그 번호를 실음(앱과 같은 세션이라 다시 보내지 않음)",
+                  h13b['readyPicked']['ready'] == [False] and h13b['readyPicked']['readySessions'] == [h_sid] and h13b['readyPicked']['session'] == h_sid
+                  and h13b['embed']['readySessions'] == [h_sid] and h13b['embed']['session'] == h_sid and '읽기 전용' in h13b['embed']['sessionText'],
+                  {'readyPicked': h13b['readyPicked'], 'embed': h13b['embed']})
+            h13b_a1 = {k: h13b['A1' + k] for k in ('opened', 'sessHeld', 'verHeld', 'sessReleased', 'verReleased')}
+            check("세션을 받는 사이 위의 [버전]에서 고른 작업본의 원본 받기가 실패(503)해 v0.1 로 되돌아가면, 고른 둘째 세션이 v0.1 에서 진행 중으로 남고 코멘트 모드와 코멘트 칸이 그대로이며 "
+                  "저장값(rv-prefs)도 v0.1·둘째 세션임(작업본을 받는 동안에도 코멘트 모드를 풀거나 그 버전을 저장하지 않고, 받지 못한 까닭은 알림)",
+                  h13b['front'] == 'visible' and h13b_sid2 != '' and h13b_a1['opened']['session'] == h_sid and h13b_a1['opened']['mode'] == 'comment'
+                  and h13b_a1['sessHeld'] is True and h13b_a1['verHeld'] is True
+                  and h13b_a1['sessReleased']['mode'] == 'comment' and (h13b_a1['sessReleased']['prefs'] or {}).get('sessionId') == h_sid
+                  and h13b_a1['verReleased']['version'] == 'v0.1' and h13b_a1['verReleased']['session'] == h13b_sid2
+                  and '진행 중' in h13b_a1['verReleased']['sessionText'] and '읽기 전용' not in h13b_a1['verReleased']['sessionText']
+                  and h13b_a1['verReleased']['mode'] == 'comment' and '읽기만' not in h13b_a1['verReleased']['composer']
+                  and '읽기 전용' not in h13b_a1['verReleased']['composer']
+                  and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_a1['verReleased']['composer']
+                  and (h13b_a1['verReleased']['prefs'] or {}).get('versionId') == 'v0.1' and (h13b_a1['verReleased']['prefs'] or {}).get('sessionId') == h13b_sid2
+                  and h13b_a1['verReleased']['held'] == 0 and h13b_a1['verReleased']['sessHeld'] == 0
+                  and '설계 원본을 잠시 읽지 못했습니다' in h13b_a1['verReleased']['toasts'],
+                  h13b_a1)
+            h13b_a2 = {k: h13b['A2' + k] for k in ('sessHeld', 'verHeld', 'verReleased')}
+            check("같은 겹침에서 작업본 원본을 받으면 작업본에 남고 고른 둘째 세션은 읽기 전용(시연 모드)이며 저장값(rv-prefs)도 작업본·둘째 세션임",
+                  h13b_a2['sessHeld'] is True and h13b_a2['verHeld'] is True
+                  and h13b_a2['verReleased']['version'] == 'work' and h13b_a2['verReleased']['session'] == h13b_sid2 and '읽기 전용' in h13b_a2['verReleased']['sessionText']
+                  and h13b_a2['verReleased']['mode'] == 'demo' and h13b_a2['verReleased']['screen'] != ''
+                  and (h13b_a2['verReleased']['prefs'] or {}).get('versionId') == 'work' and (h13b_a2['verReleased']['prefs'] or {}).get('sessionId') == h13b_sid2
+                  and h13b_a2['verReleased']['held'] == 0 and h13b_no_fail(h13b_a2['verReleased']),
+                  h13b_a2)
+            check("코멘트를 등록한 뒤 세션을 다시 받는 사이 [피드백 세션]에서 둘째 세션을 고르면, 늦게 온 첫 세션이 고른 세션을 덮지 않고 둘째 세션과 저장값(rv-prefs)이 맞으며 실패를 알리지 않음"
+                  "(코멘트는 첫 세션에 등록됨)",
+                  h13b['reloadHeld'] is True and h13b['reloadPosted'] == 1 and h13b['reloadCleaned'] is True
+                  and h13b['reloadPicked']['session'] == h13b_sid2 and h13b['reloadPicked']['sessHeld'] == 1
+                  and h13b['reloadReleased']['session'] == h13b_sid2 and (h13b['reloadReleased']['prefs'] or {}).get('sessionId') == h13b_sid2
+                  and h13b['reloadReleased']['sessHeld'] == 0 and h13b['reloadReleased']['newToasts'] == [],
+                  {'posted': h13b['reloadPosted'], 'cleaned': h13b['reloadCleaned'], 'reloadPicked': h13b['reloadPicked'], 'reloadReleased': h13b['reloadReleased']})
+            check("앱 안에서 앱의 refresh 명령이 세션을 다시 받는 사이 앱이 둘째 세션을 보내면, 늦게 온 첫 세션이 고른 세션을 덮지 않고 앱에 알리는 지금 세션도 둘째 세션임",
+                  h13b['refreshHeld'] is True and h13b['refreshReleased']['session'] == h13b_sid2 and h13b['refreshReleased']['viewSession'] == h13b_sid2
+                  and h13b['refreshReleased']['sessHeld'] == 0 and h13b['refreshReleased']['newToasts'] == [],
+                  h13b['refreshReleased'])
+            check("처음 열기가 보기 받기에 앞질린 사이 사람이 세션을 골랐다가 다시 빼면, 처음 받기가 끝나도 저장해 둔 세션을 되살리지 않고 세션 없이 두며 저장값(rv-prefs)의 세션도 비움",
+                  h13b['unpickFront'] == 'visible' and h13b['unpickHeld'] is True and h13b['unpickViewClicked'] is True
+                  and h13b['unpicked']['held'] == 1 and h13b['unpicked']['session'] == '' and h13b['unpicked']['screen'] != ''
+                  and h13b['unpickReleased']['session'] == '' and h13b['unpickReleased']['version'] == 'v0.1' and h13b['unpickReleased']['internal'] is True
+                  and h13b['unpickReleased']['held'] == 0 and (h13b['unpickReleased']['prefs'] or {}).get('versionId') == 'v0.1'
+                  and (h13b['unpickReleased']['prefs'] or {}).get('sessionId') is None and h13b_no_fail(h13b['unpickReleased']),
+                  {'unpicked': h13b['unpicked'], 'unpickReleased': h13b['unpickReleased']})
+            check("앱 안에서 작업본을 보는 중 앱이 v0.1 세션 둘을 잇달아 보내면 뒤 고르기가 아직 받는 중인 v0.1 원본을 다시 받아, 앞 받기가 늦게 실패(503)해도 "
+                  "뒤 세션이 v0.1 에서 진행 중으로 남고(작업본으로 되돌아가 읽기 전용으로 남지 않음) 실패를 알리지 않음",
+                  h13b['refetchReady']['version'] == 'work' and h13b['refetchHeld'] is True
+                  and h13b['refetchSecond']['newModelReqs'] == ['v0.1:external'] and h13b['refetchSecond']['held'] == 1
+                  and h13b['refetchReleased']['version'] == 'v0.1' and h13b['refetchReleased']['session'] == h13b_sid2
+                  and '진행 중' in h13b['refetchReleased']['sessionText'] and '읽기 전용' not in h13b['refetchReleased']['sessionText']
+                  and h13b['refetchReleased']['held'] == 0 and h13b['refetchReleased']['screen'] != '' and h13b['refetchReleased']['newToasts'] == [],
+                  {'refetchSecond': h13b['refetchSecond'], 'refetchReleased': h13b['refetchReleased']})
+            check("앱 안에서 주소의 세션을 고르지 못한 화면에 앱이 세션을 다시 보내고 곧바로 코멘트 모드를 보내면, 세션을 받는 동안 모드 명령을 미뤄 세션이 없다는 안내를 띄우지 않고 "
+                  "세션을 고른 뒤 그 세션·코멘트 모드로 끝나며 앱에도 코멘트 모드만 알림",
+                  h13b['modeReady']['readySessions'] == [None] and h13b['modeReady']['session'] == '' and h13b['modeReady']['mode'] == 'demo'
+                  and h13b['modeSent']['sessHeld'] == 1 and h13b['modeSent']['newToasts'] == [] and h13b['modeSent']['newModes'] == [] and h13b['modeSent']['mode'] == 'demo'
+                  and h13b['modeReleased']['session'] == h_sid and h13b['modeReleased']['mode'] == 'comment' and h13b['modeReleased']['sessHeld'] == 0
+                  and h13b['modeReleased']['newModes'] == ['comment'] and h13b['modeReleased']['newToasts'] == [],
+                  {'modeReady': h13b['modeReady'], 'modeSent': h13b['modeSent'], 'modeReleased': h13b['modeReleased']})
+            check("앱 안에서 다른 세션을 받는 사이 앱의 모드 명령이 둘(시연 → 코멘트) 오면 세션을 고른 뒤 나중 명령(코멘트)만 적용함",
+                  h13b['modeLater']['session'] == h13b_sid2 and h13b['modeLater']['mode'] == 'comment' and h13b['modeLater']['newModes'] == ['comment']
+                  and h13b['modeLater']['sessHeld'] == 0 and h13b['modeLater']['newToasts'] == [],
+                  h13b['modeLater'])
+            check("앱 안에서 ready 에 이 화면을 읽은 뒤 처음 보내는 ready 임을 실음(first: true. 한 번 읽은 화면의 ready 는 한 번이라 앱이 화면을 읽을 때마다 세션을 한 번 다시 보낼 수 있음)",
+                  all(h13b[k]['readyFirsts'] == [True] and len(h13b[k]['ready']) == 1 for k in ('readyFail', 'readyPicked', 'modeReady', 'refetchReady')),
+                  {k: h13b[k]['readyFirsts'] for k in ('readyFail', 'readyPicked', 'modeReady', 'refetchReady')})
+            check("앱 안에서 세션을 받는 사이 코멘트 모드 명령 뒤에 앱이 진행 중인 다른 세션을 보내면(앱은 그 세션으로 코멘트 모드) 모드 명령을 버리지 않고, "
+                  "앱의 마지막 세션 고르기가 끝난 뒤 그 세션·코멘트 모드로 끝나며 앱에도 코멘트 모드를 알림",
+                  h13b['mFront'] == 'visible' and h13b['mReady']['session'] == h_sid and h13b['mReady']['mode'] == 'demo'
+                  and h13b['m1Sent']['sessHeld'] == 1 and h13b['m1Sent']['session'] == h_sid and h13b['m1Sent']['mode'] == 'demo'
+                  and h13b['m1Sent']['newModes'] == [] and h13b['m1Sent']['newTold'] == []
+                  and h13b['m1Released']['session'] == h_sid and h13b['m1Released']['mode'] == 'comment' and h13b['m1Released']['sessHeld'] == 0
+                  and h13b['m1Released']['newModes'] == ['comment'] and h13b['m1Released']['newTold'] == [] and h13b['m1Released']['newToasts'] == [],
+                  {'mReady': h13b['mReady'], 'm1Sent': h13b['m1Sent'], 'm1Released': h13b['m1Released']})
+            check("앱 안에서 세션을 받는 사이 코멘트 모드 명령 뒤에 앱이 세션을 빼면, 코멘트를 달 수 없다는 안내를 띄우지 않고 지금 모드(시연)를 앱에 알려 맞춤",
+                  h13b['m2']['session'] == '' and h13b['m2']['mode'] == 'demo' and h13b['m2']['sessHeld'] == 0
+                  and h13b['m2']['newModes'] == ['demo'] and h13b['m2']['newTold'] == [] and h13b['m2']['newToasts'] == [],
+                  h13b['m2'])
+            check("앱 안에서 앱의 세션 고르기가 실패하면 미룬 코멘트 모드 명령은 세션이 없다는 안내로 실패 알림을 덮지 않고, 실패 알림만 남긴 채 지금 모드(시연)를 앱에 알림",
+                  h13b['m3']['session'] == '' and h13b['m3']['mode'] == 'demo'
+                  and h13b['m3']['newTold'] == ['세션을 잠시 읽지 못했습니다'] and h13b['m3']['newToasts'] == ['세션을 잠시 읽지 못했습니다']
+                  and h13b['m3']['newModes'] == ['demo'],
+                  h13b['m3'])
+            check("앱 안에서 코멘트 모드 명령 뒤 앱이 다른 세션을 둘 보내 마지막이 폐기한 세션이면, 앞 고르기가 먼저 끝나도 마지막 고르기를 기다렸다가 "
+                  "안내 없이 지금 모드(시연)를 앱에 알림(코멘트 모드로 바꿨다가 되돌리지 않음)",
+                  h13b['m4Sent']['sessHeld'] == 1 and h13b['m4Sent']['session'] == h_sid and h13b['m4Sent']['mode'] == 'demo'
+                  and h13b['m4Sent']['newModes'] == [] and h13b['m4Sent']['newTold'] == []
+                  and h13b['m4Released']['session'] == h13b_sid3 and '폐기' in h13b['m4Released']['sessionText'] and h13b['m4Released']['mode'] == 'demo'
+                  and h13b['m4Released']['sessHeld'] == 0 and h13b['m4Released']['newModes'] == ['demo']
+                  and h13b['m4Released']['newTold'] == [] and h13b['m4Released']['newToasts'] == [],
+                  {'m4Sent': h13b['m4Sent'], 'm4Released': h13b['m4Released']})
+            for h13b_case, h13b_what in (('pfOk', '성공'), ('pfFail', '실패(503)')):
+                check(f"[피드백 세션]에서 고른 둘째 세션을 받는 사이 첫 세션의 코멘트 칸에서 [등록]을 눌러 다시 받기가 뒤에 시작하고 고르기가 먼저 끝나면, 다시 받기가 {h13b_what}해도 "
+                      "둘째 세션과 저장값(rv-prefs)을 그대로 두고 옛 세션으로 덮거나 읽지 못했다고 알리지 않음",
+                      h13b[h13b_case + 'Held'] is True and h13b[h13b_case + 'Picked']['session'] == h13b_sid2 and h13b[h13b_case + 'Picked']['sessHeld'] == 1
+                      and h13b[h13b_case + 'Released']['session'] == h13b_sid2 and (h13b[h13b_case + 'Released']['prefs'] or {}).get('sessionId') == h13b_sid2
+                      and h13b[h13b_case + 'Released']['sessHeld'] == 0 and h13b[h13b_case + 'Released']['newToasts'] == [],
+                      {'picked': h13b[h13b_case + 'Picked'], 'released': h13b[h13b_case + 'Released']})
+            check("코멘트를 등록한 뒤 다시 받기가 먼저 시작하고 [피드백 세션]에서 둘째 세션을 고른 사이 다시 받기가 먼저 실패(503)해도 그 실패를 알리지 않고, "
+                  "둘째 세션을 고른 뒤 저장값(rv-prefs)과 맞음(코멘트는 세 장면 모두 첫 세션에 등록됨)",
+                  h13b['rfHeld'] is True and h13b['rfReloadFailed']['newToasts'] == [] and h13b['rfReloadFailed']['sessHeld'] == 1
+                  and h13b['rfReleased']['session'] == h13b_sid2 and (h13b['rfReleased']['prefs'] or {}).get('sessionId') == h13b_sid2
+                  and h13b['rfReleased']['sessHeld'] == 0 and h13b['rfReleased']['newToasts'] == []
+                  and h13b['reload2Posted'] == 3 and h13b['reload2Cleaned'] is True,
+                  {'posted': h13b['reload2Posted'], 'cleaned': h13b['reload2Cleaned'], 'rfReloadFailed': h13b['rfReloadFailed'], 'rfReleased': h13b['rfReleased']})
+            check("세션을 받는 사이 백엔드 인스펙터의 [작업본 편집]을 누르면 사람이 고른 버전으로 세어, 세션 요청이 늦게 끝나도 작업본에 남고(v0.1 원본을 다시 받지 않음) "
+                  "세션은 읽기 전용이며 저장값(rv-prefs)도 작업본·그 세션임",
+                  h13b['workReady'] is True and h13b['workHeld'] is True and h13b['workOpened']['version'] == 'work' and h13b['workOpened']['screen'] != ''
+                  and h13b['workOpened']['sessHeld'] == 1
+                  and h13b['workReleased']['version'] == 'work' and h13b['workReleased']['session'] == h13b_sid2 and '읽기 전용' in h13b['workReleased']['sessionText']
+                  and not any(r.startswith('v0.1:') for r in h13b['workReleased']['newModelReqs'])
+                  and (h13b['workReleased']['prefs'] or {}).get('versionId') == 'work' and (h13b['workReleased']['prefs'] or {}).get('sessionId') == h13b_sid2
+                  and h13b['workReleased']['sessHeld'] == 0 and h13b['workReleased']['mode'] == 'backend' and h13b_no_fail(h13b['workReleased']),
+                  {'workOpened': h13b['workOpened'], 'workReleased': h13b['workReleased']})
+            h13b_b1 = {k: h13b['B1' + k] for k in ('opened', 'backHeld', 'verHeld', 'firstReleased', 'verReleased')}
+            check("세션의 버전(v0.1)으로 옮기는 사이 위의 [버전]에서 고른 v0.3 의 원본 받기가 실패(503)해 보던 v0.2 로 되돌아가면, 받는 동안 v0.3 을 저장하지 않고 "
+                  "코멘트 칸('지금 보는 v0.2 버전')과 저장값(rv-prefs)을 v0.2·그 세션으로 둠(보던 버전·세션의 버전·고른 버전이 모두 다름. 받지 못한 까닭은 알림)",
+                  h13b_b1['opened']['version'] == 'v0.2' and h13b_b1['opened']['session'] == hv_sid and '읽기 전용' in h13b_b1['opened']['sessionText']
+                  and '지금 보는 v0.2 버전에서는' in h13b_b1['opened']['composer']
+                  and h13b_b1['backHeld'] is True and h13b_b1['verHeld'] is True
+                  and h13b_b1['firstReleased']['held'] == 1 and (h13b_b1['firstReleased']['prefs'] or {}).get('versionId') == 'v0.2'
+                  and h13b_b1['verReleased']['version'] == 'v0.2' and h13b_b1['verReleased']['session'] == hv_sid and '읽기 전용' in h13b_b1['verReleased']['sessionText']
+                  and '지금 보는 v0.2 버전에서는' in h13b_b1['verReleased']['composer'] and 'v0.3' not in h13b_b1['verReleased']['composer']
+                  and (h13b_b1['verReleased']['prefs'] or {}).get('versionId') == 'v0.2' and (h13b_b1['verReleased']['prefs'] or {}).get('sessionId') == hv_sid
+                  and h13b_b1['verReleased']['held'] == 0 and '설계 원본을 잠시 읽지 못했습니다' in h13b_b1['verReleased']['toasts'],
+                  h13b_b1)
+            h13b_b2 = {k: h13b['B2' + k] for k in ('backHeld', 'verHeld', 'verReleased')}
+            check("같은 겹침에서 v0.3 원본을 받으면 v0.3 에 남고 세션은 읽기 전용이며 코멘트 칸('지금 보는 v0.3 버전')과 저장값(rv-prefs)도 v0.3·그 세션임",
+                  h13b_b2['backHeld'] is True and h13b_b2['verHeld'] is True
+                  and h13b_b2['verReleased']['version'] == 'v0.3' and h13b_b2['verReleased']['session'] == hv_sid and '읽기 전용' in h13b_b2['verReleased']['sessionText']
+                  and '지금 보는 v0.3 버전에서는' in h13b_b2['verReleased']['composer'] and h13b_b2['verReleased']['screen'] != ''
+                  and (h13b_b2['verReleased']['prefs'] or {}).get('versionId') == 'v0.3' and (h13b_b2['verReleased']['prefs'] or {}).get('sessionId') == hv_sid
+                  and h13b_b2['verReleased']['held'] == 0 and h13b_no_fail(h13b_b2['verReleased']),
+                  h13b_b2)
+            H13B_SESS_FAIL = ['세션을 잠시 읽지 못했습니다']
+            h13b_w1 = {k: h13b['w1' + k] for k in ('Front', 'Held', 'Failed', 'Released', 'Posted', 'Cleaned')}
+            check("코멘트를 등록한 뒤 세션을 다시 받는 사이 [피드백 세션]에서 고른 둘째 세션을 받지 못하면(503), 세션 칸과 코멘트 칸을 지금 세션(첫 세션)으로 맞춰 "
+                  "등록한 글이 칸에 남지 않고 실패를 한 번 알리며, 다시 받기를 놓으면 첫 세션을 반영해 등록한 코멘트가 강조된 채 곧바로 보이고 저장값(rv-prefs)도 첫 세션임",
+                  h13b_w1['Front'] == 'visible' and h13b_w1['Held'] is True and h13b_w1['Posted'] == 1 and h13b_w1['Cleaned'] is True
+                  and h13b_w1['Failed']['session'] == h_sid and h13b_w1['Failed']['sessHeld'] == 1 and h13b_w1['Failed']['textarea'] is False
+                  and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_w1['Failed']['composer'] and h13b_w1['Failed']['mode'] == 'comment'
+                  and h13b_w1['Failed']['newToasts'] == H13B_SESS_FAIL
+                  and h13b_w1['Released']['session'] == h_sid and h13b_w1['Released']['sessHeld'] == 0 and H13B_W1_TEXT in h13b_w1['Released']['listTexts']
+                  and h13b_w1['Released']['selected'] == 'GENERAL' and h13b_w1['Released']['textarea'] is False
+                  and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_w1['Released']['composer']
+                  and (h13b_w1['Released']['prefs'] or {}).get('sessionId') == h_sid and h13b_w1['Released']['newToasts'] == H13B_SESS_FAIL,
+                  h13b_w1)
+            h13b_w1d = {k: h13b['w1d' + k] for k in ('Held', 'Failed', 'Released', 'Left')}
+            check("코멘트를 지운 뒤 세션을 다시 받는 사이 [피드백 세션]에서 고른 둘째 세션을 받지 못하면(503), 세션 칸을 지금 세션(첫 세션)으로 맞추고 실패를 한 번 알리며, "
+                  "다시 받기를 놓으면 첫 세션을 반영해 지운 코멘트가 곧바로 목록에서 빠짐",
+                  h13b_w1d['Held'] is True and h13b_w1d['Left'] == 0
+                  and h13b_w1d['Failed']['session'] == h_sid and h13b_w1d['Failed']['sessHeld'] == 1 and h13b_w1d['Failed']['newToasts'] == H13B_SESS_FAIL
+                  and h13b_w1d['Released']['session'] == h_sid and h13b_w1d['Released']['sessHeld'] == 0 and H13B_W1D_TEXT not in h13b_w1d['Released']['listTexts']
+                  and (h13b_w1d['Released']['prefs'] or {}).get('sessionId') == h_sid and h13b_w1d['Released']['newToasts'] == H13B_SESS_FAIL,
+                  h13b_w1d)
+            h13b_w1p = {k: h13b['w1p' + k] for k in ('Held', 'FollowFailed', 'Released', 'Posted', 'Cleaned')}
+            check("구성원이 회의 세션(첫 세션)에 코멘트를 등록한 뒤 다시 받는 사이 받아 오기가 바뀐 회의 세션(둘째 세션)을 따라가다 받지 못하면(503), 세션 칸과 코멘트 칸을 "
+                  "지금 세션(첫 세션)으로 맞춰 등록한 글이 칸에 남지 않고, 다시 받기를 놓으면 첫 세션을 반영해 등록한 코멘트가 강조된 채 곧바로 보임",
+                  h13b_w1p['Held'] is True and h13b_w1p['Posted'] == 1 and h13b_w1p['Cleaned'] is True
+                  and h13b_w1p['FollowFailed']['session'] == h_sid and h13b_w1p['FollowFailed']['sessHeld'] == 2 and h13b_w1p['FollowFailed']['textarea'] is False
+                  and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_w1p['FollowFailed']['composer'] and h13b_w1p['FollowFailed']['mode'] == 'comment'
+                  and h13b_w1p['Released']['session'] == h_sid and h13b_w1p['Released']['sessHeld'] == 0 and H13B_W1P_TEXT in h13b_w1p['Released']['listTexts']
+                  and h13b_w1p['Released']['selected'] == 'GENERAL' and h13b_w1p['Released']['textarea'] is False,
+                  h13b_w1p)
+            h13b_w2 = {k: h13b['w2' + k] for k in ('Held', 'Failed', 'Released')}
+            check("[피드백 세션]에서 둘째 세션을 고르고(요청을 붙잡음) 이어 고른 폐기 세션을 받지 못하면(503), 세션 칸을 지금 세션(첫 세션)으로 맞추고 실패를 한 번 알리며, "
+                  "늦게 끝난 둘째 세션 요청이 덮지 않아 세션 칸·저장값(rv-prefs)이 첫 세션으로 남음",
+                  h13b_w2['Held'] is True and h13b_sid3 not in ('', h_sid)
+                  and h13b_w2['Failed']['session'] == h_sid and h13b_w2['Failed']['sessHeld'] == 1 and h13b_w2['Failed']['newToasts'] == H13B_SESS_FAIL
+                  and '진행 중' in h13b_w2['Failed']['pill']
+                  and h13b_w2['Released']['session'] == h_sid and h13b_w2['Released']['sessHeld'] == 0 and '진행 중' in h13b_w2['Released']['pill']
+                  and (h13b_w2['Released']['prefs'] or {}).get('sessionId') == h_sid and h13b_w2['Released']['newToasts'] == H13B_SESS_FAIL,
+                  h13b_w2)
+            h13b_w3 = {k: h13b['W3fail' + k] for k in ('opened', 'backHeld', 'unpicked', 'released')}
+            check("v0.2 에서 읽기 전용으로 보던 v0.1 세션의 [v0.1 버전으로 돌아가 코멘트 달기]로 v0.1 원본을 받는 사이 세션을 빼고 그 받기가 실패(503)하면, "
+                  "보던 v0.2 로 되돌아가 세션 없이 두고 받지 못한 까닭을 알림",
+                  h13b_w3['opened']['version'] == 'v0.2' and h13b_w3['opened']['session'] == hv_sid and h13b_w3['backHeld'] is True
+                  and h13b_w3['unpicked']['session'] == '' and h13b_w3['unpicked']['held'] == 1 and h13b_w3['unpicked']['newToasts'] == []
+                  and h13b_w3['released']['version'] == 'v0.2' and h13b_w3['released']['session'] == '' and h13b_w3['released']['held'] == 0
+                  and h13b_w3['released']['newToasts'] == ['설계 원본을 잠시 읽지 못했습니다'],
+                  h13b_w3)
+            h13b_w3ok = {k: h13b['W3ok' + k] for k in ('backHeld', 'unpicked', 'released')}
+            check("같은 차례에서 v0.1 원본을 받으면 이미 시작한 받기를 이어 가 v0.1 로 옮기고 세션 없이 두며 실패를 알리지 않음",
+                  h13b_w3ok['backHeld'] is True and h13b_w3ok['unpicked']['session'] == '' and h13b_w3ok['unpicked']['held'] == 1
+                  and h13b_w3ok['released']['version'] == 'v0.1' and h13b_w3ok['released']['session'] == '' and h13b_w3ok['released']['screen'] != ''
+                  and h13b_w3ok['released']['held'] == 0 and h13b_w3ok['released']['newToasts'] == [],
+                  h13b_w3ok)
+            check("앱 안에서 앱의 세션 명령이 그 세션의 버전(v0.1)으로 옮기는 사이 앱이 세션을 빼고 v0.1 원본 받기가 실패(503)하면, 작업본에 남아 세션 없이 두고 "
+                  "받지 못한 까닭을 알리며 앱에도 알림",
+                  h13b['w3eReady']['version'] == 'work' and h13b['w3eHeld'] is True
+                  and h13b['w3eReleased']['version'] == 'work' and h13b['w3eReleased']['session'] == '' and h13b['w3eReleased']['held'] == 0
+                  and h13b['w3eReleased']['newToasts'] == ['설계 원본을 잠시 읽지 못했습니다'] and h13b['w3eReleased']['newTold'] == ['설계 원본을 잠시 읽지 못했습니다'],
+                  {'w3eReady': h13b['w3eReady'], 'w3eReleased': h13b['w3eReleased']})
+            for h13b_case, h13b_now, h13b_what in (('D2a', h13b_sid2, '앱 명령이 둘째 열기를 시작하기 전에 닿음'), ('D2b', h13b_sid2, '앱 명령이 둘째 열기를 시작한 뒤 닿음'),
+                                                   ('D2c', '', '앱이 세션을 뺌')):
+                h13b_d2 = {k: h13b[h13b_case + k] for k in ('failed', 'held', 'first', 'second')}
+                h13b_want = h13b_now or None
+                check(f"앱 안에서 처음 열기에 실패한 화면을 받아 오기와 [다시 시도]가 겹쳐 다시 열어 ready 를 두 번 보낼 때, 앱이 ready 전에 바꾼 세션을 첫 ready 뒤 다시 보내면 "
+                      f"둘째 ready 는 주소의 세션을 다시 고르지 않고 지금 세션을 실어 웹과 앱이 같은 세션으로 끝남({h13b_what})",
+                      h13b['d2Front'] == 'visible' and h13b_d2['failed']['ready'] == [] and h13b_d2['failed']['version'] == '' and h13b_d2['held'] is True
+                      and h13b_d2['first']['readySessions'] == [h_sid] and h13b_d2['first']['readyFirsts'] == [True]
+                      and h13b_d2['first']['session'] == (h_sid if h13b_case == 'D2b' else h13b_now) and h13b_d2['first']['appQueued'] == (1 if h13b_case == 'D2b' else 0)
+                      and (h13b_d2['second']['secondHeld'] is True if h13b_case == 'D2b' else h13b_d2['second']['secondHeld'] is None)
+                      and h13b_d2['second']['ready'] == [False, False] and h13b_d2['second']['readyFirsts'] == [True, False]
+                      and h13b_d2['second']['readySessions'] == [h_sid, h13b_want] and h13b_d2['second']['session'] == h13b_now
+                      and h13b_d2['second']['viewSession'] == h13b_want and h13b_d2['second']['version'] == 'v0.1' and h13b_d2['second']['screen'] != ''
+                      and h13b_d2['second']['appDecisions'] == [{'session': h_sid, 'first': True, 'sent': True}, {'session': h13b_want, 'first': False, 'sent': False}],
+                      h13b_d2)
+            for h13b_case, h13b_what in (('V1', '[버전]을 먼저 고르고 둘째 세션을 고름'), ('V2', '둘째 세션 요청을 붙잡은 채 [버전]을 고른 뒤 그 요청이 실패함')):
+                h13b_v = {k: h13b[h13b_case + k] for k in ('opened', 'held', 'failed', 'released')}
+                check(f"코멘트 모드의 진행 중 첫 세션(v0.1)에서 위의 [버전]으로 고른 작업본을 받는 사이 둘째 세션 고르기가 실패(503)하면, 세션 칸은 곧바로 첫 세션으로 맞추되 "
+                      f"받는 중인 작업본으로 모드·코멘트 칸을 정하지 않고, 작업본 받기도 실패해 v0.1 로 되돌아가면 코멘트 모드와 코멘트 칸이 v0.1 의 첫 세션에 맞으며 "
+                      f"두 실패를 알림({h13b_what})",
+                      h13b['vFront'] == 'visible' and h13b_v['opened']['session'] == h_sid and h13b_v['opened']['mode'] == 'comment'
+                      and h13b_v['held']['modelHeld'] is True and (h13b_case != 'V2' or h13b_v['held']['sessHeld'] is True)
+                      and h13b_v['failed']['session'] == h_sid and h13b_v['failed']['held'] == 1 and h13b_v['failed']['mode'] == 'comment'
+                      and '읽기만' not in h13b_v['failed']['composer']
+                      and h13b_v['released']['version'] == 'v0.1' and h13b_v['released']['session'] == h_sid
+                      and '진행 중' in h13b_v['released']['sessionText'] and '읽기 전용' not in h13b_v['released']['sessionText']
+                      and h13b_v['released']['mode'] == 'comment' and '읽기만' not in h13b_v['released']['composer']
+                      and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_v['released']['composer']
+                      and (h13b_v['released']['prefs'] or {}).get('versionId') == 'v0.1' and (h13b_v['released']['prefs'] or {}).get('sessionId') == h_sid
+                      and h13b_v['released']['held'] == 0 and h13b_v['released']['newToasts'].count('세션을 잠시 읽지 못했습니다') == 1
+                      and '설계 원본을 잠시 읽지 못했습니다' in h13b_v['released']['newToasts'],
+                      h13b_v)
+            h13b_v3 = {k: h13b['V3' + k] for k in ('held', 'released')}
+            check("같은 차례에서 작업본을 받으면 작업본에 남고 첫 세션은 읽기 전용(시연 모드)이며, 코멘트 칸과 저장값(rv-prefs)도 작업본에 맞고 세션 고르기의 실패만 알림",
+                  h13b_v3['held']['modelHeld'] is True
+                  and h13b_v3['released']['version'] == 'work' and h13b_v3['released']['session'] == h_sid and '읽기 전용' in h13b_v3['released']['sessionText']
+                  and h13b_v3['released']['mode'] == 'demo' and '지금 보는 작업본에서는 코멘트를 읽기만' in h13b_v3['released']['composer']
+                  and h13b_v3['released']['screen'] != '' and h13b_v3['released']['held'] == 0
+                  and (h13b_v3['released']['prefs'] or {}).get('versionId') == 'work' and (h13b_v3['released']['prefs'] or {}).get('sessionId') == h_sid
+                  and h13b_v3['released']['newToasts'] == ['세션을 잠시 읽지 못했습니다'],
+                  h13b_v3)
+            check("앱 안에서 앱이 코멘트 모드로 둔 진행 중 첫 세션(v0.1)에서 앱의 버전 명령(작업본)이 원본을 받는 사이 앱의 세션 명령(둘째 세션)이 실패(503)하고 작업본 받기도 "
+                  "실패하면, 받는 중인 작업본으로 시연 모드를 정해 앱에 알리지 않고 v0.1 의 첫 세션·코멘트 모드로 끝나며 두 실패를 앱에 알림",
+                  h13b['VeReady']['session'] == h_sid and h13b['VeReady']['mode'] == 'comment' and h13b['VeReady']['version'] == 'v0.1'
+                  and h13b['VeHeld']['modelHeld'] is True and h13b['VeHeld']['session'] == h_sid and h13b['VeHeld']['mode'] == 'comment'
+                  and h13b['VeHeld']['newModes'] == []
+                  and h13b['VeReleased']['version'] == 'v0.1' and h13b['VeReleased']['session'] == h_sid and h13b['VeReleased']['mode'] == 'comment'
+                  and h13b['VeReleased']['newModes'] == [] and h13b['VeReleased']['viewSession'] == h_sid and h13b['VeReleased']['held'] == 0
+                  and sorted(h13b['VeReleased']['newTold']) == sorted(['세션을 잠시 읽지 못했습니다', '설계 원본을 잠시 읽지 못했습니다']),
+                  {'VeReady': h13b['VeReady'], 'VeHeld': h13b['VeHeld'], 'VeReleased': h13b['VeReleased']})
+            h13b_v4 = {k: h13b['V4' + k] for k in ('ready', 'repicked', 'released')}
+            check("앱 안에서 세션 명령이 실패해 작업본 받기가 끝나기를 기다리는 사이 앱이 둘째 세션을 다시 보내 받으면 다시 고른 세션(v0.1)과 코멘트 모드가 곧바로 반영되고, "
+                  "앞질린 먼저 고르기는 작업본 받기가 끝난 뒤에도 화면·모드를 바꾸거나 실패를 알리지 않음",
+                  h13b_v4['ready']['session'] == h_sid and h13b_v4['ready']['mode'] == 'comment' and h13b_v4['repicked']['modelHeld'] is True
+                  and h13b_v4['repicked']['version'] == 'v0.1' and h13b_v4['repicked']['session'] == h13b_sid2 and h13b_v4['repicked']['held'] == 1
+                  and h13b_v4['repicked']['mode'] == 'comment' and '읽기만' not in h13b_v4['repicked']['composer']
+                  and h13b_v4['released']['version'] == 'v0.1' and h13b_v4['released']['session'] == h13b_sid2 and h13b_v4['released']['held'] == 0
+                  and '진행 중' in h13b_v4['released']['sessionText'] and h13b_v4['released']['mode'] == 'comment'
+                  and '코멘트 모드에서 의견을 남길 요소를 선택하세요' in h13b_v4['released']['composer']
+                  and h13b_v4['released']['viewSession'] == h13b_sid2 and h13b_v4['released']['newModes'] == []
+                  and '세션을 잠시 읽지 못했습니다' not in h13b_v4['released']['newTold'] and '세션을 잠시 읽지 못했습니다' not in h13b_v4['released']['newToasts'],
+                  h13b_v4)
+
+            # H13c) 앱에서 작업 탭에 다녀온 때(앱의 resume 명령)와, 세션을 받는 사이 앱이 이어 보낸 명령.
+            #  작업본을 보던 화면은 첫 번째 돌아오기에 새 HTML(화면 안 제목)과 새 화면 이름으로 바뀌고 보던 화면·상태를 지킨다(처음 연 그대로, 상태를 바꾼 뒤,
+            #  왼쪽 목록에서 화면을 고른 뒤, [버전]에서 작업본을 고른 뒤, 그 화면의 파일 이름이 바뀐 때). 고정 버전은 보던 문서를 그대로 두고 원본도 다시 받지 않는다.
+            #  새 원본을 받는 사이 누른 것(상태, 화면, 받지 못한 버전, 보기, 시연 모드)을 지키면서도 새 작업본이 보이고, 문서를 연 채 돌아와도 화면으로 갈 때 새 HTML 이 보인다.
+            #  이때 셸이 다시 읽은 화면이 열리며 저절로 낸 동작(공지 목록은 읽는 동안, 공지 보관함은 다 읽은 때 ACT-EX-01 을 냄)은 앱에 알리지 않는다
+            #  (문서·시스템 단계에 가려진 화면도).
+            #  사람이 화면을 열 때와 돌아온 뒤 누른 동작은 알린다.
+            #  앱이 세션 명령 바로 뒤에 보낸 [백엔드 API] → API 대상, [시연] → [디자인 린트]는 세션을 받는 중이어도 그 모드에서 받는다.
+            #  [시연] 뒤 실제 마우스로 누른 화면도 시연으로 움직이고, [코멘트]로 되돌렸으면 코멘트 대상이 된다. 앱에는 세션을 받은 뒤 마지막 모드만 알린다.
+            #  브라우저에서는 늦게 온 받아 오기 응답이 그사이 등록한 코멘트를 지우지 않는다. 요청 고리는 H13B_SCRIPT 를 함께 쓰고, 답만 붙잡기(__lateSession:
+            #  그 세션의 다음 요청을 곧바로 보내고 답은 시험이 __lateGate 로 놓음)와 작업본 API 내용 요청 수(__bundleReqs)를 더한다
+            H13C_SCRIPT = r'''
+                if (window === window.top && /^\/p\/notice-h\//.test(location.pathname)) {
+                  window.__lateSession = '';
+                  window.__lateGate = [];
+                  window.__bundleReqs = 0;
+                  const orig = window.fetch.bind(window);
+                  window.fetch = async (url, opts) => {
+                    const u = String(url);
+                    if (/\/api\/versions\/work\/backend\b/.test(u)) window.__bundleReqs += 1;
+                    const sm = (!opts || !opts.method) && u.match(/\/api\/sessions\/([^/?]+)$/);
+                    if (!sm || window.__lateSession !== sm[1]) return orig(url, opts);
+                    window.__lateSession = '';
+                    const res = await orig(url, opts);
+                    const body = await res.text();
+                    await new Promise((r) => window.__lateGate.push(r));
+                    return new Response(body, { status: res.status, headers: { 'content-type': 'application/json' } });
+                  };
+                }
+            '''
+            # look: 화면 안 제목(새 HTML 인지)·무대 막대의 화면 이름(새 원본인지)·화면·상태·파일, 고른 버전·세션, 앱에 알린 보기, 모드, __n0 뒤의 알림
+            H13C_JS = r'''
+                const cmd = (c) => window.__feedev.cmd(c);
+                const fdoc = () => $('screen').contentDocument;
+                const line = (el) => (el?.textContent || '').replace(/\s+/g, ' ').trim();
+                const look = () => ({ h1: line(fdoc()?.querySelector('h1')), title: line($('screen-title')), screen: fdoc()?.body?.dataset.screen || '',
+                                      state: fdoc()?.querySelector('.state[data-state]:not([hidden])')?.dataset.state || '', file: (fdoc()?.location.pathname || '').split('/v/')[1] || '',
+                                      version: $('sel-version').value, session: $('sel-session').value, view: window.__ipc.filter((m) => m.type === 'view').at(-1)?.view ?? '',
+                                      mode: ['demo', 'comment', 'backend'].find((m) => $('mode-' + m).getAttribute('aria-pressed') === 'true') || '', toasts: window.__toasts.slice(window.__n0 || 0) });
+                const untilH1 = async (want) => { await until(() => look().h1 === want && fdoc().readyState === 'complete', 4000); await wait(300); };
+                const heldOne = async (gate) => Boolean(await until(() => window[gate].length === 1, 6000));
+                const free = (gate) => window[gate].splice(0).forEach((f) => f());
+                const lastDoc = () => window.__ipc.filter((m) => m.type === 'view').at(-1)?.doc ?? null;
+                // acts: 그 뒤 앱에 알린 동작(어느 화면의 것인지)
+                const acts = (from) => window.__ipc.slice(from).filter((m) => m.type === 'action').map((m) => m.screen);
+                const apiShown = () => insp()?.querySelector('.bx-body [data-fk="api-id"]')?.textContent || '';
+            '''
+            H13C_H1 = '<h1 class="page-title">공지</h1>'
+            H13C_EMIT = "      draw();\n      Demo.emit('ACT-EX-01');\n"
+            h13c_html_path = os.path.join(h_dir, 'design', 'screens', 'ex-010.html')
+            h13c_model_before, h13c_html_before = read_text(h_model_path), read_text(h13c_html_path)
+            h13c_added = set()
+
+            def h13c_edit(tag, second_file='ex-020.html'):
+                """작업 탭에서 작업본을 고친 셈: 두 화면(공지 목록·공지 보관함)의 HTML 제목과 화면 이름, 공지 목록 API 를 부르는 사람(백엔드 모드가 API 내용으로 받아 보임) 끝에 tag 를 붙인다.
+                공지 보관함은 열릴 때의 동작을 문서를 다 읽은 때(load) 낸다"""
+                m = json.loads(h13c_model_before)
+                first = m['screens'][0]
+                second = json.loads(json.dumps(first, ensure_ascii=False).replace('UI-EX-010', 'UI-EX-020').replace('ex-010.html', second_file))
+                first['title'], second['title'] = f'공지 목록 {tag}', f'공지 보관함 {tag}'
+                m['screens'].append(second)
+                next(a for a in m['actions'] if a['id'] == 'ACT-EX-01')['access'] = f'로그인한 사용자 {tag}'
+                second_path = os.path.join(h_dir, 'design', 'screens', second_file)
+                h13c_added.add(second_path)
+                write_text(h13c_html_path, h13c_html_before.replace(H13C_H1, f'<h1 class="page-title">공지 {tag}</h1>'))
+                write_text(second_path, h13c_html_before.replace('UI-EX-010', 'UI-EX-020').replace(H13C_H1, f'<h1 class="page-title">보관한 공지 {tag}</h1>')
+                           .replace(H13C_EMIT, "      draw();\n      window.addEventListener('load', () => Demo.emit('ACT-EX-01'));\n"))
+                write_text(h_model_path, json.dumps(m, ensure_ascii=False, indent=2) + '\n')
+
+            def h13c_open(query, h1):
+                """앱 안처럼 열고 첫 화면이 뜰 때까지 기다린다. 10초 받아 오기는 시험이 시킬 때만 돌게 한다"""
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?embed=1&view=internal&{query}')
+                return page_js(cdp, H13C_JS + f"await until(() => window.__ipc.some((m) => m.type === 'ready'), 8000); await untilH1({json.dumps(h1)}); {H13B_POLL_OFF} return look();")
+
+            def h13c_resume(h1):
+                """앱이 작업 탭에서 돌아와 resume 을 한 번 보낸다. 새 제목(h1)이 보일 때까지(보이지 않으면 4초) 기다린 뒤의 모습과 그사이 앱에 알린 동작"""
+                return page_js(cdp, H13C_JS + f"window.__n0 = window.__toasts.length; const i0 = window.__ipc.length; await cmd({{ type: 'resume' }}); await untilH1({json.dumps(h1)}); return {{ acts: acts(i0), ...look() }};")
+
+            def h13c_press_held(*modes):
+                """코멘트 모드에서 앱이 둘째 세션을 보내고(요청을 붙잡음) 모드 명령(modes)을 이어 보낸 뒤, 화면의 [더 보기]를 실제 마우스로 누른다. 누른 뒤와 세션을 받은 뒤의 모습"""
+                h13c_open(f'v=v0.1&s={urllib.parse.quote(h_sid)}', '공지')
+                at = page_js(cdp, H13C_JS + f'''
+                    await cmd({{ type: 'mode', mode: 'comment' }});
+                    window.__n0 = window.__toasts.length; window.__i0 = window.__ipc.length;
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    void cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    if (!await heldOne('__sessGate')) return null;
+                    for (const mode of {json.dumps(modes)}) void cmd({{ type: 'mode', mode }});
+                    await wait(300);
+                    const f = $('screen'), r = f.getBoundingClientRect(), k = r.width / f.offsetWidth, e = fdoc().getElementById('more').getBoundingClientRect();
+                    return [r.left + (e.left + e.width / 2) * k, r.top + (e.top + e.height / 2) * k];
+                ''')
+                if not at:
+                    return None
+                click_at(cdp, at[0], at[1])
+                return page_js(cdp, H13C_JS + f'''
+                    const told = (type, pick) => window.__ipc.slice(window.__i0).filter((m) => m.type === type).map(pick);
+                    const seen = () => ({{ rows: fdoc().querySelectorAll('#notices li').length, acts: acts(window.__i0), targets: told('target', (m) => m.target?.id ?? null), modes: told('mode', (m) => m.mode), ...look() }});
+                    await wait(400);
+                    const during = seen();
+                    free('__sessGate');
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)}, 4000);
+                    await wait(800);
+                    const after = seen();
+                    fdoc().defaultView.Demo.reset(); // 더 본 공지 수를 뒤 장면에 남기지 않는다
+                    return {{ during, after }};
+                ''')
+
+            # 새 원본 요청을 붙잡은 채 돌아온다(act: 그사이 앱에서 누른 것). 놓은 뒤 새 제목이 보일 때까지 기다린다
+            h13c_during = lambda h1, act: page_js(cdp, H13C_JS + f'''
+                window.__n0 = window.__toasts.length;
+                window.__hold = 1;
+                const back = cmd({{ type: 'resume' }});
+                const held = await heldOne('__gate');
+                {act}
+                const during = look();
+                free('__gate');
+                await back;
+                window.__failFor = '';
+                await untilH1({json.dumps(h1)});
+                return {{ held, during, ...look() }};
+            ''')
+            h13c_prefs_before = page_js(cdp, "try { return localStorage.getItem('rv-prefs'); } catch (e) { return null; }")
+            h13c = {'h1Count': h13c_html_before.count(H13C_H1), 'emitCount': h13c_html_before.count(H13C_EMIT)}
+            h13c_scripts = [cdp.send('Page.addScriptToEvaluateOnNewDocument', {'source': s})['identifier'] for s in (H13B_SCRIPT, H13C_SCRIPT)]
+            try:
+                h13c['front'] = h13b_front()
+                # 첫 번째 돌아오기에 새 HTML: 처음 연 그대로 → 상태를 바꾼 뒤 → 왼쪽 목록에서 화면을 고른 뒤 → 그 화면의 파일 이름이 바뀜 → [버전]에서 작업본을 고른 뒤
+                h13c_edit('0')
+                h13c['opened'] = h13c_open('v=work', '공지 0')
+                h13c_edit('1')
+                h13c['asOpened'] = h13c_resume('공지 1')
+                h13c['pressed'] = page_js(cdp, H13C_JS + "const i0 = window.__ipc.length; fdoc().getElementById('more').click(); await wait(300); fdoc().defaultView.Demo.reset(); return acts(i0);")
+                page_js(cdp, H13C_JS + "await cmd({ type: 'state', state: 'empty' }); await until(() => look().state === 'empty', 3000);")
+                h13c_edit('2')
+                h13c['afterState'] = h13c_resume('공지 2')
+                h13c['screenOpened'] = page_js(cdp, H13C_JS + "const i0 = window.__ipc.length; await cmd({ type: 'screen', id: 'UI-EX-020' }); await untilH1('보관한 공지 2'); return acts(i0);")
+                h13c_edit('3')
+                h13c['afterScreen'] = h13c_resume('보관한 공지 3')
+                h13c_edit('4', second_file='ex-021.html')
+                h13c['afterRename'] = h13c_resume('보관한 공지 4')
+                h13c_open('v=v0.1', '공지')
+                page_js(cdp, H13C_JS + "await cmd({ type: 'version', id: 'work' }); await untilH1('공지 4');")
+                h13c_edit('5')
+                h13c['afterVersion'] = h13c_resume('공지 5')
+                # 고정 버전: 보던 문서와 상태를 그대로 두고 원본을 다시 받지 않는다
+                h13c_open('v=v0.1', '공지')
+                h13c_edit('6')
+                h13c['fixed'] = page_js(cdp, H13C_JS + '''
+                    await cmd({ type: 'state', state: 'empty' });
+                    await until(() => look().state === 'empty', 3000);
+                    const doc = fdoc(), reqs = window.__modelReqs.length;
+                    await cmd({ type: 'resume' });
+                    await wait(900);
+                    return { sameDoc: fdoc() === doc, modelReqs: window.__modelReqs.length - reqs, ...look() };
+                ''')
+                # 새 원본을 받는 사이 상태를 바꿈, 다른 화면으로 옮겨 상태를 바꿈
+                h13c_open('v=work', '공지 6')
+                h13c_edit('7')
+                h13c['stateDuring'] = h13c_during('공지 7', "await cmd({ type: 'state', state: 'error' }); await until(() => look().state === 'error', 3000);")
+                h13c_edit('8')
+                h13c['screenDuring'] = h13c_during('보관한 공지 8', '''
+                    await cmd({ type: 'screen', id: 'UI-EX-020' });
+                    await untilH1('보관한 공지 8');
+                    await cmd({ type: 'state', state: 'empty' });
+                    await until(() => look().state === 'empty', 3000);
+                ''')
+                # 새 원본을 받는 사이 고른 버전(v0.1)을 받지 못함(503), 보기를 회의용으로 바꿈
+                h13c_open('v=work', '공지 8')
+                h13c_edit('9')
+                h13c['versionFailed'] = h13c_during('공지 9', '''
+                    window.__failFor = 'v0.1';
+                    await cmd({ type: 'version', id: 'v0.1' });
+                    await until(() => window.__toasts.length > window.__n0, 4000);
+                ''')
+                h13c_edit('10')
+                h13c['viewDuring'] = h13c_during('공지 10', "await cmd({ type: 'view', view: 'external' }); await until(() => look().title === '공지 목록 10', 4000);")
+                # 세션을 골라 그 세션의 버전(v0.1)을 받는 사이 작업 탭에 다녀왔고, 그 버전을 받지 못해(503) 작업본으로 되돌아온다
+                h13c_open('v=work', '공지 10')
+                h13c_edit('11')
+                h13c['leaveFailed'] = page_js(cdp, H13C_JS + f'''
+                    window.__n0 = window.__toasts.length;
+                    window.__hold = 1; window.__failFor = 'v0.1';
+                    const pick = cmd({{ type: 'session', id: {json.dumps(h_sid)} }});
+                    const held = await heldOne('__gate');
+                    const back = cmd({{ type: 'resume' }});
+                    await wait(500);
+                    free('__gate');
+                    await pick;
+                    await back;
+                    window.__failFor = '';
+                    await untilH1('공지 11');
+                    return {{ held, ...look() }};
+                ''')
+                # 문서를 연 채 돌아온 뒤 보던 화면으로 감
+                h13c_open('v=work', '공지 11')
+                h13c['docOpened'] = page_js(cdp, H13C_JS + '''
+                    await cmd({ type: 'screen', id: 'UI-EX-010', state: 'normal' });
+                    await wait(400);
+                    await cmd({ type: 'doc', id: window.__ipc.filter((m) => m.type === 'docs').at(-1).docs[0].id });
+                    return Boolean(await until(lastDoc, 3000));
+                ''')
+                h13c_edit('12')
+                h13c['docResumed'] = page_js(cdp, H13C_JS + '''
+                    const i0 = window.__ipc.length;
+                    await cmd({ type: 'resume' });
+                    await wait(900);
+                    const doc = lastDoc(), told = acts(i0);
+                    await cmd({ type: 'screen', id: 'UI-EX-010', state: 'normal' });
+                    await untilH1('공지 12');
+                    return { doc, ...look(), acts: told };
+                ''')
+                # 화면이 없는 시스템 단계를 연 채 돌아옴
+                h13c['stepResumed'] = page_js(cdp, H13C_JS + '''
+                    const lastStep = () => window.__ipc.filter((m) => m.type === 'view').at(-1)?.step ?? null;
+                    await cmd({ type: 'step', id: 'PR-EX-01-02' });
+                    await until(lastStep, 3000);
+                    const old = fdoc(), i0 = window.__ipc.length;
+                    await cmd({ type: 'resume' });
+                    const reread = Boolean(await until(() => fdoc() !== old && fdoc().readyState === 'complete', 4000));
+                    await wait(500);
+                    return { step: lastStep(), reread, acts: acts(i0) };
+                ''')
+                # 백엔드 모드로 돌아와 새 원본을 받는 사이 시연으로 나갔다가 다시 백엔드 모드로
+                h13c_open('v=work', '공지 12')
+                H13C_CARD = '''const card = () => line(insp()?.querySelector('.bx-api-card[data-if="IF-EX-01"]'));'''
+                h13c['apiBefore'] = page_js(cdp, H13C_JS + H13C_CARD + "await cmd({ type: 'mode', mode: 'backend' }); await until(() => card().includes('로그인한 사용자 12'), 9000); await wait(300); return card();")
+                h13c_edit('13')
+                h13c['backendLeft'] = h13c_during('공지 13', "await cmd({ type: 'mode', mode: 'demo' }); await wait(200);")
+                h13c['backendAgain'] = page_js(cdp, H13C_JS + H13C_CARD + '''
+                    const reqs = window.__bundleReqs;
+                    await cmd({ type: 'mode', mode: 'backend' });
+                    await until(() => card().includes('로그인한 사용자 13'), 4000);
+                    return { card: card(), bundleReqs: window.__bundleReqs - reqs, ...look() };
+                ''')
+                # 앱이 둘째 세션을 보내고(요청을 붙잡음) 이어서 [백엔드 API]와 API 코멘트의 대상을 보낸다
+                H13C_HOLD_SID2 = f'''
+                    window.__n0 = window.__toasts.length;
+                    const i0 = window.__ipc.length;
+                    window.__holdSession = {json.dumps(h13b_sid2)};
+                    const pick = cmd({{ type: 'session', id: {json.dumps(h13b_sid2)} }});
+                    const held = await heldOne('__sessGate');
+                '''
+                H13C_FREE_SID2 = f'''
+                    free('__sessGate');
+                    await pick;
+                    await until(() => $('sel-session').value === {json.dumps(h13b_sid2)}, 4000);
+                    await wait(1000);
+                '''
+                h13c_open(f'v=v0.1&s={urllib.parse.quote(h_sid)}', '공지')
+                h13c['focusHeld'] = page_js(cdp, H13C_JS + H13C_HOLD_SID2 + '''
+                    void cmd({ type: 'mode', mode: 'backend' });
+                    void cmd({ type: 'focus', target: { type: 'interface', id: 'IF-EX-02', label: '알림 구독 목록', screen: '', state: '' } });
+                    await until(() => apiShown() === 'IF-EX-02', 4000);
+                    const during = { api: apiShown(), ...look() };
+                ''' + H13C_FREE_SID2 + 'return { held, during, api: apiShown(), doc: lastDoc(), ...look() };')
+                # 코멘트 모드에서 앱이 둘째 세션을 보내고(요청을 붙잡음) 이어서 [시연]과 [디자인 린트]를 보낸다
+                h13c_open(f'v=v0.1&s={urllib.parse.quote(h_sid)}', '공지')
+                h13c['lintHeld'] = page_js(cdp, H13C_JS + '''
+                    const lintOn = () => Boolean(document.querySelector('.is-lint'));
+                    await cmd({ type: 'mode', mode: 'comment' });
+                    const before = look();
+                ''' + H13C_HOLD_SID2 + '''
+                    void cmd({ type: 'mode', mode: 'demo' });
+                    void cmd({ type: 'lint' });
+                    await until(lintOn, 3000);
+                    const during = { lint: lintOn(), ...look() };
+                ''' + H13C_FREE_SID2 + '''
+                    return { before, held, during, lint: lintOn(), told: window.__ipc.slice(i0).filter((m) => m.type === 'lint').map((m) => m.active), ...look() };
+                ''')
+                # 이어서 [시연]만, 또는 [시연] 뒤 다시 [코멘트]를 보내고 화면의 [더 보기]를 누른다
+                h13c['pressDemo'] = h13c_press_held('demo')
+                h13c['pressBack'] = h13c_press_held('demo', 'comment')
+                # 브라우저: 받아 오기의 세션 답이 늦는 사이 코멘트를 등록한다
+                H13C_TEXT = '받아 오기 답이 늦는 사이 등록하는 회귀 시험'
+                h_collect_errors()
+                open_as(cdp, 'admin', f'/p/notice-h/?e2e-no-meeting=1&e2e-manual-poll=1&e2e-prefs={h13b_prefs(h_sid)}')
+                h13c['latePoll'] = page_js(cdp, H13C_JS + f'''
+                    await until(() => $('sel-session').value === {json.dumps(h_sid)}, 8000);
+                    $('mode-comment').click();
+                    // 화면에 묶이지 않은 의견은 '전체' 범위에서 보인다
+                    document.querySelector('[data-scope="all"]').click();
+                    const btn = (t) => [...$('composer').querySelectorAll('button')].find((b) => b.textContent === t);
+                    const listed = () => [...$('comment-list').querySelectorAll('article .text')].some((e) => e.textContent === {json.dumps(H13C_TEXT)});
+                    (await until(() => btn('전체 의견'), 4000)).click();
+                    const ta = await until(() => $('composer').querySelector('textarea'), 4000);
+                    ta.value = {json.dumps(H13C_TEXT)};
+                    ta.dispatchEvent(new Event('input'));
+                    window.__lateSession = {json.dumps(h_sid)};
+                    window.__poll();
+                    const held = await heldOne('__lateGate');
+                    btn('등록').click();
+                    await until(listed, 6000);
+                    await wait(300);
+                    const posted = listed();
+                    free('__lateGate');
+                    await wait(800);
+                    const afterLate = listed();
+                    window.__poll();
+                    await wait(800);
+                    return {{ held, posted, afterLate, afterNext: listed() }};
+                ''')
+                # 이 장면이 단 코멘트는 지워 둔다(뒤 장면이 보는 세션 내용이 달라지지 않게)
+                h13c_posted = [cm for cm in ((c.call('admin', 'GET', f'/p/notice-h/api/sessions/{h_sid}')[1] or {}).get('comments') or []) if cm.get('text') == H13C_TEXT]
+                h13c['cleaned'] = len(h13c_posted) == 1 and all(c.call('admin', 'DELETE', f"/p/notice-h/api/sessions/{h_sid}/comments/{cm['id']}")[0] == 200 for cm in h13c_posted)
+                h_collect_errors()
+            finally:
+                for h13c_script in h13c_scripts:
+                    cdp.send('Page.removeScriptToEvaluateOnNewDocument', {'identifier': h13c_script})
+                # 이 장면이 바꾼 작업본과 브라우저 저장값(rv-prefs)을 되돌린다
+                write_text(h_model_path, h13c_model_before)
+                write_text(h13c_html_path, h13c_html_before)
+                for h13c_path in h13c_added:
+                    if os.path.exists(h13c_path):
+                        os.remove(h13c_path)
+                page_js(cdp, f"const v = {json.dumps(h13c_prefs_before)}; if (v === null) localStorage.removeItem('rv-prefs'); else localStorage.setItem('rv-prefs', v); return true;")
+            h13c_seen = lambda st: (st['h1'], st['title'], st['screen'], st['state'])
+            H13C_MODEL_FAIL = '설계 원본을 잠시 읽지 못했습니다'
+            h13c_first = {k: h13c[k] for k in ('h1Count', 'opened', 'asOpened', 'afterState', 'afterScreen', 'afterRename', 'afterVersion')}
+            check("앱에서 작업본을 보다가 작업 탭에서 고치고 돌아오면 첫 번째에 새 HTML 과 새 화면 이름이 보이고 보던 화면·상태를 지킴(처음 연 그대로 · 상태를 바꾼 뒤 · "
+                  "왼쪽 목록에서 화면을 고른 뒤 · 그 화면의 파일 이름이 바뀐 때 · [버전]에서 작업본을 고른 뒤)",
+                  h13c['h1Count'] == 1 and h13c['front'] == 'visible' and h13c_seen(h13c['opened']) == ('공지 0', '공지 목록 0', 'UI-EX-010', 'normal')
+                  and h13c_seen(h13c['asOpened']) == ('공지 1', '공지 목록 1', 'UI-EX-010', 'normal') and h13c_seen(h13c['afterState']) == ('공지 2', '공지 목록 2', 'UI-EX-010', 'empty')
+                  and h13c_seen(h13c['afterScreen']) == ('보관한 공지 3', '공지 보관함 3', 'UI-EX-020', 'normal')
+                  and h13c_seen(h13c['afterRename']) == ('보관한 공지 4', '공지 보관함 4', 'UI-EX-020', 'normal') and h13c['afterRename']['file'] == 'work/screens/ex-021.html'
+                  and h13c_seen(h13c['afterVersion']) == ('공지 5', '공지 목록 5', 'UI-EX-010', 'normal')
+                  and all(h13c[k]['version'] == 'work' and h13c[k]['toasts'] == [] for k in ('asOpened', 'afterState', 'afterScreen', 'afterRename', 'afterVersion')),
+                  h13c_first)
+            check('고정 버전(v0.1)을 보다가 작업 탭에 다녀오면 보던 화면 문서와 상태를 그대로 두고 원본을 다시 받지 않음',
+                  h13c['fixed']['sameDoc'] is True and h13c['fixed']['modelReqs'] == 0 and h13c['fixed']['version'] == 'v0.1'
+                  and h13c_seen(h13c['fixed']) == ('공지', '공지 목록', 'UI-EX-010', 'empty') and h13c['fixed']['toasts'] == [],
+                  h13c['fixed'])
+            check('작업 탭에서 돌아와 새 원본을 받는 사이 상태를 바꾸거나 다른 화면으로 옮겨 상태를 바꾸면, 새 HTML 로 바뀐 뒤에도 바꾼 화면·상태가 남음',
+                  h13c['stateDuring']['held'] is True and h13c['stateDuring']['during']['state'] == 'error' and h13c_seen(h13c['stateDuring']) == ('공지 7', '공지 목록 7', 'UI-EX-010', 'error')
+                  and h13c['screenDuring']['held'] is True and h13c['screenDuring']['during']['state'] == 'empty'
+                  and h13c_seen(h13c['screenDuring']) == ('보관한 공지 8', '공지 보관함 8', 'UI-EX-020', 'empty'),
+                  {k: h13c[k] for k in ('stateDuring', 'screenDuring')})
+            check('작업 탭에서 돌아와 새 원본을 받는 사이 고른 버전(v0.1)을 받지 못하면(503) 그 까닭만 알리고 새 작업본이 보임',
+                  h13c['versionFailed']['held'] is True and h13c_seen(h13c['versionFailed']) == ('공지 9', '공지 목록 9', 'UI-EX-010', 'normal')
+                  and h13c['versionFailed']['version'] == 'work' and h13c['versionFailed']['toasts'] == [H13C_MODEL_FAIL],
+                  h13c['versionFailed'])
+            check('작업 탭에서 돌아와 새 원본을 받는 사이 보기를 회의용으로 바꾸면 고른 보기를 지키면서 새 HTML 이 보임',
+                  h13c['viewDuring']['held'] is True and h13c['viewDuring']['view'] == 'external' and h13c['viewDuring']['version'] == 'work'
+                  and h13c_seen(h13c['viewDuring']) == ('공지 10', '공지 목록 10', 'UI-EX-010', 'normal') and h13c['viewDuring']['toasts'] == [],
+                  h13c['viewDuring'])
+            check('작업본에서 고른 세션의 버전(v0.1)을 받는 사이 작업 탭에 다녀왔고 그 버전을 받지 못해(503) 작업본으로 되돌아와도, 고른 세션을 두고 새 작업본이 보임',
+                  h13c['leaveFailed']['held'] is True and h13c['leaveFailed']['version'] == 'work' and h13c['leaveFailed']['session'] == h_sid
+                  and h13c_seen(h13c['leaveFailed']) == ('공지 11', '공지 목록 11', 'UI-EX-010', 'normal') and h13c['leaveFailed']['toasts'] == [H13C_MODEL_FAIL],
+                  h13c['leaveFailed'])
+            check('문서를 연 채 작업 탭에 다녀오면 문서를 그대로 두고, 보던 화면으로 갈 때 새 HTML 이 보임',
+                  h13c['docOpened'] is True and h13c['docResumed']['doc'] is not None and h13c_seen(h13c['docResumed']) == ('공지 12', '공지 목록 12', 'UI-EX-010', 'normal'),
+                  h13c['docResumed'])
+            h13c_quiet = ('asOpened', 'afterState', 'afterScreen', 'afterRename', 'afterVersion', 'docResumed', 'stepResumed')
+            check('작업 탭에서 돌아와 다시 읽은 화면이 열리며 저절로 낸 동작은 앱에 알리지 않음(보던 화면 · 파일 이름이 바뀐 화면 · 문서나 시스템 단계에 가려진 화면). '
+                  '사람이 화면을 열 때와 돌아온 뒤 [더 보기]를 누를 때의 동작은 한 번씩 알림',
+                  h13c['emitCount'] == 1 and all(h13c[k]['acts'] == [] for k in h13c_quiet) and h13c['stepResumed']['step'] == 'PR-EX-01-02' and h13c['stepResumed']['reread'] is True
+                  and h13c['screenOpened'] == ['UI-EX-020'] and h13c['pressed'] == ['UI-EX-010'],
+                  {**{k: h13c[k]['acts'] for k in h13c_quiet}, **{k: h13c[k] for k in ('emitCount', 'stepResumed', 'screenOpened', 'pressed')}})
+            check('백엔드 모드로 작업 탭에서 돌아와 새 원본을 받는 사이 시연으로 나갔다가 다시 백엔드 모드로 가면 API 내용을 새로 받아 고친 내용(부르는 사람)이 보임',
+                  '로그인한 사용자 12' in h13c['apiBefore'] and h13c['backendLeft']['held'] is True and h13c['backendLeft']['mode'] == 'demo' and h13c['backendLeft']['h1'] == '공지 13'
+                  and h13c['backendAgain']['mode'] == 'backend' and '로그인한 사용자 13' in h13c['backendAgain']['card'] and h13c['backendAgain']['bundleReqs'] >= 1,
+                  {k: h13c[k] for k in ('apiBefore', 'backendLeft', 'backendAgain')})
+            check('앱이 세션을 바꾸고 그 세션을 받는 사이 [백엔드 API]와 API 코멘트를 누르면, 문서로 가지 않고 백엔드 모드에서 누른 API 를 골라 세션을 받은 뒤에도 그대로 둠',
+                  h13c['focusHeld']['held'] is True and h13c['focusHeld']['during']['mode'] == 'backend' and h13c['focusHeld']['during']['api'] == 'IF-EX-02'
+                  and h13c['focusHeld']['during']['session'] == h_sid and h13c['focusHeld']['session'] == h13b_sid2 and h13c['focusHeld']['mode'] == 'backend'
+                  and h13c['focusHeld']['api'] == 'IF-EX-02' and h13c['focusHeld']['doc'] is None and h13c['focusHeld']['toasts'] == [],
+                  h13c['focusHeld'])
+            check('코멘트 모드에서 앱이 세션을 바꾸고 그 세션을 받는 사이 [시연]과 [디자인 린트]를 누르면, 거절하지 않고 린트를 열어 세션을 받은 뒤에도 그대로 둠',
+                  h13c['lintHeld']['before']['mode'] == 'comment' and h13c['lintHeld']['held'] is True
+                  and h13c['lintHeld']['during']['lint'] is True and h13c['lintHeld']['during']['mode'] == 'demo' and h13c['lintHeld']['during']['session'] == h_sid
+                  and h13c['lintHeld']['lint'] is True and h13c['lintHeld']['mode'] == 'demo' and h13c['lintHeld']['session'] == h13b_sid2
+                  and h13c['lintHeld']['told'] == [True] and h13c['lintHeld']['toasts'] == [],
+                  h13c['lintHeld'])
+            # 누른 뒤와 세션을 받은 뒤: 보이는 공지 수, 앱에 알린 동작·코멘트 대상·모드, 모드, 세션
+            h13c_pressed = lambda st: [(v['rows'], v['acts'], v['targets'], v['modes'], v['mode'], v['session'], v['toasts']) for v in (st['during'], st['after'])] if st else None
+            check('코멘트 모드에서 앱이 세션을 바꾸고 그 세션을 받는 사이 [시연]을 누른 뒤 화면의 [더 보기]를 누르면, 코멘트 대상으로 잡지 않고 시연대로 공지를 더 보이며 '
+                  '앱에는 세션을 받은 뒤 시연 모드를 한 번 알림',
+                  h13c_pressed(h13c['pressDemo']) == [(6, ['UI-EX-010'], [], [], 'demo', h_sid, []), (6, ['UI-EX-010'], [], ['demo'], 'demo', h13b_sid2, [])],
+                  h13c['pressDemo'])
+            check('코멘트 모드에서 앱이 세션을 바꾸고 그 세션을 받는 사이 [시연]을 눌렀다가 [코멘트]로 되돌린 뒤 화면의 [더 보기]를 누르면, 그 요소가 코멘트 대상이 되고 '
+                  '앱에는 세션을 받은 뒤 코멘트 모드만 알림',
+                  h13c_pressed(h13c['pressBack']) == [(3, [], ['UI-EX-010-02'], [], 'comment', h_sid, []), (3, [], ['UI-EX-010-02'], ['comment'], 'comment', h13b_sid2, [])],
+                  h13c['pressBack'])
+            check('브라우저에서 받아 오기의 세션 답이 늦는 사이 코멘트를 등록하면, 늦게 온 옛 답이 방금 등록한 코멘트를 목록에서 지우지 않음',
+                  h13c['latePoll'] == {'held': True, 'posted': True, 'afterLate': True, 'afterNext': True} and h13c['cleaned'] is True,
+                  {'latePoll': h13c['latePoll'], 'cleaned': h13c['cleaned']})
 
             # H14) 실행(simulate) 응답을 기다리는 사이 다른 API 로 옮기면, 늦게 온 앞 API 의 응답은 결과뿐 아니라 호출 흐름도 다시 재생하지 않는다
             #      (호출 흐름 카드·흐름 기록이 지금 고른 API 와 어긋나지 않게). 기다리지 않은 실행은 그 API 의 동작 흐름을 재생한다
