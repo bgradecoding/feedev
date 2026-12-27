@@ -560,6 +560,36 @@ pub fn check_with_policy(base: &Path, options: Options, policy: CheckPolicy) -> 
             }
         }
     }
+    // 화면 항목의 data: 그 항목에 보이는 데이터를 가져오는 동작(번호 하나 또는 목록). 백엔드 API 모드가 그 동작의 인터페이스에 데이터 영역으로 잇는다.
+    // 적지 않으면 기능·결과 글로 짐작하므로 넣지 않아도 된다. 빈 목록은 '어느 인터페이스의 데이터도 보이지 않음'이다.
+    // 그 화면이 부르지 않는 인터페이스의 것은 백엔드 API 모드가 이을 곳이 없어 말없이 빠지므로 여기서 알린다
+    let interface_of: HashMap<&str, &str> = actions.iter().map(|a| (s(a, "id"), s(a, "interface"))).collect();
+    for sc in screens {
+        let called: HashSet<&str> = list(sc, "elements").iter().map(|e| s(e, "action")).chain([s(sc, "onLoad")]).filter_map(|aid| interface_of.get(aid).copied()).collect();
+        for e in list(sc, "elements") {
+            let Some(data) = e.get("data") else { continue };
+            let eid = s(e, "id");
+            let named = |v: &Value| v.as_str().is_some_and(|id| !id.trim().is_empty());
+            let ids: Vec<&str> = match data {
+                Value::String(id) if named(data) => vec![id.as_str()],
+                Value::Array(items) if items.iter().all(named) => items.iter().filter_map(Value::as_str).collect(),
+                _ => {
+                    c.fail(format!("{eid}: data 는 동작 번호(글자)나 동작 번호 목록이어야 함"));
+                    continue;
+                }
+            };
+            for aid in ids {
+                match interface_of.get(aid).copied() {
+                    None => c.fail(format!("{eid}: data 에 없는 동작 {aid}")),
+                    Some("") => c.fail(format!("{eid}: data 에 인터페이스가 없는 동작 {aid}")),
+                    Some(iid) if !called.contains(iid) => {
+                        c.fail(format!("{eid}: data 에 이 화면이 부르지 않는 인터페이스의 동작 {aid}(화면 진입 동작이나 화면 항목의 동작이 부르는 인터페이스의 것만 적으십시오. 앞 화면에서 받아 온 값이면 [] 로 두십시오)"))
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
 
     // 빈 설명
     for r in requirements {
@@ -985,7 +1015,7 @@ mod tests {
 
     use super::*;
 
-    /// 검사를 통과하는 가장 작은 설계 폴더를 `change` 로 고쳐 임시 폴더에 쓰고 검사한다.
+    /// 검사를 통과하는 가장 작은 설계 폴더를 `change` 로 고쳐 임시 폴더에 쓰고 검사한다. 화면 파일은 원본의 화면 항목과 동작대로 짓는다.
     /// 인터페이스 하나가 엔티티 하나를 가리킨다. 설계 폴더는 `<임시>/design/` 이라 윗폴더의 feedev.json 을 줍지 않는다
     fn check_small_design(name: &str, change: impl Fn(&mut Value)) -> Report {
         let root = std::env::temp_dir().join(format!("feedev-check-{name}-{}", std::process::id()));
@@ -1009,11 +1039,12 @@ mod tests {
         });
         change(&mut model);
         fs::write(root.join("design/model.json"), serde_json::to_string(&model).unwrap()).unwrap();
-        fs::write(
-            root.join("design/screens/ck-010.html"),
-            r#"<body data-screen="UI-CK-010"><section class="state" data-state="normal"><ul data-rid="UI-CK-010-01"></ul></section><script>Demo.emit('ACT-CK-01')</script></body>"#,
-        )
-        .unwrap();
+        for sc in list(&model, "screens") {
+            let items: String = list(sc, "elements").iter().map(|e| format!("<ul data-rid=\"{}\"></ul>", s(e, "id"))).collect();
+            let calls: String = list(sc, "elements").iter().map(|e| s(e, "action")).chain([s(sc, "onLoad")]).filter(|a| !a.is_empty()).map(|a| format!("Demo.emit('{a}');")).collect();
+            let html = format!(r#"<body data-screen="{}"><section class="state" data-state="normal">{items}</section><script>{calls}</script></body>"#, s(sc, "id"));
+            fs::write(root.join("design").join(s(sc, "file")), html).unwrap();
+        }
         let report = check(&root.join("design"), Options { work: true });
         let _ = fs::remove_dir_all(&root);
         report
@@ -1039,6 +1070,74 @@ mod tests {
             m["interfaces"][0].as_object_mut().unwrap().remove("entities");
         });
         assert!(unlinked.passed(), "{:#?}", unlinked.errors);
+    }
+
+    /// 화면 항목의 data(그 항목에 데이터가 보이는 동작): 동작 번호 글자 하나나 그 목록이고, 원본에 있는 동작이며, 그 동작에 인터페이스가 있다
+    #[test]
+    fn element_data_points_to_actions_with_an_interface() {
+        // 목록·글자 하나·빈 목록(어느 인터페이스의 데이터도 아님)은 통과
+        for (name, data) in [("data-list", json!(["ACT-CK-01"])), ("data-one", json!("ACT-CK-01")), ("data-none", json!([]))] {
+            let ok = check_small_design(name, |m| m["screens"][0]["elements"][0]["data"] = data.clone());
+            assert!(ok.passed(), "{name}: {:#?}", ok.errors);
+        }
+        // 글자·글자 목록이 아니면(숫자, null, 섞인 목록, 빈 번호) 그 항목 번호로 알린다
+        for (name, data) in [("data-number", json!(3)), ("data-null", Value::Null), ("data-mixed", json!(["ACT-CK-01", 3])), ("data-blank", json!(" ")), ("data-object", json!({ "action": "ACT-CK-01" }))] {
+            let bad = check_small_design(name, |m| m["screens"][0]["elements"][0]["data"] = data.clone());
+            assert_eq!(bad.errors, ["UI-CK-010-01: data 는 동작 번호(글자)나 동작 번호 목록이어야 함"], "{name}");
+        }
+        // 원본에 없는 동작
+        let missing = check_small_design("data-missing", |m| m["screens"][0]["elements"][0]["data"] = json!(["ACT-CK-01", "ACT-NOPE-09"]));
+        assert_eq!(missing.errors, ["UI-CK-010-01: data 에 없는 동작 ACT-NOPE-09"]);
+        // 인터페이스가 없는 동작(주기 실행)은 데이터를 가져오는 동작이 아니다
+        let system = check_small_design("data-system", |m| {
+            m["actions"].as_array_mut().unwrap().push(json!({ "id": "ACT-CK-02", "label": "지난 공지 정리", "trigger": "매일 0시", "system": true, "access": "시스템",
+                "steps": [{ "node": "svc:api", "text": "보관 기간이 지난 공지를 정리" }], "result": "지난 공지 보관" }));
+            m["screens"][0]["elements"][0]["data"] = json!("ACT-CK-02");
+        });
+        assert_eq!(system.errors, ["UI-CK-010-01: data 에 인터페이스가 없는 동작 ACT-CK-02"]);
+    }
+
+    /// 화면 항목의 data 는 그 화면이 부르는 인터페이스의 동작만 가리킨다. 화면 진입 동작이든 화면 항목의 동작이든 부르면 되고,
+    /// 다른 화면이 부르는 것(앞 화면에서 받아 온 값)은 그 항목 번호로 알린다
+    #[test]
+    fn element_data_points_to_an_interface_the_screen_calls() {
+        // 공지 상세 화면과 그 인터페이스·동작을 더한 설계. 공지 상세의 항목에 적을 data 와, 그 화면이 상세 조회를 부르는 자리를 바꿔 본다
+        let with_detail = |name: &str, data: Value, calls: fn(&mut Value)| {
+            check_small_design(name, |m| {
+                let push = |list: &mut Value, item: Value| list.as_array_mut().unwrap().push(item);
+                let mut read = m["interfaces"][0].clone();
+                read["id"] = json!("IF-CK-02");
+                push(&mut m["interfaces"], read);
+                for (id, interface) in [("ACT-CK-02", "IF-CK-02"), ("ACT-CK-03", "IF-CK-02")] {
+                    let mut act = m["actions"][0].clone();
+                    (act["id"], act["interface"], act["system"]) = (json!(id), json!(interface), json!(true));
+                    push(&mut m["actions"], act);
+                }
+                let mut detail = m["screens"][0].clone();
+                (detail["id"], detail["file"], detail["onLoad"]) = (json!("UI-CK-020"), json!("screens/ck-020.html"), json!(""));
+                (detail["elements"][0]["id"], detail["elements"][0]["data"]) = (json!("UI-CK-020-01"), data.clone());
+                let mut button = detail["elements"][0].clone();
+                (button["id"], button["data"]) = (json!("UI-CK-020-02"), json!([]));
+                push(&mut detail["elements"], button);
+                calls(&mut detail);
+                push(&mut m["screens"], detail);
+            })
+        };
+        let on_load: fn(&mut Value) = |sc| sc["onLoad"] = json!("ACT-CK-02");
+        let by_button: fn(&mut Value) = |sc| sc["elements"][1]["action"] = json!("ACT-CK-02");
+        for (name, calls) in [("data-entry", on_load), ("data-button", by_button)] {
+            // 부르는 동작을 적어도, 같은 인터페이스를 부르는 다른 동작을 적어도 된다
+            let ok = with_detail(name, json!(["ACT-CK-02", "ACT-CK-03"]), calls);
+            assert!(ok.passed(), "{name}: {:#?}", ok.errors);
+            let other = with_detail(name, json!(["ACT-CK-02", "ACT-CK-01"]), calls);
+            assert_eq!(
+                other.errors,
+                ["UI-CK-020-01: data 에 이 화면이 부르지 않는 인터페이스의 동작 ACT-CK-01(화면 진입 동작이나 화면 항목의 동작이 부르는 인터페이스의 것만 적으십시오. 앞 화면에서 받아 온 값이면 [] 로 두십시오)"],
+                "{name}"
+            );
+        }
+        let none = with_detail("data-uncalled", json!("ACT-CK-02"), |_| {});
+        assert_eq!(none.errors.len(), 1, "{:#?}", none.errors);
     }
 
     #[test]

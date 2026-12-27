@@ -90,6 +90,7 @@ if [ -n "$MATERIAL" ]; then
   run_suite python3 "$HERE/rebuild_e2e.py" "http://127.0.0.1:$PORT"
   run_suite python3 "$HERE/multi_stack_e2e.py" "http://127.0.0.1:$PORT"
   run_suite python3 "$HERE/backend_ade_e2e.py" "http://127.0.0.1:$PORT" --db "$DB"
+  run_suite python3 "$HERE/xray_hover_e2e.py" "http://127.0.0.1:$PORT"
 
   # 로컬 백엔드 실호출 관문: 같은 DB 로 관리자 스위치(--allow-live-backend)와 https 프록시 설정(--cookie-secure)을 켠 서버를 한 번씩 띄운다
   GATE_PORT=$((PORT + 2))

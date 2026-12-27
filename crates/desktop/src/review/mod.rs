@@ -145,6 +145,127 @@ fn show_review_webview(tab_active: bool, has_version: bool, reviewing: bool, mod
     tab_active && has_version && !reviewing && !modal_open
 }
 
+/// 가운데 화면이 뜬 뒤(ready) 앱이 고른 세션(`now`)을 다시 보낼지. `page` 는 ready 에 실린, 웹이 실제로 고른 세션이다
+/// (`Some(None)`: 고른 세션 없음. 주소의 세션을 받지 못한 때 등). 그 칸이 없는 예전 웹(`None`)이면
+/// 지금까지처럼 주소에 적어 연 세션(`opened`)을 골랐다고 본다. 이번에 읽은 화면에 같은 세션을 이미 다시 보냈으면(`resent`) 또 보내지 않는다
+/// (다시 보낸 세션도 받지 못했을 때 같은 일을 되풀이하지 않게)
+fn page_needs_session(page: Option<Option<&str>>, opened: Option<&str>, now: Option<&str>, resent: Option<Option<&str>>) -> bool {
+    match page {
+        None => opened != now,
+        Some(shown) => shown != now && resent != Some(now),
+    }
+}
+
+/// ready 를 받은 뒤 이어 쓸 '다시 보낸 세션' 기록. 웹이 화면을 읽은 뒤 처음 보낸 ready(`first`)면 비운다:
+/// 웹뷰가 스스로 다시 읽혀(앱이 화면을 다시 열지 않음) 새로 읽은 화면이 세션을 고르지 못했어도 한 번은 다시 보낸다.
+/// 같은 화면이 ready 를 또 보내면(열지 못한 버전을 [다시 시도]로 연 때) 기록을 이어 써 같은 세션을 되풀이해 보내지 않는다.
+/// 그 칸이 없는 예전 웹(`None`)이면 지금까지처럼 화면을 다시 열 때만 비운다
+fn resent_after_ready(first: Option<bool>, resent: Option<Option<String>>) -> Option<Option<String>> {
+    if first == Some(true) { None } else { resent }
+}
+
+/// 가운데 화면 한 번 열기 동안 세션을 다시 보낼지 가리는 기록: 주소에 적어 연 세션과, 이번에 읽은 화면에 다시 보낸 세션.
+/// 화면을 열 때(`open`)와 ready 를 받을 때(`on_ready`)만 바뀐다(`PageLink` 가 부른다). GPUI 와 떨어져 있어 시험이 ready 알림을 그대로 넣어 본다
+#[derive(Debug, Default)]
+struct PageSession {
+    /// 화면을 열 때 주소에 적은 세션
+    opened: Option<String>,
+    /// 이 화면이 뜬 뒤(ready) 웹이 고르지 못해 다시 보낸 세션(`page_needs_session`). 화면을 다시 열거나 웹이 화면을 새로 읽으면(첫 ready) 비운다
+    resent: Option<Option<String>>,
+}
+
+impl PageSession {
+    /// 화면을 연다: 주소에 적은 세션을 두고, 앞 화면에 다시 보낸 기록은 비운다
+    fn open(&mut self, session: Option<String>) {
+        self.opened = session;
+        self.resent = None;
+    }
+
+    /// ready 알림 하나를 받는다. 웹이 화면을 새로 읽었으면(첫 ready) 다시 보낸 기록을 비우고, 볼 버전이 있으면 앱이 고른 세션(`now`)을
+    /// 다시 보낼지 정한다. 보낼 세션 명령을 돌려주고 기록에 적는다. ready 가 아니거나 보낼 것이 없으면 None
+    fn on_ready(&mut self, ready: &FromPage, now: Option<&str>) -> Option<Value> {
+        let FromPage::Ready { empty, session, first } = ready else { return None };
+        self.resent = resent_after_ready(*first, self.resent.take());
+        if *empty || !page_needs_session(session.as_ref().map(|s| s.as_deref()), self.opened.as_deref(), now, self.resent.as_ref().map(|s| s.as_deref())) {
+            return None;
+        }
+        self.resent = Some(now.map(String::from));
+        Some(json!({ "type": "session", "id": now }))
+    }
+}
+
+/// 가운데 화면과 맞출 앱의 지금 값: 버전, 고른 세션(번호와 기준 버전), 내부용 보기, 모드, 색상 테마.
+/// 화면을 열 때와 ready 를 받을 때 같은 값을 만들어 `PageLink` 에 넘긴다(테마는 여는 주소에만 쓴다. 뜬 뒤에는 `sync_theme` 이 늘 보낸다)
+struct PagePicks {
+    version: Option<String>,
+    session: Option<(String, String)>,
+    internal_view: bool,
+    mode: ReviewMode,
+    theme: &'static str,
+}
+
+impl PagePicks {
+    fn new(version: Option<&str>, session: Option<&Session>, internal_view: bool, mode: ReviewMode, theme: &'static str) -> Self {
+        Self { version: version.map(String::from), session: session.map(|s| (s.id.clone(), s.version_id.clone())), internal_view, mode, theme }
+    }
+}
+
+/// 가운데 화면 한 번 열기의 기록: 주소에 적은 버전·내부용 보기와 세션 기록(`PageSession`). 화면을 열 때(`open`: 열 주소를 만든다)와
+/// ready 를 받을 때(`on_ready`: 보낼 명령을 정한다)만 바뀐다. 앱은 받은 주소를 열고 받은 명령을 차례로 보내기만 하므로,
+/// 시험이 화면 열기 → 실제 ready 알림 → 보낼 명령을 GPUI 없이 그대로 본다
+#[derive(Debug, Default)]
+struct PageLink {
+    /// 화면을 열 때 주소에 적은 버전
+    version: String,
+    /// 화면을 열 때 주소에 적은 보기(내부용인지)
+    internal: bool,
+    session: PageSession,
+}
+
+impl PageLink {
+    /// 화면을 연다: 앱의 지금 값으로 열 주소(서버 뒤의 경로)를 만들고, 주소에 적은 값을 기록하며 앞 화면에 다시 보낸 세션 기록은 비운다.
+    /// 고른 세션은 기준 버전이 지금 버전과 달라도 넘긴다(작업본을 보며 확정 세션의 코멘트를 읽고, 인스펙터가 그 세션을 반영할 근거로 잡는다).
+    /// 웹은 세션을 고르면 그 세션의 버전으로 옮겨 가므로, 뜬 뒤 ready 를 받으면 지금 버전으로 되돌린다(세션은 읽기 전용으로 남는다).
+    /// 볼 버전이 없으면 열지 않고 기록도 그대로 둔다(None)
+    fn open(&mut self, slug: &str, now: &PagePicks) -> Option<String> {
+        let version = now.version.clone()?;
+        let session = now.session.as_ref().map(|(id, _)| id.clone());
+        let mut path = format!("/p/{}/?embed=1&v={}&view={}&theme={}", slug, encode(&version), if now.internal_view { "internal" } else { "external" }, now.theme);
+        if let Some(id) = &session {
+            path.push_str(&format!("&s={}", encode(id)));
+        }
+        self.version = version;
+        self.internal = now.internal_view;
+        self.session.open(session);
+        Some(path)
+    }
+
+    /// ready 알림 하나를 받아, 화면이 뜨는 사이 앱에서 바꾼 것을 맞추는 명령을 보낼 차례대로 돌려준다:
+    /// 다시 보낼 세션(`PageSession::on_ready`. 웹이 실제로 고른 세션이 앱과 다를 때) → 버전 → 보기 → 모드.
+    /// 세션 명령 뒤에 버전 명령이 가면 웹은 세션을 받은 뒤에도 그 버전에 남는다(웹 selectSession).
+    /// 볼 버전이 없다는 ready 나 ready 가 아닌 알림이면 보내지 않는다(첫 ready 면 다시 보낸 세션 기록은 비운다)
+    fn on_ready(&mut self, ready: &FromPage, now: &PagePicks) -> Vec<Value> {
+        let resend = self.session.on_ready(ready, now.session.as_ref().map(|(id, _)| id.as_str()));
+        if !matches!(ready, FromPage::Ready { empty: false, .. }) {
+            return Vec::new();
+        }
+        let mut commands: Vec<Value> = resend.into_iter().collect();
+        // 다른 버전의 세션을 넘겼으면 웹이 그 세션의 버전으로 옮겨 가 있다. 지금 버전으로 되돌린다(세션은 읽기 전용으로 남는다)
+        if let Some(v) = &now.version
+            && page_needs_version(Some(v.as_str()), &self.version, now.session.as_ref().map(|(_, sv)| sv.as_str()))
+        {
+            commands.push(json!({ "type": "version", "id": v }));
+        }
+        if now.internal_view != self.internal {
+            commands.push(json!({ "type": "view", "view": if now.internal_view { "internal" } else { "external" } }));
+        }
+        if now.mode != ReviewMode::Demo {
+            commands.push(json!({ "type": "mode", "mode": now.mode.as_str() }));
+        }
+        commands
+    }
+}
+
 /// 코멘트를 달 수 있는지 가리는 데 쓰는 지금 상태
 #[derive(Clone, Copy, Default)]
 struct CommentFacts<'a> {
@@ -230,10 +351,15 @@ enum RightTab {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum FromPage {
-    /// 화면이 떴다. `empty` 이면 볼 수 있는 버전이 없다
+    /// 화면이 떴다. `empty` 이면 볼 수 있는 버전이 없다. `session` 은 웹이 실제로 고른 세션(`page_needs_session`),
+    /// `first` 는 웹이 화면을 읽은 뒤 처음 보낸 ready 인지(`resent_after_ready`. 칸이 없으면 예전 웹)
     Ready {
         #[serde(default)]
         empty: bool,
+        #[serde(default, deserialize_with = "page_session")]
+        session: Option<Option<String>>,
+        #[serde(default, deserialize_with = "page_flag")]
+        first: Option<bool>,
     },
     /// 이 버전의 설계 문서 목록
     Docs {
@@ -327,6 +453,21 @@ impl PageDraft {
 /// 미리 채운 코멘트의 모양이 틀리면 그것만 버린다(고른 대상은 그대로 받는다)
 fn page_draft<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<PageDraft>, D::Error> {
     Ok(Value::deserialize(de).ok().and_then(|v| serde_json::from_value(v).ok()))
+}
+
+/// ready 의 세션 칸: null 이면 고른 세션 없음(`Some(None)`), 글이면 그 번호. 칸이 없으면(예전 웹) `#[serde(default)]` 로 None.
+/// 모양이 틀리면 칸이 없는 것으로 본다(ready 알림 전체를 버리지 않게)
+fn page_session<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Option<String>>, D::Error> {
+    Ok(match Value::deserialize(de).ok() {
+        Some(Value::Null) => Some(None),
+        Some(Value::String(id)) => Some(Some(id)),
+        _ => None,
+    })
+}
+
+/// ready 의 참·거짓 칸(`first`). 칸이 없거나(예전 웹) 모양이 틀리면 None(ready 알림 전체를 버리지 않게)
+fn page_flag<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(de).ok().and_then(|v| v.as_bool()))
 }
 
 /// 코멘트 쓰기 칸의 다음 상태(글, 종류 번호, 내부 메모 표시, 쓰던 글 뒤에 붙였는지)
@@ -567,8 +708,9 @@ pub struct ReviewView {
     signed_in: bool,
     /// 가운데 화면이 떠서 시키는 일을 받을 수 있는지
     page_ready: bool,
-    /// 가운데 화면을 열 때 주소에 적은 버전·세션·내부용 보기. 뜨는 사이에 앱에서 바꾼 것을 맞추는 데 쓴다
-    opened_with: (String, Option<String>, bool),
+    /// 가운데 화면을 열 때 주소에 적은 버전·세션·내부용 보기와, 이 화면이 뜬 뒤(ready) 웹이 고르지 못해 다시 보낸 세션.
+    /// 뜨는 사이에 앱에서 바꾼 것을 맞추는 데 쓴다
+    page_link: PageLink,
     focus_handle: FocusHandle,
     _toast_timer: Option<Task<()>>,
     _delete_timer: Option<Task<()>>,
@@ -682,7 +824,7 @@ impl ReviewView {
             webview,
             signed_in: false,
             page_ready: false,
-            opened_with: (String::new(), None, false),
+            page_link: PageLink::default(),
             focus_handle: cx.focus_handle(),
             _toast_timer: None,
             _delete_timer: None,
@@ -942,25 +1084,23 @@ impl ReviewView {
         });
     }
 
-    /// 가운데 화면에 일을 시킨다. 아직 뜨지 않았으면 버린다(뜬 뒤에 `sync_page` 가 맞춘다)
+    /// 가운데 화면에 일을 시킨다. 아직 뜨지 않았으면 버린다(뜬 뒤 ready 를 받으면 `PageLink::on_ready` 가 맞출 명령을 정한다)
     fn page(&self, command: Value, cx: &App) {
         if self.page_ready {
             let _ = self.webview.read(cx).raw().evaluate_script(&format!("window.__feedev && window.__feedev.cmd({command})"));
         }
     }
 
-    /// 가운데 화면을 지금 고른 버전·세션으로 연다. 처음 한 번은 로그인 표를 거친다(웹뷰에 쿠키가 놓인다)
+    /// 가운데 화면과 맞출 앱의 지금 값. 화면을 열 때와 ready 를 받을 때 이 값을 `PageLink` 에 넘긴다
+    fn page_picks(&self, cx: &App) -> PagePicks {
+        PagePicks::new(self.version.as_deref(), self.session.as_ref(), self.internal_view, self.mode, cx.theme().mode.name())
+    }
+
+    /// 가운데 화면을 지금 고른 버전·세션으로 연다. 열 주소와 그 기록은 `PageLink::open` 이 만든다. 처음 한 번은 로그인 표를 거친다(웹뷰에 쿠키가 놓인다)
     fn open_page(&mut self, cx: &mut Context<Self>) {
-        let Some(version) = self.version.clone() else { return };
-        // 고른 세션은 기준 버전이 지금 버전과 달라도 넘긴다(작업본을 보며 확정 세션의 코멘트를 읽고, 인스펙터가 그 세션을 반영할 근거로 잡는다).
-        // 웹은 세션을 고르면 그 세션의 버전으로 옮겨 가므로, 뜬 뒤 `sync_page` 가 지금 버전으로 되돌리고 세션은 읽기 전용으로 남는다
-        let session = self.session.as_ref().map(|s| s.id.clone());
-        let mut path = format!("/p/{}/?embed=1&v={}&view={}&theme={}", self.slug, encode(&version), if self.internal_view { "internal" } else { "external" }, cx.theme().mode.name());
-        if let Some(id) = &session {
-            path.push_str(&format!("&s={}", encode(id)));
-        }
+        let now = self.page_picks(cx);
+        let Some(path) = self.page_link.open(&self.slug, &now) else { return };
         self.page_ready = false;
-        self.opened_with = (version, session, self.internal_view);
         if self.signed_in {
             let url = format!("{}{}", self.api.server, path);
             self.webview.update(cx, |view, _| view.load_url(&url));
@@ -981,27 +1121,6 @@ impl ReviewView {
         self.page(json!({ "type": "theme", "dark": cx.theme().is_dark() }), cx);
     }
 
-    /// 가운데 화면이 뜨는 사이에 앱에서 바꾼 것(버전, 세션, 보기, 모드)을 맞춘다
-    fn sync_page(&mut self, cx: &mut Context<Self>) {
-        let (version, session, internal) = self.opened_with.clone();
-        let now = self.session.as_ref().map(|s| s.id.clone());
-        if now != session {
-            self.page(json!({ "type": "session", "id": now }), cx);
-        }
-        // 다른 버전의 세션을 넘겼으면 웹이 그 세션의 버전으로 옮겨 가 있다. 지금 버전으로 되돌린다(세션은 읽기 전용으로 남는다)
-        if let Some(v) = &self.version
-            && page_needs_version(Some(v.as_str()), &version, self.session.as_ref().map(|s| s.version_id.as_str()))
-        {
-            self.page(json!({ "type": "version", "id": v }), cx);
-        }
-        if self.internal_view != internal {
-            self.page(json!({ "type": "view", "view": if self.internal_view { "internal" } else { "external" } }), cx);
-        }
-        if self.mode != ReviewMode::Demo {
-            self.page(json!({ "type": "mode", "mode": self.mode.as_str() }), cx);
-        }
-    }
-
     fn valid_target(t: &Target) -> bool {
         TARGET_TYPES.contains(&t.kind.as_str()) && !t.id.is_empty() && t.id.chars().count() <= 120 && t.label.chars().count() <= 400 && t.context.chars().count() <= 400
     }
@@ -1014,14 +1133,18 @@ impl ReviewView {
             eprintln!("[dev] 화면에서 온 알림: {short}");
         }
         match msg {
-            FromPage::Ready { empty } => {
+            ready @ FromPage::Ready { .. } => {
                 self.page_ready = true;
                 self.linting = false;
                 self.sync_theme(cx);
-                if empty {
+                // 화면이 뜨는 사이 앱에서 바꾼 것(세션, 버전, 보기, 모드)을 맞추는 명령을 기록에서 받아 차례로 보낸다. 기록은 웹이 화면을 새로 읽었으면(첫 ready)
+                // 앞서 다시 보낸 세션 기록을 비우고, 웹이 고른 세션이 앱과 다르면 세션을 다시 보내게 한다
+                let now = self.page_picks(cx);
+                for command in self.page_link.on_ready(&ready, &now) {
+                    self.page(command, cx);
+                }
+                if matches!(ready, FromPage::Ready { empty: true, .. }) {
                     self.error = Some("이 프로젝트에는 아직 볼 수 있는 설계 버전이 없습니다".into());
-                } else {
-                    self.sync_page(cx);
                 }
             }
             FromPage::Docs { docs } => self.docs = docs.into_iter().take(200).collect(),
@@ -2385,9 +2508,9 @@ impl Render for ReviewView {
 mod tests {
     // `super::*` 로 들이면 gpui 의 `test` 매크로가 기본 `#[test]` 를 가린다
     use super::{
-        CommentFacts, Comment, DraftState, Editing, EmptyFacts, FromPage, OTHER_VERSION_HINT, PageDraft, SPEAKERS, Session, Target, WORK_HIDDEN, backend_texts, basis_ready, basis_target, comment_hint,
+        CommentFacts, Comment, DraftState, Editing, EmptyFacts, FromPage, OTHER_VERSION_HINT, PageDraft, PageLink, PagePicks, PageSession, ReviewMode, SPEAKERS, Session, Target, WORK_HIDDEN, backend_texts, basis_ready, basis_target, comment_hint,
         default_speaker_index, delete_warning, draft_differs, draft_speaker, drop_edit_mark, edit_belongs_to, hidden_in_meeting_note, next_draft, no_version_guide, pending_notice, right::as_is_summary,
-        open_work_target, page_needs_version, show_review_webview, shown_in_view, stop_writing, take_edit_reset, toast_duration, unsaved_edit,
+        open_work_target, page_needs_session, page_needs_version, resent_after_ready, show_review_webview, shown_in_view, stop_writing, take_edit_reset, toast_duration, unsaved_edit,
     };
     use std::time::Duration;
 
@@ -2435,6 +2558,197 @@ mod tests {
         // 연 뒤 앱에서 버전을 바꿨으면 보낸다
         assert!(page_needs_version(Some("v0.3"), "v0.2", None));
         assert!(!page_needs_version(None, "v0.2", Some("v0.2")));
+    }
+
+    /// ready 의 세션 칸: 글이면 웹이 고른 세션, null 이면 고른 세션 없음, 칸이 없으면 예전 웹. 모양이 틀려도 ready 는 받는다.
+    /// 첫 ready 칸(first): 웹이 화면을 읽은 뒤 처음 보낸 ready 인지. 칸이 없거나(예전 웹) 모양이 틀리면 None 이고 ready 는 받는다
+    #[test]
+    fn ready_tells_which_session_the_page_picked() {
+        let ready = |json: &str| match serde_json::from_str::<FromPage>(json) {
+            Ok(FromPage::Ready { empty, session, .. }) => (empty, session),
+            _ => panic!("ready 알림을 읽지 못함: {json}"),
+        };
+        assert_eq!(ready(r#"{"type":"ready","empty":false,"session":"S-1"}"#), (false, Some(Some("S-1".to_string()))));
+        assert_eq!(ready(r#"{"type":"ready","empty":false,"session":null}"#), (false, Some(None)));
+        assert_eq!(ready(r#"{"type":"ready","empty":false}"#), (false, None), "예전 웹");
+        assert_eq!(ready(r#"{"type":"ready","empty":true,"session":null}"#), (true, Some(None)));
+        assert_eq!(ready(r#"{"type":"ready","session":7}"#), (false, None), "모양이 틀린 세션 칸은 없는 것으로 본다");
+        let first = |json: &str| match serde_json::from_str::<FromPage>(json) {
+            Ok(FromPage::Ready { empty, session, first }) => (empty, session, first),
+            _ => panic!("ready 알림을 읽지 못함: {json}"),
+        };
+        assert_eq!(first(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), (false, Some(None), Some(true)));
+        assert_eq!(first(r#"{"type":"ready","empty":true,"session":null,"first":false}"#), (true, Some(None), Some(false)));
+        assert_eq!(first(r#"{"type":"ready","empty":false,"session":"S-1"}"#), (false, Some(Some("S-1".to_string())), None), "예전 웹");
+        assert_eq!(first(r#"{"type":"ready","empty":false,"session":"S-1","first":"yes"}"#), (false, Some(Some("S-1".to_string())), None), "모양이 틀린 첫 ready 칸은 없는 것으로 본다");
+        assert_eq!(first(r#"{"type":"ready","first":null}"#), (false, None, None));
+    }
+
+    /// ready 뒤 앱이 고른 세션을 다시 보낼지: 웹이 실제로 고른 세션(ready 의 세션 칸)과 앱이 고른 세션이 다를 때만 보낸다.
+    /// 칸이 없는 예전 웹이면 주소에 적어 연 세션과 견준다(지금까지와 같음). 같은 세션은 한 화면에 한 번만 다시 보낸다
+    #[test]
+    fn the_session_is_sent_again_only_when_the_page_did_not_pick_it() {
+        let s1 = Some("S-1");
+        // 세션 칸에 값이 있음: 앱과 같으면 보내지 않고, 앱에 세션이 없거나 다른 세션이면 보낸다
+        assert!(!page_needs_session(Some(s1), s1, s1, None));
+        assert!(page_needs_session(Some(s1), s1, None, None));
+        assert!(page_needs_session(Some(s1), s1, Some("S-2"), None));
+        // 세션 칸이 null(주소의 세션을 받지 못함): 앱에 세션이 있으면 보내고, 없으면 보내지 않는다. 주소에 적어 연 세션과는 견주지 않는다
+        assert!(page_needs_session(Some(None), s1, s1, None));
+        assert!(!page_needs_session(Some(None), None, None, None));
+        assert!(!page_needs_session(Some(None), s1, None, None));
+        // 세션 칸이 없음(예전 웹): 주소에 적어 연 세션과 견준다
+        assert!(!page_needs_session(None, s1, s1, None));
+        assert!(page_needs_session(None, s1, None, None));
+        assert!(page_needs_session(None, None, s1, None));
+        assert!(!page_needs_session(None, None, None, None));
+        // 이 화면에 같은 세션을 이미 다시 보냈으면(또 받지 못함) 되풀이하지 않는다. 다른 세션이면 보낸다
+        assert!(!page_needs_session(Some(None), s1, s1, Some(s1)));
+        assert!(page_needs_session(Some(None), s1, s1, Some(Some("S-2"))));
+        assert!(page_needs_session(Some(Some("S-2")), s1, s1, Some(None)));
+        assert!(!page_needs_session(Some(Some("S-2")), s1, None, Some(None)));
+        // 예전 웹은 지금까지처럼 다시 보낸 적과 관계없이 견준다
+        assert!(page_needs_session(None, None, s1, Some(s1)));
+    }
+
+    /// 같은 세션은 화면을 한 번 읽을 때마다 한 번만 다시 보낸다. 실제 ready 알림을 읽어, 앱이 화면을 열 때와 ready 를 받을 때 쓰는 기록에 그대로 넣는다
+    /// (첫 ready 면 기록을 비우고, 다시 보내면 적어 둔다). 웹뷰가 스스로 다시 읽혀 앱이 화면을 다시 열지 않았어도 새로 읽은 화면에는 다시 보내고,
+    /// 같은 화면의 다음 ready 에는 되풀이하지 않는다. 첫 ready 칸이 없는 웹은 화면을 다시 열 때만 기록을 비운다
+    #[test]
+    fn the_session_is_sent_again_once_per_page_read() {
+        let ready = |json: &str| serde_json::from_str::<FromPage>(json).unwrap_or_else(|_| panic!("ready 알림을 읽지 못함: {json}"));
+        let resend = |id: Option<&str>| Some(serde_json::json!({ "type": "session", "id": id }));
+        let s1 = Some("S-1");
+        let mut page = PageSession::default();
+        // 앱이 S-1 을 넘겨 화면을 연다 → 첫 ready 에 세션을 받지 못했다고 알림 → 다시 보낸다
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), s1), resend(s1));
+        // 같은 화면이 ready 를 또 보낸다(열지 못한 버전을 [다시 시도]로 연 때): 또 받지 못했어도 되풀이하지 않는다
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), s1), None, "같은 화면에는 한 번만 다시 보낸다");
+        // 웹뷰가 스스로 다시 읽혔다(앱은 화면을 다시 열지 않아 기록이 남아 있음): 새 화면의 첫 ready 라 다시 보낸다
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), s1), resend(s1), "새로 읽은 화면에는 다시 보낸다");
+        // 새로 읽은 화면이 세션을 골랐으면 보내지 않고 기록은 비운다(그 화면의 다음 ready 가 세션을 고르지 못했다고 알리면 한 번은 다시 보낸다)
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), s1), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), s1), resend(s1));
+        // 볼 버전이 없다는 ready 에는 보내지 않는다. 첫 ready 라 기록은 비운다(그 화면의 다음 ready 에는 한 번 다시 보낸다)
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":true,"session":null,"first":true}"#), s1), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), s1), resend(s1));
+        // 세션 칸은 있고 첫 ready 칸이 없는 웹: 같은 화면에는 한 번만 보내고, 화면을 다시 열면 기록을 비워 다시 보낸다
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), s1), resend(s1));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), s1), None);
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), s1), resend(s1), "다시 연 화면에는 다시 보낸다");
+        // 세션 칸도 없는 예전 웹: 다시 보낸 기록과 관계없이 주소에 적어 연 세션과 견준다(연 뒤 앱에서 세션을 바꾸거나 뺐을 때만 보낸다)
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false}"#), s1), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false}"#), None), resend(None));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false}"#), None), resend(None));
+        page.open(None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false}"#), None), None, "다시 연 화면은 그때 주소에 적은 세션과 견준다");
+        // ready 가 아닌 알림은 기록을 바꾸지 않는다
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"mode","mode":"comment"}"#), s1), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), s1), resend(s1));
+        // 기록 잇기: 같은 화면의 다음 ready 는 기록을 그대로 두고(세션 없음을 다시 보낸 기록도), 첫 ready 는 비운다
+        assert_eq!(resent_after_ready(None, Some(Some("S-1".into()))), Some(Some("S-1".into())));
+        assert_eq!(resent_after_ready(Some(false), Some(None)), Some(None));
+        assert_eq!(resent_after_ready(Some(true), Some(Some("S-1".into()))), None);
+    }
+
+    /// 앱이 화면을 연 뒤 ready 전에 세션을 바꾸거나 뺀 때: 첫 ready 가 주소의 세션을 골랐다고 알리면 앱의 세션을 다시 보내고, 같은 화면의 다음 ready
+    /// (받아 오기와 [다시 시도]의 열기가 겹침)가 다시 보낸 세션을 실으면 보내지 않는다(웹은 ready 를 보낸 화면에서 주소의 세션을 다시 고르지 않는다).
+    /// 다시 보낸 명령이 닿기 전의 ready 가 옛 세션을 실어도 같은 세션은 한 번만 보낸다(명령이 닿으면 웹이 그 세션을 고른다)
+    #[test]
+    fn a_session_changed_before_ready_is_sent_once() {
+        let ready = |json: &str| serde_json::from_str::<FromPage>(json).unwrap_or_else(|_| panic!("ready 알림을 읽지 못함: {json}"));
+        let resend = |id: Option<&str>| Some(serde_json::json!({ "type": "session", "id": id }));
+        let mut page = PageSession::default();
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), Some("S-2")), resend(Some("S-2")));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-2","first":false}"#), Some("S-2")), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":false}"#), Some("S-2")), None);
+        // 앱이 세션을 뺀 때도 같다: 세션 없음을 한 번 보내고, 다음 ready 가 세션 없음을 실으면 보내지 않는다
+        page.open(Some("S-1".into()));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), None), resend(None));
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), None), None);
+        assert_eq!(page.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":false}"#), None), None);
+    }
+
+    /// 앱의 지금 값 → 화면 열기(열 주소) → 실제 ready 알림 → 보낼 명령을 잇는다. 앱의 화면 열기와 ready 처리는 이 기록이 준 주소를 열고
+    /// 준 명령을 차례로 보내기만 한다. 열 주소에는 지금 버전·보기·세션을 적고, ready 를 받으면 뜨는 사이 앱에서 바꾼 것만 세션 → 버전 → 보기 → 모드 차례로 보낸다
+    #[test]
+    fn the_page_opens_with_the_app_picks_and_ready_sends_what_changed() {
+        use serde_json::{Value, json};
+        let ready = |json: &str| serde_json::from_str::<FromPage>(json).unwrap_or_else(|_| panic!("ready 알림을 읽지 못함: {json}"));
+        let on = |version: &str, s: Option<&Session>, internal: bool, mode: ReviewMode| PagePicks::new(Some(version), s, internal, mode, "light");
+        let none: Vec<Value> = Vec::new();
+        let s1 = session("S-1", vec![]);
+        let mut link = PageLink::default();
+        // 볼 버전이 없으면 열지 않는다
+        assert_eq!(link.open("notice", &PagePicks::new(None, Some(&s1), false, ReviewMode::Demo, "light")), None);
+        // 지금 버전·보기·세션으로 연다. 뜨는 사이 바꾼 것이 없고 웹이 주소의 세션을 골랐으면 보낼 것이 없다
+        assert_eq!(link.open("notice", &on("v0.1", Some(&s1), false, ReviewMode::Demo)).as_deref(), Some("/p/notice/?embed=1&v=v0.1&view=external&theme=light&s=S-1"));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), &on("v0.1", Some(&s1), false, ReviewMode::Demo)), none);
+        // 고른 세션이 없으면 주소에 세션을 적지 않는다. 코멘트 모드로 열었으면 ready 에 모드를 맞춘다
+        assert_eq!(link.open("notice", &on("work", None, true, ReviewMode::Comment)).as_deref(), Some("/p/notice/?embed=1&v=work&view=internal&theme=light"));
+        // 앱의 색상 테마를 주소에 실어 첫 화면부터 같은 색으로 연다
+        assert_eq!(link.open("notice", &PagePicks::new(Some("work"), None, true, ReviewMode::Comment, "dark")).as_deref(), Some("/p/notice/?embed=1&v=work&view=internal&theme=dark"));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), &on("work", None, true, ReviewMode::Comment)), vec![json!({ "type": "mode", "mode": "comment" })]);
+        // 뜨는 사이 앱에서 버전(작업본)·보기(내부용)·모드(백엔드)를 바꿨고 웹은 주소의 세션을 받지 못했다: 세션을 다시 보낸 뒤 버전 → 보기 → 모드
+        link.open("notice", &on("v0.1", Some(&s1), false, ReviewMode::Demo));
+        assert_eq!(
+            link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), &on("work", Some(&s1), true, ReviewMode::Backend)),
+            vec![json!({ "type": "session", "id": "S-1" }), json!({ "type": "version", "id": "work" }), json!({ "type": "view", "view": "internal" }), json!({ "type": "mode", "mode": "backend" })]
+        );
+        // 세션 없이 연 화면이 뜨는 사이 버전만 바꿨다: 연 버전과 견줘 버전 명령 하나만 보낸다
+        link.open("notice", &on("v0.1", None, false, ReviewMode::Demo));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":true}"#), &on("work", None, false, ReviewMode::Demo)), vec![json!({ "type": "version", "id": "work" })]);
+        // 다른 버전(v0.1)의 세션을 넘겨 작업본을 열었다: 웹이 세션의 버전으로 옮겨 가므로 작업본으로 되돌린다(세션은 읽기 전용으로 남는다)
+        assert_eq!(link.open("notice", &on("work", Some(&s1), false, ReviewMode::Demo)).as_deref(), Some("/p/notice/?embed=1&v=work&view=external&theme=light&s=S-1"));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), &on("work", Some(&s1), false, ReviewMode::Demo)), vec![json!({ "type": "version", "id": "work" })]);
+        // 볼 버전이 없다는 ready 에는 보내지 않고(첫 ready 라 다시 보낸 기록은 비운다), 그 화면의 다음 ready 에 맞춘다
+        link.open("notice", &on("v0.1", Some(&s1), false, ReviewMode::Demo));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":true,"session":null,"first":true}"#), &on("v0.1", Some(&s1), false, ReviewMode::Comment)), none);
+        assert_eq!(
+            link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null,"first":false}"#), &on("v0.1", Some(&s1), false, ReviewMode::Comment)),
+            vec![json!({ "type": "session", "id": "S-1" }), json!({ "type": "mode", "mode": "comment" })]
+        );
+        // ready 가 아닌 알림에는 보내지 않는다
+        assert_eq!(link.on_ready(&ready(r#"{"type":"mode","mode":"comment"}"#), &on("work", None, true, ReviewMode::Comment)), none);
+    }
+
+    /// 화면을 다시 열면(`PageLink::open`) 주소에 적은 세션을 그때 것으로 바꾸고 다시 보낸 세션 기록을 비운다. 같은 화면에는 같은 세션을 한 번만 다시 보내지만
+    /// 다시 연 화면에는 다시 보낸다. 앱의 지금 세션(ready 를 받을 때의 값)과 웹이 고른 세션이 다르면 앱의 세션을 보낸다(세션을 바꾸거나 뺀 때)
+    #[test]
+    fn reopening_the_page_resets_what_was_sent_and_the_app_session_decides() {
+        use serde_json::{Value, json};
+        let ready = |json: &str| serde_json::from_str::<FromPage>(json).unwrap_or_else(|_| panic!("ready 알림을 읽지 못함: {json}"));
+        let on = |s: Option<&Session>| PagePicks::new(Some("v0.1"), s, false, ReviewMode::Demo, "light");
+        let sent = |id: Option<&str>| vec![json!({ "type": "session", "id": id })];
+        let none: Vec<Value> = Vec::new();
+        let (s1, s2) = (session("S-1", vec![]), session("S-2", vec![]));
+        let mut link = PageLink::default();
+        // 첫 ready 칸이 없는 웹: 다시 보낸 기록은 화면을 다시 열 때만 비운다
+        link.open("notice", &on(Some(&s1)));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), &on(Some(&s1))), sent(Some("S-1")));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), &on(Some(&s1))), none, "같은 화면에는 한 번만 다시 보낸다");
+        link.open("notice", &on(Some(&s1)));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":null}"#), &on(Some(&s1))), sent(Some("S-1")), "다시 연 화면에는 다시 보낸다");
+        // 세션 칸도 없는 예전 웹: 주소에 적어 연 세션과 견준다(다시 열면 그때 적은 세션과)
+        link.open("notice", &on(None));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false}"#), &on(None)), none);
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false}"#), &on(Some(&s1))), sent(Some("S-1")), "연 뒤 앱에서 고른 세션을 보낸다");
+        link.open("notice", &on(Some(&s1)));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false}"#), &on(Some(&s1))), none, "다시 연 화면은 그때 주소에 적은 세션과 견준다");
+        // 연 뒤 ready 전에 앱이 세션을 바꿨다(S-1 → S-2): 첫 ready 가 주소의 세션을 실으면 앱의 세션을 다시 보내고, 같은 화면의 다음 ready 가 그 세션을 실으면 보내지 않는다
+        link.open("notice", &on(Some(&s1)));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), &on(Some(&s2))), sent(Some("S-2")));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-2","first":false}"#), &on(Some(&s2))), none);
+        // 앱이 세션을 뺐다: 세션 없음을 한 번 보낸다
+        link.open("notice", &on(Some(&s1)));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":true}"#), &on(None)), sent(None));
+        assert_eq!(link.on_ready(&ready(r#"{"type":"ready","empty":false,"session":"S-1","first":false}"#), &on(None)), none);
     }
 
     /// 웹 검토 화면 파일(없으면 맞춰 보기를 건너뛴다. core 의 같은 시험과 같은 방식)

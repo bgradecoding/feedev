@@ -1703,6 +1703,17 @@ html.is-backend .d-node.on {
 html.is-backend .d-node.on small {
   color: #052e16;
 }
+/* 스크롤 막대가 자리를 차지하는 환경에서 막대가 생기면 무대가 좁아져 시연 화면이 줄고, 줄면 막대가 사라져 다시 커지는 일이 끝없이 되풀이된다(shell.js fit).
+   막대가 있든 없든 무대의 폭과 높이가 같게 막대 자리를 늘 비워 둔다. 그 속성을 모르는 브라우저는 막대를 늘 보인다 */
+html.is-backend .stage-area {
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+@supports not (scrollbar-gutter: stable) {
+  html.is-backend .stage-area {
+    overflow-y: scroll;
+  }
+}
 html.is-backend .frame {
   background: #05110a;
   box-shadow:
@@ -1807,25 +1818,50 @@ html.anim-exit-backend .matrix-scanbeam {
 }
 
 /* 화면 위 X-Ray 와이어프레임 & API 배지 */
+/* 강조한 API 의 호출(청록)·데이터(호박)·보내는 값(분홍). 색만으로 가르지 않게 꼬리표와 설명 줄에 글로도 적는다 */
+.xray-layer,
+.bx-explain {
+  --xr-call: #22d3ee;
+  --xr-data: #fbbf24;
+  --xr-input: #f472b6;
+}
 .xray-layer {
   position: absolute;
   inset: 0;
   pointer-events: none;
   z-index: 6;
 }
+/* 시연 화면과 같은 비율로 줄인다. --k 는 그 거꾸로 값이라, 굵기·둥글기에 곱하면 배율과 상관없이 화면에서 같은 굵기로 보인다 */
 .xray-regions {
+  --k: 1;
   overflow: hidden;
   transform-origin: top left;
   border-radius: 10px;
 }
 .frame.phone + .xray-layer .xray-regions { border-radius: 28px; }
-.xray-onload {
+/* 기기 아래: 화면 진입 API 단추와 설명 줄. 시연 화면을 가리지 않게 기기 밖에 두고(shell.js fit 이 자리를 남긴다), 무대 폭까지 넓힌다 */
+.xray-below {
   position: absolute;
   left: 50%;
   top: calc(100% + 14px);
   transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+/* 무대가 넓으면 설명 줄을 단추 옆에 둔다(xray-layout.js explainPlace) */
+.xray-below.is-inline {
+  flex-direction: row;
+  justify-content: center;
+  align-items: flex-start;
+  gap: 8px;
+}
+.xray-onload {
+  flex: none;
   width: max-content;
-  max-width: max(100%, 148px);
+  max-width: max(40%, 148px);
   pointer-events: auto;
   display: block;
   overflow: hidden;
@@ -1838,39 +1874,198 @@ html.anim-exit-backend .matrix-scanbeam {
   color: #dcffe8;
   font: 700 11.5px/1.2 var(--mono);
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.65), 0 0 14px rgba(0, 230, 118, 0.38);
-  transform-origin: bottom right;
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+  transition: opacity 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
 }
 .xray-onload:hover,
 .xray-onload.is-active {
   border-color: #67e8f9;
   box-shadow: 0 0 18px rgba(34, 211, 238, 0.65);
 }
+.xray-onload.is-active {
+  border-width: 2px;
+  padding: 4px 10px;
+}
+.xray-onload.is-dim {
+  opacity: 0.45;
+}
+.xray-explain {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(100%, 760px);
+  pointer-events: auto;
+  padding: 4px 10px 5px;
+  border: 1px solid #1c5334;
+  border-radius: 8px;
+  background: rgba(2, 16, 9, 0.94);
+  color: #dcffe8;
+  font: 500 11.5px/16px var(--font);
+  text-align: left;
+  /* 한글 낱말 가운데서 줄을 바꾸지 않는다('공식 사이|트'). 한 낱말이 칸보다 길 때만 아무 데서나 끊는다 */
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+.xray-explain .xr-api {
+  font: 700 11.5px/16px var(--mono);
+  color: #a7ffeb;
+}
+.xray-explain .xr-miss {
+  font-weight: 800;
+}
+.xray-explain .xr-note {
+  color: #9cc8ae;
+  font-size: 11px;
+}
+.xray-explain .xr-key,
+.xray-explain .xr-where {
+  white-space: nowrap;
+}
+/* 무대가 좁을 때 설명 줄의 자리(API 카드 목록 바로 아래). 카드마다 아래 탭이 오르내리지 않게 높이는 이 화면의 가장 긴 설명에 맞춘다(backend-mode.js fitExplain) */
+.bx-explain {
+  box-sizing: content-box;
+  position: relative;
+  flex-shrink: 0;
+  padding: 6px 12px 7px;
+  border-bottom: 1px solid var(--line);
+  background: #04110b;
+}
+.bx-explain .xray-explain {
+  max-width: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+/* 설명 줄의 높이를 미리 재는 자리. 보이지 않고 자리도 차지하지 않는다 */
+.xray-probe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.xray-probe .xray-explain {
+  pointer-events: none;
+}
+.xr-sw {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 4px;
+  border-radius: 2px;
+  vertical-align: -1px;
+  box-shadow: 0 0 0 1px rgba(2, 10, 6, 0.8);
+}
+.xr-sw.is-call { background: var(--xr-call); }
+.xr-sw.is-data { background: var(--xr-data); }
+.xr-sw.is-input { background: var(--xr-input); }
+/* 설명 줄의 단추: 그 상태로 바꾸기, 그 화면으로 가기(고른 API 일 때만) */
+.xray-go {
+  padding: 0 2px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: #67e8f9;
+  font: inherit;
+  font-weight: 800;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.xray-go:hover,
+.xray-go:focus-visible {
+  color: #ffffff;
+  outline: 1px solid #67e8f9;
+}
+/* 화면 진입 API: 시연 화면 테두리 전체를 강조한다. PC 폭에서는 꼬리표가 시연 화면 위쪽에 걸치므로 가림막(.xray-regions)보다 위에 둔다 */
+.xray-ring {
+  position: absolute;
+  z-index: 1;
+  inset: -6px;
+  border: 2px solid var(--xr-call);
+  border-radius: 15px;
+  opacity: 0.7;
+  pointer-events: none;
+}
+.frame.phone + .xray-layer .xray-ring {
+  inset: -15px;
+  border-radius: 42px;
+}
+.xray-ring.is-hover {
+  opacity: 1;
+  box-shadow: 0 0 0 1px rgba(2, 10, 6, 0.8), 0 0 24px rgba(34, 211, 238, 0.55);
+}
+.xray-ring-tag {
+  position: absolute;
+  left: 50%;
+  top: 1px;
+  transform: translate(-50%, -50%);
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--xr-call);
+  color: #02140a;
+  font: 800 11px/16px var(--font);
+  white-space: nowrap;
+  box-shadow: 0 0 0 1px rgba(2, 10, 6, 0.8), 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+/* 호출 요소의 상자. 테두리는 ::before 가 그린다(꼬리 단추의 자리가 테두리 굵기에 밀리지 않게) */
 .xray-box {
   position: absolute;
-  border: 1.5px dashed rgba(0, 230, 118, 0.72);
-  background: rgba(0, 230, 118, 0.06);
-  border-radius: 6px;
   pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+.xray-box::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: calc(1.5px * var(--k)) dashed rgba(0, 230, 118, 0.72);
+  border-radius: calc(5px * var(--k));
+  background: rgba(0, 230, 118, 0.06);
   transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
 }
+/* 강조한 API 의 상자와 꼬리 단추는 늘 맨 위에 온다 */
 .xray-box.is-active {
-  border-style: solid;
-  border-width: 2px;
-  border-color: #22d3ee;
-  background: rgba(34, 211, 238, 0.14);
-  box-shadow: 0 0 18px rgba(34, 211, 238, 0.45);
+  z-index: 3;
 }
+/* 강조 테두리는 요소 바깥에 두른다(안쪽에 두르면 여백 없는 글의 첫 글자가 덮인다) */
+.xray-box.is-active::before {
+  inset: calc(-2px * var(--k));
+  border: calc(2px * var(--k)) solid var(--xr-call);
+  background: rgba(34, 211, 238, 0.14);
+  box-shadow: 0 0 0 calc(1px * var(--k)) rgba(2, 10, 6, 0.7), 0 0 calc(16px * var(--k)) rgba(34, 211, 238, 0.45);
+}
+/* 부르는 요소가 곧 데이터(보내는 값) 영역이면 호출 테두리에 그 색을 한 줄 더 두른다 */
+.xray-box.has-data::before {
+  box-shadow: 0 0 0 calc(2px * var(--k)) var(--xr-data), 0 0 0 calc(3px * var(--k)) rgba(2, 10, 6, 0.7), 0 0 calc(16px * var(--k)) rgba(34, 211, 238, 0.45);
+}
+.xray-box.has-input::before {
+  box-shadow: 0 0 0 calc(2px * var(--k)) var(--xr-input), 0 0 0 calc(3px * var(--k)) rgba(2, 10, 6, 0.7), 0 0 calc(16px * var(--k)) rgba(34, 211, 238, 0.45);
+}
+/* 시연 화면 끝에 닿은 요소는 바깥 테두리가 잘리므로 안쪽에 두른다 */
+.xray-box.is-active.is-edge::before {
+  inset: 0;
+}
+.xray-box.is-edge.has-data::before {
+  box-shadow: inset 0 0 0 calc(2px * var(--k)) var(--xr-data), 0 0 calc(16px * var(--k)) rgba(34, 211, 238, 0.45);
+}
+.xray-box.is-edge.has-input::before {
+  box-shadow: inset 0 0 0 calc(2px * var(--k)) var(--xr-input), 0 0 calc(16px * var(--k)) rgba(34, 211, 238, 0.45);
+}
+/* 마우스·초점이 있는 동안 다른 API 의 상자는 흐리게 */
+.xray-box.is-dim {
+  opacity: 0.4;
+}
+/* 꼬리 단추(메서드·경로). 자리와 글 모양은 xray-layout.js placePill 이 정한다: 시연 화면 안, 강조한 영역을 가리지 않는 쪽 */
 .xray-pill {
   position: absolute;
-  left: -1px;
-  top: -1px;
-  transform-origin: bottom left;
+  transform-origin: top left;
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  height: 20px;
+  padding: 0 8px;
   border-radius: 4px;
   border: 1px solid #00e676;
   background: rgba(3, 18, 10, 0.94);
@@ -1879,11 +2074,110 @@ html.anim-exit-backend .matrix-scanbeam {
   white-space: nowrap;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
 }
+.xray-pill.is-mini {
+  height: 16px;
+  gap: 4px;
+  padding: 0 5px;
+  font-size: 9.5px;
+}
+.xray-pill .xr-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .xray-pill:hover,
 .xray-box.is-active .xray-pill {
   background: #00e676;
   color: #02140a;
   border-color: #a7ffeb;
+}
+/* 데이터 영역(받아 온 데이터가 보이는 곳)과 보내는 값 영역(쓰기 API 로 보내는 입력). 설계에 적은 것은 실선, 짐작한 것은 점선 */
+.xray-area {
+  position: absolute;
+  z-index: 1;
+  outline: calc(2px * var(--k)) solid var(--xr-data);
+  border-radius: calc(5px * var(--k));
+  background: rgba(251, 191, 36, 0.1);
+  box-shadow: 0 0 0 calc(3px * var(--k)) rgba(2, 10, 6, 0.75), 0 0 calc(12px * var(--k)) rgba(251, 191, 36, 0.35);
+  pointer-events: none;
+}
+.xray-area.is-input {
+  outline-color: var(--xr-input);
+  background: rgba(244, 114, 182, 0.1);
+  box-shadow: 0 0 0 calc(3px * var(--k)) rgba(2, 10, 6, 0.75), 0 0 calc(12px * var(--k)) rgba(244, 114, 182, 0.35);
+}
+.xray-area.is-guess {
+  outline-style: dashed;
+}
+/* 시연 화면 끝에 닿은 영역은 안쪽에 두른다. 점선 사이로 비치는 어두운 바탕도 안쪽에 깐다 */
+.xray-area.is-edge {
+  outline-offset: calc(-2px * var(--k));
+  box-shadow: inset 0 0 0 calc(2px * var(--k)) rgba(2, 10, 6, 0.6), 0 0 calc(12px * var(--k)) rgba(251, 191, 36, 0.35);
+}
+.xray-area.is-edge.is-input {
+  box-shadow: inset 0 0 0 calc(2px * var(--k)) rgba(2, 10, 6, 0.6), 0 0 calc(12px * var(--k)) rgba(244, 114, 182, 0.35);
+}
+/* 꼬리표(장식, 읽기 프로그램에는 감춘다). 시연 화면의 배율과 상관없이 같은 크기로 보이게 거꾸로 키운다. 누르면 그 아래 시연 화면이 받는다 */
+.xray-tag {
+  position: absolute;
+  z-index: 2;
+  transform-origin: top left;
+  padding: 0 7px;
+  border-radius: 4px;
+  background: var(--xr-data);
+  color: #02140a;
+  font: 800 10.5px/17px var(--font);
+  white-space: nowrap;
+  box-shadow: 0 0 0 1px rgba(2, 10, 6, 0.75), 0 2px 8px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+.xray-tag.is-input {
+  background: var(--xr-input);
+}
+.xray-tag.is-mini {
+  padding: 0 4px;
+  font-size: 9.5px;
+  line-height: 13px;
+}
+/* 꼬리 단추 안의 꼬리표(호출, 그 요소가 데이터·보내는 값 영역이기도 하면 그것까지) */
+.xray-pill .xray-tag {
+  position: static;
+  padding: 0 5px;
+  line-height: 14px;
+  box-shadow: none;
+}
+.xray-pill .xray-tag:first-child {
+  margin-left: -4px;
+}
+.xray-pill.is-mini .xray-tag {
+  font-size: 9px;
+  line-height: 12px;
+}
+.xray-pill.is-mini .xray-tag:first-child {
+  margin-left: -2px;
+}
+.xray-pill .xray-tag:last-child {
+  margin-right: -4px;
+}
+.xray-tag.is-call {
+  background: var(--xr-call);
+}
+.xray-tag.is-chip {
+  outline: 1px solid rgba(2, 20, 10, 0.55);
+}
+.xray-scrim {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+}
+@keyframes xray-in {
+  from {
+    opacity: 0;
+  }
+}
+.xray-layer .is-enter {
+  animation: xray-in 0.16s ease-out;
 }
 
 /* 매트릭스 백엔드 API · 데이터 인스펙터 패널 */
@@ -2406,7 +2700,8 @@ html.is-backend .stage-split.is-expanded .backend-inspector {
     transition: none !important;
   }
   .matrix-scanbeam,
-  .matrix-rain {
+  .matrix-rain,
+  .xray-layer .is-enter {
     animation: none !important;
   }
 }

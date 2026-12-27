@@ -35,7 +35,7 @@
 | 만들거나 바꾼 것 | 원본에 함께 쓰는 것 |
 |---|---|
 | 화면 | `id` `app` `title` `file`, `desc`(누가 어느 때 무엇을 하는 화면인지), `states`(상태마다 `id` `label`), 화면에 들어올 때 서버를 부르면 `onLoad` |
-| 화면 항목(`data-rid`) | `label` `type`, `desc`(무엇을 보이는지, 누르면 무슨 일이 일어나는지, 언제 비활성인지), 이어진 `function` `rules` `action` |
+| 화면 항목(`data-rid`) | `label` `type`, `desc`(무엇을 보이는지, 누르면 무슨 일이 일어나는지, 언제 비활성인지), 이어진 `function` `rules` `action`. 서버에서 받아 온 값을 보이는 항목은 `data`에 그 값을 가져오는 동작 번호(하나 또는 목록)를 적을 수 있다. 그 화면이 부르는 API 의 동작이어야 한다. 입력·선택에 GET 이 아닌 API 의 동작을 적으면 그 API 로 보내는 값이 되고, `[]`는 어느 API 의 데이터도 아니라는 뜻이다. 적지 않으면 백엔드 API 모드가 항목의 `action`, 같은 `function`, 동작의 `result` 글로 짐작한다 |
 | 기능 | `name` `actor`, 근거 `requirements` |
 | 요구사항 | `text`, `source`(계약서의 조 번호나 협의 기록) |
 | 동작 조건 | `name` `text`, `status`(`계약` · `기본안` · `설계 기준`). `기본안`이면 고객에게 물을 것을 `ask`에 |

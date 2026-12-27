@@ -156,6 +156,11 @@ pub struct AsIsReport {
     /// 예전에 저장한 분석에는 없다(경로 규칙 → 나머지 요청 `/**` → 로그인 화면 차례였다). 그런 분석은 초안을 만들 때 차례를 바로잡는다
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub access_rules_ordered: bool,
+    /// 정규식으로 적은 접근 규칙(`regexMatchers` 등)에 정규식 표시(`AccessRule::regex`)를 붙여 적었는지. 그 표시는 정규식 규칙에만 붙으므로
+    /// 규칙에 표시가 없다고 예전 분석으로 볼 수는 없어 따로 적는다. 예전에 저장한 분석에는 없다(정규식 꼴 규칙도 경로 패턴으로 적혀 있다).
+    /// 그런 분석에 정규식 꼴 규칙이 있으면 초안은 두 뜻으로 견주고 다시 분석하도록 알린다
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub access_rules_regex_marked: bool,
     /// 분석에서 나온 결정 필요 질문(목표 스택, 예약 작업·메일·파일 폴더를 옮길 방법)
     #[serde(default)]
     pub open_questions: Vec<String>,
@@ -231,13 +236,17 @@ pub struct AccessRule {
     pub roles: Vec<String>,
     pub file: String,
     pub line: usize,
-    /// `anyRequest()` 로 정한 나머지 요청 규칙인지(맞는 경로 규칙이 하나도 없을 때만 쓰는 기본값)
+    /// `anyRequest()`(WebFlux 는 `anyExchange()`) 로 정한 나머지 요청 규칙인지(맞는 경로 규칙이 하나도 없을 때만 쓰는 기본값)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub any_request: bool,
     /// 병합에서 앞 원천에 같은 상대 경로의 다른 보안 설정이 있어 따로 가른 규칙이면 그 원천의 차례(2부터). 0 이면 가르지 않음.
     /// 같은 파일·같은 표시의 규칙끼리만 한 보안 설정의 선언 차례로 본다
     #[serde(skip_serializing_if = "is_zero")]
     pub origin: usize,
+    /// 경로 패턴 대신 정규식으로 적은 규칙인지(`regexMatchers`·`regexMatcher(…)`·`RegexRequestMatcher`). 요청 경로 전체가 정규식에 맞는지 본다.
+    /// 예전에 저장한 분석에는 없다(정규식 꼴 규칙도 경로 패턴으로 적혀 있다. `rule_fit` 이 두 뜻으로 견준다)
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regex: bool,
 }
 
 /// 0 인 값은 저장할 때 적지 않는다(예전 분석과 같은 모양)
@@ -372,11 +381,20 @@ static RE_GRADLE_JAVA: LazyLock<Regex> = LazyLock::new(|| {
 static RE_GO_REQUIRE: LazyLock<Regex> = LazyLock::new(|| re(r#"(?m)^\s*(?:require\s+)?([a-z0-9][\w.\-]*\.[a-z]{2,}(?:/[\w.\-]+)+)\s+v[0-9]"#));
 static RE_PKG_NAME: LazyLock<Regex> = LazyLock::new(|| re(r#"^\s*([A-Za-z0-9][A-Za-z0-9_.\-]*)"#));
 
-// Spring Security 경로 규칙: .antMatchers("/api/**").authenticated() · .requestMatchers(HttpMethod.POST, "/x").hasRole("ADMIN")
+// Spring Security 경로 규칙: .antMatchers("/api/**").authenticated() · .requestMatchers(HttpMethod.POST, "/x").hasRole("ADMIN") · WebFlux .pathMatchers(…).
+// regexMatchers 의 값은 정규식이다
 static RE_SEC_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
-    re(r#"(?:antMatchers|requestMatchers|mvcMatchers|regexMatchers|pathMatchers)\(\s*((?:HttpMethod\.[A-Z]+\s*,?\s*)?(?:"[^"]*"\s*,?\s*)*)\)\s*\.\s*(authenticated|permitAll|denyAll|anonymous|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority|access)\s*\(([^)]*)\)"#)
+    re(r#"(antMatchers|requestMatchers|mvcMatchers|regexMatchers|pathMatchers)\(\s*((?:HttpMethod\.[A-Z]+\s*,?\s*)?(?:"[^"]*"\s*,?\s*)*)\)\s*\.\s*(authenticated|permitAll|denyAll|anonymous|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority|access)\s*\(([^)]*)\)"#)
 });
-static RE_SEC_ANY: LazyLock<Regex> = LazyLock::new(|| re(r#"anyRequest\(\)\s*\.\s*(authenticated|permitAll|denyAll|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority)\s*\(([^)]*)\)"#));
+/// 정규식 요청 조건으로 적은 경로 규칙: .requestMatchers(regexMatcher("/api/admin/.*")) · .requestMatchers(RegexRequestMatcher.regexMatcher(HttpMethod.GET, "…")) ·
+/// .requestMatchers(new RegexRequestMatcher("…", "GET"))
+static RE_SEC_REGEX_MATCHER: LazyLock<Regex> = LazyLock::new(|| {
+    re(r#"requestMatchers\(\s*((?:(?:new\s+)?(?:\w+\.)*(?:RegexRequestMatcher|regexMatcher)\s*\((?:"[^"]*"|[^()"]|\(\s*\))*\)\s*,?\s*)+)\)\s*\.\s*(authenticated|permitAll|denyAll|anonymous|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority|access)\s*\(([^)]*)\)"#)
+});
+/// 정규식 요청 조건 하나: 생성자(`RegexRequestMatcher(정규식, 메서드[, 대소문자 무시])`)나 만드는 함수(`regexMatcher([메서드,] 정규식)`)와 그 인자
+static RE_SEC_REGEX_CALL: LazyLock<Regex> = LazyLock::new(|| re(r#"(RegexRequestMatcher|regexMatcher)\s*\(((?:"[^"]*"|[^()"]|\(\s*\))*)\)"#));
+/// 나머지 요청 기본값: .anyRequest().authenticated() · .anyRequest().access("@guard.check(authentication)")(조건부) · WebFlux .anyExchange().permitAll(). 접근 낱말은 경로 규칙과 같다
+static RE_SEC_ANY: LazyLock<Regex> = LazyLock::new(|| re(r#"(?:anyRequest|anyExchange)\(\)\s*\.\s*(authenticated|permitAll|denyAll|anonymous|fullyAuthenticated|hasRole|hasAnyRole|hasAuthority|hasAnyAuthority|access)\s*\(([^)]*)\)"#));
 static RE_LOGIN_PAGE: LazyLock<Regex> = LazyLock::new(|| re(r#"\.loginPage\(\s*"([^"]+)""#));
 static RE_QUOTED: LazyLock<Regex> = LazyLock::new(|| re(r#""([^"]*)""#));
 
@@ -982,7 +1000,10 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
     let mut seen_scr = BTreeSet::new();
     let mut seen_risk = BTreeSet::new();
     let mut all_eps = Vec::new();
+    // 정규식 표시: 규칙이 있는 원천이 모두 표시를 붙여 적었을 때만 합친 결과에도 붙인다(예전에 저장한 원천이 끼면 다시 분석하도록 알린다)
+    let mut regex_marked = true;
     for (source_at, part) in parts.into_iter().enumerate() {
+        regex_marked &= part.access_rules.is_empty() || part.access_rules_regex_marked;
         merged.files_scanned += part.files_scanned;
         for (k, v) in part.languages {
             *merged.languages.entry(k).or_insert(0) += v;
@@ -1062,6 +1083,7 @@ pub fn merge_as_is_reports(parts: Vec<AsIsReport>) -> AsIsReport {
         merge_access_rules(&mut merged.access_rules, rules, source_at);
     }
     merged.access_rules_ordered = true;
+    merged.access_rules_regex_marked = regex_marked;
     split_same_named_jobs(&mut merged.ops_dependencies);
     merged.endpoints = dedup_endpoints(&all_eps);
     merged.frameworks = fw_set.into_iter().collect();
@@ -2089,12 +2111,159 @@ fn rule_candidates(rep: &mut AsIsReport, rel: &str, ext: &str, text: &str) {
     }
 }
 
+/// 보안 규칙을 읽을 Java·Kotlin 글: 글자열·글자 상수 밖의 줄 주석(`//…`)과 덩이 주석(`/* … */`)을 공백으로 바꾼다(주석 처리한 규칙은 살아 있는 규칙이 아니다).
+/// 줄바꿈은 남기고 글 길이도 그대로 두어 규칙의 줄 번호가 바뀌지 않는다. 글자열 안의 `//`·`/*`(`"http://…"`·`"/api/**"`)는 그대로 둔다.
+/// 홑 글자열과 글자 상수(`'"'`)는 `\` 탈출을 읽고 줄 끝을 넘지 않는다. Java 글 덩이(`"""…"""`)는 탈출을 읽고, Kotlin 날 글자열(`"""…"""`)은 탈출이 없다.
+/// Java 덩이 주석은 처음 `*/` 에서 닫히고, Kotlin 덩이 주석은 겹칠 수 있다. Kotlin 글자열 틀(`${…}`) 안은 코드이고, `` `…` `` 로 감싼 이름 안은 이름 글자다.
+/// 줄 끝은 LF·CRLF 와 CR 하나(옛 Mac 줄끝)다. Java 는 유니코드 탈출(`\u000a` 등)을 그 글자 하나로 보고 가른다: 줄 주석은 탈출로 적은
+/// 줄 끝에서도 끝나고, 덩이 주석은 탈출로 적은 `*`·`/` 로도 닫히며, 글자열·글자 상수도 탈출로 적은 따옴표로 열고 닫는다. Kotlin 은 글자열 밖 탈출을 풀지 않으므로 원문 그대로 가른다
+fn blank_comments(text: &str, kotlin: bool) -> String {
+    let raw = text.as_bytes();
+    // 가르는 글자와 글자마다 원문 시작 자리(끝에 글 길이를 덧붙인다). 지우는 것은 원문 자리로 하므로 글 길이·줄 번호가 그대로다
+    let (b, at) = if kotlin { (raw.to_vec(), (0..=raw.len()).collect()) } else { java_units(raw) };
+    let mut out = raw.to_vec();
+    let eol = |n: u8| n == b'\n' || n == b'\r';
+    // 원문의 CR·LF 만 남긴다(탈출로 적은 줄바꿈은 공백이 된다)
+    let mut blank = |from: usize, to: usize| {
+        for x in &mut out[at[from]..at[to]] {
+            if !eol(*x) {
+                *x = b' ';
+            }
+        }
+    };
+    // 지금 글자열 안이면 Some(글 덩이·날 글자열인지)
+    let mut quoted: Option<bool> = None;
+    // 열린 Kotlin 글자열 틀(`${`)마다 (그 틀을 연 글자열이 날 글자열인지, 틀 안에서 연 `{` 수)
+    let mut frames: Vec<(bool, usize)> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(triple) = quoted {
+            i += match c {
+                b'$' if kotlin && b.get(i + 1) == Some(&b'{') => {
+                    frames.push((triple, 0));
+                    quoted = None;
+                    2
+                }
+                b'"' if triple && b[i..].starts_with(b"\"\"\"") => {
+                    quoted = None;
+                    // Kotlin 은 닫는 따옴표 셋 앞의 따옴표도 글이다(`""""a""""` 는 `"a"`)
+                    if kotlin { b[i..].iter().take_while(|&&q| q == b'"').count() } else { 3 }
+                }
+                // 탈출(Kotlin 날 글자열에는 없다). 홑 글자열의 탈출은 줄 끝을 넘지 않는다
+                b'\\' if !(triple && kotlin) && (triple || b.get(i + 1).is_some_and(|&n| !eol(n))) => 2,
+                // 홑 글자열은 한 줄이다(닫지 않은 글자열은 줄 끝에서 끝낸다)
+                b'"' | b'\n' | b'\r' if !triple => {
+                    quoted = None;
+                    1
+                }
+                _ => 1,
+            };
+            continue;
+        }
+        i += match c {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                // 줄 끝 글자까지 지운다: 원문의 줄 끝은 남고, 탈출로 적은 줄 끝은 뒤에 이어지는 규칙을 끊지 않게 공백이 된다
+                let len = b[i..].iter().position(|&n| eol(n)).map_or(b.len() - i, |k| k + 1);
+                blank(i, i + len);
+                len
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                // 닫지 않은 덩이 주석은 글 끝까지다
+                let (mut j, mut depth) = (i + 2, 1usize);
+                while j < b.len() && depth > 0 {
+                    if b[j..].starts_with(b"*/") {
+                        depth -= 1;
+                        j += 2;
+                    } else if kotlin && b[j..].starts_with(b"/*") {
+                        depth += 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                blank(i, j);
+                j - i
+            }
+            b'"' => {
+                let triple = b[i..].starts_with(b"\"\"\"");
+                quoted = Some(triple);
+                if triple { 3 } else { 1 }
+            }
+            // 글자 상수(`'"'`·`'\''`)와 Kotlin 의 `` `…` `` 이름: 같은 따옴표나 줄 끝까지
+            b'\'' | b'`' if c == b'\'' || kotlin => {
+                let mut j = i + 1;
+                while j < b.len() && !eol(b[j]) {
+                    if c == b'\'' && b[j] == b'\\' && b.get(j + 1).is_some_and(|&n| !eol(n)) {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    if b[j - 1] == c {
+                        break;
+                    }
+                }
+                j - i
+            }
+            b'{' => {
+                if let Some(top) = frames.last_mut() {
+                    top.1 += 1;
+                }
+                1
+            }
+            // 글자열 틀을 닫으면 그 틀을 연 글자열로 돌아간다
+            b'}' => {
+                if let Some(top) = frames.last_mut() {
+                    if top.1 > 0 {
+                        top.1 -= 1;
+                    } else {
+                        quoted = Some(top.0);
+                        frames.pop();
+                    }
+                }
+                1
+            }
+            _ => 1,
+        };
+    }
+    // 주석은 ASCII 글자에서 시작해 줄바꿈·`*/`·글 끝에서 끝나므로(탈출도 ASCII 다) 여러 바이트 글자를 가르지 않는다
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Java 원문을 가르는 글자로 나눈다(Java 언어 명세 3.3): 원문 `\` 뒤에 `u` 하나 이상과 16진 4자리가 오면 그 유니코드 탈출 전체가 글자 하나다.
+/// 앞의 `\` 와 짝을 이루는 `\` 는 탈출을 열지 않고(`\\u0022` 는 원문 그대로), 탈출로 만든 글자는 뒤의 원문과 함께 다른 탈출이 되지 않으며,
+/// 16진 4자리가 아니면 원문 글자 그대로다. 짝은 javac 처럼 탈출로 적은 `\` 도 함께 센다. 영문 밖 글자를 만드는 탈출은 가르는 데 쓰지 않는 글자(0x80)로 둔다.
+/// 글자마다 원문 시작 자리를 함께 돌려주고, 끝에 글 길이를 덧붙인다
+fn java_units(raw: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut units = Vec::with_capacity(raw.len());
+    let mut at = Vec::with_capacity(raw.len() + 1);
+    // 바로 앞 글자가 짝을 이루지 않은 `\` 인지, 탈출로 만든 글자인지
+    let (mut lone, mut escaped) = (false, false);
+    let mut i = 0;
+    while i < raw.len() {
+        at.push(i);
+        let (mut unit, mut len) = (raw[i], 1);
+        if unit == b'\\' && (!lone || escaped) {
+            let us = raw[i + 1..].iter().take_while(|&&c| c == b'u').count();
+            let hex = raw.get(i + 1 + us..i + 5 + us).filter(|h| us > 0 && h.iter().all(u8::is_ascii_hexdigit));
+            if let Some(code) = hex.and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u32::from_str_radix(h, 16).ok()) {
+                (unit, len) = (u8::try_from(code).ok().filter(u8::is_ascii).unwrap_or(0x80), 5 + us);
+            }
+        }
+        (lone, escaped) = (unit == b'\\' && !lone, len > 1);
+        units.push(unit);
+        i += len;
+    }
+    at.push(raw.len());
+    (units, at)
+}
+
 /// Spring Security 경로 규칙을 읽는다. Spring 이 실제로 견주는 차례대로 둔다:
-/// 로그인 화면(formLogin().permitAll() 은 맨 앞에 더해진다) → 경로 규칙(선언 차례) → anyRequest()(나머지 요청 기본값)
+/// 로그인 화면(formLogin().permitAll() 은 맨 앞에 더해진다) → 경로 규칙(정규식 규칙을 함께 선언 차례로) → anyRequest()·anyExchange()(나머지 요청 기본값)
 fn security_rules(rep: &mut AsIsReport, rel: &str, text: &str) {
     let mut found: Vec<AccessRule> = Vec::new();
-    let mut push = |pattern: &str, method: &str, access: &str, roles: Vec<String>, line: usize, any_request: bool| {
-        let rule = AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), roles, file: rel.into(), line, any_request, origin: 0 };
+    let mut push = |pattern: &str, method: &str, access: &str, roles: Vec<String>, line: usize, any_request: bool, regex: bool| {
+        let rule = AccessRule { pattern: pattern.into(), method: method.into(), access: access.into(), roles, file: rel.into(), line, any_request, origin: 0, regex };
         // 겹침은 이 파일에서 읽은 규칙과만 견준다(다른 보안 설정 파일의 같은 규칙과 견주면 이 파일의 앞 규칙이 빠진다)
         if pattern.is_empty() || found.iter().any(|r| same_access_rule(r, &rule)) {
             return;
@@ -2111,37 +2280,104 @@ fn security_rules(rep: &mut AsIsReport, rel: &str, text: &str) {
             _ => ("역할 필요", roles),
         }
     };
+    let http_method = |args: &str| -> String { args.find("HttpMethod.").map(|i| args[i + 11..].chars().take_while(|ch| ch.is_ascii_uppercase()).collect()).unwrap_or_default() };
     for m in RE_LOGIN_PAGE.captures_iter(text) {
-        push(&m[1], "", "공개", Vec::new(), line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), false);
+        push(&m[1], "", "공개", Vec::new(), line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), false, false);
     }
+    // 경로 규칙: (글 안 위치, 패턴, 메서드, 접근, 역할, 정규식인지). 두 꼴을 글 안 위치로 섞어 선언 차례를 지킨다
+    type PathRule = (usize, String, String, &'static str, Vec<String>, bool);
+    let mut path_rules: Vec<PathRule> = Vec::new();
     for m in RE_SEC_MATCHER.captures_iter(text) {
-        let args = &m[1];
-        let method: String = args.find("HttpMethod.").map(|i| args[i + 11..].chars().take_while(|ch| ch.is_ascii_uppercase()).collect()).unwrap_or_default();
-        let (access, roles) = access_of(&m[2], &m[3]);
-        let line = line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0));
+        let args = &m[2];
+        let regex = &m[1] == "regexMatchers";
+        let method = http_method(args);
+        let (access, roles) = access_of(&m[3], &m[4]);
+        let at = m.get(0).map(|x| x.start()).unwrap_or(0);
         for q in RE_QUOTED.captures_iter(args) {
-            push(&q[1], &method, access, roles.clone(), line, false);
+            let pattern = if regex { java_unescape(&q[1]) } else { q[1].to_string() };
+            path_rules.push((at, pattern, method.clone(), access, roles.clone(), regex));
         }
+    }
+    for m in RE_SEC_REGEX_MATCHER.captures_iter(text) {
+        let (access, roles) = access_of(&m[2], &m[3]);
+        let at = m.get(0).map(|x| x.start()).unwrap_or(0);
+        for call in RE_SEC_REGEX_CALL.captures_iter(&m[1]) {
+            let args = &call[2];
+            let quoted: Vec<String> = RE_QUOTED.captures_iter(args).map(|q| q[1].to_string()).collect();
+            let Some(raw) = quoted.first() else { continue };
+            let ctor = &call[1] == "RegexRequestMatcher";
+            // 생성자는 둘째 인자가 메서드 글자("GET")이고, 셋째 인자 true 는 대소문자를 가리지 않는다
+            let mut method = http_method(args);
+            if method.is_empty() && ctor {
+                method = quoted.get(1).map(|q| q.to_ascii_uppercase()).filter(|q| matches!(q.as_str(), "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "TRACE")).unwrap_or_default();
+            }
+            let pattern = java_unescape(raw);
+            let pattern = if ctor && args.trim_end().ends_with("true") { format!("(?i){pattern}") } else { pattern };
+            path_rules.push((at, pattern, method, access, roles.clone(), true));
+        }
+    }
+    path_rules.sort_by_key(|r| r.0);
+    for (at, pattern, method, access, roles, regex) in path_rules {
+        push(&pattern, &method, access, roles, line_at(text, at), false, regex);
     }
     for m in RE_SEC_ANY.captures_iter(text) {
         let (access, roles) = access_of(&m[1], &m[2]);
-        push("/**", "", access, roles, line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), true);
+        push("/**", "", access, roles, line_at(text, m.get(0).map(|x| x.start()).unwrap_or(0)), true, false);
     }
     rep.access_rules.extend(found);
 }
 
-/// 같은 보안 설정 파일의 같은 접근 규칙인지(경로·메서드·접근·역할·나머지 요청 표시·원천 표시. 줄 번호는 보지 않는다)
+/// Java·Kotlin 글자열 값의 탈출 글자를 푼다(`"/api/\\d+"` → `/api/\d+`). 정규식 규칙의 값에만 쓴다
+fn java_unescape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\x0C'),
+            Some('b') => out.push('\x08'),
+            Some('u') => {
+                let hex: String = std::iter::from_fn(|| chars.next_if(|h| h.is_ascii_hexdigit())).take(4).collect();
+                match u32::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 4).and_then(char::from_u32) {
+                    Some(ch) => out.push(ch),
+                    None => {
+                        out.push_str("\\u");
+                        out.push_str(&hex);
+                    }
+                }
+            }
+            Some(e @ ('\\' | '"' | '\'' | '$')) => out.push(e),
+            // Java 에 없는 탈출(정규식에 그대로 쓰인 `\d` 등, Kotlin 원문 글자열)은 그대로 둔다
+            Some(e) => {
+                out.push('\\');
+                out.push(e);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// 같은 보안 설정 파일의 같은 접근 규칙인지(경로·메서드·접근·역할·나머지 요청 표시·원천 표시·정규식 표시. 줄 번호는 보지 않는다)
 fn same_access_rule(a: &AccessRule, b: &AccessRule) -> bool {
-    a.file == b.file && a.origin == b.origin && a.pattern == b.pattern && a.method == b.method && a.access == b.access && a.roles == b.roles && a.any_request == b.any_request
+    a.file == b.file && a.origin == b.origin && a.pattern == b.pattern && a.method == b.method && a.access == b.access && a.roles == b.roles && a.any_request == b.any_request && a.regex == b.regex
 }
 
 /// 한 원천의 접근 규칙을 병합 결과에 더한다. 보안 설정(파일·원천 표시)마다 묶어 견준다.
 /// 앞 원천에 같은 상대 경로의 보안 설정이 있으면 규칙이 모두 같을 때(같은 코드를 두 번 넣음)는 더하지 않고, 다르면 원천 표시를 붙여
 /// 다른 보안 설정으로 더한다(한 파일의 선언 차례로 이어 붙이면 원천 차례에 따라 접근이 달라진다). 처음 나온 보안 설정은 그대로 더한다
 fn merge_access_rules(merged: &mut Vec<AccessRule>, rules: Vec<AccessRule>, source_at: usize) {
+    /// 규칙 하나의 내용(경로·메서드·접근·역할·나머지 요청 표시·정규식 표시)
+    type Content<'a> = (&'a str, &'a str, &'a str, &'a [String], bool, bool);
     /// 규칙 차례와 내용(줄 번호·원천 표시는 보지 않는다)
-    fn content<'a>(rules: impl Iterator<Item = &'a AccessRule>) -> Vec<(&'a str, &'a str, &'a str, &'a [String], bool)> {
-        rules.map(|r| (r.pattern.as_str(), r.method.as_str(), r.access.as_str(), r.roles.as_slice(), r.any_request)).collect()
+    fn content<'a>(rules: impl Iterator<Item = &'a AccessRule>) -> Vec<Content<'a>> {
+        rules.map(|r| (r.pattern.as_str(), r.method.as_str(), r.access.as_str(), r.roles.as_slice(), r.any_request, r.regex)).collect()
     }
     // 보안 설정(파일·원천 표시)마다 처음 나온 차례로 묶는다. 한 설정 안의 같은 규칙은 하나로 본다
     let mut groups: Vec<Vec<AccessRule>> = Vec::new();
@@ -2894,7 +3130,7 @@ pub fn analyze_codebase_with(root: &Path, limits: ScanLimits) -> AsIsReport {
     let mut walk = WalkState::default();
     walk_code(root, "", 0, &limits, &mut walk);
     let files = std::mem::take(&mut walk.files);
-    let mut rep = AsIsReport { files_scanned: files.len(), access_rules_ordered: true, ..Default::default() };
+    let mut rep = AsIsReport { files_scanned: files.len(), access_rules_ordered: true, access_rules_regex_marked: true, ..Default::default() };
     let mut c = Collect::default();
     for (rel, full) in &files {
         analyze_file(&mut rep, &mut c, rel, full);
@@ -3178,7 +3414,8 @@ fn analyze_file(rep: &mut AsIsReport, c: &mut Collect, rel: &str, full: &Path) {
 
     // Java·Kotlin: 보안 설정 · 예약 작업 · javax · JPA 엔티티 · MyBatis 애너테이션
     if matches!(ext.as_str(), "java" | "kt") {
-        security_rules(rep, &rel, scan_text);
+        // 보안 규칙은 주석을 공백으로 바꾼 글에서 읽는다(주석 처리한 규칙은 쓰이지 않는다. 줄 번호는 그대로다)
+        security_rules(rep, &rel, &blank_comments(scan_text, ext == "kt"));
         scheduled_jobs(rep, &rel, &all_lines);
         javax_usages(rep, &rel, scan_text);
         if ext == "java" {
@@ -4058,9 +4295,11 @@ pub fn dedup_endpoints(endpoints: &[DiscoveredEndpoint]) -> Vec<DiscoveredEndpoi
         if let Some(&pos) = idx_by_key.get(&key) {
             if let Some(contract) = &ep.contract {
                 if let Some(current) = out[pos].contract.as_mut() {
-                    if current.public.is_none() || contract.public == Some(false) {
+                    // 문서마다 보안 선언이 다르면 더 엄한 선언을 남긴다
+                    if declared_access(contract).is_some_and(|new| declared_access(current).is_none_or(|old| stricter_access(&new, &old))) {
                         current.public = contract.public;
                         current.roles.clone_from(&contract.roles);
+                        current.user_types.clone_from(&contract.user_types);
                     }
                 } else {
                     // 경로 변수의 이름도 같은 문서의 파라미터와 맞춘다.
@@ -4676,45 +4915,1233 @@ fn ant_match(pattern: &str, path: &str) -> bool {
     go(&pp, &ss)
 }
 
+/// 규칙이 이 요청 경로에 맞는지(HTTP 메서드는 따로 본다). 정규식 규칙은 경로 값 자리에 따라 맞기도 하고 아니기도 해 가를 수 없을 때가 있다
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RuleFit {
+    No,
+    Yes,
+    /// 맞는지 가를 수 없음(까닭은 내부 메모에 그대로 적는 말)
+    Unsure(&'static str),
+}
+
+const UNSURE_BY_VALUE: &str = "경로 값에 따라 이 요청에 맞을 수 있음";
+const UNSURE_UNREADABLE: &str = "이 도구가 읽지 못하는 정규식이라 이 요청에 맞는지 알 수 없음";
+const UNSURE_LEGACY: &str = "예전 분석이라 정규식인지 경로 패턴인지 알 수 없음(기존 코드를 다시 분석하면 가릴 수 있음)";
+
+/// 경로 값 자리에 들 수 있는 글자(흔한 경로 변수 글자: 영문·숫자·'-'·'_'). 경로 패턴 규칙이 경로 값을 글자 그대로 보는 것과 맞춰
+/// '.' 같은 글자는 넣지 않는다(확장자 꼴 정규식 `.*\.js` 는 경로 값 자리로 끝나는 API 에 맞지 않는다). 경로 값 자리는 이 글자로 된 빈 값이 아닌 아무 값이다
+const HOLE_CHARS: [(char, char); 5] = [('-', '-'), ('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
+
+/// 규칙이 이 요청 경로에 맞는지. 정규식 표시가 없는 규칙이 정규식에만 쓰는 꼴이면(예전 분석의 `/api/admin/.*`)
+/// 경로 패턴으로도 정규식으로도 견줘 같을 때만 그 결과를 쓰고, 다르면 가를 수 없음으로 본다
+fn rule_fit(r: &AccessRule, path: &str) -> RuleFit {
+    if r.regex {
+        return regex_fit(&r.pattern, path);
+    }
+    let ant = ant_match(&r.pattern, path);
+    if looks_like_regex(&r.pattern) {
+        // 예전 분석은 글자열의 탈출 글자를 풀지 않고 적었다(`/api/\\d+`)
+        return match (ant, regex_fit(&java_unescape(&r.pattern), path)) {
+            (true, RuleFit::Yes) => RuleFit::Yes,
+            (false, RuleFit::No) => RuleFit::No,
+            _ => RuleFit::Unsure(UNSURE_LEGACY),
+        };
+    }
+    if ant { RuleFit::Yes } else { RuleFit::No }
+}
+
+/// 경로 패턴에는 쓰지 않고 정규식에만 쓰는 꼴이 있는지(`{…}` 안의 경로 값 조건은 보지 않는다): `\ ^ $ ( ) | + [ ]`, `*` 뒤가 아닌 `.*`·`.+`
+fn looks_like_regex(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut depth = 0usize;
+    for (i, &c) in chars.iter().enumerate() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => {}
+            '\\' | '^' | '$' | '(' | ')' | '|' | '+' | '[' | ']' => return true,
+            '.' if matches!(chars.get(i + 1), Some('*' | '+')) && (i == 0 || chars[i - 1] != '*') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// 요청 경로의 한 자리: 글자나 경로 값 자리(경로 값 글자로 된 빈 값이 아닌 아무 값)
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PathItem {
+    Char(char),
+    Hole,
+}
+
+/// 경로를 글자와 경로 값 자리(`{id}`·`{id:\d+}`, 칸 머리의 `:id`, `<id>`·`<int:id>`)로 나눈다
+fn path_items(path: &str) -> Vec<PathItem> {
+    let chars: Vec<char> = path.chars().collect();
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let end = match c {
+            '{' => {
+                // 짝이 맞는 닫는 괄호까지(`{id:[0-9]{3}}`)
+                let mut depth = 0usize;
+                chars[i..]
+                    .iter()
+                    .position(|&ch| {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .map(|k| i + k + 1)
+            }
+            '<' => chars[i..].iter().position(|&ch| ch == '>').map(|k| i + k + 1),
+            ':' if i == 0 || chars[i - 1] == '/' => Some(chars[i..].iter().position(|&ch| ch == '/').map_or(chars.len(), |k| i + k)),
+            _ => None,
+        };
+        match end {
+            Some(e) => {
+                out.push(PathItem::Hole);
+                i = e;
+            }
+            None => {
+                out.push(PathItem::Char(c));
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// 정규식 규칙이 경로에 맞는지(Spring 의 정규식 요청 조건은 요청 경로 전체가 정규식에 맞는지 본다. 대소문자를 가린다. `(?i)` 는 가리지 않는다).
+/// 경로 값 자리는 그 정규식이 맞을 수 있는 값으로 본다: 어떤 값을 넣어도 맞으면 맞음, 어떤 값으로도 맞을 수 없으면 안 맞음, 그 밖은 가를 수 없음.
+/// 이 도구가 읽는 꼴은 정규식을 글자 자리 기계로 옮겨 맞지 않는 값이 있는지 정확히 가른다(기계가 너무 크거나 일이 너무 많으면 가를 수 없음).
+/// 읽지 못하는 꼴은 경로 값 자리가 없는 영문 경로만 정규식 엔진으로 견준다. 경로 값 자리가 있으면 엔진에 값 몇 개를 넣어 모두 맞아도 넣어 보지 않은 값
+/// (긴 값·두 글자 조합 등)까지 맞는지 모르므로 맞음으로 보지 않고, 정규식이 반드시 앞에 두는 글자(머리의 플래그는 떼고 본다)가 경로와 어긋날 때만 안 맞음,
+/// 그 밖은 가를 수 없음이다. 소유 수량자가 든 꼴은 엔진이 Java 보다 넓게 맞히고, x 플래그(공백·`#` 주석 무시)를 켜는 꼴은 범위·글자 묶음 안의 공백과 `#` 를
+/// 엔진이 Java 와 달리 읽으므로, 둘 다 경로 값 자리가 없어도 엔진으로 견주지 않고 앞 글자로만 가른다
+fn regex_fit(pattern: &str, path: &str) -> RuleFit {
+    let path = path.split('?').next().unwrap_or(path);
+    let items = path_items(path);
+    let holes = items.contains(&PathItem::Hole);
+    // 영문 밖 글자에서는 뜻을 모르는 꼴(낱말 경계·`\p{L}`·`(?iu)`)은 영문 경로만 견준다
+    if let Some((rx, ascii_only)) = RxParser::read(pattern)
+        && (path.is_ascii() || !ascii_only)
+    {
+        // 맞을 수 있는 값이 있는지는 경로 값 자리를 둔 채로, 어떤 값을 넣어도 맞는지는 맞지 않는 값을 찾아 가른다
+        return if !rx_matches(&rx, &items) {
+            RuleFit::No
+        } else if !holes || rx_missed_values(&rx, &items) == Some(None) {
+            RuleFit::Yes
+        } else {
+            RuleFit::Unsure(UNSURE_BY_VALUE)
+        };
+    }
+    // 영문 밖 글자는 Java 와 \w·대소문자 무시의 뜻이 달라 엔진으로 견주지 않는다
+    if !holes
+        && path.is_ascii()
+        && !has_possessive_quantifier(pattern)
+        && !enables_comments_flag(pattern)
+        && let Ok(rx) = Regex::new(&format!("^(?:{pattern})$"))
+    {
+        return if rx.is_match(path) { RuleFit::Yes } else { RuleFit::No };
+    }
+    let (prefix, ci) = regex_literal_prefix(pattern);
+    if literal_prefix_fits(&prefix, ci, &items) { RuleFit::Unsure(UNSURE_UNREADABLE) } else { RuleFit::No }
+}
+
+/// 글자 묶음·탈출 밖에서 수량자(`*`·`+`·`?`·`{n}`·`{n,}`·`{n,m}`) 바로 뒤에 `+` 가 붙은 소유 수량자(`.*+`·`[^/]++`·`.{1,5}+`)가 있는지.
+/// 소유 수량자는 한번 읽은 글자를 돌려주지 않아 맞는 값이 줄어드는데, 정규식 엔진은 이 꼴을 겹친 되풀이(`(X*)+`)로 읽어 Java 보다 넓게 맞힌다.
+/// 덩이로 된 탈출(`\x{61}`·`\p{L}`·`\Q…\E`)은 한 글자로 본다. x 플래그(공백·`#` 주석 무시)를 켜는 꼴은 소유 수량자와 관계없이
+/// 엔진으로 견주지 않으므로 여기서는 그 뜻을 따로 보지 않는다
+fn has_possessive_quantifier(pattern: &str) -> bool {
+    let s: Vec<char> = pattern.chars().collect();
+    // 글자 묶음 깊이(Java 는 묶음 안에 묶음을 둘 수 있다)
+    let mut class = 0usize;
+    let mut i = 0;
+    while i < s.len() {
+        // 수량자면 그 다음 자리
+        let mut quantifier = None;
+        match s[i] {
+            '\\' => match s.get(i + 1) {
+                // `\Q…\E` 안은 모두 글자다(닫지 않으면 끝까지)
+                Some('Q') => i = (i + 2..s.len()).find(|&k| s[k] == '\\' && s.get(k + 1) == Some(&'E')).map_or(s.len(), |k| k + 1),
+                // `\x{61}`·`\p{L}`·`\P{L}`·`\N{…}` 는 닫는 `}` 까지 한 글자다
+                Some('x' | 'p' | 'P' | 'N') if s.get(i + 2) == Some(&'{') => i = s[i + 3..].iter().position(|&c| c == '}').map_or(i + 1, |k| i + 3 + k),
+                _ => i += 1,
+            },
+            '[' => {
+                class += 1;
+                // 묶음 머리의 `]`(`[]…]`·`[^]…]`)는 글자다
+                if s.get(i + 1) == Some(&'^') {
+                    i += 1;
+                }
+                if s.get(i + 1) == Some(&']') {
+                    i += 1;
+                }
+            }
+            ']' if class > 0 => class -= 1,
+            _ if class > 0 => {}
+            // 묶음을 여는 `(?` 의 `?` 는 수량자가 아니다
+            '(' if s.get(i + 1) == Some(&'?') => i += 1,
+            '*' | '+' | '?' => quantifier = Some(i + 1),
+            // `{n}`·`{n,}`·`{n,m}` 꼴만 수량자다
+            '{' => {
+                let close = i + 1 + s[i + 1..].iter().take_while(|&&c| c != '}').count();
+                let body: String = s[i + 1..close].iter().collect();
+                let digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+                let counted = match body.split_once(',') {
+                    Some((lo, hi)) => digits(lo) && (hi.is_empty() || digits(hi)),
+                    None => digits(&body),
+                };
+                if counted && s.get(close) == Some(&'}') {
+                    quantifier = Some(close + 1);
+                }
+            }
+            _ => {}
+        }
+        match quantifier {
+            Some(next) if s.get(next) == Some(&'+') => return true,
+            Some(next) => i = next,
+            None => i += 1,
+        }
+    }
+    false
+}
+
+/// x 플래그(공백과 `#` 주석을 무시하는 뜻)를 켜는 인라인 플래그가 어디든 있는지: `(?` 바로 뒤 플래그 글자 가운데 `-` 앞에 x 가 있다
+/// (`(?x)`·`(?ix)`·`(?x:…)`·`(?x-i)`·`(?x )`. `(?-x)`·`(?i-x)` 는 끈다). 켠 자리·범위·글자 묶음·탈출 안인지는 보지 않는다.
+/// Java 의 이 뜻은 범위·글자 묶음 안의 공백과 `#` 를 정규식 엔진과 달리 읽으므로, 있으면 엔진 판정을 믿지 않는다
+fn enables_comments_flag(pattern: &str) -> bool {
+    pattern.match_indices("(?").any(|(at, _)| pattern[at + 2..].chars().take_while(|c| c.is_ascii_alphabetic()).any(|c| c == 'x'))
+}
+
+/// 정규식 머리의 `^`·`\A` 와 플래그만 바꾸는 묶음(`(?i)`·`(?x)`·`(?-i)`)을 뗀 나머지와, 그 뒤를 대소문자 무시로 견주는지, 공백·`#` 주석을 무시하는지(x).
+/// 뜻이 바뀌는 플래그(U 등)나, 영문 밖 글자도 대소문자 짝을 짓는 유니코드 대소문자 무시(`(?iu)`)면 None
+fn strip_head_flags(pattern: &str) -> Option<(String, bool, bool)> {
+    let mut p = RxParser::new(pattern);
+    loop {
+        match (p.peek(), p.s.get(p.i + 1), p.s.get(p.i + 2)) {
+            (Some('^'), ..) => p.i += 1,
+            (Some(c), ..) if p.x && rx_space(c) => p.i += 1,
+            (Some('\\'), Some('A'), _) => p.i += 2,
+            (Some('('), Some('?'), Some(&c)) if c.is_ascii_alphabetic() || c == '-' => {
+                let at = p.i;
+                p.i += 2;
+                let flags = p.flags()?;
+                // 묶음 꼴 `(?i:…)` 은 떼지 않는다(앞 글자가 없는 것으로 본다)
+                if p.peek() != Some(')') {
+                    p.i = at;
+                    break;
+                }
+                p.i += 1;
+                (p.ci, p.uc, p.x) = flags;
+            }
+            _ => break,
+        }
+    }
+    (!(p.ci && p.uc)).then(|| (p.s[p.i..].iter().collect(), p.ci, p.x))
+}
+
+/// x 플래그를 켠 곳에서 Java 가 무시하는 공백인지
+fn rx_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ')
+}
+
+/// 정규식이 맞는 값마다 반드시 앞에 두는 글자와, 그 글자를 대소문자 무시로 견주는지(`^/api/admin/.*` → `/api/admin/`, `(?i)/api/.*` → 대소문자 무시 `/api/`).
+/// 머리의 플래그는 떼고 본다. 맨 위에 `|` 가 있거나 읽기 어려우면 빈 값.
+/// x 플래그를 켜는 꼴은 `#` 주석 안의, 글 그대로 묶음(`\Q…\E`)이 든 꼴은 그 안의 괄호·묶음 글자 때문에 맨 위 `|` 를 가릴 수 없어, `|` 가 어디든 있으면 빈 값이다.
+/// 머리에서 x 플래그를 켰으면 공백은 없는 글자로 보고(공백 뒤의 수량자는 그 앞 글자의 수량자다) `#` 주석 바로 앞 글자부터는 읽지 않는다
+fn regex_literal_prefix(pattern: &str) -> (String, bool) {
+    if pattern.contains('|') && (enables_comments_flag(pattern) || pattern.contains("\\Q")) {
+        return (String::new(), false);
+    }
+    let Some((rest, ci, comments)) = strip_head_flags(pattern) else { return (String::new(), false) };
+    let chars: Vec<char> = rest.chars().collect();
+    // 괄호·글자 묶음 밖의 `|`: 가지마다 앞 글자가 다르다
+    let (mut depth, mut class, mut i) = (0i32, false, 0);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            // 겹친 묶음과, 닫는 글자가 아닌 묶음 머리의 `]`(`[]…]`·`[^]…]`)는 읽지 않는다
+            '[' if class || matches!(chars[i + 1..], [']', ..] | ['^', ']', ..]) => return (String::new(), false),
+            '[' => class = true,
+            ']' if class => class = false,
+            '(' if !class => depth += 1,
+            ')' if !class => depth -= 1,
+            '|' if !class && depth == 0 => return (String::new(), false),
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (lit, next) = match chars[i] {
+            '\\' => match chars.get(i + 1) {
+                Some(&e) if !e.is_ascii_alphanumeric() => (e, i + 2),
+                _ => break,
+            },
+            '.' | '[' | ']' | '(' | ')' | '|' | '*' | '+' | '?' | '{' | '}' | '^' | '$' => break,
+            '#' if comments => break,
+            c => (c, i + 1),
+        };
+        let next = next + chars[next..].iter().take_while(|&&c| comments && rx_space(c)).count();
+        match chars.get(next) {
+            // 없어도 되는 글자에서 멈춘다(`+` 는 한 번은 있다)
+            Some('*' | '?' | '{') => break,
+            Some('#') if comments => break,
+            Some('+') => {
+                out.push(lit);
+                break;
+            }
+            _ => {
+                out.push(lit);
+                i = next;
+            }
+        }
+    }
+    (out, ci)
+}
+
+/// 정규식이 반드시 앞에 두는 글자가 경로와 어긋나지 않는지(`ci` 면 영문 대소문자를 가리지 않는다).
+/// 경로 값 자리는 경로 값 글자로 된 아무 값이라, 앞 글자의 그 자리 부분도 경로 값 글자여야 한다
+fn literal_prefix_fits(prefix: &str, ci: bool, items: &[PathItem]) -> bool {
+    let mut p = RxParser { ci, ..RxParser::new("") };
+    let mut seq: Vec<Rx> = prefix.chars().filter_map(|c| p.set(vec![(c, c)], false)).collect();
+    // 앞 글자 뒤는 아무 글자
+    seq.push(Rx::Rep(Box::new(Rx::Set(Vec::new(), true)), 0, None));
+    rx_matches(&Rx::Seq(seq), items)
+}
+
+/// 정규식 조각(경로 값 자리를 둔 경로에 맞을 수 있는지 볼 때만 쓴다)
+#[derive(Debug)]
+enum Rx {
+    /// 글자 하나: 범위 목록과 뒤집기(`[^…]`·`\D`)
+    Set(Vec<(char, char)>, bool),
+    Seq(Vec<Rx>),
+    Alt(Vec<Rx>),
+    /// 되풀이(최소, 최대. 최대가 없으면 끝없이)
+    Rep(Box<Rx>, u32, Option<u32>),
+    Start,
+    End,
+    /// 낱말 경계(`\b` 는 참, `\B` 는 거짓)
+    Bound(bool),
+}
+
+/// Java 정규식의 흔한 꼴(글자·`.`·글자 묶음·\d\w\s·\p{L}·16진 글자 탈출·괄호·`|`·수량자·`^$`·`\A\z\Z`·`\b\B`)과 인라인 플래그(`(?i)`·`(?-i)`·`(?i:…)`)만 읽는다.
+/// Java 처럼 묶음 안에서 바꾼 플래그는 그 묶음이 끝날 때까지 간다. 경로와 관계없는 s·m·d 는 읽고 넘어간다.
+/// 앞뒤 살피기·되짚기·소유 수량자·뜻이 바뀌는 플래그(x·U) 같은 꼴은 읽지 않는다(None)
+struct RxParser {
+    s: Vec<char>,
+    i: usize,
+    depth: usize,
+    /// 지금 켜진 대소문자 무시(i)
+    ci: bool,
+    /// 지금 켜진 유니코드 대소문자(u). 대소문자 무시와 함께면 영문 밖 글자도 대소문자 짝을 짓는다
+    uc: bool,
+    /// 지금 켜진 주석 뜻(x). 머리의 앞 글자를 볼 때만 쓰고, 조각으로는 읽지 않는다
+    x: bool,
+    /// 영문 밖 글자에서는 뜻을 모르는 꼴이 있음: 대소문자 무시와 함께 켠 유니코드 대소문자, `\p{…}`, JDK 판마다 낱말 글자가 다른 낱말 경계(영문 경로에만 쓴다)
+    ascii_only: bool,
+}
+
+impl RxParser {
+    fn new(pattern: &str) -> Self {
+        RxParser { s: pattern.chars().collect(), i: 0, depth: 0, ci: false, uc: false, x: false, ascii_only: false }
+    }
+
+    fn parse(pattern: &str) -> Option<Rx> {
+        Self::read(pattern).map(|(rx, _)| rx)
+    }
+
+    /// 정규식과, 영문 경로에만 쓰는지
+    fn read(pattern: &str) -> Option<(Rx, bool)> {
+        let mut p = RxParser::new(pattern);
+        if p.s.len() > 300 {
+            return None;
+        }
+        let rx = p.alt()?;
+        // 겹친 되풀이가 깊으면 견주는 데 오래 걸려 읽지 않는다
+        (p.i == p.s.len() && rx_rep_depth(&rx) <= 3).then_some((rx, p.ascii_only))
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+
+    fn alt(&mut self) -> Option<Rx> {
+        let mut alts = vec![self.seq()?];
+        while self.peek() == Some('|') {
+            self.i += 1;
+            alts.push(self.seq()?);
+        }
+        Some(if alts.len() == 1 { alts.remove(0) } else { Rx::Alt(alts) })
+    }
+
+    fn seq(&mut self) -> Option<Rx> {
+        let mut items: Vec<Rx> = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == '|' || c == ')' {
+                break;
+            }
+            // 플래그만 바꾸는 묶음은 조각이 없다(뒤에 수량자가 오면 다음 조각으로 읽지 못한다)
+            if let Some(atom) = self.atom()? {
+                items.push(self.quantified(atom)?);
+            }
+        }
+        Some(Rx::Seq(items))
+    }
+
+    /// 조각 하나. 플래그만 바꾸는 묶음(`(?i)`)은 조각이 없다(Some(None))
+    fn atom(&mut self) -> Option<Option<Rx>> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(Some(match c {
+            '(' => {
+                self.depth += 1;
+                if self.depth > 30 {
+                    return None;
+                }
+                // 묶음 안에서 바꾼 플래그는 묶음이 끝나면 되돌린다
+                let saved = (self.ci, self.uc);
+                if self.peek() == Some('?') {
+                    self.i += 1;
+                    match self.peek()? {
+                        ':' => self.i += 1,
+                        // 이름 붙인 묶음 `(?<name>…)`(앞뒤 살피기 `(?<=`·`(?<!` 는 읽지 않는다)
+                        '<' if self.s.get(self.i + 1).is_some_and(|ch| ch.is_ascii_alphabetic()) => {
+                            let close = self.s[self.i..].iter().position(|&ch| ch == '>')?;
+                            self.i += close + 1;
+                        }
+                        // 플래그: `(?i)` 은 둘러싼 묶음이 끝날 때까지, `(?i:…)` 은 이 묶음 안에서만 간다
+                        ch if ch.is_ascii_alphabetic() || ch == '-' => {
+                            (self.ci, self.uc, self.x) = self.flags()?;
+                            if self.x {
+                                return None;
+                            }
+                            let bare = self.peek() == Some(')');
+                            self.i += 1;
+                            if bare {
+                                self.depth -= 1;
+                                return Some(None);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                let inner = self.alt()?;
+                if self.peek() != Some(')') {
+                    return None;
+                }
+                self.i += 1;
+                self.depth -= 1;
+                (self.ci, self.uc) = saved;
+                inner
+            }
+            '[' => self.class()?,
+            '.' => self.set(vec![('\n', '\n'), ('\r', '\r')], true)?,
+            '^' => Rx::Start,
+            '$' => Rx::End,
+            // 경로에는 줄바꿈이 없어 `\Z` 도 `\z`·`$` 와 같다
+            '\\' if matches!(self.peek(), Some('A' | 'z' | 'Z')) => {
+                self.i += 1;
+                if self.s[self.i - 1] == 'A' { Rx::Start } else { Rx::End }
+            }
+            '\\' if matches!(self.peek(), Some('b' | 'B')) => {
+                self.i += 1;
+                self.ascii_only = true;
+                Rx::Bound(self.s[self.i - 1] == 'b')
+            }
+            '\\' => {
+                let (ranges, negated) = self.escape()?;
+                self.set(ranges, negated)?
+            }
+            '*' | '+' | '?' | '{' | '}' | ')' | ']' => return None,
+            c => self.set(vec![(c, c)], false)?,
+        }))
+    }
+
+    /// 플래그 묶음의 플래그(`)`·`:` 앞까지)를 읽어 바뀐 (대소문자 무시, 유니코드 대소문자, 주석 뜻)을 돌려준다.
+    /// 경로와 관계없는 s·m·d 는 읽고 넘어간다. 뜻이 바뀌는 U 와 그 밖의 글자, 빈 플래그(`(?)`·`(?-)`)는 읽지 않는다(None)
+    fn flags(&mut self) -> Option<(bool, bool, bool)> {
+        let (mut ci, mut uc, mut x) = (self.ci, self.uc, self.x);
+        let (mut on, mut empty) = (true, true);
+        loop {
+            match self.peek()? {
+                ')' | ':' if !empty => return Some((ci, uc, x)),
+                '-' if on => {
+                    on = false;
+                    self.i += 1;
+                    continue;
+                }
+                'i' => ci = on,
+                'u' => uc = on,
+                'x' => x = on,
+                's' | 'm' | 'd' => {}
+                _ => return None,
+            }
+            empty = false;
+            self.i += 1;
+        }
+    }
+
+    /// 글자 조각. 대소문자 무시가 켜져 있으면 영문 글자는 대·소문자를 함께 받는다(뒤집은 묶음 `[^a]` 는 둘 다 받지 않는다).
+    /// 유니코드 대소문자도 켜져 있으면 영문 밖 글자가 영문 글자와 짝이 될 수 있어 영문 밖 글자가 든 조각은 읽지 않는다
+    fn set(&mut self, mut ranges: Vec<(char, char)>, negated: bool) -> Option<Rx> {
+        if self.ci {
+            if self.uc {
+                if ranges.iter().any(|&(_, hi)| !hi.is_ascii()) {
+                    return None;
+                }
+                self.ascii_only = true;
+            }
+            let swap = |c: char| if c.is_ascii_lowercase() { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
+            let mut pairs = Vec::new();
+            for &(lo, hi) in &ranges {
+                for (a, z) in [('a', 'z'), ('A', 'Z')] {
+                    let (l, h) = (lo.max(a), hi.min(z));
+                    if l <= h {
+                        pairs.push((swap(l), swap(h)));
+                    }
+                }
+            }
+            ranges.extend(pairs);
+        }
+        Some(Rx::Set(ranges, negated))
+    }
+
+    /// `\` 다음 글자: 글자 묶음(\d·\w·\s, 영문자·숫자의 \p{…} 와 그 뒤집기)이나 글자 하나(`\xhh`·`\x{h…h}`·`\uhhhh` 도).
+    /// 영문·숫자로 된 다른 탈출(\Q·되짚기 등)은 읽지 않는다
+    fn escape(&mut self) -> Option<(Vec<(char, char)>, bool)> {
+        let e = self.peek()?;
+        self.i += 1;
+        let digit = vec![('0', '9')];
+        let word = vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')];
+        let space = vec![('\t', '\r'), (' ', ' ')];
+        Some(match e {
+            'd' => (digit, false),
+            'D' => (digit, true),
+            'w' => (word, false),
+            'W' => (word, true),
+            's' => (space, false),
+            'S' => (space, true),
+            // `\p{L}`·`\pL`: 영문 경로에서는 영문자·숫자다
+            'p' | 'P' => {
+                let len = if self.peek()? == '{' { self.s[self.i..].iter().position(|&c| c == '}')? + 1 } else { 1 };
+                let name: String = self.s[self.i..self.i + len].iter().filter(|c| !matches!(c, '{' | '}')).collect();
+                self.i += len;
+                self.ascii_only = true;
+                let ranges = match name.as_str() {
+                    "L" | "Alpha" => vec![('A', 'Z'), ('a', 'z')],
+                    "N" | "Nd" | "Digit" => digit,
+                    "Alnum" => vec![('0', '9'), ('A', 'Z'), ('a', 'z')],
+                    _ => return None,
+                };
+                (ranges, e == 'P')
+            }
+            't' => (vec![('\t', '\t')], false),
+            'n' => (vec![('\n', '\n')], false),
+            'r' => (vec![('\r', '\r')], false),
+            'f' => (vec![('\x0C', '\x0C')], false),
+            'x' | 'u' => {
+                let c = self.hex_char(if e == 'x' { 2 } else { 4 })?;
+                (vec![(c, c)], false)
+            }
+            c if !c.is_ascii_alphanumeric() => (vec![(c, c)], false),
+            _ => return None,
+        })
+    }
+
+    /// 16진 글자 탈출의 글자(`\x`·`\u` 뒤부터): 16진 `digits` 자리나, `\x` 뒤의 `{h…h}`. 틀린 꼴과 서로게이트 반쪽은 읽지 않는다
+    fn hex_char(&mut self, digits: usize) -> Option<char> {
+        let braced = digits == 2 && self.peek() == Some('{');
+        let from = self.i + usize::from(braced);
+        let len = if braced { self.s[from..].iter().position(|&c| c == '}')? } else { digits };
+        let hex: String = self.s.get(from..from + len)?.iter().collect();
+        self.i = from + len + usize::from(braced);
+        // 부호(`+41`)는 받지 않는다
+        char::from_u32(u32::from_str_radix(&hex, 16).ok().filter(|_| !hex.starts_with('+'))?)
+    }
+
+    /// 글자 묶음 `[…]`(겹친 묶음·`&&` 는 읽지 않는다)
+    fn class(&mut self) -> Option<Rx> {
+        let negated = self.peek() == Some('^');
+        if negated {
+            self.i += 1;
+        }
+        let mut ranges = Vec::new();
+        let mut first = true;
+        loop {
+            let c = self.peek()?;
+            self.i += 1;
+            let lo = match c {
+                ']' if !first => break,
+                '[' | ']' => return None,
+                '&' if self.peek() == Some('&') => return None,
+                '\\' => {
+                    let (mut set, neg) = self.escape()?;
+                    // 뒤집은 탈출(`\S`·`\D`·`\W`)은 나머지 글자의 범위로 바꿔 더한다(영문 글자의 범위가 작은 것부터 있다)
+                    if neg {
+                        let from = std::iter::once('\0').chain(set.iter().map(|&(_, hi)| (hi as u8 + 1) as char));
+                        let to = set.iter().map(|&(lo, _)| (lo as u8 - 1) as char).chain([char::MAX]);
+                        set = from.zip(to).filter(|(lo, hi)| lo <= hi).collect();
+                    }
+                    if set.len() != 1 || set[0].0 != set[0].1 {
+                        ranges.extend(set);
+                        first = false;
+                        continue;
+                    }
+                    set[0].0
+                }
+                c => c,
+            };
+            first = false;
+            // 범위 `a-z`(맨 끝의 `-` 는 글자)
+            if self.peek() == Some('-') && self.s.get(self.i + 1).is_some_and(|&ch| ch != ']') {
+                self.i += 1;
+                let hc = self.peek()?;
+                self.i += 1;
+                let hi = match hc {
+                    '\\' => {
+                        let (set, neg) = self.escape()?;
+                        if neg || set.len() != 1 || set[0].0 != set[0].1 {
+                            return None;
+                        }
+                        set[0].0
+                    }
+                    '[' => return None,
+                    c => c,
+                };
+                if hi < lo {
+                    return None;
+                }
+                ranges.push((lo, hi));
+            } else {
+                ranges.push((lo, lo));
+            }
+        }
+        self.set(ranges, negated)
+    }
+
+    fn quantified(&mut self, atom: Rx) -> Option<Rx> {
+        let (min, max) = match self.peek() {
+            Some('*') => (0, None),
+            Some('+') => (1, None),
+            Some('?') => (0, Some(1)),
+            Some('{') => {
+                let close = self.s[self.i..].iter().position(|&ch| ch == '}')?;
+                let body: String = self.s[self.i + 1..self.i + close].iter().collect();
+                self.i += close;
+                let (lo, hi) = match body.split_once(',') {
+                    Some((a, b)) => (a.parse::<u32>().ok()?, if b.is_empty() { None } else { Some(b.parse::<u32>().ok()?) }),
+                    None => {
+                        let n = body.parse::<u32>().ok()?;
+                        (n, Some(n))
+                    }
+                };
+                if lo > 1000 || hi.is_some_and(|h| h < lo || h > 1000) {
+                    return None;
+                }
+                (lo, hi)
+            }
+            _ => return Some(atom),
+        };
+        self.i += 1;
+        // 게으른 수량자(`*?`)는 맞는 값이 같고, 소유 수량자(`*+`)와 잇달아 붙인 수량자는 읽지 않는다
+        if self.peek() == Some('?') {
+            self.i += 1;
+        }
+        if matches!(self.peek(), Some('*' | '+' | '?' | '{')) {
+            return None;
+        }
+        Some(Rx::Rep(Box::new(atom), min, max))
+    }
+}
+
+/// 낱말 경계가 가르는 낱말 글자(영문·숫자·`_`)인지
+fn rx_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// 되풀이가 겹친 깊이
+fn rx_rep_depth(rx: &Rx) -> usize {
+    match rx {
+        Rx::Rep(x, ..) => 1 + rx_rep_depth(x),
+        Rx::Seq(v) | Rx::Alt(v) => v.iter().map(rx_rep_depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// 경로 자리 묶음에서 정규식 조각을 읽은 뒤의 자리 묶음. 자리 `2*i` 는 i번째 자리 앞, `2*i+1` 은 i번째 경로 값 자리 안(한 글자 이상 읽음.
+/// 더 읽거나 끝낼 수 있다)이다. 경로 값 자리의 글자는 경로 값 글자(영문·숫자·'-'·'_') 가운데 아무 글자다
+fn rx_eval(rx: &Rx, items: &[PathItem], at: &[bool]) -> Vec<bool> {
+    let n = items.len();
+    match rx {
+        Rx::Set(ranges, negated) => {
+            let has = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated;
+            // 경로 값 글자 가운데 받는 글자가 있는지(경로 값 자리를 만날 때만 센다)
+            let mut value_char: Option<bool> = None;
+            let mut out = vec![false; 2 * n + 2];
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    PathItem::Char(c) => out[2 * i + 2] |= at[2 * i] && has(*c),
+                    PathItem::Hole => {
+                        let takes = *value_char.get_or_insert_with(|| HOLE_CHARS.iter().any(|&(lo, hi)| (lo..=hi).any(has)));
+                        out[2 * i + 1] |= takes && (at[2 * i] || at[2 * i + 1]);
+                    }
+                }
+            }
+            // 경로 값 자리 안에서는 그 자리를 끝낼 수 있다
+            for (i, item) in items.iter().enumerate() {
+                if *item == PathItem::Hole && out[2 * i + 1] {
+                    out[2 * i + 2] = true;
+                }
+            }
+            out
+        }
+        Rx::Seq(v) => v.iter().fold(at.to_vec(), |s, x| rx_eval(x, items, &s)),
+        Rx::Alt(v) => v.iter().fold(vec![false; 2 * n + 2], |mut acc, x| {
+            for (a, b) in acc.iter_mut().zip(rx_eval(x, items, at)) {
+                *a |= b;
+            }
+            acc
+        }),
+        Rx::Rep(x, min, max) => {
+            let mut cur = at.to_vec();
+            for _ in 0..*min {
+                let next = rx_eval(x, items, &cur);
+                // 빈 자리 묶음이나 같은 자리 묶음이 되면 남은 되풀이도 같다(경로 값 자리 안은 몇 글자든 읽는다)
+                let settled = next == cur || !next.contains(&true);
+                cur = next;
+                if settled {
+                    break;
+                }
+            }
+            if !cur.contains(&true) {
+                return cur;
+            }
+            // 처음 닿은 자리만 이어 읽는다(먼저 닿은 자리일수록 남은 되풀이 수가 많다)
+            let mut acc = cur.clone();
+            let mut frontier = cur;
+            let mut left = max.map(|m| m - min);
+            while left.is_none_or(|k| k > 0) {
+                let next = rx_eval(x, items, &frontier);
+                let fresh: Vec<bool> = next.iter().zip(&acc).map(|(&a, &b)| a && !b).collect();
+                if !fresh.contains(&true) {
+                    break;
+                }
+                for (a, f) in acc.iter_mut().zip(&fresh) {
+                    *a |= *f;
+                }
+                frontier = fresh;
+                left = left.map(|k| k - 1);
+            }
+            acc
+        }
+        Rx::Start => (0..2 * n + 2).map(|k| k == 0 && at[0]).collect(),
+        Rx::End => (0..2 * n + 2).map(|k| k == 2 * n && at[2 * n]).collect(),
+        // 앞뒤 글자의 낱말 글자 여부가 갈리는 자리(맨 앞의 앞과 맨 끝의 뒤는 낱말 글자가 아니다). 경로 값 자리에 닿으면 값에 따라 갈리므로 맞을 수 있다고 본다
+        Rx::Bound(edge) => {
+            let word = |item: Option<&PathItem>| match item {
+                Some(PathItem::Char(c)) => Some(rx_word_char(*c)),
+                Some(PathItem::Hole) => None,
+                None => Some(false),
+            };
+            let holds = |i: usize| match (word(i.checked_sub(1).and_then(|k| items.get(k))), word(items.get(i))) {
+                (Some(before), Some(after)) => (before != after) == *edge,
+                _ => true,
+            };
+            (0..2 * n + 2).map(|k| at[k] && holds(k / 2)).collect()
+        }
+    }
+}
+
+/// 정규식이 경로 전체에 맞는지. 경로 값 자리가 있으면 거기에 어떤 값(경로 값 글자로 된 빈 값 아닌 값)을 넣어 맞을 수 있는지
+fn rx_matches(rx: &Rx, items: &[PathItem]) -> bool {
+    let mut at = vec![false; 2 * items.len() + 2];
+    at[0] = true;
+    rx_eval(rx, items, &at)[2 * items.len()]
+}
+
+/// 정규식을 옮긴 글자 자리 기계(NFA)의 자리. 경로 값 자리에 어떤 값을 넣어도 맞는지 볼 때만 쓴다
+enum NfaNode<'a> {
+    /// 글자 하나를 읽고 다음 자리로(글자 조각의 범위 목록과 뒤집기)
+    Read(&'a [(char, char)], bool, usize),
+    /// 글자를 읽지 않고 갈 수 있는 자리들
+    Jump(Vec<usize>),
+    /// 맨 앞(`^`)에서만 다음 자리로
+    Start(usize),
+    /// 맨 끝(`$`)에서만 다음 자리로
+    End(usize),
+    /// 낱말 경계인(거짓이면 아닌) 곳에서만 다음 자리로
+    Bound(bool, usize),
+    /// 정규식이 끝까지 맞음
+    Accept,
+}
+
+/// 기계 자리 수, 경로 값 자리 하나를 읽으며 닿는 자리 묶음 수, 글자를 읽어 보는 일의 양(읽을 때마다 기계 자리 수와 묶음 크기를 더한다)의 상한.
+/// 넘으면 가를 수 없음으로 본다(규칙 하나를 API 하나에 견주는 데 오래 걸리지 않게)
+const MAX_NFA_NODES: usize = 4096;
+const MAX_NFA_STATES: usize = 1024;
+const MAX_NFA_WORK: usize = 500_000;
+
+/// 정규식 조각을 기계 자리로 옮긴다(조각이 맞으면 `next` 로 간다). 첫 자리를 돌려주고, 자리가 너무 많으면 None
+fn nfa_build<'a>(rx: &'a Rx, next: usize, nodes: &mut Vec<NfaNode<'a>>) -> Option<usize> {
+    if nodes.len() >= MAX_NFA_NODES {
+        return None;
+    }
+    let node = match rx {
+        Rx::Set(ranges, negated) => NfaNode::Read(ranges, *negated, next),
+        Rx::Seq(v) => return v.iter().rev().try_fold(next, |at, x| nfa_build(x, at, nodes)),
+        Rx::Alt(v) => NfaNode::Jump(v.iter().map(|x| nfa_build(x, next, nodes)).collect::<Option<_>>()?),
+        Rx::Rep(x, min, max) => {
+            // 최소 횟수 뒤는 끝없이 되풀이하면 고리, 최대가 있으면 남은 횟수만큼 하나씩 건너뛸 수 있는 조각
+            let mut at = match max {
+                None => {
+                    nodes.push(NfaNode::Jump(Vec::new()));
+                    let back = nodes.len() - 1;
+                    let body = nfa_build(x, back, nodes)?;
+                    nodes[back] = NfaNode::Jump(vec![body, next]);
+                    back
+                }
+                Some(m) => {
+                    let mut at = next;
+                    for _ in *min..*m {
+                        let body = nfa_build(x, at, nodes)?;
+                        nodes.push(NfaNode::Jump(vec![body, next]));
+                        at = nodes.len() - 1;
+                    }
+                    at
+                }
+            };
+            for _ in 0..*min {
+                at = nfa_build(x, at, nodes)?;
+            }
+            return Some(at);
+        }
+        Rx::Start => NfaNode::Start(next),
+        Rx::End => NfaNode::End(next),
+        Rx::Bound(edge) => NfaNode::Bound(*edge, next),
+    };
+    nodes.push(node);
+    Some(nodes.len() - 1)
+}
+
+/// 자리 묶음과, 바로 앞에 읽은 글자가 낱말 글자인지(맨 앞이면 None. 낱말 경계가 없는 기계에서는 가르지 않고 거짓으로 둔다)
+type NfaState = (Vec<usize>, Option<bool>);
+
+/// 글자를 읽지 않고 갈 수 있는 자리까지 넓힌 자리 묶음(글자를 읽는 자리, 맨 끝이나 낱말 경계를 기다리는 자리, 끝 자리만 남긴다). `^` 는 맨 앞(`start`)에서만,
+/// `$` 는 맨 끝(`end`)에서만, 낱말 경계는 바로 뒤도 알아 앞뒤 글자의 낱말 글자 여부가 갈리는지(`edge`) 정했을 때만 지난다
+fn nfa_close(nodes: &[NfaNode], from: impl IntoIterator<Item = usize>, start: bool, end: bool, edge: Option<bool>) -> Vec<usize> {
+    let mut seen = vec![false; nodes.len()];
+    let mut todo: Vec<usize> = from.into_iter().collect();
+    let mut out = Vec::new();
+    while let Some(k) = todo.pop() {
+        if std::mem::replace(&mut seen[k], true) {
+            continue;
+        }
+        match &nodes[k] {
+            NfaNode::Jump(v) => todo.extend(v),
+            NfaNode::Start(n) if start => todo.push(*n),
+            NfaNode::End(n) if end => todo.push(*n),
+            NfaNode::Bound(want, n) if edge == Some(*want) => todo.push(*n),
+            NfaNode::Start(_) => {}
+            NfaNode::Read(..) | NfaNode::End(_) | NfaNode::Bound(..) | NfaNode::Accept => out.push(k),
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 자리 묶음에서 글자 하나(`word` 는 낱말 글자인지)를 읽은 뒤의 자리 묶음(읽은 뒤는 맨 앞이 아니다. 맨 끝인지는 다 읽은 뒤에 따로 본다)
+fn nfa_step(nodes: &[NfaNode], (state, before): &NfaState, c: char, word: bool) -> NfaState {
+    let read = |state: &[usize]| -> Vec<usize> {
+        let takes = |ranges: &[(char, char)], negated: bool| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != negated;
+        state.iter().filter_map(|&k| if let NfaNode::Read(ranges, negated, n) = nodes[k] { takes(ranges, negated).then_some(n) } else { None }).collect()
+    };
+    let next = if state.iter().any(|&k| matches!(nodes[k], NfaNode::Bound(..))) {
+        // 기다리던 낱말 경계는 바로 뒤 글자를 알면 지난다
+        read(&nfa_close(nodes, state.iter().copied(), before.is_none(), false, Some((*before == Some(true)) != word)))
+    } else {
+        read(state)
+    };
+    (nfa_close(nodes, next, false, false, None), Some(word))
+}
+
+/// 경로 값 자리(경로 값 글자로 된 빈 값이 아닌 아무 값. 자리마다 따로)에 넣으면 정규식이 경로 전체에 맞지 않는 값이 있는지 정확히 가른다.
+/// 어떤 값을 넣어도 맞으면 Some(None), 맞지 않는 값이 있으면 Some(Some(경로 값 자리마다 넣을 값)), 기계가 너무 크거나 일이 너무 많으면 None.
+/// 경로 값 자리를 읽으며 닿을 수 있는 자리 묶음을 모두 따라가, 다 읽은 뒤 끝 자리에 닿지 못하는 묶음이 있는지 본다
+fn rx_missed_values(rx: &Rx, items: &[PathItem]) -> Option<Option<Vec<String>>> {
+    let mut nodes = vec![NfaNode::Accept];
+    let start = nfa_build(rx, 0, &mut nodes)?;
+    let bounds = nodes.iter().any(|n| matches!(n, NfaNode::Bound(..)));
+    let word = |c: char| bounds && rx_word_char(c);
+    // 글자 조각마다 받는지와 낱말 글자인지가 같은 경로 값 글자는 기계 안에서 같게 움직이므로 그런 글자 갈래마다 한 글자만 넣어 본다
+    let mut kinds: BTreeMap<Vec<bool>, char> = BTreeMap::new();
+    for c in HOLE_CHARS.iter().flat_map(|&(lo, hi)| lo..=hi) {
+        let takes = nodes
+            .iter()
+            .filter_map(|n| match n {
+                NfaNode::Read(ranges, negated, _) => Some(ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi) != *negated),
+                _ => None,
+            })
+            .chain([word(c)])
+            .collect();
+        kinds.entry(takes).or_insert(c);
+    }
+    // 묶음 하나를 읽어 볼 때마다 일의 양을 센다(상한을 넘으면 거짓)
+    let mut work = 0usize;
+    let mut afford = |(state, _): &NfaState| {
+        work += nodes.len() + state.len();
+        work <= MAX_NFA_WORK
+    };
+    // 지금 닿을 수 있는 자리 묶음마다 그 묶음에 닿게 하는 경로 값(지나온 경로 값 자리마다 하나)
+    let mut states: BTreeMap<NfaState, Vec<String>> = BTreeMap::from([((nfa_close(&nodes, [start], true, false, None), None), Vec::new())]);
+    for item in items {
+        let mut next: BTreeMap<NfaState, Vec<String>> = BTreeMap::new();
+        match *item {
+            PathItem::Char(c) => {
+                for (state, values) in states {
+                    if !afford(&state) {
+                        return None;
+                    }
+                    next.entry(nfa_step(&nodes, &state, c, word(c))).or_insert(values);
+                }
+            }
+            PathItem::Hole => {
+                // 한 글자 이상 읽은 뒤에 닿을 수 있는 자리 묶음 모두(짧은 값부터 찾는다)
+                let mut todo: std::collections::VecDeque<(NfaState, Vec<String>, String)> = states.into_iter().map(|(state, values)| (state, values, String::new())).collect();
+                while let Some((state, values, value)) = todo.pop_front() {
+                    for &c in kinds.values() {
+                        if !afford(&state) {
+                            return None;
+                        }
+                        let reached = nfa_step(&nodes, &state, c, word(c));
+                        if next.contains_key(&reached) {
+                            continue;
+                        }
+                        let value = format!("{value}{c}");
+                        let mut chosen = values.clone();
+                        chosen.push(value.clone());
+                        next.insert(reached.clone(), chosen);
+                        if next.len() > MAX_NFA_STATES {
+                            return None;
+                        }
+                        todo.push_back((reached, values.clone(), value));
+                    }
+                }
+            }
+        }
+        states = next;
+    }
+    // 다 읽은 뒤 끝 자리에 닿지 못하는 묶음의 경로 값(맨 끝의 뒤는 낱말 글자가 아니다)
+    for (state, values) in states {
+        if !afford(&state) {
+            return None;
+        }
+        let (at, before) = state;
+        if !nfa_close(&nodes, at, before.is_none(), true, Some(before == Some(true))).contains(&0) {
+            return Some(Some(values));
+        }
+    }
+    Some(None)
+}
+
 /// 패턴이 얼마나 구체적인지(와일드카드가 아닌 글자 수). 앞 규칙에 가려진 뒤 규칙을 알아볼 때 쓴다
 fn pattern_weight(pattern: &str) -> usize {
     pattern.split('/').filter(|s| !s.is_empty() && *s != "**" && *s != "*").map(|s| s.chars().filter(|c| *c != '*' && *c != '?').count() + 1).sum()
 }
 
-/// 규칙 `a` 가 `b` 보다 좁은지(경로가 더 구체적이거나, 경로가 같은 정도인데 HTTP 메서드까지 정함)
-fn narrower_rule(a: &AccessRule, b: &AccessRule) -> bool {
-    let (wa, wb) = (pattern_weight(&a.pattern), pattern_weight(&b.pattern));
-    wa > wb || (wa == wb && !a.method.is_empty() && b.method.is_empty())
+/// 정규식 조각을 경로 패턴 꼴로 옮길 때 가지 수와 길이의 상한(넘으면 넓이를 가를 수 없음으로 본다)
+const MAX_RX_FORMS: usize = 64;
+const MAX_RX_FORM_LEN: usize = 512;
+
+/// 조각이 '/' 를 읽을 수 있는지
+fn rx_takes_slash(rx: &Rx) -> bool {
+    match rx {
+        Rx::Set(ranges, negated) => ranges.iter().any(|&(lo, hi)| lo <= '/' && '/' <= hi) != *negated,
+        Rx::Seq(v) | Rx::Alt(v) => v.iter().any(rx_takes_slash),
+        Rx::Rep(x, _, max) => *max != Some(0) && rx_takes_slash(x),
+        Rx::Start | Rx::End | Rx::Bound(_) => false,
+    }
 }
 
-/// 이 요청에 규칙 `a` 를 `b` 보다 앞세우는지: 경로 규칙(나머지 요청 기본값보다) → 더 좁은 규칙 → 넓이가 같으면 더 엄한 접근
-/// (거부 → 역할 필요 → 조건부 → 인증 필요 → 공개), 그다음 역할·파일·원천 표시·줄 차례. 보안 설정이 읽힌 차례와 관계없이 같은 규칙을 고른다
-fn preferred_rule(a: &AccessRule, b: &AccessRule) -> bool {
-    let rank = |r: &AccessRule| match r.access.as_str() {
+/// 글자 조각이 받는 글자가 하나뿐이면 그 글자(대소문자 무시로 받는 영문 글자 하나도 그 글자로 본다)
+fn rx_one_char(ranges: &[(char, char)], negated: bool) -> Option<char> {
+    if negated {
+        return None;
+    }
+    let mut chars: Vec<char> = Vec::new();
+    for &(lo, hi) in ranges {
+        if hi as u32 - lo as u32 > 1 {
+            return None;
+        }
+        for c in lo..=hi {
+            if !chars.contains(&c) {
+                chars.push(c);
+            }
+        }
+    }
+    match chars[..] {
+        [c] => Some(c),
+        [a, b] if a != b && a.eq_ignore_ascii_case(&b) => Some(a.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// 가지마다 이어 붙인다. 와일드카드가 잇달면 하나로 줄인다: 어느 쪽이든 `**` 면 `**`, 둘 다 `*` 면 `*`
+/// (`[0-9]+` 는 한 칸 안의 `*` 다. 넓이는 같고, 같은 경로를 맡는 규칙을 견줄 때 `**` 와 가린다). 가지가 너무 많거나 길면 None
+fn rx_join_forms(a: &[String], b: &[String]) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for x in a {
+        for y in b {
+            let mut s = x.clone();
+            let mut rest = y.as_str();
+            while let Some(c) = rest.chars().next() {
+                let stars = rest.len() - rest.trim_start_matches('*').len();
+                if stars == 0 {
+                    s.push(c);
+                    rest = &rest[c.len_utf8()..];
+                    continue;
+                }
+                let tail = s.len() - s.trim_end_matches('*').len();
+                if stars.max(tail) >= 2 {
+                    s.truncate(s.len() - tail);
+                    s.push_str("**");
+                } else if tail == 0 {
+                    s.push('*');
+                }
+                rest = &rest[stars..];
+            }
+            if s.len() > MAX_RX_FORM_LEN {
+                return None;
+            }
+            if !out.contains(&s) {
+                out.push(s);
+                if out.len() > MAX_RX_FORMS {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 정규식 조각을 경로 패턴 꼴로 옮긴 가지들: 글자 하나는 그 글자, 여러 글자를 받는 조각은 `*`, 되풀이는 최소 횟수만큼 옮기고
+/// 더 올 수 있으면 `*`('/' 를 받는 조각이면 `**`)를 붙인다. `|` 는 가지마다, `^`·`$`·낱말 경계는 뺀다. 가지가 너무 많거나 길면 None
+fn rx_ant_forms(rx: &Rx) -> Option<Vec<String>> {
+    match rx {
+        Rx::Set(ranges, negated) => Some(vec![match rx_one_char(ranges, *negated) {
+            // 경로 패턴의 와일드카드 글자가 아닌 글자 하나로 센다
+            Some('*' | '?') => "_".to_string(),
+            Some(c) => c.to_string(),
+            None => "*".to_string(),
+        }]),
+        Rx::Seq(v) => v.iter().try_fold(vec![String::new()], |acc, x| rx_join_forms(&acc, &rx_ant_forms(x)?)),
+        Rx::Alt(v) => {
+            let mut out: Vec<String> = Vec::new();
+            for x in v {
+                for f in rx_ant_forms(x)? {
+                    if !out.contains(&f) {
+                        out.push(f);
+                    }
+                }
+            }
+            (out.len() <= MAX_RX_FORMS).then_some(out)
+        }
+        Rx::Rep(x, min, max) => {
+            let one = rx_ant_forms(x)?;
+            let mut acc = vec![String::new()];
+            for _ in 0..*min {
+                let next = rx_join_forms(&acc, &one)?;
+                // 더 이어 붙여도 같으면(`*`·`**`) 멈춘다
+                if next == acc {
+                    break;
+                }
+                acc = next;
+            }
+            if *max != Some(*min) {
+                acc = rx_join_forms(&acc, &[if rx_takes_slash(x) { "**" } else { "*" }.to_string()])?;
+            }
+            Some(acc)
+        }
+        Rx::Start | Rx::End | Rx::Bound(_) => Some(vec![String::new()]),
+    }
+}
+
+/// 정규식 규칙의 넓이: 경로 패턴 꼴로 옮긴 가지 가운데 가장 넓은(값이 작은) 것을 경로 패턴 규칙과 같은 잣대로 잰다
+/// (`/api/v[0-9]+/admin/.*` 는 `/api/v*/admin/**`, `(/api/admin|/api/ops)/.*` 는 `/api/ops/**`, `(?i)/api/admin/.*` 는 `/api/admin/**`).
+/// 이 도구가 읽지 못하거나 가지가 너무 많으면 가를 수 없음(None)
+fn regex_weight(pattern: &str) -> Option<usize> {
+    rx_ant_forms(&RxParser::parse(pattern)?)?.iter().map(|f| pattern_weight(f)).min()
+}
+
+/// 규칙이 얼마나 구체적인지. 정규식 규칙은 경로 패턴 꼴로 옮겨 잰다(넓이를 가를 수 없으면 None). 정규식 표시가 없는 예전 분석의 규칙은 경로 패턴으로 잰다
+fn rule_weight(r: &AccessRule) -> Option<usize> {
+    if r.regex { regex_weight(&r.pattern) } else { Some(pattern_weight(&r.pattern)) }
+}
+
+/// 규칙 `a` 가 `b` 보다 좁은지(경로가 더 구체적이거나, 경로가 같은 정도인데 HTTP 메서드까지 정함). 넓이를 가를 수 없는 규칙이 끼면 None
+fn narrower_rule(a: &AccessRule, b: &AccessRule) -> Option<bool> {
+    let (wa, wb) = (rule_weight(a)?, rule_weight(b)?);
+    Some(wa > wb || (wa == wb && !a.method.is_empty() && b.method.is_empty()))
+}
+
+/// 규칙이 맡는 경로를 경로 패턴 꼴의 칸 목록으로(정규식은 경로 패턴 꼴로 옮긴 가지마다, 경로 패턴은 그 글 하나). 옮기지 못하는 정규식이면 None.
+/// 빈 칸(끝의 '/')은 빼고, 잇단 `**` 칸은 하나로, 경로 패턴의 경로 값 칸(`{id}`)은 `*` 로, 칸 안의 잇단 `*` 는 하나로 맞춘다.
+/// 정규식의 칸 앞·끝에 붙은 `**`(`.*\.js`·`/admin.*`)는 '/' 를 넘어 앞·뒤 칸까지 받으므로 `**` 칸을 덧붙인다
+fn rule_forms(r: &AccessRule) -> Option<Vec<Vec<String>>> {
+    let forms = if r.regex { rx_ant_forms(&RxParser::parse(&r.pattern)?)? } else { vec![r.pattern.clone()] };
+    let segments = |f: &String| {
+        let mut segs: Vec<String> = Vec::new();
+        for seg in f.split('?').next().unwrap_or(f).split('/').filter(|s| !s.is_empty()) {
+            let mut core = String::new();
+            for c in seg.chars() {
+                if !(c == '*' && core.ends_with('*')) {
+                    core.push(c);
+                }
+            }
+            let spans = r.regex && seg != "**";
+            let parts: Vec<String> = if seg == "**" {
+                vec![seg.to_string()]
+            } else if !r.regex && seg.starts_with('{') && seg.ends_with('}') {
+                vec!["*".to_string()]
+            } else {
+                [(spans && seg.starts_with("**")).then(|| "**".to_string()), Some(core), (spans && seg.ends_with("**")).then(|| "**".to_string())].into_iter().flatten().collect()
+            };
+            for p in parts {
+                if !(p == "**" && segs.last().is_some_and(|l| l == "**")) {
+                    segs.push(p);
+                }
+            }
+        }
+        segs
+    };
+    Some(forms.iter().map(segments).collect())
+}
+
+/// 경로 패턴 꼴 `a` 가 `b` 를 덮는지(`b` 에 맞는 경로는 모두 `a` 에도 맞음): `a` 의 `**` 칸은 `b` 의 칸 여럿(`**` 칸도)을 받고,
+/// 다른 칸은 `b` 의 `**` 가 아닌 한 칸을 받는다(`*` 는 어느 칸이든, 와일드카드가 든 칸은 같은 칸이나 그에 맞는 글자 칸, 글자 칸은 같은 글자 칸)
+fn ant_form_covers(a: &[String], b: &[String]) -> bool {
+    let seg_covers = |x: &str, y: &str| x == "*" || x.eq_ignore_ascii_case(y) || (x.contains('*') && !y.contains('*') && ant_match(x, y));
+    // `**` 는 아무 칸 줄에나 맞으므로 어긋나면 마지막 `**` 자리로만 되돌아가 한 칸 더 받게 한다
+    let (mut i, mut j, mut star) = (0, 0, None);
+    while j < b.len() {
+        if a.get(i).is_some_and(|x| x == "**") {
+            star = Some((i, j));
+            i += 1;
+        } else if a.get(i).is_some_and(|x| b[j] != "**" && seg_covers(x, &b[j])) {
+            i += 1;
+            j += 1;
+        } else if let Some((si, sj)) = star {
+            star = Some((si, sj + 1));
+            (i, j) = (si + 1, sj + 1);
+        } else {
+            return false;
+        }
+    }
+    a[i..].iter().all(|x| x == "**")
+}
+
+/// 뒤 규칙 `s` 가 앞 규칙 `first` 가 맡는 경로 안에 드는지: `s` 의 경로 패턴 꼴 가운데 하나가 `first` 의 꼴에 담기면 Some(그 두 꼴이 같은지).
+/// 정규식과 경로 패턴으로 달리 적은 같은 경로(`/api/admin/.*` 와 `/api/admin/**`)는 Some(true), `/api/admin/**` 뒤의 `/api/admin/*` 는 Some(false).
+/// `first` 가 HTTP 메서드를 정했으면 같은 메서드일 때만 본다(메서드를 정한 앞 규칙 뒤의 메서드 없는 규칙은 다른 메서드에 쓰인다). 넓이를 가를 수 없는 정규식이면 None
+fn path_within(s: &AccessRule, first: &AccessRule) -> Option<bool> {
+    if !first.method.is_empty() && !first.method.eq_ignore_ascii_case(&s.method) {
+        return None;
+    }
+    let (outer, inner) = (rule_forms(first)?, rule_forms(s)?);
+    let mut covered = inner.iter().flat_map(|b| outer.iter().map(move |a| (a, b))).filter(|(a, b)| ant_form_covers(a, b)).peekable();
+    covered.peek()?;
+    Some(covered.any(|(a, b)| ant_form_covers(b, a)))
+}
+
+/// 접근의 엄한 차례(공개 → 인증 필요 → 조건부 → 역할 필요 → 거부)
+fn access_rank(access: &str) -> u8 {
+    match access {
         "공개" => 0,
         "인증 필요" => 1,
         "역할 필요" => 3,
         "거부" => 4,
         _ => 2,
-    };
-    match (a.any_request, b.any_request) {
-        (false, true) => true,
-        (true, false) => false,
-        _ if narrower_rule(a, b) => true,
-        _ if narrower_rule(b, a) => false,
-        _ => rank(a).cmp(&rank(b)).then_with(|| (&b.roles, &b.file, b.origin, b.line, &b.pattern, &b.method).cmp(&(&a.roles, &a.file, a.origin, a.line, &a.pattern, &a.method))).is_gt(),
     }
 }
 
-/// 접근 기준 내부 메모의 표시: 보안 설정끼리 같은 요청에 처음 맞는 규칙의 접근이 어긋남(초안은 가려진 규칙과 따로 센다)
+/// 이 요청에 규칙 `a` 를 `b` 보다 앞세우는지: 경로 규칙(나머지 요청 기본값보다) → 더 좁은 규칙 → 넓이가 같으면 더 엄한 접근
+/// (거부 → 역할 필요 → 조건부 → 인증 필요 → 공개), 그다음 역할·파일·원천 표시·줄 차례. 보안 설정이 읽힌 차례와 관계없이 같은 규칙을 고른다.
+/// `widths` 가 거짓이면(넓이를 가를 수 없는 규칙이 후보에 있음) 모든 후보의 넓이가 같은 것처럼 본다(후보끼리 어느 차례로 견줘도 같은 규칙을 고른다)
+fn preferred_rule(a: &AccessRule, b: &AccessRule, widths: bool) -> bool {
+    let narrower = |x: &AccessRule, y: &AccessRule| if widths { narrower_rule(x, y) == Some(true) } else { !x.method.is_empty() && y.method.is_empty() };
+    match (a.any_request, b.any_request) {
+        (false, true) => true,
+        (true, false) => false,
+        _ if narrower(a, b) => true,
+        _ if narrower(b, a) => false,
+        _ => access_rank(&a.access).cmp(&access_rank(&b.access)).then_with(|| (&b.roles, &b.file, b.origin, b.line, &b.pattern, &b.method, b.regex).cmp(&(&a.roles, &a.file, a.origin, a.line, &a.pattern, &a.method, a.regex))).is_gt(),
+    }
+}
+
+/// 접근 기준 내부 메모의 표시: 보안 설정끼리 같은 요청에 처음 맞는 규칙의 접근이 어긋나거나, 고른 공개 규칙(경로 규칙이나 나머지 요청 기본값)과 달리
+/// 막는 설정에는 이 요청에 맞는 규칙이 없음(초안은 가려진 규칙과 따로 센다)
 const ACCESS_CONFLICT: &str = "보안 설정끼리 이 요청의 접근이 어긋남";
 
-/// 접근 기준 근거에 적는 규칙 한 줄(`GET /api/notices/** 공개 (파일:줄)`). 원천 표시가 있으면 몇 번째 분석 대상인지 덧붙인다
+/// 접근 기준 내부 메모의 표시: 이 요청에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞는 정규식 규칙 등)이 있고, 그 규칙이 맞으면 접근이 달라짐
+const ACCESS_UNSURE: &str = "이 요청에 맞는지 가를 수 없는 규칙이 있음";
+
+/// 접근 기준 내부 메모의 표시: 기존 보안 설정에서 고른 규칙과 OpenAPI 문서의 보안 선언이 다름(공개 여부나 역할)
+const ACCESS_CONTRACT: &str = "OpenAPI 보안 선언이 다름";
+
+/// 접근 기준 내부 메모의 표시: 맞는 보안 규칙이 없는 요청에 OpenAPI 문서가 역할을 적었지만, 문서가 공개로 선언했거나 인증 시작 경로임
+const ACCESS_OPEN_ROLE: &str = "OpenAPI 문서에 역할을 적었지만 로그인 없이 부르는 API 로도 보임";
+
+/// OpenAPI 계약의 보안 선언을 접근과 역할만 있는 규칙 꼴로 옮긴다. 역할을 적은 계약은 보안 선언이 없거나 공개여도(문서 기본값이 `security: []` 인데
+/// API 에 역할을 적은 것 등) 역할 필요로 본다(FEEDEV 가 내보낸 문서의 사용자 유형은 역할이 아니다). 선언이 없으면 None
+fn declared_access(contract: &OpenApiContract) -> Option<AccessRule> {
+    let (access, roles) = match (contract.public, contract.roles.is_empty()) {
+        (_, false) => ("역할 필요", contract.roles.clone()),
+        (Some(true), true) => ("공개", Vec::new()),
+        (Some(false), true) => ("인증 필요", Vec::new()),
+        (None, true) => return None,
+    };
+    Some(AccessRule { access: access.into(), roles, ..Default::default() })
+}
+
+/// 선언과 견줄 역할 이름 모음. `ROLE_` 머리말과 대소문자는 같은 역할을 달리 적은 것으로 본다
+fn role_names(r: &AccessRule) -> BTreeSet<String> {
+    r.roles.iter().map(|n| n.to_ascii_uppercase()).map(|n| n.strip_prefix("ROLE_").map(str::to_string).unwrap_or(n)).collect()
+}
+
+/// `a` 의 접근이 `b` 보다 엄한지. 역할끼리는 `b` 의 역할 가운데 일부만 받으면 더 엄하다(같은 역할도 참이고, 서로 다른 역할은 가를 수 없어 거짓)
+fn stricter_access(a: &AccessRule, b: &AccessRule) -> bool {
+    access_rank(&a.access) > access_rank(&b.access) || (a.access == b.access && role_names(a).is_subset(&role_names(b)))
+}
+
+/// 고른 규칙 `r` 과 OpenAPI 보안 선언 `d` 가 다른지. 로그인만 요구하는 선언은 역할·조건 규칙과 어긋나지 않는다(표준 보안 선언에는 역할을 적지 않는다).
+/// 조건부 규칙과 역할 이름을 읽지 못한 규칙은 선언한 역할과 견줄 수 없어 다르다고 보지 않는다(어느 쪽도 공개가 아니다)
+fn contract_differs(r: &AccessRule, d: &AccessRule) -> bool {
+    match (r.access.as_str(), d.access.as_str()) {
+        ("조건부", "인증 필요" | "역할 필요") | ("역할 필요", "인증 필요") => false,
+        ("역할 필요", "역할 필요") => !r.roles.is_empty() && role_names(r) != role_names(d),
+        (a, b) => a != b,
+    }
+}
+
+/// 접근 기준 근거에 적는 규칙 한 줄(`GET /api/notices/** 공개 (파일:줄)`, 정규식 규칙은 `정규식 /api/admin/.* 역할 필요 (파일:줄)`).
+/// 원천 표시가 있으면 몇 번째 분석 대상인지 덧붙인다
 fn access_rule_at(r: &AccessRule) -> String {
     let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
+    let kind = if r.regex { "정규식 " } else { "" };
     let source = if r.origin > 0 { format!(", {}번째 분석 대상", r.origin) } else { String::new() };
     let at = if r.file.is_empty() { String::new() } else { format!(" ({}:{}{source})", r.file, r.line) };
-    format!("{method}{} {}{at}", r.pattern, r.access)
+    format!("{method}{kind}{} {}{at}", r.pattern, r.access)
+}
+
+/// 메모에 들 규칙을 고르는 차례(파일·원천 표시·줄·경로·메서드·정규식 표시·접근·역할). 보안 설정이 읽힌 차례와 관계없다
+fn rule_order(r: &AccessRule) -> (&str, usize, usize, &str, &str, bool, &str, &[String]) {
+    (&r.file, r.origin, r.line, &r.pattern, &r.method, r.regex, &r.access, &r.roles)
 }
 
 /// 한 API 의 접근 기준
@@ -4735,7 +6162,7 @@ fn is_login_like(path: &str) -> bool {
 }
 
 /// 인증을 시작하는 경로인지(로그인·가입·토큰 발급처럼 인증 전에 닿아야 해서 다른 보안 설정의 나머지 요청 기본값이 맡을 리 없는 경로).
-/// 로그인 꼴 낱말로 끝나도 경로 변수 칸(`{id}`·`:id`·`<id>`)이 있으면 자원 하나에 딸린 업무 API(`/rooms/{id}/join`)라 아니다.
+/// 맞는 접근 규칙이 없을 때 공개로 두는 것도 이 경로뿐이다. 로그인 꼴 낱말로 끝나도 경로 변수 칸(`{id}`·`:id`·`<id>`)이 있으면 자원 하나에 딸린 업무 API(`/rooms/{id}/join`)라 아니다.
 /// join·register·token·refresh 는 업무 동작(`/rooms/join`, `/products/register`, `/push/token`, `/cache/refresh`)에도 쓰므로
 /// 앞 칸이 모두 api·버전이나 계정·인증 낱말일 때(`/api/members/join`, `/oauth/token`)만 인증 시작 경로로 본다
 fn auth_entry_path(path: &str) -> bool {
@@ -4792,75 +6219,140 @@ fn access_rules_in_match_order(as_is: &AsIsReport) -> std::borrow::Cow<'_, [Acce
     if as_is.access_rules_ordered { std::borrow::Cow::Borrowed(&as_is.access_rules) } else { std::borrow::Cow::Owned(legacy_access_order(&as_is.access_rules)) }
 }
 
-/// 분석한 보안 설정(경로별 접근 규칙)과 로그인·가입 같은 경로로만 공개 여부를 정한다. 모르면 인증 필요(`Unknown`).
+/// 분석한 보안 설정(경로별 접근 규칙)과 로그인·가입 같은 인증 시작 경로로만 공개 여부를 정한다. 모르면 인증 필요(`Unknown`).
 /// 보안 설정 파일 하나 안에서는 Spring Security 처럼 선언 차례대로 처음 맞는 규칙을 쓴다(가장 구체적인 규칙이 아니다). anyRequest() 는 맞는 경로 규칙이 없을 때의 기본값이다.
 /// 설정 파일이 여럿이면(설정 묶음끼리는 선언 차례가 없다) 파일마다 고른 규칙 가운데 경로 규칙을, 그 가운데 더 좁은 규칙을, 넓이가 같으면 더 엄한 규칙을 쓴다.
 /// 병합에서 같은 상대 경로의 다른 원천 설정(원천 표시가 다름)은 다른 보안 설정으로 본다.
-/// 세 번째 값: 확인이 필요한지. 처음 맞는 규칙 뒤에 더 좁은데 접근이 다른 규칙이 있거나(기존 설정에서 가려져 닿지 않음),
-/// 보안 설정끼리 이 요청에 처음 맞는 규칙의 접근이 어긋날 때다(어느 설정이 이 요청을 맡는지 모른다). 그때는 공개로 두지 않는다.
-/// 공개 경로 규칙을 고르면 다른 설정의 비공개 나머지 요청 기본값(anyRequest)과도 어긋난 것으로 본다(인증 시작 경로만 뺀다).
-/// 고르지 않은 파일의 가려진 규칙·어긋난 규칙도 보므로 파일·원천 차례와 관계없이 같은 결과다
+/// 세 번째 값: 고른 규칙이 있는데 확인이 필요한지. 처음 맞는 규칙 뒤에 접근이 다른데 더 좁거나 같은 경로를 맡는 규칙(정규식과 경로 패턴으로 달리 적은 같은 경로 등)이
+/// 있거나(기존 설정에서 가려져 닿지 않음), 보안 설정끼리 이 요청에 처음 맞는 규칙의 접근이 어긋나거나(어느 설정이 이 요청을 맡는지 모른다),
+/// 고른 규칙과 접근이 다른 맞는지 가를 수 없는 규칙이 그 설정에서 처음 맞는 규칙보다 먼저 견주거나 맞는 규칙이 없는 설정에 있을 때다. 그때는 공개로 두지 않는다.
+/// 맞을 수 있는 규칙이 가를 수 없는 규칙뿐이면 거짓이고 접근은 `Unknown` 이다(초안은 접근 기준을 찾지 못한 API 로 센다. 그 규칙도 공개인 인증 시작 경로는 공개).
+/// 공개 경로 규칙을 고르면 다른 설정의 비공개 나머지 요청 기본값(anyRequest)과도 어긋난 것으로 본다. 공개 규칙을 고르면(경로 규칙이든 공개인
+/// 나머지 요청 기본값이든) 이 요청에 맞는 규칙이 하나도 없는데 공개가 아닌 규칙은 가진 다른 설정과도 어긋난 것으로 본다
+/// (둘 다 인증 시작 경로만 뺀다. 공개 규칙만 가진 설정과는 견주지 않는다). 어느 설정에도 맞는 규칙이 없으면 인증 시작 경로만 공개로 둔다.
+/// 정규식 규칙은 정규식으로 견준다. 경로 값에 따라 맞는지 가를 수 없는 규칙이 고른 규칙보다 먼저 견주는데 접근이 다르면(맞는 규칙이 없는 설정이면 그대로)
+/// 그 규칙이 맞을 때 접근이 달라지므로 확인 대상으로 두고 공개로 두지 않는다(맞는 규칙이 그것뿐이면 인증 필요로 둔다).
+/// 정규식 규칙의 넓이는 경로 패턴 꼴로 옮겨 잰다. 넓이를 가를 수 없으면 고른 규칙이 공개일 때만 뒤의 접근이 다른 규칙을 가려진 규칙으로 보고,
+/// 설정끼리 고를 때는 넓이가 같은 것처럼 본다. 고르지 않은 파일의 가려진 규칙·어긋난 규칙도 보므로 파일·원천 차례와 관계없이 같은 결과다
 fn decide_access(rules: &[AccessRule], method: &str, path: &str) -> (ApiAccess, String, bool) {
     decide_access_with_contract(rules, method, path, None)
 }
 
+/// `decide_access` 에 OpenAPI 보안 선언을 함께 본다. 고른 규칙과 선언이 다르면(`contract_differs`) 더 엄한 쪽으로 두고 확인 대상으로 남긴다.
+/// 역할이 서로 달라 어느 쪽이 더 엄한지 가를 수 없으면 규칙을 따른다. 다른 확인 까닭도 있으면 함께 적고, 공개 규칙은 조건부로 바꾼 뒤 견준다.
+/// 맞는 규칙이 없으면 선언을 따르되, 이 요청에 맞는지 가를 수 없는 규칙이 맞을 때 접근이 달라지면 확인 대상으로 남기고 공개 선언은 조건부로 둔다.
+/// 공개로 선언했거나 보안 선언이 없는 인증 시작 경로인데 역할을 적은 문서는 그 역할로 두고 확인 대상으로 남긴다
 fn decide_access_with_contract(rules: &[AccessRule], method: &str, path: &str, contract: Option<&OpenApiContract>) -> (ApiAccess, String, bool) {
-    let fits = |r: &AccessRule| (r.method.is_empty() || r.method.eq_ignore_ascii_case(method)) && ant_match(&r.pattern, path);
+    // 규칙마다 이 요청에 맞는지(정규식 규칙은 경로 값에 따라 맞는지 가를 수 없기도 하다)
+    let fit: Vec<RuleFit> = rules.iter().map(|r| if r.method.is_empty() || r.method.eq_ignore_ascii_case(method) { rule_fit(r, path) } else { RuleFit::No }).collect();
     let differs = |a: &AccessRule, b: &AccessRule| a.access != b.access || a.roles != b.roles;
+    let access_of = |r: &AccessRule| match r.access.as_str() {
+        "공개" => ApiAccess::Public,
+        "인증 필요" => ApiAccess::Auth,
+        "역할 필요" => ApiAccess::Role(r.roles.clone()),
+        "거부" => ApiAccess::Deny,
+        _ => ApiAccess::Conditional,
+    };
+    let declared = contract.and_then(declared_access);
+    // 선언과 견주는 메모에 적는 접근(`ADMIN·OPS 역할 필요`)
+    let said = |r: &AccessRule| if r.roles.is_empty() { r.access.clone() } else { format!("{} {}", r.roles.join("·"), r.access) };
+    // 글·메서드·정규식 표시가 같은 규칙(같은 설정이면 예전 병합에서 이어진 두 원천 설정의 규칙으로 보고 어긋난 규칙으로 견준다)
+    let same_text = |a: &AccessRule, b: &AccessRule| a.pattern == b.pattern && a.method == b.method && a.regex == b.regex;
     let mut configs: Vec<(&str, usize)> = Vec::new();
     for r in rules {
         if !configs.contains(&(r.file.as_str(), r.origin)) {
             configs.push((r.file.as_str(), r.origin));
         }
     }
-    // 보안 설정마다 (처음 맞는 규칙, 그 뒤에 가려진 더 좁은 규칙)
+    // 보안 설정마다 (처음 맞는 규칙, 그 뒤에 가려진 규칙)
     let mut picks: Vec<(&AccessRule, Option<&AccessRule>)> = Vec::new();
     // 이 요청을 맡을 수 있는 규칙: 보안 설정마다 처음 맞는 규칙과, 같은 설정에서 경로·메서드까지 같은데 접근이 다른 뒤 규칙
     // (원천 표시가 없던 예전 병합은 같은 상대 경로의 두 원천 설정이 한 파일처럼 이어져 있다)
     let mut cands: Vec<&AccessRule> = Vec::new();
+    // 이 요청에 맞는지 가를 수 없는 경로 규칙과 그 까닭: 처음 맞는 규칙보다 먼저 견주는데 접근이 다르거나, 그 설정에 맞는 규칙이 없을 때(맞으면 접근이 달라진다)
+    let mut doubts: Vec<(&AccessRule, &'static str)> = Vec::new();
     for (file, origin) in configs {
-        let in_config = |r: &AccessRule| r.file == file && r.origin == origin;
-        let matched: Vec<&AccessRule> = rules.iter().filter(|r| in_config(r) && !r.any_request && fits(r)).collect();
-        let pool = if matched.is_empty() { rules.iter().filter(|r| in_config(r) && r.any_request && fits(r)).collect() } else { matched };
-        let Some(&first) = pool.first() else { continue };
-        let hidden = pool.iter().skip(1).copied().find(|s| differs(s, first) && narrower_rule(s, first));
+        let in_config: Vec<usize> = (0..rules.len()).filter(|&i| rules[i].file == file && rules[i].origin == origin).collect();
+        let unsure = |i: usize| match fit[i] {
+            RuleFit::Unsure(why) if !rules[i].any_request => Some(why),
+            _ => None,
+        };
+        let matched: Vec<usize> = in_config.iter().copied().filter(|&i| !rules[i].any_request && fit[i] == RuleFit::Yes).collect();
+        let pool: Vec<usize> = if matched.is_empty() { in_config.iter().copied().filter(|&i| rules[i].any_request && fit[i] == RuleFit::Yes).collect() } else { matched };
+        let Some(&f) = pool.first() else {
+            doubts.extend(in_config.iter().filter_map(|&i| unsure(i).map(|why| (&rules[i], why))));
+            continue;
+        };
+        let first = &rules[f];
+        // 먼저 견주는 경로 규칙: 고른 규칙이 경로 규칙이면 그 앞에 적은 것, 나머지 요청 기본값이면 모두
+        let before = |i: usize| first.any_request || i < f;
+        // 가를 수 없는 규칙이 맞으면 이 설정은 그 규칙으로 맡는다. 고른 규칙이 경로 규칙이면 접근이 다를 때만 달라지고,
+        // 나머지 요청 기본값이면 접근이 같아도 다른 설정과 견주는 층(경로 규칙)이 바뀐다
+        doubts.extend(in_config.iter().filter_map(|&i| unsure(i).filter(|_| before(i) && (first.any_request || differs(&rules[i], first))).map(|why| (&rules[i], why))));
+        // 가려진 규칙: 같은 층에서 맞는 뒤 규칙과, 고른 경로 규칙 뒤에 적은 가를 수 없는 경로 규칙(맞는 값이어도 앞 규칙이 먼저 맞는다) 가운데
+        // 접근이 다르고 더 좁거나, 고른 규칙이 맡는 경로 안에 드는 것(넓이가 같아도 앞 규칙이 먼저 맞아 쓰이지 않는다. 고른 규칙의 접근과 관계없다).
+        // 넓이를 가를 수 없는 정규식 규칙이 끼면 공개로 열지 않는 쪽으로 정한다: 고른 규칙이 공개일 때만 가려진 규칙으로 본다.
+        // 글이 같은 규칙은 아래에서 어긋난 규칙으로 견주므로 가려진 규칙으로는 보지 않는다(메모가 겹치지 않게)
+        let hidden = in_config
+            .iter()
+            .copied()
+            .filter(|&i| i > f && (pool.contains(&i) || (!before(i) && unsure(i).is_some())))
+            .map(|i| &rules[i])
+            .find(|s| differs(s, first) && !same_text(s, first) && (narrower_rule(s, first).unwrap_or(first.access == "공개") || path_within(s, first).is_some()));
         picks.push((first, hidden));
         cands.push(first);
-        cands.extend(pool.iter().skip(1).copied().filter(|s| differs(s, first) && s.pattern == first.pattern && s.method == first.method));
+        cands.extend(pool.iter().skip(1).map(|&i| &rules[i]).filter(|s| differs(s, first) && same_text(s, first)));
     }
-    if let Some(r) = cands.iter().copied().reduce(|b, c| if preferred_rule(c, b) { c } else { b }) {
-        let access = match r.access.as_str() {
-            "공개" => ApiAccess::Public,
-            "인증 필요" => ApiAccess::Auth,
-            "역할 필요" => ApiAccess::Role(r.roles.clone()),
-            "거부" => ApiAccess::Deny,
-            _ => ApiAccess::Conditional,
-        };
+    // 메모에 드는 가를 수 없는 규칙: 맞으면 접근이 달라지는 것(`changes`) 가운데 파일·원천·줄 차례로 처음인 것
+    let doubt_for = |changes: &dyn Fn(&AccessRule) -> bool| doubts.iter().copied().filter(|(d, _)| changes(d)).min_by(|a, b| rule_order(a.0).cmp(&rule_order(b.0)));
+    // 넓이를 가를 수 없는 규칙이 후보에 있으면 후보 모두를 넓이가 같은 것처럼 견준다(더 엄한 접근을 앞세운다)
+    let widths = cands.iter().all(|c| rule_weight(c).is_some());
+    if let Some(r) = cands.iter().copied().reduce(|b, c| if preferred_rule(c, b, widths) { c } else { b }) {
         // 어긋난 규칙: 같은 층(경로 규칙끼리, 나머지 요청 기본값끼리)에서 접근이나 역할이 다른 후보. 고른 규칙이 공개 경로 규칙이면
         // 다른 설정이 이 요청에 처음 맞는 비공개 나머지 요청 기본값과도 견준다(그 설정이 이 요청을 맡으면 공개가 아니다).
         // 인증 시작 경로(로그인·가입·토큰 발급)는 다른 설정의 기본값이 맡을 리 없으므로 견주지 않는다. 로그인 꼴 낱말로 끝나는 업무 API 는 견준다
-        let same_layer = cands.iter().copied().filter(|c| c.any_request == r.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b) { c } else { b });
+        let same_layer = cands.iter().copied().filter(|c| c.any_request == r.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b, widths) { c } else { b });
         let open_path = r.access == "공개" && !r.any_request && !auth_entry_path(path);
-        let other = same_layer.or_else(|| if open_path { cands.iter().copied().filter(|c| c.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b) { c } else { b }) } else { None });
+        let other = same_layer.or_else(|| if open_path { cands.iter().copied().filter(|c| c.any_request && differs(c, r)).reduce(|b, c| if preferred_rule(c, b, widths) { c } else { b }) } else { None });
+        // 맞는 규칙이 없는 다른 보안 설정: 고른 규칙이 공개면(경로 규칙이든 anyRequest().permitAll()·anonymous() 같은 나머지 요청 기본값이든),
+        // 이 요청에 맞는 규칙이 하나도 없는데 공개가 아닌 규칙은 가진(무언가를 막는) 설정과도 견준다.
+        // 그 설정이 이 요청을 맡으면 접근을 알 수 없다(authorizeRequests 는 맞는 규칙이 없으면 통과시키고 authorizeHttpRequests 는 거부한다).
+        // 인증 시작 경로와, 공개 규칙만 가진 설정(정적 자원만 여는 설정 등)과는 견주지 않는다. 메모에는 파일·원천·줄 차례로 처음인 막는 규칙을 든다
+        let silent = if r.access == "공개" && !auth_entry_path(path) && other.is_none() {
+            rules
+                .iter()
+                .filter(|b| b.access != "공개" && !picks.iter().any(|(first, _)| first.file == b.file && first.origin == b.origin))
+                .min_by(|a, b| rule_order(a).cmp(&rule_order(b)))
+        } else {
+            None
+        };
         // 가려진 규칙: 고른 규칙의 설정 것, 없으면 다른 보안 설정 것(그 설정이 이 요청을 맡으면 먼저 맞는 규칙이 쓰인다)
         let shadow = picks.iter().find(|(first, _)| std::ptr::eq(*first, r)).and_then(|&(first, h)| h.map(|s| (first, s))).or_else(|| {
-            picks.iter().filter_map(|&(first, h)| h.map(|s| (first, s))).min_by(|a, b| (&a.1.file, a.1.origin, a.1.line, &a.1.pattern).cmp(&(&b.1.file, b.1.origin, b.1.line, &b.1.pattern)))
+            picks.iter().filter_map(|&(first, h)| h.map(|s| (first, s))).min_by(|a, b| rule_order(a.1).cmp(&rule_order(b.1)))
         });
-        if other.is_none() && shadow.is_none() {
-            if let Some(public) = contract.and_then(|c| c.public)
-                && public != (access == ApiAccess::Public)
-            {
-                let restricted = if public { access } else { ApiAccess::Auth };
-                return (restricted, format!("접근 기준 확인 필요: 기존 보안 설정 {}과 OpenAPI 보안 선언이 다름", access_rule_at(r)), true);
-            }
-            return (access, format!("접근 기준: 기존 보안 설정 {}", access_rule_at(r)), false);
+        // 맞는지 가를 수 없는 규칙: 그 규칙이 맞으면 고른 규칙과 접근이 달라진다(경로 값에 따라 맞는 정규식 규칙 등)
+        let doubt = doubt_for(&|d| differs(d, r));
+        let doubted = other.is_some() || silent.is_some() || shadow.is_some() || doubt.is_some();
+        let gap = declared.as_ref().filter(|d| contract_differs(r, d));
+        if !doubted && gap.is_none() {
+            return (access_of(r), format!("접근 기준: 기존 보안 설정 {}", access_rule_at(r)), false);
         }
-        let public = access == ApiAccess::Public;
-        let access = if public { ApiAccess::Conditional } else { access };
+        // 고른 규칙의 접근(공개 규칙에 다른 확인 까닭이 있으면 조건부)과, 그보다 엄하면 따르는 선언
+        let public = r.access == "공개";
+        let base = AccessRule { access: if public && doubted { "조건부".into() } else { r.access.clone() }, roles: r.roles.clone(), ..Default::default() };
+        let stricter = gap.filter(|d| stricter_access(d, &base));
         let mut why: Vec<String> = Vec::new();
         if let Some(o) = other {
             let fallback = if o.any_request && !r.any_request { "나머지 요청 기본값 " } else { "" };
             why.push(format!("{ACCESS_CONFLICT}. 기존 보안 설정 {}을 기준으로 두되, 다른 보안 설정은 {fallback}{}을 씀", access_rule_at(r), access_rule_at(o)));
+        }
+        if let Some(b) = silent {
+            let fallback = if r.any_request { "나머지 요청 기본값 " } else { "" };
+            why.push(format!(
+                "{ACCESS_CONFLICT}. 기존 보안 설정 {fallback}{}을 기준으로 두되, 다른 보안 설정은 이 요청에 맞는 규칙이 없음. 그 설정은 {} 같은 규칙으로 막으므로 이 요청을 맡으면 접근을 알 수 없음",
+                access_rule_at(r),
+                access_rule_at(b)
+            ));
         }
         if let Some((first, s)) = shadow {
             let lead = if std::ptr::eq(first, r) {
@@ -4868,29 +6360,73 @@ fn decide_access_with_contract(rules: &[AccessRule], method: &str, path: &str, c
             } else {
                 format!("기존 보안 설정 {}을 기준으로 두되, 다른 보안 설정은 먼저 맞는 규칙 {}을 쓰고", access_rule_at(r), access_rule_at(first))
             };
-            why.push(format!("{lead}, 뒤의 더 좁은 규칙 {}은 가려져 쓰이지 않음", access_rule_at(s)));
+            // 가려진 까닭: 같은 경로를 맡는 규칙(두 규칙의 경로 패턴 꼴이 서로 덮음. 경로 값 칸 `{id}` 는 `*` 로 본다), 더 좁은 규칙
+            // (뒤 규칙만 HTTP 메서드를 정해 메서드로만 좁은 것도 든다), 넓이를 가를 수 없는 정규식(고른 규칙이 공개라서 가려진 규칙으로 본 것. 넓이를 모르는 쪽을 밝힌다)
+            let rule = access_rule_at(s);
+            let method_only = !s.method.is_empty() && first.method.is_empty();
+            // 경로만 견준다(앞 규칙만 메서드를 정했으면 뒤 규칙도 이 요청의 메서드로 놓고 본다)
+            let same_path = path_within(&AccessRule { method: first.method.clone(), ..s.clone() }, first) == Some(true);
+            why.push(match (rule_weight(first).is_some(), rule_weight(s).is_some()) {
+                (true, true) if !method_only && same_path => format!("{lead}, 뒤의 같은 경로 규칙 {rule}은 가려져 쓰이지 않음"),
+                (true, true) => format!("{lead}, 뒤의 더 좁은 규칙 {rule}은 가려져 쓰이지 않음"),
+                (true, false) => format!("{lead}, 뒤의 규칙 {rule}은 더 좁은지 가를 수 없는 정규식이고 가려져 쓰이지 않음"),
+                (false, true) => format!("{lead}, 뒤의 규칙 {rule}은 가려져 쓰이지 않음(먼저 맞는 규칙이 넓이를 가를 수 없는 정규식이라 뒤의 규칙이 더 좁은지 알 수 없음)"),
+                (false, false) => format!("{lead}, 뒤의 규칙 {rule}은 가려져 쓰이지 않음(두 규칙 모두 넓이를 가를 수 없는 정규식이라 뒤의 규칙이 더 좁은지 알 수 없음)"),
+            });
         }
-        let tail = match (public, other.is_some()) {
-            (false, _) => "",
-            (true, true) => ". 어느 보안 설정이 이 요청을 맡는지 몰라 공개로 두지 않음",
-            (true, false) => ". 가려진 규칙과 어긋나 공개로 두지 않음",
-        };
-        return (access, format!("접근 기준 확인 필요: {}{tail}", why.join(". ")), true);
+        if let Some((d, reason)) = doubt {
+            why.push(format!("{ACCESS_UNSURE}. 기존 보안 설정 {}을 기준으로 두되, {}은 {reason}", access_rule_at(r), access_rule_at(d)));
+        }
+        if public && doubted {
+            why.push(match (other.is_some() || silent.is_some(), shadow.is_some()) {
+                (true, _) => "어느 보안 설정이 이 요청을 맡는지 몰라 공개로 두지 않음".into(),
+                (false, true) => "가려진 규칙과 어긋나 공개로 두지 않음".into(),
+                (false, false) => "그 규칙이 맞으면 접근이 달라 공개로 두지 않음".into(),
+            });
+        }
+        if let Some(d) = gap {
+            let basis = match stricter {
+                Some(_) => format!("더 엄한 선언을 기준으로 두되, 기존 보안 설정은 {}을 씀", access_rule_at(r)),
+                None if public => "선언대로도 공개로도 두지 않고, 정할 때까지 조건부로 둠".into(),
+                None => format!("기존 보안 설정 {}을 기준으로 둠", access_rule_at(r)),
+            };
+            why.push(format!("{ACCESS_CONTRACT}(설정은 {}, 선언은 {}). {basis}", said(r), said(d)));
+        }
+        return (access_of(stricter.unwrap_or(&base)), format!("접근 기준 확인 필요: {}", why.join(". ")), true);
     }
-    if let Some(contract) = contract
-        && let Some(public) = contract.public
-    {
-        let access = if public { ApiAccess::Public } else if contract.roles.is_empty() { ApiAccess::Auth } else { ApiAccess::Role(contract.roles.clone()) };
-        return (access, "접근 기준: OpenAPI 보안 선언".into(), false);
+    // 맞는 규칙이 없으면 OpenAPI 보안 선언을 따른다. 역할을 적은 선언이 로그인 없이 부르는 API 로도 보이면(공개로 선언했거나, 보안 선언이 없는 인증 시작 경로)
+    // 그 역할로 두고 확인 대상으로 둔다. 가를 수 없는 규칙이 맞을 때 선언과 접근이 달라지면 공개로 두지 않고 확인 대상으로 둔다
+    if let Some(declared) = declared {
+        let mut access = access_of(&declared);
+        let mut why: Vec<String> = Vec::new();
+        let public = contract.and_then(|c| c.public);
+        if !declared.roles.is_empty() && public.unwrap_or_else(|| auth_entry_path(path)) {
+            why.push(format!("{ACCESS_OPEN_ROLE}({}). 정할 때까지 {}로 둠", if public.is_some() { "보안 선언은 공개" } else { "로그인·가입 경로" }, said(&declared)));
+        }
+        if let Some((d, reason)) = doubt_for(&|d| d.access != declared.access || role_names(d) != role_names(&declared)) {
+            why.push(format!("{ACCESS_UNSURE}. OpenAPI 보안 선언({})을 기준으로 두되, 기존 보안 설정 {}은 {reason}", said(&declared), access_rule_at(d)));
+            if access == ApiAccess::Public {
+                access = ApiAccess::Conditional;
+                why.push("그 규칙이 맞으면 접근이 달라 공개로 두지 않음".into());
+            }
+        }
+        return if why.is_empty() { (access, "접근 기준: OpenAPI 보안 선언".into(), false) } else { (access, format!("접근 기준 확인 필요: {}", why.join(". ")), true) };
     }
-    if is_login_like(path) || (rules.is_empty() && method.eq_ignore_ascii_case("POST") && path.trim_end_matches('/') == "/api/users") {
+    // 선언도 없으면 인증 시작 경로(로그인·가입·토큰 발급)만 공개로 둔다. 로그인 꼴 낱말로 끝나는 업무 API(`/rooms/:id/join`)는 인증 필요로 두고 확인한다.
+    // 규칙이 하나도 없는 저장소의 가입(`POST /api/users`)은 공개로 둔다
+    let entry = auth_entry_path(path) || (rules.is_empty() && method.eq_ignore_ascii_case("POST") && path.trim_end_matches('/') == "/api/users");
+    // 맞는지 가를 수 없는 규칙만 있으면 공개로 두지 않는다(그 규칙도 공개인 인증 시작 경로는 그대로 공개)
+    if let Some((d, reason)) = doubt_for(&|d| !(entry && d.access == "공개")) {
+        return (ApiAccess::Unknown, format!("접근 기준 확인 필요: {ACCESS_UNSURE}. 기존 보안 설정 {}은 {reason}. 맞지 않으면 이 경로에 맞는 규칙이 없음. 인증 필요로 둠", access_rule_at(d)), false);
+    }
+    if entry {
         return (ApiAccess::Public, "접근 기준: 로그인·가입 경로라 공개로 둠".into(), false);
     }
     let why = if rules.is_empty() { "기존 코드에서 경로별 접근 규칙을 찾지 못함" } else { "기존 보안 설정에 이 경로에 맞는 규칙이 없음" };
     (ApiAccess::Unknown, format!("접근 기준 확인 필요: {why}. 인증 필요로 둠"), false)
 }
 
-/// 동작의 접근 문구. 앞 규칙에 가려진 규칙이 있으면(확인 필요) 그 표시를 붙인다
+/// 동작의 접근 문구. 접근 기준 확인이 필요하면(`hidden`) 그 표시를 붙인다
 fn access_label(access: &ApiAccess, actor: &str, hidden: bool) -> String {
     let check = if hidden { "(접근 기준 확인 필요)" } else { "" };
     match access {
@@ -5089,12 +6625,16 @@ struct BuiltItem {
     access_note: String,
     /// 접근 기준을 몰라 인증 필요로 둔 API(확인 질문 대상)
     auth_unknown: bool,
-    /// 기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있거나, 보안 설정끼리 접근이 어긋나는 API(공개로 두지 않고 확인 질문에 넣는다)
+    /// 고른 규칙(보안 설정에서 처음 맞는 규칙)이나 OpenAPI 보안 선언을 기준으로 두었지만 확인이 필요한 API(공개로 두지 않고 확인 질문에 넣는다): 앞 규칙에 가려진
+    /// 규칙(더 좁은 규칙·같은 경로를 맡는 규칙·넓이를 가를 수 없는 정규식)이 있거나, 보안 설정끼리 접근이 어긋나거나, 고른 규칙과 OpenAPI 보안 선언이 다르거나,
+    /// 고른 규칙보다 먼저 견주거나 맞는 규칙이 없는 설정에 있는 이 요청에 맞는지 가를 수 없는 규칙의 접근이 다를 때.
+    /// 맞을 수 있는 규칙이 가를 수 없는 규칙뿐이고 선언도 없으면 여기 들지 않고 `auth_unknown`(접근 기준을 찾지 못한 API)으로 센다
     auth_hidden: bool,
     /// 요구사항 잇기에 대한 내부 메모(`연결 확인 필요` 등)
     link_note: String,
     /// 경로 값의 타입(코드 선언에서 읽음)
     param_types: BTreeMap<String, String>,
+    /// OpenAPI 계약. 선언한 역할은 정한 접근과 어긋나지 않을 때만 남긴다(인터페이스의 허용 역할이 된다)
     contract: Option<OpenApiContract>,
     rq_id: String,
     fn_id: String,
@@ -5125,10 +6665,12 @@ struct BuiltItem {
 }
 
 impl BuiltItem {
-    /// 접근 기준 확인의 까닭: (앞 규칙에 가려진 규칙이 있음, 보안 설정끼리 접근이 어긋남). 둘 다일 수 있다
-    fn access_check_kinds(&self) -> (bool, bool) {
-        let conflict = self.auth_hidden && self.access_note.contains(ACCESS_CONFLICT);
-        (self.auth_hidden && (!conflict || self.access_note.contains("가려져")), conflict)
+    /// 접근 기준 확인의 까닭: [앞 규칙에 가려진 규칙이 있음, 보안 설정끼리 접근이 어긋남, 이 요청에 맞는지 가를 수 없는 규칙이 있음,
+    /// 보안 설정과 OpenAPI 보안 선언이 다름, OpenAPI 문서가 역할을 적었지만 로그인 없이 부르는 API 로도 보임]. 여럿일 수 있다
+    fn access_check_kinds(&self) -> [bool; 5] {
+        let said = |mark: &str| self.auth_hidden && self.access_note.contains(mark);
+        let [conflict, unsure, contract, open_role] = [ACCESS_CONFLICT, ACCESS_UNSURE, ACCESS_CONTRACT, ACCESS_OPEN_ROLE].map(said);
+        [self.auth_hidden && !(conflict || unsure || contract || open_role) || said("가려져"), conflict, unsure, contract, open_role]
     }
 }
 
@@ -5629,12 +7171,14 @@ fn plan_rules(as_is: &AsIsReport, items: &[BuiltItem], book: &mut IdBook) -> Vec
             items: (0..items.len()).filter(|&i| !items[i].is_utility).collect(),
         });
     }
-    // 접근 기준을 몰라 인증 필요로 둔 API, 기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있는 API,
-    // 보안 설정끼리 접근이 어긋나는 API 가 있으면 확인을 묻는 동작 조건을 둔다
-    let unknown: Vec<usize> = (0..items.len()).filter(|&i| items[i].auth_unknown && !items[i].is_utility).collect();
-    let hidden: Vec<usize> = (0..items.len()).filter(|&i| items[i].access_check_kinds().0 && !items[i].is_utility).collect();
-    let conflict: Vec<usize> = (0..items.len()).filter(|&i| items[i].access_check_kinds().1 && !items[i].is_utility).collect();
-    if !unknown.is_empty() || !hidden.is_empty() || !conflict.is_empty() {
+    // 접근 기준을 몰라 인증 필요로 둔 API, 기존 보안 설정에서 앞 규칙에 가려진 규칙(더 좁은 규칙·같은 경로를 맡는 규칙·넓이를 가를 수 없는 정규식)이 있는 API,
+    // 보안 설정끼리 접근이 어긋나는 API, 이 요청에 맞는지 가를 수 없는 규칙이 있는 API, 보안 설정과 OpenAPI 보안 선언이 다른 API,
+    // OpenAPI 문서가 역할을 적었지만 로그인 없이 부르는 API 로도 보이는 API 가 있으면 확인을 묻는 동작 조건을 둔다
+    let asked = |picked: &dyn Fn(&BuiltItem) -> bool| -> Vec<usize> { (0..items.len()).filter(|&i| picked(&items[i]) && !items[i].is_utility).collect() };
+    let unknown = asked(&|it| it.auth_unknown);
+    let [hidden, conflict, unsure, contract, open_role] = [0, 1, 2, 3, 4].map(|kind| asked(&|it| it.access_check_kinds()[kind]));
+    let mut all = [&unknown, &hidden, &conflict, &unsure, &contract, &open_role].into_iter().flatten().copied().collect::<Vec<usize>>();
+    if !all.is_empty() {
         let (mut text, mut ask, mut note) = (Vec::new(), Vec::new(), Vec::new());
         if !unknown.is_empty() {
             let n = unknown.len();
@@ -5644,7 +7188,7 @@ fn plan_rules(as_is: &AsIsReport, items: &[BuiltItem], book: &mut IdBook) -> Vec
         }
         if !hidden.is_empty() {
             let n = hidden.len();
-            text.push(format!("기존 보안 설정에서 앞의 넓은 규칙에 가려져 쓰이지 않는 규칙이 있는 API {n}건은 먼저 맞는 규칙을 기준으로 두되 공개로는 두지 않음"));
+            text.push(format!("기존 보안 설정에서 앞 규칙에 가려져 쓰이지 않는 규칙이 있는 API {n}건은 먼저 맞는 규칙을 기준으로 두되 공개로는 두지 않음"));
             ask.push("가려진 규칙의 뜻대로 접근 기준을 바꿀지 확인 필요".to_string());
             note.push(format!("앞 규칙에 가려진 규칙이 있는 API {n}건: {}", hidden.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
         }
@@ -5654,7 +7198,24 @@ fn plan_rules(as_is: &AsIsReport, items: &[BuiltItem], book: &mut IdBook) -> Vec
             ask.push("어느 보안 설정의 접근 기준을 따를지 확인 필요".to_string());
             note.push(format!("보안 설정끼리 접근이 어긋나는 API {n}건: {}", conflict.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
         }
-        let mut all: Vec<usize> = unknown.iter().chain(hidden.iter()).chain(conflict.iter()).copied().collect();
+        if !unsure.is_empty() {
+            let n = unsure.len();
+            text.push(format!("기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞기도 하는 규칙 등)이 있는 API {n}건은 정할 때까지 공개로는 두지 않음"));
+            ask.push("가를 수 없는 규칙이 그 API 에 맞는지와 맞을 때의 접근 기준을 확인 필요".to_string());
+            note.push(format!("맞는지 가를 수 없는 규칙이 있는 API {n}건: {}", unsure.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
+        }
+        if !contract.is_empty() {
+            let n = contract.len();
+            text.push(format!("기존 보안 설정과 OpenAPI 보안 선언이 다른 API {n}건은 정할 때까지 더 엄하게(가를 수 없으면 기존 보안 설정대로) 두고 공개로는 두지 않음"));
+            ask.push("보안 설정과 OpenAPI 문서 가운데 어느 쪽의 접근 기준을 따를지 확인 필요".to_string());
+            note.push(format!("보안 설정과 OpenAPI 보안 선언이 다른 API {n}건: {}", contract.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
+        }
+        if !open_role.is_empty() {
+            let n = open_role.len();
+            text.push(format!("OpenAPI 문서에 역할이 적혀 있지만 로그인 없이 부르는 API 로도 보이는 API {n}건은 정할 때까지 그 역할이 있는 사용자만 호출할 수 있게 둠"));
+            ask.push("그 API 를 로그인 없이 부를 수 있게(공개) 둘지, 적힌 역할만 부르게 할지 확인 필요".to_string());
+            note.push(format!("역할을 적었지만 로그인 없이 부르는 API 로도 보이는 API {n}건: {}", open_role.iter().take(12).map(|&i| format!("{} {} ({})", items[i].method, items[i].path, items[i].access_note)).collect::<Vec<_>>().join(" · ")));
+        }
         all.sort_unstable();
         all.dedup();
         out.push(RulePlan { id: String::new(), key: String::new(), name: "API 접근 기준 확인".into(), text: text.join(". "), ask: ask.join(". "), note: note.join(" · "), items: all });
@@ -5791,6 +7352,8 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         let contract = ep.and_then(|ep| ep.contract.as_ref());
         let (access, access_note, hidden) = decide_access_with_contract(&access_rules, &method, &path, contract);
         let is_public = access == ApiAccess::Public;
+        // 확인이 필요한 API 는 선언한 역할로 정했을 때만 그 역할을 허용 역할로 옮긴다(보안 설정 쪽을 따랐으면 뺀다)
+        let contract = contract.cloned().map(|c| if hidden && !c.roles.is_empty() && access != ApiAccess::Role(c.roles.clone()) { OpenApiContract { roles: Vec::new(), user_types: Vec::new(), ..c } } else { c });
         let access_text = access_label(&access, &actor, hidden);
         let ends_with_param = path.trim_end_matches('/').rsplit('/').next().is_some_and(|s| s.starts_with(':') || s.starts_with('{'));
         BuiltItem {
@@ -5806,7 +7369,7 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
             auth_hidden: hidden,
             link_note,
             param_types: ep.map(|e| e.param_types.clone()).unwrap_or_default(),
-            contract: contract.cloned(),
+            contract,
             rq_id,
             clean_text,
             short_name,
@@ -5908,16 +7471,33 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
     if unknown_auth > 0 {
         warnings.push(format!("접근 기준을 찾지 못한 API {unknown_auth}건은 로그인한 사용자만 부를 수 있게(인증 필요) 두었습니다. 공개로 둘 API 가 있는지 'API 접근 기준 확인' 조건에서 정하십시오"));
     }
-    let hidden_auth = items.iter().filter(|it| it.access_check_kinds().0 && !it.is_utility).count();
+    let hidden_auth = items.iter().filter(|it| it.access_check_kinds()[0] && !it.is_utility).count();
     if hidden_auth > 0 {
-        warnings.push(format!("기존 보안 설정에서 앞 규칙에 가려진 더 좁은 규칙이 있는 API {hidden_auth}건은 먼저 맞는 규칙(기존 동작)을 기준으로 두되 공개로는 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
+        warnings.push(format!("기존 보안 설정에서 앞 규칙에 가려진 규칙이 있는 API {hidden_auth}건은 먼저 맞는 규칙(기존 동작)을 기준으로 두되 공개로는 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
     }
-    let conflict_auth = items.iter().filter(|it| it.access_check_kinds().1 && !it.is_utility).count();
+    let conflict_auth = items.iter().filter(|it| it.access_check_kinds()[1] && !it.is_utility).count();
     if conflict_auth > 0 {
         warnings.push(format!("기존 보안 설정끼리 접근 기준이 어긋나는 API {conflict_auth}건은 어느 설정을 따를지 알 수 없어 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
     }
-    // 예전에 저장한 분석(규칙 차례 표시 없음)은 차례를 바로잡아 쓰지만, 가를 수 없는 꼴은 공개로 열지 않았으므로 다시 분석하도록 알린다
-    if !as_is.access_rules_ordered && !as_is.access_rules.is_empty() {
+    let unsure_auth = items.iter().filter(|it| it.access_check_kinds()[2] && !it.is_utility).count();
+    if unsure_auth > 0 {
+        warnings.push(format!(
+            "기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞기도 하는 정규식 규칙 등)이 있는 API {unsure_auth}건은 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"
+        ));
+    }
+    let contract_auth = items.iter().filter(|it| it.access_check_kinds()[3] && !it.is_utility).count();
+    if contract_auth > 0 {
+        warnings.push(format!("기존 보안 설정과 OpenAPI 보안 선언이 다른 API {contract_auth}건은 더 엄하게(가를 수 없으면 기존 보안 설정대로) 두고 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"));
+    }
+    let open_role_auth = items.iter().filter(|it| it.access_check_kinds()[4] && !it.is_utility).count();
+    if open_role_auth > 0 {
+        warnings.push(format!("OpenAPI 문서에 역할이 적혀 있지만 로그인 없이 부르는 API 로도 보이는 API {open_role_auth}건은 그 역할이 있는 사용자만 부를 수 있게 두었습니다. 공개로 둘지 'API 접근 기준 확인' 조건에서 정하십시오"));
+    }
+    // 예전에 저장한 분석은 규칙 차례를 바로잡아 쓰고(차례 표시 없음), 정규식 꼴 규칙을 경로 패턴으로도 정규식으로도 견준다(정규식 표시 없음).
+    // 가를 수 없는 꼴은 공개로 열지 않았으므로 다시 분석하도록 알린다(둘 다여도 한 번)
+    let legacy_order = !as_is.access_rules_ordered && !as_is.access_rules.is_empty();
+    let legacy_regex = !as_is.access_rules_regex_marked && as_is.access_rules.iter().any(|r| !r.regex && looks_like_regex(&r.pattern));
+    if legacy_order || legacy_regex {
         warnings.push("예전에 저장한 분석이라 API 접근 기준이 정확하지 않을 수 있습니다. 기존 코드를 다시 분석하십시오".to_string());
     }
 
@@ -6281,8 +7861,8 @@ pub fn synthesize_rebuild_design_with(project_name: &str, as_is: &AsIsReport, ex
         );
         if let Some(doc) = documented {
             let contract = &mut iface["contract"];
-            if !doc.roles.is_empty() && !it.auth_hidden {
-                contract["roles"] = json!(doc.roles);
+            if let Some(allowed) = [&doc.user_types, &doc.roles].into_iter().find(|names| !names.is_empty()) {
+                contract["roles"] = json!(allowed);
             }
             if let Some(required) = doc.request_required {
                 contract["requestRequired"] = json!(required);
@@ -7375,8 +8955,9 @@ fn build_all_rebuild_docs(
         let mut parts: Vec<String> = Vec::new();
         for r in access_rules_in_match_order(as_is).iter() {
             let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
+            let kind = if r.regex { "정규식 " } else { "" };
             let roles = if r.roles.is_empty() { String::new() } else { format!("({})", r.roles.join(", ")) };
-            let label = format!("{method}{} {}{roles}", r.pattern, r.access);
+            let label = format!("{method}{kind}{} {}{roles}", r.pattern, r.access);
             if !parts.contains(&label) {
                 parts.push(label);
             }
@@ -7889,6 +9470,336 @@ paths:
         let (access, _, check) = decide_access_with_contract(&[rule], "GET", "/tasks", Some(&public));
         assert_eq!(access, ApiAccess::Auth);
         assert!(check);
+    }
+
+    /// OpenAPI 계약의 보안 선언(공개 여부와 역할)만 있는 계약
+    fn declaration(public: Option<bool>, roles: &[&str]) -> OpenApiContract {
+        OpenApiContract { public, roles: roles.iter().map(|r| r.to_string()).collect(), ..Default::default() }
+    }
+
+    /// 선언과 견줄 접근 규칙 하나(`SecurityConfig.java` 의 `line` 째 줄)
+    fn rule_for_contract(line: usize, pattern: &str, access: &str, roles: &[&str], regex: bool) -> AccessRule {
+        AccessRule { pattern: pattern.into(), access: access.into(), roles: roles.iter().map(|r| r.to_string()).collect(), file: "SecurityConfig.java".into(), line, regex, ..Default::default() }
+    }
+
+    /// 맞는 보안 규칙이 하나도 없는 요청은 OpenAPI 보안 선언을 따른다(역할을 적은 계약은 보안 선언이 없거나 공개여도 역할 필요, 선언이 없는 계약은 계약이 없는 것과 같다).
+    /// 역할을 적었는데 공개로 선언했거나 보안 선언이 없는 인증 시작 경로이면 그 역할로 두고 확인 대상으로 남긴다(예전에는 확인 없이 막아 로그인·가입도 닫혔다).
+    /// 이 요청에 맞는지 가를 수 없는 규칙이 맞을 때 접근이 달라지면 선언대로 두되 확인 대상으로 남기고, 공개 선언은 공개 대신 조건부로 둔다.
+    /// 그 규칙이 선언과 같은 접근이면(역할은 `ROLE_` 머리말·대소문자를 가리지 않는다) 확인하지 않는다
+    #[test]
+    fn requests_without_a_matching_rule_follow_the_openapi_declaration() {
+        use std::slice::from_ref;
+        let decide = |rules: &[AccessRule], contract: &OpenApiContract| decide_access_with_contract(rules, "GET", "/api/orders/{id}", Some(contract));
+        let role = |name: &str| ApiAccess::Role(vec![name.into()]);
+        let (open, login, editor) = (declaration(Some(true), &[]), declaration(Some(false), &[]), declaration(Some(false), &["editor"]));
+        for rules in [vec![], vec![rule_for_contract(4, "/api/admin/**", "역할 필요", &["ADMIN"], false)]] {
+            for (contract, want) in [(&open, ApiAccess::Public), (&login, ApiAccess::Auth), (&editor, role("editor")), (&declaration(None, &["editor"]), role("editor"))] {
+                assert_eq!(decide(&rules, contract), (want, "접근 기준: OpenAPI 보안 선언".into(), false), "{rules:?} {contract:?}");
+            }
+            assert_eq!(decide(&rules, &declaration(None, &[])), decide_access(&rules, "GET", "/api/orders/{id}"));
+            for (path, public, asked) in [
+                ("/api/orders/{id}", Some(true), Some("보안 선언은 공개")),
+                ("/api/auth/login", Some(true), Some("보안 선언은 공개")),
+                ("/api/auth/login", None, Some("로그인·가입 경로")),
+                ("/api/auth/login", Some(false), None),
+            ] {
+                let note = asked.map_or("접근 기준: OpenAPI 보안 선언".into(), |why| {
+                    format!("접근 기준 확인 필요: OpenAPI 문서에 역할을 적었지만 로그인 없이 부르는 API 로도 보임({why}). 정할 때까지 guest 역할 필요로 둠")
+                });
+                assert_eq!(decide_access_with_contract(&rules, "POST", path, Some(&declaration(public, &["guest"]))), (role("guest"), note, asked.is_some()), "{path} {public:?}");
+            }
+        }
+        // 경로 값에 따라 맞는 정규식 규칙(`/api/orders/42` 에는 맞고 `/api/orders/x` 에는 안 맞음)
+        let ids = |access: &str, roles: &[&str]| rule_for_contract(4, "/api/orders/[0-9]+", access, roles, true);
+        for (rule, contract, want) in [
+            (ids("역할 필요", &["ADMIN"]), &open, ApiAccess::Conditional),
+            (ids("인증 필요", &[]), &open, ApiAccess::Conditional),
+            (ids("거부", &[]), &open, ApiAccess::Conditional),
+            (ids("역할 필요", &["ADMIN"]), &login, ApiAccess::Auth),
+            (ids("공개", &[]), &login, ApiAccess::Auth),
+            (ids("인증 필요", &[]), &editor, role("editor")),
+            (ids("역할 필요", &["ADMIN"]), &editor, role("editor")),
+        ] {
+            let (access, note, check) = decide(from_ref(&rule), contract);
+            assert!(access == want && check && note.contains(ACCESS_UNSURE) && !note.contains(ACCESS_CONTRACT), "{rule:?} {contract:?}: {access:?} {check} {note}");
+            assert_eq!(note.contains("공개로 두지 않음"), want == ApiAccess::Conditional, "{note}");
+        }
+        for (rule, contract, want) in [(ids("공개", &[]), &open, ApiAccess::Public), (ids("인증 필요", &[]), &login, ApiAccess::Auth), (ids("역할 필요", &["ROLE_EDITOR"]), &editor, role("editor"))] {
+            assert_eq!(decide(from_ref(&rule), contract), (want, "접근 기준: OpenAPI 보안 선언".into(), false), "{rule:?}");
+        }
+        assert_eq!(
+            decide(&[ids("역할 필요", &["ADMIN"])], &open).1,
+            "접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. OpenAPI 보안 선언(공개)을 기준으로 두되, 기존 보안 설정 정규식 /api/orders/[0-9]+ 역할 필요 (SecurityConfig.java:4)은 경로 값에 따라 이 요청에 맞을 수 있음. 그 규칙이 맞으면 접근이 달라 공개로 두지 않음"
+        );
+        assert!(decide(&[ids("인증 필요", &[])], &editor).1.contains("OpenAPI 보안 선언(editor 역할 필요)을 기준으로 두되"));
+        // 두 까닭이 겹치면 함께 적는다
+        let (access, note, check) = decide(&[ids("인증 필요", &[])], &declaration(Some(true), &["editor"]));
+        assert!(access == role("editor") && check && note.contains(ACCESS_OPEN_ROLE) && note.contains(ACCESS_UNSURE), "{access:?} {check} {note}");
+    }
+
+    /// 맞는 보안 규칙과 OpenAPI 보안 선언이 다르면 더 엄한 쪽으로 두고 네 번째 까닭(ACCESS_CONTRACT)으로 확인한다. 공개 여부만 보지 않고 역할까지 견준다:
+    /// 역할은 `ROLE_` 머리말·대소문자·차례를 가리지 않고, 선언이 규칙의 역할 가운데 일부만 적었으면 선언이 더 엄하며, 서로 다르면 규칙을 따른다.
+    /// 로그인만 요구하는 선언은 역할·조건 규칙과 어긋나지 않는다. 다른 확인 까닭이 있어도 함께 적고, 그때도 선언이 더 엄하면 선언을 따른다
+    /// (예전에는 공개 여부만 견줘 인증 규칙과 역할 선언의 차이를 놓쳤고, 공개 규칙과 역할 선언은 로그인만 요구했으며, 다른 까닭이 있으면 선언을 보지 않았다)
+    #[test]
+    fn rules_that_differ_from_the_openapi_declaration_keep_the_stricter_side() {
+        use std::slice::from_ref;
+        let decide = |rules: &[AccessRule], contract: &OpenApiContract| decide_access_with_contract(rules, "GET", "/api/orders/{id}", Some(contract));
+        let role = |names: &[&str]| ApiAccess::Role(names.iter().map(|n| n.to_string()).collect());
+        let rule = |access: &str, roles: &[&str]| rule_for_contract(4, "/api/orders/**", access, roles, false);
+        let (open, login, editor) = (declaration(Some(true), &[]), declaration(Some(false), &[]), declaration(Some(false), &["editor"]));
+        let (admin, both) = (rule("역할 필요", &["ADMIN"]), rule("역할 필요", &["ADMIN", "MANAGER"]));
+        // 선언과 어긋나지 않는 규칙: 규칙대로이고 확인하지 않는다
+        for (rule, contract) in [
+            (rule("공개", &[]), &open),
+            (rule("인증 필요", &[]), &login),
+            (admin.clone(), &login),
+            (admin.clone(), &declaration(Some(false), &["admin"])),
+            (admin.clone(), &declaration(Some(false), &["ROLE_ADMIN"])),
+            (both.clone(), &declaration(Some(false), &["manager", "admin"])),
+            (admin.clone(), &declaration(Some(true), &["admin"])),
+            (rule("역할 필요", &[]), &editor),
+            (rule("조건부", &["hasRole('ADMIN')"]), &login),
+            (rule("조건부", &["hasRole('ADMIN')"]), &editor),
+        ] {
+            assert_eq!(decide(from_ref(&rule), contract), decide_access(from_ref(&rule), "GET", "/api/orders/{id}"), "{rule:?} {contract:?}");
+            assert!(!decide(from_ref(&rule), contract).2, "{rule:?} {contract:?}");
+        }
+        // 다르면 더 엄한 쪽(선언을 따르는지)과 확인
+        for (rule, contract, want, by_contract) in [
+            (rule("공개", &[]), &login, ApiAccess::Auth, true),
+            (rule("공개", &[]), &editor, role(&["editor"]), true),
+            (rule("공개", &[]), &declaration(None, &["editor"]), role(&["editor"]), true),
+            (rule("공개", &[]), &declaration(Some(true), &["editor"]), role(&["editor"]), true),
+            (rule("인증 필요", &[]), &editor, role(&["editor"]), true),
+            (both.clone(), &declaration(Some(false), &["admin"]), role(&["admin"]), true),
+            (rule("인증 필요", &[]), &open, ApiAccess::Auth, false),
+            (admin.clone(), &open, role(&["ADMIN"]), false),
+            (admin.clone(), &declaration(Some(false), &["MANAGER"]), role(&["ADMIN"]), false),
+            (admin.clone(), &declaration(Some(false), &["ADMIN", "MANAGER"]), role(&["ADMIN"]), false),
+            (rule("조건부", &["hasRole('ADMIN')"]), &open, ApiAccess::Conditional, false),
+            (rule("거부", &[]), &open, ApiAccess::Deny, false),
+            (rule("거부", &[]), &editor, ApiAccess::Deny, false),
+        ] {
+            let (access, note, check) = decide(from_ref(&rule), contract);
+            assert!(access == want && check, "{rule:?} {contract:?}: {access:?} {check} {note}");
+            assert!(note.contains(ACCESS_CONTRACT) && note.contains("더 엄한 선언을 기준으로 두되") == by_contract, "{note}");
+            assert!(![ACCESS_UNSURE, ACCESS_CONFLICT, "가려져"].iter().any(|w| note.contains(w)), "다른 까닭으로 세면 안 됨: {note}");
+        }
+        assert_eq!(
+            decide(&[rule("인증 필요", &[])], &open).1,
+            "접근 기준 확인 필요: OpenAPI 보안 선언이 다름(설정은 인증 필요, 선언은 공개). 기존 보안 설정 /api/orders/** 인증 필요 (SecurityConfig.java:4)을 기준으로 둠"
+        );
+        assert_eq!(
+            decide(from_ref(&both), &declaration(Some(false), &["admin"])).1,
+            "접근 기준 확인 필요: OpenAPI 보안 선언이 다름(설정은 ADMIN·MANAGER 역할 필요, 선언은 admin 역할 필요). 더 엄한 선언을 기준으로 두되, 기존 보안 설정은 /api/orders/** 역할 필요 (SecurityConfig.java:4)을 씀"
+        );
+        // 다른 확인 까닭(설정끼리 어긋남, 가려진 규칙, 가를 수 없는 규칙)과 겹쳐도 네 번째 까닭을 함께 적는다. 공개 규칙은 조건부로 두고, 역할 선언이면 그 역할로 둔다.
+        // 조건부로 두면 메모도 조건부로 끝난다(예전에는 공개 규칙을 '기준으로 둠' 으로 끝나 실제 접근과 달리 읽혔다)
+        let elsewhere = AccessRule { file: "ApiSecurity.java".into(), ..rule("공개", &[]) };
+        let closed_by_default = [rule("공개", &[]), AccessRule { file: "ApiSecurity.java".into(), any_request: true, ..rule_for_contract(4, "/**", "인증 필요", &[], false) }];
+        let closed_elsewhere = [rule("공개", &[]), AccessRule { file: "ApiSecurity.java".into(), ..rule_for_contract(4, "/api/admin/**", "인증 필요", &[], false) }];
+        let shadowed = [rule_for_contract(4, "/api/**", "공개", &[], false), rule_for_contract(5, "/api/orders/**", "역할 필요", &["ADMIN"], false)];
+        let unsure = [rule_for_contract(4, "/api/orders/[0-9]+", "역할 필요", &["ADMIN"], true), rule_for_contract(5, "/api/**", "공개", &[], false)];
+        for (rules, contract, want, kind) in [
+            (&[rule("인증 필요", &[]), elsewhere.clone()][..], &open, ApiAccess::Auth, ACCESS_CONFLICT),
+            (&[rule("인증 필요", &[]), elsewhere.clone()][..], &editor, role(&["editor"]), ACCESS_CONFLICT),
+            (&closed_by_default[..], &login, ApiAccess::Conditional, ACCESS_CONFLICT),
+            (&closed_elsewhere[..], &login, ApiAccess::Conditional, ACCESS_CONFLICT),
+            (&shadowed[..], &login, ApiAccess::Conditional, "가려져"),
+            (&shadowed[..], &editor, role(&["editor"]), "가려져"),
+            (&unsure[..], &login, ApiAccess::Conditional, ACCESS_UNSURE),
+            (&unsure[..], &editor, role(&["editor"]), ACCESS_UNSURE),
+        ] {
+            let (access, note, check) = decide(rules, contract);
+            assert!(access == want && check && note.contains(kind) && note.contains(ACCESS_CONTRACT), "{rules:?} {contract:?}: {access:?} {note}");
+            assert_eq!(note.ends_with("(설정은 공개, 선언은 인증 필요). 선언대로도 공개로도 두지 않고, 정할 때까지 조건부로 둠"), access == ApiAccess::Conditional, "{note}");
+        }
+        // 고른 규칙과 선언이 같으면 다른 까닭만 적는다
+        let (access, note, check) = decide(&unsure, &open);
+        assert!(access == ApiAccess::Conditional && check && note.contains(ACCESS_UNSURE) && !note.contains(ACCESS_CONTRACT), "{access:?} {note}");
+    }
+
+    /// 여러 OpenAPI 문서가 같은 API 를 달리 선언하면 문서 차례와 관계없이 더 엄한 선언을 남긴다. 역할만 적은 문서도 선언이고, 일부 역할만 받는 선언이 더 엄하다
+    /// (예전에는 역할만 적은 문서 뒤의 공개 선언이나 로그인 선언이 역할을 지웠다). 서로 다른 역할은 가를 수 없어 먼저 읽은 선언을 남긴다
+    #[test]
+    fn openapi_documents_that_declare_one_api_differently_keep_the_stricter_declaration() {
+        let kept = |contracts: &[&OpenApiContract]| {
+            let eps: Vec<DiscoveredEndpoint> = contracts.iter().map(|&c| DiscoveredEndpoint { method: "GET".into(), path: "/api/orders".into(), contract: Some(c.clone()), ..Default::default() }).collect();
+            let out = dedup_endpoints(&eps);
+            assert_eq!(out.len(), 1);
+            out[0].contract.clone().unwrap()
+        };
+        let merged = |contracts: &[&OpenApiContract]| decide_access_with_contract(&[], "GET", "/api/orders", Some(&kept(contracts)));
+        let role = |names: &[&str]| ApiAccess::Role(names.iter().map(|n| n.to_string()).collect());
+        let (none, open, login) = (declaration(None, &[]), declaration(Some(true), &[]), declaration(Some(false), &[]));
+        let (named, editor, both) = (declaration(None, &["editor"]), declaration(Some(false), &["editor"]), declaration(Some(false), &["admin", "editor"]));
+        for (a, b, want) in [
+            (&none, &open, ApiAccess::Public),
+            (&none, &login, ApiAccess::Auth),
+            (&none, &named, role(&["editor"])),
+            (&open, &login, ApiAccess::Auth),
+            (&open, &named, role(&["editor"])),
+            (&open, &editor, role(&["editor"])),
+            (&login, &named, role(&["editor"])),
+            (&login, &editor, role(&["editor"])),
+            (&both, &editor, role(&["editor"])),
+            (&both, &named, role(&["editor"])),
+        ] {
+            for contracts in [[a, b], [b, a]] {
+                assert_eq!(merged(&contracts), (want.clone(), "접근 기준: OpenAPI 보안 선언".into(), false), "{contracts:?}");
+            }
+        }
+        assert_eq!(merged(&[&none, &none]), decide_access(&[], "GET", "/api/orders"));
+        assert_eq!(merged(&[&editor, &declaration(Some(false), &["auditor"]), &open]).0, role(&["editor"]));
+        // 허용 역할 칸에 쓰는 사용자 유형(FEEDEV 가 내보낸 문서)도 남긴 선언의 것이다
+        let exported = |roles: &[&str]| OpenApiContract { user_types: vec!["관리자".into()], ..declaration(Some(false), roles) };
+        for (a, b, want) in [(&exported(&["admin"]), &login, &["관리자"][..]), (&exported(&[]), &editor, &[])] {
+            for contracts in [[a, b], [b, a]] {
+                assert_eq!(kept(&contracts).user_types, want, "{contracts:?}");
+            }
+        }
+    }
+
+    /// 초안의 API 마다 (인증 방식, 허용 역할, 동작 접근, 'API 접근 기준 확인' 조건에 이어졌는지)
+    fn drafted_apis(model: &Value) -> BTreeMap<String, (String, Value, String, bool)> {
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인");
+        let act_of = |i: &Value| model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == i["id"]).unwrap();
+        let asked = |act: &Value| rule.is_some_and(|rule| act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(&rule["id"]))));
+        let row = |i: &Value| (i["contract"]["auth"].as_str().unwrap().to_string(), i["contract"]["roles"].clone(), act_of(i)["access"].as_str().unwrap().to_string(), asked(act_of(i)));
+        model["interfaces"].as_array().unwrap().iter().map(|i| (i["path"].as_str().unwrap().to_string(), row(i))).collect()
+    }
+
+    /// 분석에서 초안까지: 보안 설정과 OpenAPI 보안 선언이 다른 API 는 더 엄한 쪽으로 설계되고(허용 역할은 선언한 역할로 정했을 때만 그 역할이다)
+    /// 'API 접근 기준 확인' 조건에 네 번째 까닭으로 들어간다. 조건 글·묻는 글·경고는 그 까닭만 말하고, 규칙의 위치는 회의용 글에 나가지 않는다.
+    /// 맞는 규칙이 없으면 선언대로이고(공개로 선언하면서 역할도 적었으면 그 역할로 두고 다섯 번째 까닭으로 묻는다), 가를 수 없는 규칙이 있으면 '가를 수 없는 규칙'으로 묻는다
+    #[test]
+    fn openapi_declarations_that_differ_from_security_rules_are_asked_in_the_draft() {
+        let dir = temp_dir("sec-openapi");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let draft_of = |name: &str, chain: &str, paths: &str| {
+            let root = dir.join(name);
+            write_tree(&root, &[(cfg, security_java("SecurityConfig", chain)), ("src/main/resources/openapi.yaml", format!("openapi: 3.0.3\nsecurity: [{{ bearer: [] }}]\npaths:\n{paths}"))]);
+            let rep = analyze_codebase(&root);
+            let draft = synthesize_rebuild_design("주문", &rep, &DocExtractResult::default());
+            let model = write_checked(&proj, &draft);
+            let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").cloned().unwrap_or_default();
+            (rep, draft, rule, drafted_apis(&model))
+        };
+        let get = |path: &str, extra: &str| format!("  {path}:\n    get:\n      responses: {{ '200': {{ description: ok }} }}\n{extra}");
+        let chain = ".antMatchers(\"/api/notices/**\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/orders/**\", \"/api/tasks/**\").authenticated()";
+        let paths = [
+            get("/api/notices", ""),
+            get("/api/orders", "      security: []\n"),
+            get("/api/tasks", "      x-app-roles: [editor]\n"),
+            get("/api/admin/users", ""),
+            get("/api/admin/orders", "      x-app-roles: [editor]\n"),
+            get("/api/admin/teams", "      description: '접근 권한: editor 역할이 있는 사용자'\n      x-feedev-roles: [editor]\n"),
+            get("/api/notices/mine", "      description: '접근 권한: 인증된 환자'\n      x-feedev-roles: [환자]\n"),
+            get("/api/reports", "      x-app-roles: [auditor]\n"),
+            get("/api/health-tips", "      security: []\n"),
+            get("/api/audits", "      security: []\n      x-app-roles: [auditor]\n"),
+        ];
+        let (rep, draft, rule, apis) = draft_of("differs", chain, &paths.concat());
+        let want = |auth: &str, roles: &[&str], access: &str, asked: bool| (auth.to_string(), json!(roles), access.to_string(), asked);
+        // 공개 규칙과 로그인 선언, 인증 규칙과 공개 선언, 인증 규칙과 역할 선언
+        assert_eq!(apis["/api/notices"], want("bearer", &["사용자"], "인증된 사용자(접근 기준 확인 필요)", true), "선언이 막는 API 를 공개로 설계하면 안 됨");
+        assert_eq!(apis["/api/orders"], want("bearer", &["사용자"], "인증된 사용자(접근 기준 확인 필요)", true));
+        assert_eq!(apis["/api/tasks"], want("bearer", &["editor"], "editor 역할이 있는 사용자(접근 기준 확인 필요)", true));
+        // 역할 규칙과 다른 역할 선언은 규칙을 따르므로 허용 역할에도 선언한 역할을 남기지 않는다
+        for path in ["/api/admin/orders", "/api/admin/teams"] {
+            assert_eq!(apis[path], want("bearer", &["관리자"], "ADMIN 역할이 있는 관리자(접근 기준 확인 필요)", true), "{path}");
+        }
+        // 역할을 적지 않은 문서의 사용자 유형은 확인 대상이어도 그대로 옮긴다
+        assert_eq!(apis["/api/notices/mine"], want("bearer", &["환자"], "인증된 사용자(접근 기준 확인 필요)", true));
+        // 역할 규칙과 로그인 선언은 어긋나지 않고, 맞는 규칙이 없는 API 는 선언대로다
+        assert_eq!(apis["/api/admin/users"], want("bearer", &["관리자"], "ADMIN 역할이 있는 관리자", false));
+        assert_eq!(apis["/api/reports"], want("bearer", &["auditor"], "auditor 역할이 있는 사용자", false));
+        assert_eq!(apis["/api/health-tips"], want("public", &["사용자"], "누구나 호출 가능(공개 경로)", false));
+        assert_eq!(apis["/api/audits"], want("bearer", &["auditor"], "auditor 역할이 있는 사용자(접근 기준 확인 필요)", true), "역할을 적은 API 를 공개로 설계하면 안 됨");
+        assert_eq!(
+            rule["text"],
+            "기존 보안 설정과 OpenAPI 보안 선언이 다른 API 6건은 정할 때까지 더 엄하게(가를 수 없으면 기존 보안 설정대로) 두고 공개로는 두지 않음. OpenAPI 문서에 역할이 적혀 있지만 로그인 없이 부르는 API 로도 보이는 API 1건은 정할 때까지 그 역할이 있는 사용자만 호출할 수 있게 둠"
+        );
+        assert_eq!(rule["ask"], "보안 설정과 OpenAPI 문서 가운데 어느 쪽의 접근 기준을 따를지 확인 필요. 그 API 를 로그인 없이 부를 수 있게(공개) 둘지, 적힌 역할만 부르게 할지 확인 필요");
+        let note = rule["internal"]["note"].as_str().unwrap();
+        assert!(note.starts_with("보안 설정과 OpenAPI 보안 선언이 다른 API 6건: GET /api/notices (접근 기준 확인 필요: OpenAPI 보안 선언이 다름(설정은 공개, 선언은 인증 필요). ") && note.contains(&format!("{cfg}:4")), "{note}");
+        assert!(note.contains("역할을 적었지만 로그인 없이 부르는 API 로도 보이는 API 1건: GET /api/audits (접근 기준 확인 필요: "), "{note}");
+        let access_warnings = |draft: &SynthesizedDraft| draft.warnings.iter().filter(|w| w.contains("'API 접근 기준 확인' 조건에서")).cloned().collect::<Vec<_>>();
+        assert_eq!(
+            access_warnings(&draft),
+            [
+                "기존 보안 설정과 OpenAPI 보안 선언이 다른 API 6건은 더 엄하게(가를 수 없으면 기존 보안 설정대로) 두고 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오",
+                "OpenAPI 문서에 역할이 적혀 있지만 로그인 없이 부르는 API 로도 보이는 API 1건은 그 역할이 있는 사용자만 부를 수 있게 두었습니다. 공개로 둘지 'API 접근 기준 확인' 조건에서 정하십시오"
+            ]
+        );
+        let meeting = meeting_text_of(&proj, &rep);
+        assert!(meeting.contains("OpenAPI 보안 선언이 다른 API 6건은 정할 때까지"), "{meeting}");
+        for bad in ["설정은 공개", "더 엄한 선언을 기준으로", "보안 선언은 공개", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        // 두 까닭이 겹치는 API(가를 수 없는 규칙과 선언의 차이)와, 맞는 규칙 없이 공개 선언만 있는 API: 까닭마다 따로 센다
+        let chain = ".regexMatchers(\"/api/files/[0-9]+\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/files/**\").permitAll()\n      .regexMatchers(\"/api/posts/[0-9]+\").hasRole(\"ADMIN\")";
+        let (_, draft, rule, apis) = draft_of("kinds", chain, &[get("/api/files/{id}", "      x-app-roles: [editor]\n"), get("/api/posts/{id}", "      security: []\n")].concat());
+        assert_eq!(apis["/api/files/{id}"], want("bearer", &["editor"], "editor 역할이 있는 사용자(접근 기준 확인 필요)", true));
+        assert_eq!(apis["/api/posts/{id}"], want("bearer", &["사용자"], "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "가를 수 없는 규칙이 있는데 선언대로 공개로 설계하면 안 됨");
+        assert_eq!(
+            rule["text"],
+            "기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞기도 하는 규칙 등)이 있는 API 2건은 정할 때까지 공개로는 두지 않음. 기존 보안 설정과 OpenAPI 보안 선언이 다른 API 1건은 정할 때까지 더 엄하게(가를 수 없으면 기존 보안 설정대로) 두고 공개로는 두지 않음"
+        );
+        assert_eq!(access_warnings(&draft).iter().map(|w| w.contains("API 2건") && w.contains("가를 수 없는 규칙(")).collect::<Vec<_>>(), [true, false], "{:?}", draft.warnings);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// FEEDEV 가 내보낸 OpenAPI 문서를 다시 읽어도(코드 안 파일이든 자료실 문서든) 접근·허용 역할·확인 여부가 원래 설계와 같다.
+    /// 내보낸 문서는 공개 API 에 보안 선언을 적지 않고 모든 API 에 사용자 유형(`x-feedev-roles`)을 적는다. 그 이름을 역할로 보면
+    /// 로그인·가입까지 '사용자 역할'로 닫힌다(예전에는 보안 설정이 없으면 확인·경고도 없이 닫았고, 있으면 모든 API 를 확인 대상으로 두었다)
+    #[test]
+    fn an_exported_openapi_document_reads_back_with_the_same_access() {
+        let dir = temp_dir("openapi-roundtrip");
+        let proj = dir.join("proj");
+        let ctrl = "@RestController\npublic class ShopController {\n  @PostMapping(\"/api/auth/login\")\n  public Object login() { return null; }\n  @PostMapping(\"/api/members/signup\")\n  public Object signup() { return null; }\n  @GetMapping(\"/api/notices\")\n  public Object notices() { return null; }\n  @GetMapping(\"/api/orders\")\n  public Object orders() { return null; }\n  @GetMapping(\"/api/admin/users\")\n  public Object users() { return null; }\n}\n";
+        let chain = ".antMatchers(\"/api/auth/**\", \"/api/members/signup\", \"/api/notices\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasAnyRole(\"ADMIN\", \"OPS\")\n      .anyRequest().authenticated()";
+        let spec = "openapi: 3.0.3\npaths:\n  /api/tasks:\n    get:\n      security: [{ bearer: [] }]\n      x-app-roles: [editor]\n      responses: { '200': { description: ok } }\n";
+        // 코드(보안 설정이 있거나 없음)와, 코드 안에 두거나 자료실에 올린 OpenAPI 문서로 만든 초안
+        let draft_of = |secured: bool, in_code: Option<&str>, uploaded: Option<&str>| {
+            let root = dir.join(format!("{secured}-{}-{}", in_code.map_or(0, str::len), uploaded.is_some()));
+            let mut files = vec![("src/main/java/com/acme/shop/ShopController.java", ctrl.to_string())];
+            if secured {
+                files.push(("src/main/java/com/acme/config/SecurityConfig.java", security_java("SecurityConfig", chain)));
+            }
+            files.extend(in_code.map(|text| ("src/main/resources/openapi.yaml", text.to_string())));
+            write_tree(&root, &files);
+            let ext = uploaded.map(|text| extract_from_document("openapi.yaml", text, 1)).unwrap_or_default();
+            let draft = synthesize_rebuild_design("주문", &analyze_codebase(&root), &ext);
+            (write_checked(&proj, &draft), draft.warnings.iter().filter(|w| w.contains("'API 접근 기준 확인' 조건에서")).count())
+        };
+        let want = |auth: &str, roles: &[&str], access: &str, asked: bool| (auth.to_string(), json!(roles), access.to_string(), asked);
+        let open = want("public", &["사용자"], "누구나 호출 가능(공개 경로)", false);
+
+        let (model, warned) = draft_of(true, Some(spec), None);
+        let first = drafted_apis(&model);
+        for path in ["/api/auth/login", "/api/members/signup", "/api/notices"] {
+            assert_eq!(first[path], open, "{path}");
+        }
+        assert_eq!(first["/api/orders"], want("bearer", &["사용자"], "인증된 사용자", false));
+        assert_eq!(first["/api/admin/users"], want("bearer", &["관리자"], "ADMIN·OPS 역할이 있는 관리자", false));
+        assert_eq!(first["/api/tasks"], want("bearer", &["editor"], "editor 역할이 있는 사용자(접근 기준 확인 필요)", true));
+        let exported = crate::design::spec::generate_bundle_from_model(&model).openapi_yaml;
+        for (in_code, uploaded) in [(Some(exported.as_str()), None), (None, Some(exported.as_str()))] {
+            let (model, again) = draft_of(true, in_code, uploaded);
+            assert_eq!((drafted_apis(&model), again), (first.clone(), warned), "자료실: {}", uploaded.is_some());
+        }
+        // 보안 설정이 없는 코드: 로그인·가입은 공개 그대로이고, 역할은 내보낸 접근 권한 글대로다(사용자 유형 '관리자' 는 허용 역할 칸에만 남는다)
+        for (in_code, uploaded) in [(Some(exported.as_str()), None), (None, Some(exported.as_str()))] {
+            let apis = drafted_apis(&draft_of(false, in_code, uploaded).0);
+            assert!(apis["/api/auth/login"] == open && apis["/api/members/signup"] == open, "{apis:?}");
+            assert_eq!(apis["/api/orders"], want("bearer", &["사용자"], "인증된 사용자", false));
+            assert_eq!(apis["/api/admin/users"], want("bearer", &["관리자"], "ADMIN·OPS 역할이 있는 관리자", false));
+            assert_eq!(apis["/api/tasks"], want("bearer", &["editor"], "editor 역할이 있는 사용자", false));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9510,6 +11421,355 @@ paths:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 맞는 접근 규칙이 없을 때(보안 설정이 없거나 이 요청에 맞는 규칙이 없음) 공개로 두는 예외도 인증 시작 경로(로그인·가입·토큰 발급)에만 둔다.
+    /// 로그인 꼴 낱말로 끝나는 업무 API(`/rooms/:id/join`, `/push/token`)는 같은 꼴의 다른 업무 API(`/rooms/:id/leave`)처럼 인증 필요로 두고 확인한다.
+    /// 규칙이 하나도 없는 저장소의 가입 `POST /api/users` 는 공개 그대로다
+    #[test]
+    fn login_like_business_apis_without_a_matching_rule_are_not_opened_to_the_public() {
+        let unknown = |why: &str| (ApiAccess::Unknown, format!("접근 기준 확인 필요: {why}. 인증 필요로 둠"), false);
+        let open = || (ApiAccess::Public, "접근 기준: 로그인·가입 경로라 공개로 둠".to_string(), false);
+        // 보안 규칙이 하나도 없는 저장소(Express 등)
+        for path in ["/api/rooms/:id/join", "/api/events/:id/register", "/api/push/token", "/api/cache/refresh", "/api/rooms/{id}/join", "/api/lectures/register"] {
+            assert_eq!(decide_access(&[], "POST", path), unknown("기존 코드에서 경로별 접근 규칙을 찾지 못함"), "{path}");
+        }
+        for path in ["/api/users/login", "/api/auth/register", "/api/members/join", "/api/token", "/login", "/signup", "/api/auth/refresh", "/api/users"] {
+            assert_eq!(decide_access(&[], "POST", path), open(), "{path}");
+        }
+        // 이 요청에 맞는 규칙이 없는 보안 설정('/admin/** 역할 필요'만 있음)
+        let admin = [AccessRule { pattern: "/admin/**".into(), access: "역할 필요".into(), roles: vec!["ADMIN".into()], file: "SecurityConfig.java".into(), line: 4, ..Default::default() }];
+        for path in ["/api/rooms/{id}/join", "/api/rooms/{id}/leave", "/api/events/{id}/register", "/api/push/token"] {
+            assert_eq!(decide_access(&admin, "POST", path), unknown("기존 보안 설정에 이 경로에 맞는 규칙이 없음"), "{path}");
+        }
+        for path in ["/api/users/login", "/api/auth/register", "/api/token", "/login"] {
+            assert_eq!(decide_access(&admin, "POST", path), open(), "{path}");
+        }
+        // 가입 POST /api/users 를 공개로 두는 것은 규칙이 하나도 없을 때뿐이다(지금과 같다)
+        assert_eq!(decide_access(&admin, "POST", "/api/users"), unknown("기존 보안 설정에 이 경로에 맞는 규칙이 없음"));
+
+        // 분석 → 초안: Express 저장소(보안 규칙 0개)와 '/admin/** 역할 필요'만 있는 Spring 저장소
+        let dir = temp_dir("login-like-no-rule");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        // 초안의 POST API 마다 (인증 방식, 동작 접근, 'API 접근 기준 확인'에 이어졌는지)와 경고
+        type Drafted = (BTreeMap<String, (String, String, bool)>, Vec<String>);
+        let drafted = |rep: &AsIsReport| -> Drafted {
+            let draft = synthesize_rebuild_design("모임", rep, &DocExtractResult::default());
+            let model = write_checked(&proj, &draft);
+            let check_rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").map(|r| r["id"].clone());
+            let apis = model["interfaces"].as_array().unwrap().iter().filter(|i| i["method"] == "POST").map(|api| {
+                let act = model["actions"].as_array().unwrap().iter().find(|a| a["interface"] == api["id"]).unwrap();
+                let checked = check_rule.as_ref().is_some_and(|id| act["steps"].as_array().unwrap().iter().any(|s| s["rules"].as_array().is_some_and(|rs| rs.contains(id))));
+                (api["path"].as_str().unwrap().to_string(), (api["contract"]["auth"].as_str().unwrap().to_string(), act["access"].as_str().unwrap().to_string(), checked))
+            });
+            (apis.collect(), draft.warnings)
+        };
+        let got = |apis: &BTreeMap<String, (String, String, bool)>, path: &str| -> (String, String, bool) { apis.get(path).cloned().unwrap_or_else(|| panic!("{path}: {apis:?}")) };
+        let routes = "app.post('/api/rooms/:id/join', auth.required, joinRoom);\napp.post('/api/rooms/:id/leave', auth.required, leaveRoom);\napp.post('/api/events/:id/register', auth.required, registerForEvent);\napp.post('/api/push/token', auth.required, savePushToken);\napp.post('/api/cache/refresh', auth.required, refreshCache);\napp.post('/api/users/login', login);\napp.post('/api/users', register);\napp.post('/api/auth/refresh', refreshToken);\n";
+        let express = repo("express", &[("src/routes.js", routes.into())]);
+        assert!(express.access_rules.is_empty(), "{:?}", express.access_rules);
+        let (apis, warnings) = drafted(&express);
+        let business = ["/api/rooms/:id/join", "/api/rooms/:id/leave", "/api/events/:id/register", "/api/push/token", "/api/cache/refresh"];
+        for path in business {
+            assert_eq!(got(&apis, path), ("bearer".into(), "인증된 사용자(접근 기준 확인 필요)".into(), true), "{path}: 인증이 필요할 수 있는 업무 API 를 확인 없이 공개로 설계하면 안 됨");
+        }
+        for path in ["/api/users/login", "/api/users", "/api/auth/refresh"] {
+            assert_eq!(got(&apis, path), ("public".into(), "누구나 호출 가능(공개 경로)".into(), false), "{path}");
+        }
+        assert!(warnings.iter().any(|w| w.contains(&format!("접근 기준을 찾지 못한 API {}건", business.len()))), "{warnings:?}");
+        // Spring: '/admin/** 역할 필요'만 있는 보안 설정. 같은 꼴의 join·leave 가 같고, 로그인은 공개 그대로다
+        let mappings: String = ["/api/rooms/{id}/join", "/api/rooms/{id}/leave", "/api/auth/login"].iter().enumerate().map(|(i, p)| format!("  @PostMapping(\"{p}\")\n  public Object call{i}(@RequestBody Map<String, Object> body) {{ return service.call(body); }}\n")).collect();
+        let spring = repo(
+            "spring",
+            &[
+                ("src/main/java/com/acme/config/SecurityConfig.java", security_java("SecurityConfig", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")")),
+                ("src/main/java/com/acme/club/RoomController.java", format!("@RestController\npublic class RoomController {{\n{mappings}}}\n")),
+            ],
+        );
+        let (apis, _) = drafted(&spring);
+        for path in ["/api/rooms/{id}/join", "/api/rooms/{id}/leave"] {
+            assert_eq!(got(&apis, path), ("bearer".into(), "인증된 사용자(접근 기준 확인 필요)".into(), true), "{path}");
+        }
+        assert_eq!(got(&apis, "/api/auth/login"), ("public".into(), "누구나 호출 가능(공개 경로)".into(), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 고른 규칙이 공개 경로 규칙인데, 무언가를 막는(공개가 아닌 규칙을 가진) 다른 보안 설정에 이 요청에 맞는 규칙이 하나도 없으면, 그 설정이 이 요청을 맡을 때
+    /// 접근을 알 수 없으므로(authorizeRequests 는 통과시키고 authorizeHttpRequests 는 거부한다) 공개로 설계하지 않고 'API 접근 기준 확인'에 넣는다.
+    /// anyRequest().access(…)는 조건부 나머지 요청 기본값으로 읽는다. 공개 규칙만 가진 설정(정적 자원만 여는 설정)과는 견주지 않고,
+    /// 인증 시작 경로와 보안 설정이 하나뿐인 저장소는 지금과 같다. 파일·원천 차례와 관계없다
+    #[test]
+    fn a_public_path_rule_does_not_open_a_request_a_blocking_security_config_has_no_rule_for() {
+        let rule = |file: &str, pattern: &str, access: &str, roles: &[&str]| AccessRule { pattern: pattern.into(), access: access.into(), roles: roles.iter().map(|r| r.to_string()).collect(), file: file.into(), line: 4, ..Default::default() };
+        // 두 차례로 이어 붙여도 결과(접근·내부 메모·확인 표시)가 같다
+        let both = |a: &[AccessRule], b: &[AccessRule], method: &str, path: &str| -> (ApiAccess, String, bool) {
+            let ab = decide_access(&[a, b].concat(), method, path);
+            assert_eq!(ab, decide_access(&[b, a].concat(), method, path), "차례에 따라 달라짐: {method} {path}");
+            ab
+        };
+        let notice = [rule("notice/NoticeSecurity.java", "/api/**", "공개", &[])];
+        let admin_only = [rule("order/OrderSecurity.java", "/admin/**", "역할 필요", &["ADMIN"])];
+        let (access, note, hidden) = both(&notice, &admin_only, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden, "{access:?} {note}");
+        assert_eq!(
+            note,
+            "접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /api/** 공개 (notice/NoticeSecurity.java:4)을 기준으로 두되, 다른 보안 설정은 이 요청에 맞는 규칙이 없음. 그 설정은 /admin/** 역할 필요 (order/OrderSecurity.java:4) 같은 규칙으로 막으므로 이 요청을 맡으면 접근을 알 수 없음. 어느 보안 설정이 이 요청을 맡는지 몰라 공개로 두지 않음"
+        );
+        // 다른 설정의 나머지 요청 기본값이 조건부(anyRequest().access(…))여도 어긋난 것으로 본다
+        let guard = [AccessRule { any_request: true, ..rule("order/OrderSecurity.java", "/**", "조건부", &[]) }];
+        let (access, note, hidden) = both(&notice, &guard, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains("다른 보안 설정은 나머지 요청 기본값 /** 조건부 (order/OrderSecurity.java:4)을 씀"), "{access:?} {note}");
+        // 인증 시작 경로는 공개 그대로
+        for blocking in [&admin_only[..], &guard[..]] {
+            for (method, path) in [("POST", "/api/auth/login"), ("POST", "/api/members/signup"), ("POST", "/api/token")] {
+                assert_eq!(both(&notice, blocking, method, path), (ApiAccess::Public, "접근 기준: 기존 보안 설정 /api/** 공개 (notice/NoticeSecurity.java:4)".to_string(), false), "{method} {path}");
+            }
+        }
+        // 공개 규칙만 가진 설정(정적 자원만 여는 설정)과는 견주지 않는다
+        let statics = [rule("web/StaticSecurity.java", "/css/**", "공개", &[]), rule("web/StaticSecurity.java", "/js/**", "공개", &[])];
+        assert_eq!(both(&notice, &statics, "GET", "/api/notices/{id}"), (ApiAccess::Public, "접근 기준: 기존 보안 설정 /api/** 공개 (notice/NoticeSecurity.java:4)".to_string(), false));
+        // 고른 규칙이 공개가 아니면 지금처럼 그 규칙을 기준으로 두고 확인하지 않는다
+        let closed = [rule("notice/NoticeSecurity.java", "/api/**", "인증 필요", &[])];
+        assert_eq!(both(&closed, &admin_only, "GET", "/api/orders/{id}"), (ApiAccess::Auth, "접근 기준: 기존 보안 설정 /api/** 인증 필요 (notice/NoticeSecurity.java:4)".to_string(), false));
+        // 보안 설정 하나 안의 다른 규칙과는 견주지 않는다(Spring 이 견주는 차례 그대로)
+        let one = [rule("web/WebSecurity.java", "/api/**", "공개", &[]), rule("web/WebSecurity.java", "/admin/**", "역할 필요", &["ADMIN"])];
+        assert_eq!(decide_access(&one, "GET", "/api/orders/{id}"), (ApiAccess::Public, "접근 기준: 기존 보안 설정 /api/** 공개 (web/WebSecurity.java:4)".to_string(), false));
+
+        // 분석 → 병합 → 초안
+        let dir = temp_dir("sec-unmatched");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let order_ctrl = ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"));
+        let auth_ctrl = "@RestController\n@RequestMapping(\"/api/auth\")\npublic class AuthController {\n  @PostMapping(\"/login\")\n  public Token login(@RequestBody Login body) { return auth.login(body); }\n}\n";
+        let notice = repo(
+            "notice",
+            &[
+                ("src/main/java/com/acme/notice/NoticeSecurity.java", security_java("NoticeSecurity", ".antMatchers(\"/api/**\").permitAll()")),
+                ("src/main/java/com/acme/notice/NoticeController.java", get_by_id_java("NoticeController", "/api/notices")),
+                ("src/main/java/com/acme/notice/AuthController.java", auth_ctrl.into()),
+            ],
+        );
+        let order_admin = repo("order-admin", &[("src/main/java/com/acme/order/OrderSecurity.java", security_java("OrderSecurity", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")")), order_ctrl.clone()]);
+        let order_guard = repo("order-guard", &[("src/main/java/com/acme/order/OrderSecurity.java", security_java("OrderSecurity", ".anyRequest().access(\"@guard.check(authentication)\")")), order_ctrl.clone()]);
+        // anyRequest().access(…)는 조건부, anyRequest().anonymous() 는 공개 나머지 요청 기본값으로 읽는다(경로 규칙과 같은 뜻)
+        let read = |rep: &AsIsReport| -> Vec<(String, String, bool)> { rep.access_rules.iter().map(|r| (r.pattern.clone(), r.access.clone(), r.any_request)).collect() };
+        assert_eq!(read(&order_guard), [("/**".to_string(), "조건부".to_string(), true)]);
+        let anon = repo("anon", &[("src/main/java/com/acme/web/WebSecurity.java", security_java("WebSecurity", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")\n      .anyRequest().anonymous()"))]);
+        assert_eq!(read(&anon), [("/admin/**".to_string(), "역할 필요".to_string(), false), ("/**".to_string(), "공개".to_string(), true)]);
+        // 주문 저장소만 분석하면: '/admin/**'만 있으면 접근 기준을 몰라 인증 필요로 두고 확인하고, anyRequest().access(…)는 그 조건(조건부)을 따른다
+        let only = drafted_api_access(&proj, &merge_as_is_reports(vec![order_admin.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((only.0.as_str(), only.1.as_str(), only.2), ("bearer", "인증된 사용자(접근 기준 확인 필요)", true));
+        let only = drafted_api_access(&proj, &merge_as_is_reports(vec![order_guard.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((only.0.as_str(), only.1.as_str(), only.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", false));
+        assert!(!only.3.iter().any(|w| w.contains("접근 기준을 찾지 못한")), "{:?}", only.3);
+        // 공지 저장소의 '/api/** 공개'와 합쳐도 공개로 설계하지 않는다(두 차례 모두 같다). 공지 API 도 주문 저장소의 설정이 맡을 수 있어 확인 대상이다
+        for (what, order) in [("'/admin/** 역할 필요'만 있는 설정", &order_admin), ("anyRequest().access(…) 설정", &order_guard)] {
+            let ab_rep = merge_as_is_reports(vec![notice.clone(), order.clone()]);
+            let ba_rep = merge_as_is_reports(vec![order.clone(), notice.clone()]);
+            for path in ["/api/orders/{id}", "/api/notices/{id}"] {
+                let ab = drafted_api_access(&proj, &ab_rep, "GET", path);
+                let ba = drafted_api_access(&proj, &ba_rep, "GET", path);
+                assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{what} {path}: 확인 없이 공개로 설계하면 안 됨");
+                assert_eq!((&ab.0, &ab.1, ab.2, &ab.4), (&ba.0, &ba.1, ba.2, &ba.4), "{what} {path}: 원천 차례에 따라 달라짐");
+                assert!(ab.4.contains("보안 설정끼리 이 요청의 접근이 어긋남") && ab.4.contains("/order/OrderSecurity.java:4)"), "{what} {path}: {}", ab.4);
+                for warnings in [&ab.3, &ba.3] {
+                    assert!(warnings.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 2건")) && !warnings.iter().any(|w| w.contains("앞 규칙에 가려진")), "{what}: {warnings:?}");
+                }
+            }
+            // 인증 시작 경로는 공개 그대로
+            for rep in [&ab_rep, &ba_rep] {
+                let login = drafted_api_access(&proj, rep, "POST", "/api/auth/login");
+                assert_eq!((login.0.as_str(), login.1.as_str(), login.2), ("public", "누구나 호출 가능(공개 경로)", false), "{what}");
+            }
+        }
+        // 회의용 원본·문서에는 내부 메모(설정 파일·맞는 규칙이 없다는 근거)가 나가지 않는다
+        let meeting = meeting_text_of(&proj, &merge_as_is_reports(vec![notice.clone(), order_admin.clone()]));
+        for bad in ["이 요청에 맞는 규칙이 없음", "같은 규칙으로 막으므로", "보안 설정끼리 이 요청의 접근이 어긋남", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        // 정적 자원만 여는 설정과 합치면 공지 API 는 공개 그대로이고 경고가 없다
+        let statics = repo("static", &[("src/main/java/com/acme/web/StaticSecurity.java", security_java("StaticSecurity", ".antMatchers(\"/css/**\", \"/js/**\").permitAll()"))]);
+        for parts in [vec![notice.clone(), statics.clone()], vec![statics.clone(), notice.clone()]] {
+            let got = drafted_api_access(&proj, &merge_as_is_reports(parts), "GET", "/api/notices/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("public", "누구나 호출 가능(공개 경로)", false));
+            assert!(!got.3.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{:?}", got.3);
+        }
+        // 같은 상대 경로의 두 원천 설정도 다른 보안 설정으로 본다(원천 차례와 관계없다)
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let notice_same = repo("notice-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/api/**\").permitAll()"))]);
+        let order_same = repo("order-same", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")")), order_ctrl.clone()]);
+        let ab = drafted_api_access(&proj, &merge_as_is_reports(vec![notice_same.clone(), order_same.clone()]), "GET", "/api/orders/{id}");
+        let ba = drafted_api_access(&proj, &merge_as_is_reports(vec![order_same.clone(), notice_same.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{}", ab.4);
+        assert_eq!((&ab.0, &ab.1, ab.2), (&ba.0, &ba.1, ba.2), "원천 차례에 따라 달라짐");
+        assert!(ab.4.contains(&format!("/admin/** 역할 필요 ({cfg}:4, 2번째 분석 대상) 같은 규칙으로 막으므로")), "{}", ab.4);
+        // 보안 설정이 하나뿐인 저장소는 지금과 같다: 그 설정의 경로 공개 규칙은 공개이고 확인·경고가 없다
+        let single = repo("single", &[(cfg, security_java("SecurityConfig", ".antMatchers(\"/api/**\").permitAll()\n      .antMatchers(\"/admin/**\").hasRole(\"ADMIN\")")), order_ctrl.clone()]);
+        for rep in [single.clone(), merge_as_is_reports(vec![single.clone()])] {
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/orders/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("public", "누구나 호출 가능(공개 경로)", false));
+            assert!(!got.3.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{:?}", got.3);
+        }
+        // 파이썬 E2E 의 단일 설정 꼴도 그대로다: Spring '/api/** 인증 + 폼 로그인'은 모두 인증·확인 없음, 규칙 없는 Express 는 모두 인증·확인 질문
+        let multi_stack = repo(
+            "multi-stack",
+            &[
+                ("src/main/java/com/acme/order/config/SecurityConfig.java", "public class SecurityConfig extends WebSecurityConfigurerAdapter {\n  protected void configure(HttpSecurity http) throws Exception {\n    http.authorizeRequests().antMatchers(\"/api/**\").authenticated().and().formLogin().loginPage(\"/login\");\n  }\n}\n".into()),
+                (
+                    "src/main/java/com/acme/order/web/OrderController.java",
+                    "@RestController\n@RequestMapping(\"/api/orders\")\npublic class OrderController {\n  @GetMapping\n  public List<Order> list() { return service.list(); }\n  @GetMapping(\"/{id}\")\n  public Order get(@PathVariable Long id) { return service.get(id); }\n  @PutMapping(\"/{id}/status\")\n  public Order changeStatus(@PathVariable Long id) { return service.get(id); }\n  @DeleteMapping(\"/{id}\")\n  public void cancel(@PathVariable Long id) { service.cancel(id); }\n}\n".into(),
+                ),
+            ],
+        );
+        let express = repo("express", &[("src/routes.js", "app.get('/api/articles', listArticles);\napp.post('/api/articles', createArticle);\n".into()), ("src/articles.js", "app.delete('/api/internal-debug', debugOnly);\n".into())]);
+        for (rep, asked) in [(&multi_stack, false), (&express, true)] {
+            let draft = synthesize_rebuild_design("주문", &merge_as_is_reports(vec![rep.clone()]), &DocExtractResult::default());
+            let model = write_checked(&proj, &draft);
+            assert!(model["interfaces"].as_array().unwrap().iter().all(|i| i["contract"]["auth"] == "bearer"), "{}", model["interfaces"]);
+            assert_eq!(model["rules"].as_array().unwrap().iter().any(|r| r["name"] == "API 접근 기준 확인"), asked, "{}", model["rules"]);
+            assert!(!draft.warnings.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{:?}", draft.warnings);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 고른 규칙이 공개인 나머지 요청 기본값(anyRequest().permitAll()·anonymous())이어도, 무언가를 막는(공개가 아닌 규칙을 가진) 다른 보안 설정에
+    /// 이 요청에 맞는 규칙이 하나도 없으면 그 설정이 이 요청을 맡을 때 접근을 알 수 없으므로 공개로 설계하지 않고 'API 접근 기준 확인'에 넣는다.
+    /// 로컬 프로필의 나머지 요청 공개 설정을 나머지 요청 인증 운영 설정과 함께 둔 꼴(운영 설정이 모든 요청에 맞는다), 인증 시작 경로,
+    /// 공개 규칙만 가진 설정과의 병합, 보안 설정이 하나뿐인 저장소는 지금과 같다. 파일·원천 차례와 관계없다
+    #[test]
+    fn a_public_any_request_default_does_not_open_a_request_a_blocking_security_config_has_no_rule_for() {
+        let rule = |file: &str, line: usize, pattern: &str, access: &str, roles: &[&str]| AccessRule { pattern: pattern.into(), access: access.into(), roles: roles.iter().map(|r| r.to_string()).collect(), file: file.into(), line, ..Default::default() };
+        let any = |file: &str, line: usize, access: &str| AccessRule { any_request: true, ..rule(file, line, "/**", access, &[]) };
+        // 두 차례로 이어 붙여도 결과(접근·내부 메모·확인 표시)가 같다
+        let both = |a: &[AccessRule], b: &[AccessRule], method: &str, path: &str| -> (ApiAccess, String, bool) {
+            let ab = decide_access(&[a, b].concat(), method, path);
+            assert_eq!(ab, decide_access(&[b, a].concat(), method, path), "차례에 따라 달라짐: {method} {path}");
+            ab
+        };
+        let open = |by: &str| (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 {by}"), false);
+        let local = [any("local/LocalSecurity.java", 4, "공개")];
+        // 로컬 프로필 설정(나머지 요청 공개)과 운영 설정('/api/auth/** 공개'·'/admin/** 역할 필요'·나머지 요청 인증): 운영 설정이 모든 요청에 맞으므로
+        // 이번 견줌에 걸리지 않고 지금처럼 나머지 요청 기본값끼리 어긋난 것으로 본다
+        let prod = [rule("prod/SecurityConfig.java", 4, "/api/auth/**", "공개", &[]), rule("prod/SecurityConfig.java", 5, "/admin/**", "역할 필요", &["ADMIN"]), any("prod/SecurityConfig.java", 6, "인증 필요")];
+        assert_eq!(
+            both(&local, &prod, "GET", "/api/orders/{id}"),
+            (ApiAccess::Auth, "접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /** 인증 필요 (prod/SecurityConfig.java:6)을 기준으로 두되, 다른 보안 설정은 /** 공개 (local/LocalSecurity.java:4)을 씀".to_string(), true)
+        );
+        for path in ["/api/auth/login", "/api/auth/me"] {
+            assert_eq!(both(&local, &prod, "GET", path), open("/api/auth/** 공개 (prod/SecurityConfig.java:4)"), "{path}");
+        }
+        assert_eq!(both(&local, &prod, "GET", "/admin/users"), (ApiAccess::Role(vec!["ADMIN".into()]), "접근 기준: 기존 보안 설정 /admin/** 역할 필요 (prod/SecurityConfig.java:5)".to_string(), false));
+        // 보안 설정이 하나뿐이면 지금과 같다
+        assert_eq!(decide_access(&local, "GET", "/api/orders/{id}"), open("/** 공개 (local/LocalSecurity.java:4)"));
+        let single = [rule("web/WebSecurity.java", 4, "/admin/**", "역할 필요", &["ADMIN"]), any("web/WebSecurity.java", 5, "공개")];
+        assert_eq!(decide_access(&single, "GET", "/api/orders/{id}"), open("/** 공개 (web/WebSecurity.java:5)"));
+        // 공개 규칙만 가진 설정(정적 자원만 여는 설정)과는 견주지 않는다
+        let statics = [rule("web/StaticSecurity.java", 4, "/css/**", "공개", &[]), rule("web/StaticSecurity.java", 4, "/js/**", "공개", &[])];
+        assert_eq!(both(&local, &statics, "GET", "/api/orders/{id}"), open("/** 공개 (local/LocalSecurity.java:4)"));
+        // '/admin/** 역할 필요'만 가진 설정에 이 요청에 맞는 규칙이 없다: 공개로 두지 않고 확인한다(메모에 고른 규칙이 나머지 요청 기본값임을 밝힌다)
+        let admin_only = [rule("order/OrderSecurity.java", 4, "/admin/**", "역할 필요", &["ADMIN"])];
+        let (access, note, hidden) = both(&local, &admin_only, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden, "{access:?} {note}");
+        assert_eq!(
+            note,
+            "접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 나머지 요청 기본값 /** 공개 (local/LocalSecurity.java:4)을 기준으로 두되, 다른 보안 설정은 이 요청에 맞는 규칙이 없음. 그 설정은 /admin/** 역할 필요 (order/OrderSecurity.java:4) 같은 규칙으로 막으므로 이 요청을 맡으면 접근을 알 수 없음. 어느 보안 설정이 이 요청을 맡는지 몰라 공개로 두지 않음"
+        );
+        // 로그인 꼴 낱말로 끝나는 업무 API 도 견주고, 막는 설정의 규칙이 맞는 요청은 그 규칙을 따른다(지금과 같다)
+        assert_eq!(both(&local, &admin_only, "POST", "/api/rooms/{id}/join").0, ApiAccess::Conditional);
+        assert_eq!(both(&local, &admin_only, "GET", "/admin/users"), (ApiAccess::Role(vec!["ADMIN".into()]), "접근 기준: 기존 보안 설정 /admin/** 역할 필요 (order/OrderSecurity.java:4)".to_string(), false));
+        // 인증 시작 경로는 공개 그대로
+        for (method, path) in [("POST", "/api/auth/login"), ("POST", "/api/members/signup"), ("POST", "/api/token"), ("POST", "/login")] {
+            assert_eq!(both(&local, &admin_only, method, path), open("/** 공개 (local/LocalSecurity.java:4)"), "{method} {path}");
+        }
+
+        // 분석 → 병합 → 초안
+        let dir = temp_dir("sec-open-default");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let order_ctrl = ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"));
+        let auth_ctrl = ("src/main/java/com/acme/auth/AuthController.java", "@RestController\n@RequestMapping(\"/api/auth\")\npublic class AuthController {\n  @PostMapping(\"/login\")\n  public Token login(@RequestBody Login body) { return auth.login(body); }\n}\n".to_string());
+        let local_sec = "src/main/java/com/acme/local/LocalSecurity.java";
+        let local_permit = repo("local", &[(local_sec, security_java("LocalSecurity", ".anyRequest().permitAll()")), auth_ctrl.clone()]);
+        let local_anon = repo("local-anon", &[(local_sec, security_java("LocalSecurity", ".anyRequest().anonymous()")), auth_ctrl.clone()]);
+        let order_admin = repo("order-admin", &[("src/main/java/com/acme/order/OrderSecurity.java", security_java("OrderSecurity", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")")), order_ctrl.clone()]);
+        // 로컬 저장소(나머지 요청 공개)와 '/admin/** 역할 필요'만 가진 주문 저장소를 두 차례로 합쳐도 주문 API 를 공개로 설계하지 않는다
+        for (what, local) in [("anyRequest().permitAll()", &local_permit), ("anyRequest().anonymous()", &local_anon)] {
+            let ab_rep = merge_as_is_reports(vec![local.clone(), order_admin.clone()]);
+            let ba_rep = merge_as_is_reports(vec![order_admin.clone(), local.clone()]);
+            let ab = drafted_api_access(&proj, &ab_rep, "GET", "/api/orders/{id}");
+            let ba = drafted_api_access(&proj, &ba_rep, "GET", "/api/orders/{id}");
+            assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "조건을 만족한 사용자(기존 접근 조건 확인 필요)", true), "{what}: 확인 없이 공개로 설계하면 안 됨: {}", ab.4);
+            assert_eq!((&ab.0, &ab.1, ab.2, &ab.4), (&ba.0, &ba.1, ba.2, &ba.4), "{what}: 원천 차례에 따라 달라짐");
+            assert!(
+                ab.4.contains(&format!("보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 나머지 요청 기본값 /** 공개 ({local_sec}:4)을 기준으로 두되, 다른 보안 설정은 이 요청에 맞는 규칙이 없음"))
+                    && ab.4.contains("/admin/** 역할 필요 (src/main/java/com/acme/order/OrderSecurity.java:4) 같은 규칙으로 막으므로"),
+                "{what}: {}",
+                ab.4
+            );
+            for warnings in [&ab.3, &ba.3] {
+                assert!(warnings.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")) && !warnings.iter().any(|w| w.contains("앞 규칙에 가려진")), "{what}: {warnings:?}");
+            }
+            // 인증 시작 경로는 공개 그대로
+            for rep in [&ab_rep, &ba_rep] {
+                let login = drafted_api_access(&proj, rep, "POST", "/api/auth/login");
+                assert_eq!((login.0.as_str(), login.1.as_str(), login.2), ("public", "누구나 호출 가능(공개 경로)", false), "{what}");
+            }
+        }
+        // 회의용 원본·문서에는 내부 메모(설정 파일·나머지 요청 기본값·맞는 규칙이 없다는 근거)가 나가지 않는다
+        let meeting = meeting_text_of(&proj, &merge_as_is_reports(vec![local_permit.clone(), order_admin.clone()]));
+        for bad in ["나머지 요청 기본값", "이 요청에 맞는 규칙이 없음", "같은 규칙으로 막으므로", "보안 설정끼리 이 요청의 접근이 어긋남", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        // 정적 자원만 여는 설정과 합치면 공개 그대로이고 경고가 없다
+        let statics = repo("static", &[("src/main/java/com/acme/web/StaticSecurity.java", security_java("StaticSecurity", ".antMatchers(\"/css/**\", \"/js/**\").permitAll()")), order_ctrl.clone()]);
+        for parts in [vec![local_permit.clone(), statics.clone()], vec![statics.clone(), local_permit.clone()]] {
+            let got = drafted_api_access(&proj, &merge_as_is_reports(parts), "GET", "/api/orders/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("public", "누구나 호출 가능(공개 경로)", false));
+            assert!(!got.3.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{:?}", got.3);
+        }
+        // 보안 설정이 하나뿐인 저장소는 지금과 같다: 그 설정의 나머지 요청 공개는 공개이고 확인·경고가 없다
+        let single = repo("single", &[("src/main/java/com/acme/config/SecurityConfig.java", security_java("SecurityConfig", ".antMatchers(\"/admin/**\").hasRole(\"ADMIN\")\n      .anyRequest().permitAll()")), order_ctrl.clone()]);
+        for rep in [single.clone(), merge_as_is_reports(vec![single.clone()])] {
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/orders/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("public", "누구나 호출 가능(공개 경로)", false));
+            assert!(!got.3.iter().any(|w| w.contains("어긋나") || w.contains("가려진")), "{:?}", got.3);
+        }
+        // 흔한 꼴: 저장소 하나에 로컬 프로필 설정(나머지 요청 공개)과 운영 설정('/api/auth/** 공개'·'/admin/** 역할 필요'·나머지 요청 인증).
+        // 지금처럼 나머지 요청 기본값끼리 어긋난 주문 API 만 확인하고, 로그인은 공개, 관리자 API 는 역할 필요다(파일 차례와 관계없다)
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let common = repo(
+            "common",
+            &[
+                ("src/main/java/com/acme/config/LocalSecurityConfig.java", security_java("LocalSecurityConfig", ".anyRequest().permitAll()")),
+                (cfg, security_java("SecurityConfig", ".antMatchers(\"/api/auth/**\").permitAll()\n      .antMatchers(\"/admin/**\").hasRole(\"ADMIN\")\n      .anyRequest().authenticated()")),
+                order_ctrl.clone(),
+                auth_ctrl.clone(),
+                ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/admin/users")),
+            ],
+        );
+        let mut reversed = common.clone();
+        reversed.access_rules.reverse();
+        for rep in [&common, &reversed] {
+            let got = drafted_api_access(&proj, rep, "GET", "/api/orders/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "인증된 사용자(접근 기준 확인 필요)", true), "{:?}", rep.access_rules);
+            assert_eq!(got.4, format!("접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /** 인증 필요 ({cfg}:6)을 기준으로 두되, 다른 보안 설정은 /** 공개 (src/main/java/com/acme/config/LocalSecurityConfig.java:4)을 씀"));
+            assert!(got.3.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")) && !got.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{:?}", got.3);
+            let login = drafted_api_access(&proj, rep, "POST", "/api/auth/login");
+            assert_eq!((login.0.as_str(), login.1.as_str(), login.2), ("public", "누구나 호출 가능(공개 경로)", false));
+            let admin = drafted_api_access(&proj, rep, "GET", "/admin/users/{id}");
+            assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// 두 원천의 보안 설정이 같은 상대 경로에 있고 규칙이 다르면, 병합에서 한 파일의 선언 차례로 이어 붙이지 않고 다른 보안 설정으로 가른다.
     /// 넓이가 다른 규칙('GET /api/** 공개'와 '/api/** 인증 필요')이라도 원천 차례와 관계없이 같은 결과이고 공개로 두지 않는다.
     /// 가른 표시는 저장했다 다시 읽어도 남는다. 겹치지 않는 병합과 같은 원천을 두 번 넣은 병합은 지금과 같다
@@ -9566,6 +11826,2096 @@ paths:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 정규식 규칙(regexMatchers·regexMatcher(…)·RegexRequestMatcher)은 경로 패턴이 아니라 정규식으로, 다른 경로 규칙과 함께 선언 차례로 견준다.
+    /// 앞에 적은 정규식 역할 규칙에 맞는 관리자 API 는 뒤의 '/api/** 공개'로 열지 않고, 정규식에 맞지 않는 요청은 다음 규칙으로 간다.
+    /// 경로 값 자리는 정규식이 맞을 수 있는 값으로 보아, 값에 따라 맞기도 하는 규칙이 접근을 바꾸면 공개로 두지 않고 확인 대상으로 둔다.
+    /// 예전에 저장한 분석(정규식 표시 없음)의 정규식 꼴 규칙도 두 뜻이 다르면 공개로 두지 않는다
+    #[test]
+    fn regex_security_rules_are_matched_as_regular_expressions_in_declaration_order() {
+        let dir = temp_dir("sec-regex");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users"));
+        let order_ctrl = ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"));
+        let open = |at: &str| (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 {at}"), false);
+        // 재현: 정규식 역할 규칙 다음에 '/api/** 공개'. Spring 은 정규식 규칙이 먼저 맞아 ADMIN 역할이 필요하다
+        let rep = repo("regex", &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/admin/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()")), admin_ctrl.clone(), order_ctrl.clone()]);
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/admin/users/{id}"), (ApiAccess::Role(vec!["ADMIN".into()]), format!("접근 기준: 기존 보안 설정 정규식 /api/admin/.* 역할 필요 ({cfg}:4)"), false));
+        // 정규식에 맞지 않는 요청은 다음 규칙으로 간다(정규식은 요청 경로 전체에 맞아야 한다)
+        for path in ["/api/orders/{id}", "/api/admin", "/api/administrators"] {
+            assert_eq!(decide_access(&rep.access_rules, "GET", path), open(&format!("/api/** 공개 ({cfg}:5)")), "{path}");
+        }
+        // 경로 패턴처럼 보여도 정규식이다: '/api/orders/*' 는 '/api/orders' 뒤에 '/' 만 오므로 '/api/orders/{id}' 는 다음 규칙(인증 필요)으로 간다
+        let star = repo("regex-star", &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/orders/*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").authenticated()"))]);
+        assert_eq!(decide_access(&star.access_rules, "GET", "/api/orders/{id}"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /api/** 인증 필요 ({cfg}:5)"), false));
+        assert_eq!(decide_access(&star.access_rules, "GET", "/api/orders").0, ApiAccess::Role(vec!["ADMIN".into()]));
+        let admin = drafted_api_access(&proj, &rep, "GET", "/api/admin/users/{id}");
+        assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "관리자 API 를 공개로 설계하면 안 됨: {}", admin.4);
+        assert!(!admin.3.iter().any(|w| w.contains("가를 수 없는") || w.contains("가려진") || w.contains("어긋나")), "{:?}", admin.3);
+        let order = drafted_api_access(&proj, &rep, "GET", "/api/orders/{id}");
+        assert_eq!((order.0.as_str(), order.1.as_str(), order.2), ("public", "누구나 호출 가능(공개 경로)", false));
+        // 나머지 요청을 여는 다른 원천과 어느 차례로 합쳐도 같다(경로 규칙이 다른 설정의 나머지 요청 기본값보다 앞선다)
+        let local = repo("local", &[("src/main/java/com/acme/local/LocalSecurity.java", security_java("LocalSecurity", ".anyRequest().permitAll()"))]);
+        for parts in [vec![rep.clone(), local.clone()], vec![local.clone(), rep.clone()]] {
+            let got = drafted_api_access(&proj, &merge_as_is_reports(parts), "GET", "/api/admin/users/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{}", got.4);
+        }
+        // 회의용 원본·문서: 규칙 꼴을 '정규식'으로 밝히고, 함수 이름·설정 파일은 나가지 않는다
+        let meeting = meeting_text_of(&proj, &rep);
+        assert!(meeting.contains("정규식 /api/admin/.* 역할 필요(ADMIN)"), "{meeting}");
+        for bad in ["regexMatchers", "RegexRequestMatcher", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+
+        // 저장 모양: 정규식 규칙에만 표시가 붙고(다른 규칙은 예전 모양 그대로), 다시 읽어도 같다
+        let shape = serde_json::to_value(&rep).unwrap();
+        let marked: Vec<&str> = shape["accessRules"].as_array().unwrap().iter().filter(|r| r.get("regex").is_some()).map(|r| r["pattern"].as_str().unwrap()).collect();
+        assert_eq!(marked, ["/api/admin/.*"], "{}", shape["accessRules"]);
+        assert_eq!(serde_json::from_value::<AsIsReport>(shape.clone()).unwrap(), rep);
+        // 예전에 저장한 분석(표시가 없던 때): 정규식 꼴 규칙은 경로 패턴으로도 정규식으로도 견줘, 다르면 공개로 두지 않고 확인한다(다시 분석하면 가린다)
+        let mut stored = shape;
+        for r in stored["accessRules"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("regex");
+        }
+        let old: AsIsReport = serde_json::from_value(stored).unwrap();
+        let (access, note, hidden) = decide_access(&old.access_rules, "GET", "/api/admin/users/{id}");
+        assert!(access == ApiAccess::Conditional && hidden, "{access:?} {note}");
+        assert_eq!(
+            note,
+            format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 /api/** 공개 ({cfg}:5)을 기준으로 두되, /api/admin/.* 역할 필요 ({cfg}:4)은 예전 분석이라 정규식인지 경로 패턴인지 알 수 없음(기존 코드를 다시 분석하면 가릴 수 있음). 그 규칙이 맞으면 접근이 달라 공개로 두지 않음")
+        );
+        assert_eq!(decide_access(&old.access_rules, "GET", "/api/orders/{id}"), open(&format!("/api/** 공개 ({cfg}:5)")));
+        let old_admin = drafted_api_access(&proj, &old, "GET", "/api/admin/users/{id}");
+        assert_eq!((old_admin.0.as_str(), old_admin.1.as_str(), old_admin.2), ("bearer", "조건을 만족한 관리자(기존 접근 조건 확인 필요)", true));
+
+        // Spring Security 6 꼴(regexMatcher(…)·RegexRequestMatcher.regexMatcher(메서드, …))과 생성자 꼴(new RegexRequestMatcher(…, "GET"))도
+        // 정규식으로 읽고, 경로 규칙과 함께 선언 차례를 지킨다. 글자열의 탈출 글자(\\d)는 풀어 읽는다
+        let sec6 = format!(
+            "public class SecurityConfig {{\n  @Bean SecurityFilterChain chain(HttpSecurity http) throws Exception {{\n    http.authorizeHttpRequests(a -> a\n      {}\n      {}\n      {}\n      {});\n    return http.build();\n  }}\n}}\n",
+            ".requestMatchers(regexMatcher(\"/api/admin/.*\")).hasRole(\"ADMIN\")",
+            ".requestMatchers(RegexRequestMatcher.regexMatcher(HttpMethod.DELETE, \"/api/(orders|carts)/[0-9]+\")).hasRole(\"OPS\")",
+            ".requestMatchers(new RegexRequestMatcher(\"/api/reports/\\\\d{4}\", \"GET\")).authenticated()",
+            ".requestMatchers(\"/api/**\").permitAll()"
+        );
+        let rules = repo("regex6", &[(cfg, sec6)]).access_rules;
+        let read: Vec<(&str, &str, &str)> = rules.iter().map(|r| (r.method.as_str(), r.pattern.as_str(), r.access.as_str())).collect();
+        assert_eq!(read, [("", "/api/admin/.*", "역할 필요"), ("DELETE", "/api/(orders|carts)/[0-9]+", "역할 필요"), ("GET", "/api/reports/\\d{4}", "인증 필요"), ("", "/api/**", "공개")]);
+        let role = |r: &str| ApiAccess::Role(vec![r.into()]);
+        assert_eq!(decide_access(&rules, "GET", "/api/admin/users/{id}"), (role("ADMIN"), format!("접근 기준: 기존 보안 설정 정규식 /api/admin/.* 역할 필요 ({cfg}:4)"), false));
+        assert_eq!(decide_access(&rules, "DELETE", "/api/orders/42"), (role("OPS"), format!("접근 기준: 기존 보안 설정 DELETE 정규식 /api/(orders|carts)/[0-9]+ 역할 필요 ({cfg}:5)"), false));
+        assert_eq!(decide_access(&rules, "GET", "/api/reports/2024"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 GET 정규식 /api/reports/\\d{{4}} 인증 필요 ({cfg}:6)"), false));
+        for (method, path) in [("GET", "/api/orders/{id}"), ("DELETE", "/api/orders/{id}/items"), ("POST", "/api/reports/2024"), ("GET", "/api/reports/24")] {
+            assert_eq!(decide_access(&rules, method, path), open(&format!("/api/** 공개 ({cfg}:7)")), "{method} {path}");
+        }
+        // 경로 값 자리: 숫자 꼴 정규식은 값에 따라 맞기도 하므로 역할 규칙을 건너뛰어 공개로 두지 않는다
+        assert_eq!(
+            decide_access(&rules, "DELETE", "/api/orders/{id}"),
+            (
+                ApiAccess::Conditional,
+                format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 /api/** 공개 ({cfg}:7)을 기준으로 두되, DELETE 정규식 /api/(orders|carts)/[0-9]+ 역할 필요 ({cfg}:5)은 경로 값에 따라 이 요청에 맞을 수 있음. 그 규칙이 맞으면 접근이 달라 공개로 두지 않음"),
+                true
+            )
+        );
+        assert_eq!(decide_access(&rules, "GET", "/api/reports/{year}").0, ApiAccess::Conditional);
+
+        // 경로 값 자리를 둔 꼴마다
+        let read = |name: &str, chain: &str| repo(name, &[(cfg, security_java("SecurityConfig", chain))]).access_rules;
+        let unsure = |rules: &[AccessRule], method: &str, path: &str| {
+            let (access, note, hidden) = decide_access(rules, method, path);
+            assert!(hidden && access != ApiAccess::Public && note.contains("이 요청에 맞는지 가를 수 없는 규칙이 있음"), "{method} {path}: {access:?} {note}");
+            (access, note)
+        };
+        // 흔한 값(숫자)에만 맞는 역할 규칙 뒤 '/api/** 공개': 값 자리는 확인 대상, 맞을 수 없는 하위 경로는 다음 규칙, 값을 적은 경로는 역할 필요
+        let ids = read("regex-ids", ".regexMatchers(\"/api/admin/users/[0-9]+\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()");
+        for path in ["/api/admin/users/{id}", "/api/admin/users/:id"] {
+            assert_eq!(unsure(&ids, "GET", path).0, ApiAccess::Conditional, "{path}");
+        }
+        assert_eq!(decide_access(&ids, "GET", "/api/admin/users/42").0, role("ADMIN"));
+        assert_eq!(decide_access(&ids, "GET", "/api/admin/users/{id}/roles"), open(&format!("/api/** 공개 ({cfg}:5)")));
+        // 흔한 값에는 맞지 않아도 맞을 수 있는 값(16진수 8자리)이 있으면 건너뛰지 않는다
+        let hex = read("regex-hex", ".regexMatchers(\"/api/files/[0-9a-f]{8}\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()");
+        assert_eq!(unsure(&hex, "GET", "/api/files/{id}").0, ApiAccess::Conditional);
+        assert_eq!(decide_access(&hex, "GET", "/api/files/{id}/meta"), open(&format!("/api/** 공개 ({cfg}:5)")));
+        // 값에 따라 맞는 공개 규칙 뒤 나머지 요청 인증: 인증 필요로 두고 확인한다
+        let products = read("regex-products", ".regexMatchers(HttpMethod.GET, \"/api/products/\\\\d+\").permitAll()\n      .anyRequest().authenticated()");
+        assert_eq!(
+            unsure(&products, "GET", "/api/products/{id}"),
+            (ApiAccess::Auth, format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 /** 인증 필요 ({cfg}:5)을 기준으로 두되, GET 정규식 /api/products/\\d+ 공개 ({cfg}:4)은 경로 값에 따라 이 요청에 맞을 수 있음"))
+        );
+        assert_eq!(decide_access(&products, "GET", "/api/products/7"), open(&format!("GET 정규식 /api/products/\\d+ 공개 ({cfg}:4)")));
+        assert_eq!(decide_access(&products, "GET", "/api/products"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({cfg}:5)"), false));
+        // 어느 쪽이 맞아도 접근이 같으면 확인하지 않는다
+        let notices = read("regex-notices", ".regexMatchers(\"/api/notices/[0-9]+\").permitAll()\n      .antMatchers(\"/api/notices/**\").permitAll()\n      .anyRequest().authenticated()");
+        assert_eq!(decide_access(&notices, "GET", "/api/notices/{id}"), open(&format!("/api/notices/** 공개 ({cfg}:5)")));
+        // 맞을 수 있는 규칙이 그것뿐이면 인증 필요로 두고 확인한다
+        let only = read("regex-only", ".regexMatchers(\"/api/products/[0-9]+\").permitAll()");
+        assert_eq!(
+            decide_access(&only, "GET", "/api/products/{id}"),
+            (ApiAccess::Unknown, format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 정규식 /api/products/[0-9]+ 공개 ({cfg}:4)은 경로 값에 따라 이 요청에 맞을 수 있음. 맞지 않으면 이 경로에 맞는 규칙이 없음. 인증 필요로 둠"), false)
+        );
+        // 이 도구가 읽지 못하는 정규식(앞뒤 살피기)은 앞 글자가 맞는 요청만 확인 대상이다
+        let lookahead = read("regex-lookahead", ".regexMatchers(\"/api/admin/(?!health).*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()");
+        assert!(unsure(&lookahead, "GET", "/api/admin/users").1.contains("이 도구가 읽지 못하는 정규식이라 이 요청에 맞는지 알 수 없음"));
+        assert_eq!(decide_access(&lookahead, "GET", "/api/orders/{id}"), open(&format!("/api/** 공개 ({cfg}:5)")));
+
+        // 초안: 확인 대상은 'API 접근 기준 확인'에 들고, 경고와 조건 글은 가를 수 없는 규칙을 까닭으로 든다. 회의용 글에는 내부 메모가 나가지 않는다
+        let ids_rep = repo("regex-ids-draft", &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/admin/users/[0-9]+\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()")), admin_ctrl.clone(), order_ctrl.clone()]);
+        let got = drafted_api_access(&proj, &ids_rep, "GET", "/api/admin/users/{id}");
+        assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "조건을 만족한 관리자(기존 접근 조건 확인 필요)", true), "{}", got.4);
+        assert!(got.3.iter().any(|w| w.contains("맞는지 가를 수 없는 규칙") && w.contains("API 1건")), "{:?}", got.3);
+        assert!(!got.3.iter().any(|w| w.contains("앞 규칙에 가려진") || w.contains("어긋나는")), "{:?}", got.3);
+        let draft = synthesize_rebuild_design("주문", &ids_rep, &DocExtractResult::default());
+        let model = write_checked(&proj, &draft);
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").cloned().expect("접근 기준 확인 조건");
+        // 조건 글은 무엇이 무엇에 맞는지 밝힌다. 예전 기대값(묻는 글 '그 규칙이 이 API 에 맞는지')은 앞의 다른 질문에 이어 읽으면
+        // '그 규칙'이 어느 규칙인지 흐려져 '가를 수 없는 규칙이 그 API 에 맞는지'로 바꿨다
+        assert!(rule["text"].as_str().unwrap().contains("기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙") && rule["ask"].as_str().unwrap().contains("가를 수 없는 규칙이 그 API 에 맞는지"), "{rule}");
+        assert!(!rule["text"].as_str().unwrap().contains("가려져"), "{rule}");
+        let order = drafted_api_access(&proj, &ids_rep, "GET", "/api/orders/{id}");
+        assert_eq!((order.0.as_str(), order.2), ("public", false));
+        let meeting = meeting_text_of(&proj, &ids_rep);
+        for bad in ["이 요청에 맞는지 가를 수 없는 규칙이 있음", "경로 값에 따라 이 요청에 맞을 수 있음", "regexMatchers", ".java"] {
+            assert!(!meeting.contains(bad), "회의용 글에 '{bad}'");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 정규식 규칙의 넓이는 반드시 앞에 두는 글자가 아니라 정규식을 경로 패턴 꼴로 옮겨 잰다(묶음·가지·글자 묶음 뒤 글자·대소문자 무시).
+    /// 넓은 공개 규칙 뒤의 더 좁은 정규식 역할 규칙은 같은 뜻의 경로 패턴 규칙처럼 가려진 규칙이라 관리자 API 를 공개로 두지 않고,
+    /// 좁은 정규식 역할 규칙 뒤의 넓은 규칙은 가려진 '더 좁은 규칙'이 아니라 확인하지 않는다. 뒤의 정규식이 더 넓으면(`/.*`) 가려진 규칙이 아니다.
+    /// 넓이를 가를 수 없는 정규식은 고른 규칙이 공개일 때만 가려진 규칙으로 본다
+    #[test]
+    fn regex_rule_width_is_measured_as_the_equivalent_path_pattern() {
+        let dir = temp_dir("sec-regex-width");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let repo = |name: &str, chain: &str, ctrls: &[(&str, String)]| {
+            let mut files = vec![(cfg, security_java("SecurityConfig", chain))];
+            files.extend(ctrls.iter().cloned());
+            write_tree(&dir.join(name), &files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users"));
+        let v1_admin_ctrl = ("src/main/java/com/acme/admin/AdminV1Controller.java", get_by_id_java("AdminV1Controller", "/api/v1/admin/users"));
+        let order_ctrl = ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"));
+        let role = ApiAccess::Role(vec!["ADMIN".into()]);
+        // (1) 넓은 공개 규칙 뒤의 더 좁은 정규식 역할 규칙(가지·대소문자 무시·글자 묶음 뒤 글자): 가려진 규칙과 어긋나 공개로 두지 않는다
+        for (name, chain, path) in [
+            ("alt", ".antMatchers(\"/api/**\").permitAll()\n      .regexMatchers(\"(/api/admin|/api/ops)/.*\").hasRole(\"ADMIN\")", "/api/admin/users/{id}"),
+            ("ci", ".antMatchers(\"/api/**\").permitAll()\n      .requestMatchers(new RegexRequestMatcher(\"/api/admin/.*\", null, true)).hasRole(\"ADMIN\")", "/api/admin/users/{id}"),
+            ("class", ".antMatchers(\"/api/v1/**\").permitAll()\n      .regexMatchers(\"/api/v[0-9]+/admin/.*\").hasRole(\"ADMIN\")", "/api/v1/admin/users/{id}"),
+        ] {
+            let rep = repo(name, chain, &[admin_ctrl.clone(), v1_admin_ctrl.clone()]);
+            let (access, note, hidden) = decide_access(&rep.access_rules, "GET", path);
+            assert!(access == ApiAccess::Conditional && hidden, "{name}: 관리자 API 를 공개로 둠: {access:?} {note}");
+            assert!(note.contains(&format!("({cfg}:5)은 가려져 쓰이지 않음. 가려진 규칙과 어긋나 공개로 두지 않음")) && note.contains("뒤의 더 좁은 규칙 정규식 "), "{name}: {note}");
+            let got = drafted_api_access(&proj, &rep, "GET", path);
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "조건을 만족한 관리자(기존 접근 조건 확인 필요)", true), "{name}: 관리자 API 를 확인 없이 공개로 설계하면 안 됨: {}", got.4);
+            // 경고 글은 가려진 규칙의 세 경우(더 좁음·같은 경로·넓이를 모름)에 모두 맞는 글이다(예전 기대값은 '앞 규칙에 가려진 더 좁은 규칙이 있는 API 1건')
+            assert!(got.3.iter().any(|w| w.contains("앞 규칙에 가려진 규칙이 있는 API 1건")), "{name}: {:?}", got.3);
+        }
+        // (2) 좁은 정규식 역할 규칙 뒤의 넓은 규칙은 가려진 '더 좁은 규칙'이 아니다: 관리자 API 는 역할 필요(확인 없음), 그 밖의 API 는 뒤 규칙 그대로
+        let v1 = repo("v1-auth", ".regexMatchers(\"/api/v[0-9]+/admin/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/v1/**\").authenticated()", std::slice::from_ref(&v1_admin_ctrl));
+        for path in ["/api/v1/admin/users", "/api/v1/admin/users/{id}"] {
+            assert_eq!(decide_access(&v1.access_rules, "GET", path), (role.clone(), format!("접근 기준: 기존 보안 설정 정규식 /api/v[0-9]+/admin/.* 역할 필요 ({cfg}:4)"), false), "{path}");
+        }
+        assert_eq!(decide_access(&v1.access_rules, "GET", "/api/v1/orders/{id}"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /api/v1/** 인증 필요 ({cfg}:5)"), false));
+        let got = drafted_api_access(&proj, &v1, "GET", "/api/v1/admin/users/{id}");
+        assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{}", got.4);
+        assert!(!got.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{:?}", got.3);
+        for (name, matcher) in [
+            ("alt-first", ".regexMatchers(\"(/api/admin|/api/ops)/.*\")"),
+            ("ci-first", ".requestMatchers(new RegexRequestMatcher(\"/api/admin/.*\", null, true))"),
+            ("ci-flag-first", ".regexMatchers(\"(?i)/api/admin/.*\")"),
+        ] {
+            let rep = repo(name, &format!("{matcher}.hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()"), &[admin_ctrl.clone(), order_ctrl.clone()]);
+            let (access, note, hidden) = decide_access(&rep.access_rules, "GET", "/api/admin/users/{id}");
+            assert!(access == role && !hidden && note.starts_with("접근 기준: 기존 보안 설정 정규식 "), "{name}: {access:?} {note}");
+            assert_eq!(decide_access(&rep.access_rules, "GET", "/api/orders/{id}"), (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 /api/** 공개 ({cfg}:5)"), false), "{name}");
+            let admin = drafted_api_access(&proj, &rep, "GET", "/api/admin/users/{id}");
+            assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{name}: {}", admin.4);
+            assert!(!admin.3.iter().any(|w| w.contains("앞 규칙에 가려진") || w.contains("가를 수 없는")), "{name}: {:?}", admin.3);
+            let order = drafted_api_access(&proj, &rep, "GET", "/api/orders/{id}");
+            assert_eq!((order.0.as_str(), order.1.as_str(), order.2), ("public", "누구나 호출 가능(공개 경로)", false), "{name}: {}", order.4);
+        }
+        let ops = repo("alt-ops", ".regexMatchers(\"(/api/admin|/api/ops)/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()", &[]);
+        assert_eq!(decide_access(&ops.access_rules, "GET", "/api/ops/jobs").0, role);
+        // 넓은 끝 정규식: 뒤의 정규식이 더 넓으면(`/.*` 는 `/**`) 가려진 규칙이 아니다(나머지 요청을 막는 끝 규칙)
+        let tail = repo("tail", ".antMatchers(\"/public/**\").permitAll()\n      .regexMatchers(\"/.*\").authenticated()", &[]);
+        assert_eq!(decide_access(&tail.access_rules, "GET", "/public/x"), (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 /public/** 공개 ({cfg}:4)"), false));
+        assert_eq!(decide_access(&tail.access_rules, "GET", "/api/orders/{id}"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 정규식 /.* 인증 필요 ({cfg}:5)"), false));
+        // 넓이를 가를 수 없는 정규식(이 도구가 읽지 못하는 앞뒤 살피기): 고른 규칙이 공개면 뒤의 접근이 다른 그 규칙을 가려진 규칙으로 보아 공개로 두지 않고,
+        // 고른 규칙이 공개가 아니면 가려진 규칙으로 보지 않는다
+        let unknown_open = repo("unknown-open", ".antMatchers(\"/api/admin/**\").permitAll()\n      .regexMatchers(\"/api/admin/(?!health).*\").hasRole(\"ADMIN\")", &[]);
+        assert_eq!(
+            decide_access(&unknown_open.access_rules, "GET", "/api/admin/users"),
+            (
+                ApiAccess::Conditional,
+                format!("접근 기준 확인 필요: 기존 보안 설정은 먼저 맞는 규칙 /api/admin/** 공개 ({cfg}:4)을 쓰고, 뒤의 규칙 정규식 /api/admin/(?!health).* 역할 필요 ({cfg}:5)은 더 좁은지 가를 수 없는 정규식이고 가려져 쓰이지 않음. 가려진 규칙과 어긋나 공개로 두지 않음"),
+                true
+            )
+        );
+        let unknown_closed = repo("unknown-closed", ".antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .regexMatchers(\"/api/admin/(?!health).*\").permitAll()", &[]);
+        assert_eq!(decide_access(&unknown_closed.access_rules, "GET", "/api/admin/users"), (role.clone(), format!("접근 기준: 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:4)"), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 대소문자 무시 정규식(`(?i)`·생성자의 대소문자 무시 true)은 이 도구가 읽어, 앞 글자가 어긋나는 경로 변수 API 를 '맞는지 가를 수 없는 규칙'
+    /// 확인 대상으로 두지 않는다. 경로 값 자리는 흔한 경로 변수 글자(영문·숫자·'-'·'_')로만 되므로 확장자 꼴 정규식(`.*\.(js|css)`)은
+    /// 경로 값 자리로 끝나는 API 에 맞지 않는다(같은 뜻의 경로 패턴 `/**/*.js` 와 같다). 관리자 API 는 역할 필요 그대로다
+    #[test]
+    fn case_insensitive_regex_and_path_value_characters_do_not_make_unrelated_apis_unsure() {
+        let dir = temp_dir("sec-regex-ci");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let repo = |name: &str, chain: &str| {
+            write_tree(
+                &dir.join(name),
+                &[
+                    (cfg, security_java("SecurityConfig", chain)),
+                    ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users")),
+                    ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders")),
+                    ("src/main/java/com/acme/file/FileController.java", get_by_id_java("FileController", "/api/files")),
+                ],
+            );
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let role = ApiAccess::Role(vec!["ADMIN".into()]);
+        let sure = |rules: &[AccessRule], path: &str, access: ApiAccess, at: &str| {
+            assert_eq!(decide_access(rules, "GET", path), (access, format!("접근 기준: 기존 보안 설정 {at}"), false), "{path}");
+        };
+        for (name, matcher) in [("ctor", ".requestMatchers(new RegexRequestMatcher(\"/api/admin/.*\", null, true))"), ("flag", ".regexMatchers(\"(?i)/api/admin/.*\")")] {
+            // 뒤 규칙이 공개: 경로 변수가 든 다른 API 는 공개(확인 없음), 관리자 API 는 대문자 경로도 역할 필요
+            let open = repo(&format!("{name}-open"), &format!("{matcher}.hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()"));
+            let admin_rule = format!("정규식 (?i)/api/admin/.* 역할 필요 ({cfg}:4)");
+            for path in ["/api/orders/{id}", "/api/orders/{id}/items", "/api/files/{id}"] {
+                sure(&open.access_rules, path, ApiAccess::Public, &format!("/api/** 공개 ({cfg}:5)"));
+            }
+            for path in ["/api/admin/users/{id}", "/API/Admin/users", "/api/ADMIN/users/{id}"] {
+                sure(&open.access_rules, path, role.clone(), &admin_rule);
+            }
+            let order = drafted_api_access(&proj, &open, "GET", "/api/orders/{id}");
+            assert_eq!((order.0.as_str(), order.1.as_str(), order.2), ("public", "누구나 호출 가능(공개 경로)", false), "{name}: {}", order.4);
+            assert!(!order.3.iter().any(|w| w.contains("가를 수 없는") || w.contains("접근 기준")), "{name}: {:?}", order.3);
+            let admin = drafted_api_access(&proj, &open, "GET", "/api/admin/users/{id}");
+            assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{name}: {}", admin.4);
+            // 뒤 규칙이 인증 필요: 경로 변수가 든 다른 API 는 인증 필요(확인 없음)
+            let auth = repo(&format!("{name}-auth"), &format!("{matcher}.hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").authenticated()"));
+            for path in ["/api/orders/{id}", "/api/orders/{id}/items"] {
+                sure(&auth.access_rules, path, ApiAccess::Auth, &format!("/api/** 인증 필요 ({cfg}:5)"));
+            }
+            sure(&auth.access_rules, "/api/admin/users/{id}", role.clone(), &admin_rule);
+        }
+        // 묶음 꼴 `(?i:…)` 과 중간의 `(?-i)`: 플래그는 그 묶음 안에서만, 또는 끌 때까지 간다
+        let scoped = repo("scoped", ".regexMatchers(\"(?i:/api/admin)/users/.*\").hasRole(\"ADMIN\")\n      .regexMatchers(\"(?i)/api/(?-i)ops/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()");
+        sure(&scoped.access_rules, "/API/ADMIN/users/{id}", role.clone(), &format!("정규식 (?i:/api/admin)/users/.* 역할 필요 ({cfg}:4)"));
+        sure(&scoped.access_rules, "/API/ops/{id}", role.clone(), &format!("정규식 (?i)/api/(?-i)ops/.* 역할 필요 ({cfg}:5)"));
+        for path in ["/api/admin/USERS/{id}", "/api/OPS/{id}", "/api/orders/{id}"] {
+            sure(&scoped.access_rules, path, ApiAccess::Public, &format!("/api/** 공개 ({cfg}:6)"));
+        }
+        // 확장자 꼴 정적 자원 정규식: 경로 값 자리로 끝나는 API 에는 맞지 않는다(확인 없음). 확장자를 적은 경로에는 맞는다
+        let ext = repo("ext", ".regexMatchers(\".*\\\\.(js|css)\").permitAll()\n      .antMatchers(\"/api/**\").authenticated()");
+        for path in ["/api/orders/{id}", "/api/files/{name}", "/api/files/{id}"] {
+            sure(&ext.access_rules, path, ApiAccess::Auth, &format!("/api/** 인증 필요 ({cfg}:5)"));
+        }
+        sure(&ext.access_rules, "/static/app.js", ApiAccess::Public, &format!("정규식 .*\\.(js|css) 공개 ({cfg}:4)"));
+        let files = drafted_api_access(&proj, &ext, "GET", "/api/files/{id}");
+        assert_eq!((files.0.as_str(), files.2), ("bearer", false), "{}", files.4);
+        assert!(!files.3.iter().any(|w| w.contains("가를 수 없는")), "{:?}", files.3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 같은 경로를 정규식과 경로 패턴으로 달리 적은 뒤 규칙(넓이가 같음)도 앞 규칙에 가려진 규칙이다. 접근이 다르면 관리자 API 를 공개로 두지 않고,
+    /// 메모에 '뒤의 같은 경로 규칙'이 가려졌다고 적는다(고른 규칙이 공개가 아니어도 확인한다). 글이 같은 두 규칙은 지금처럼 어긋난 규칙으로 견준다.
+    /// 앞 규칙이 맡는 경로 안에 드는 뒤 규칙(`/api/orders/**` 뒤의 `/api/orders/*`·`[0-9]+`)은 가려진 더 좁은 규칙이고, 넓은 뒤 규칙,
+    /// 메서드를 정한 앞 규칙 뒤의 메서드 없는 규칙, 한 칸짜리 규칙 뒤의 `/**` 규칙은 가려진 규칙이 아니다
+    #[test]
+    fn a_later_rule_for_the_same_path_written_differently_is_a_hidden_rule() {
+        let dir = temp_dir("sec-same-path");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let repo = |name: &str, chain: &str| {
+            write_tree(
+                &dir.join(name),
+                &[
+                    (cfg, security_java("SecurityConfig", chain)),
+                    ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users")),
+                    ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders")),
+                ],
+            );
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let role = ApiAccess::Role(vec!["ADMIN".into()]);
+        let admin = "/api/admin/users/{id}";
+        // 재현: 앞의 공개 규칙(정규식·갈래·여러 정규식·대소문자 무시, 경로 패턴)과 같은 경로를 맡는 뒤의 역할 규칙
+        for (name, chain, first, later) in [
+            ("m2", ".regexMatchers(\"/api/admin/.*\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")", "정규식 /api/admin/.* 공개", "/api/admin/** 역할 필요"),
+            ("m3", ".regexMatchers(\"/api/(orders|admin)/.*\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")", "정규식 /api/(orders|admin)/.* 공개", "/api/admin/** 역할 필요"),
+            ("m4", ".regexMatchers(\"/api/orders/.*\", \"/api/admin/.*\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")", "정규식 /api/admin/.* 공개", "/api/admin/** 역할 필요"),
+            ("m5", ".antMatchers(\"/api/admin/**\").permitAll()\n      .regexMatchers(\"/api/admin/.*\").hasRole(\"ADMIN\")", "/api/admin/** 공개", "정규식 /api/admin/.* 역할 필요"),
+            ("n2", ".regexMatchers(\"(?i)/api/admin/.*\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")", "정규식 (?i)/api/admin/.* 공개", "/api/admin/** 역할 필요"),
+        ] {
+            let rep = repo(name, chain);
+            assert_eq!(
+                decide_access(&rep.access_rules, "GET", admin),
+                (
+                    ApiAccess::Conditional,
+                    format!("접근 기준 확인 필요: 기존 보안 설정은 먼저 맞는 규칙 {first} ({cfg}:4)을 쓰고, 뒤의 같은 경로 규칙 {later} ({cfg}:5)은 가려져 쓰이지 않음. 가려진 규칙과 어긋나 공개로 두지 않음"),
+                    true
+                ),
+                "{name}: 관리자 API 를 확인 없이 공개로 두면 안 됨"
+            );
+            let got = drafted_api_access(&proj, &rep, "GET", admin);
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "조건을 만족한 관리자(기존 접근 조건 확인 필요)", true), "{name}: {}", got.4);
+            // 뒤 규칙이 맞지 않는 주문 API 는 앞 규칙 그대로(확인 없음)
+            if name != "m2" && name != "m5" && name != "n2" {
+                let (access, note, hidden) = decide_access(&rep.access_rules, "GET", "/api/orders/{id}");
+                assert!(access == ApiAccess::Public && !hidden, "{name}: {access:?} {note}");
+            }
+        }
+        // 글이 같은 두 규칙(같은 뜻을 경로 패턴 여럿으로 적음)은 지금처럼 어긋난 규칙으로 견준다: 더 엄한 규칙을 기준으로 두고 확인하며, 메모가 겹치지 않는다
+        let m1 = repo("m1", ".antMatchers(\"/api/orders/**\", \"/api/admin/**\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")");
+        assert_eq!(
+            decide_access(&m1.access_rules, "GET", admin),
+            (role.clone(), format!("접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:5)을 기준으로 두되, 다른 보안 설정은 /api/admin/** 공개 ({cfg}:4)을 씀"), true)
+        );
+        // 고른 규칙이 공개가 아니어도 같은 경로의 뒤 규칙은 가려진 규칙이다(역할 필요 그대로 두고 확인한다)
+        let closed = repo("closed", ".antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .regexMatchers(\"/api/admin/.*\").permitAll()");
+        assert_eq!(
+            decide_access(&closed.access_rules, "GET", admin),
+            (role.clone(), format!("접근 기준 확인 필요: 기존 보안 설정은 먼저 맞는 규칙 /api/admin/** 역할 필요 ({cfg}:4)을 쓰고, 뒤의 같은 경로 규칙 정규식 /api/admin/.* 공개 ({cfg}:5)은 가려져 쓰이지 않음"), true)
+        );
+        let got = drafted_api_access(&proj, &closed, "GET", admin);
+        assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "ADMIN 역할이 있는 관리자(접근 기준 확인 필요)", true), "{}", got.4);
+        // 넓은 뒤 규칙은 가려진 규칙이 아니다: 관리자 API 는 역할 필요(확인 없음), 주문 API 는 뒤 규칙 그대로
+        for (name, chain, order, order_at) in [
+            ("broad-auth", ".antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").authenticated()", ApiAccess::Auth, "/api/** 인증 필요"),
+            ("broad-open", ".regexMatchers(\"/api/admin/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()", ApiAccess::Public, "/api/** 공개"),
+        ] {
+            let rep = repo(name, chain);
+            let (access, note, hidden) = decide_access(&rep.access_rules, "GET", admin);
+            assert!(access == role && !hidden && note.starts_with("접근 기준: 기존 보안 설정 "), "{name}: {access:?} {note}");
+            assert_eq!(decide_access(&rep.access_rules, "GET", "/api/orders/{id}"), (order, format!("접근 기준: 기존 보안 설정 {order_at} ({cfg}:5)"), false), "{name}");
+            let got = drafted_api_access(&proj, &rep, "GET", admin);
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{name}: {}", got.4);
+            assert!(!got.3.iter().any(|w| w.contains("앞 규칙에 가려진")), "{name}: {:?}", got.3);
+        }
+
+        let rule = |line: usize, method: &str, pattern: &str, access: &str, regex: bool| AccessRule {
+            pattern: pattern.into(),
+            method: method.into(),
+            access: access.into(),
+            roles: if access == "역할 필요" { vec!["ADMIN".into()] } else { Vec::new() },
+            file: cfg.into(),
+            line,
+            regex,
+            ..Default::default()
+        };
+        // 앞 규칙이 맡는 경로 안에 드는 뒤 규칙(넓이는 같음): `/**` 뒤의 `/*`·한 칸짜리 정규식. 가려진 더 좁은 규칙이다
+        for (later, path) in [
+            (rule(5, "", "/api/orders/*", "역할 필요", false), "/api/orders/{id}"),
+            (rule(5, "", "/api/orders/[0-9]+", "역할 필요", true), "/api/orders/{id}"),
+            (rule(5, "", "/api/orders/[0-9]+", "역할 필요", true), "/api/orders/42"),
+        ] {
+            let rules = vec![rule(4, "", "/api/orders/**", "공개", false), later.clone()];
+            assert_eq!(
+                decide_access(&rules, "GET", path),
+                (ApiAccess::Conditional, format!("접근 기준 확인 필요: 기존 보안 설정은 먼저 맞는 규칙 /api/orders/** 공개 ({cfg}:4)을 쓰고, 뒤의 더 좁은 규칙 {}은 가려져 쓰이지 않음. 가려진 규칙과 어긋나 공개로 두지 않음", access_rule_at(&later)), true),
+                "{path}"
+            );
+        }
+        // 칸 끝에 붙인 `.*`(`/api/admin.*`)는 아래 칸까지 맡으므로 뒤의 `/api/admin/**` 는 가려진 더 좁은 규칙이다
+        let rules = vec![rule(4, "", "/api/admin.*", "공개", true), rule(5, "", "/api/admin/**", "역할 필요", false)];
+        let (access, note, hidden) = decide_access(&rules, "GET", admin);
+        assert!(access == ApiAccess::Conditional && hidden && note.contains(&format!("뒤의 더 좁은 규칙 /api/admin/** 역할 필요 ({cfg}:5)은 가려져")), "{access:?} {note}");
+        // 갈래가 여럿인 뒤 정규식도 한 갈래가 앞 규칙과 같은 경로면 가려진 규칙이다(같은 뜻의 경로 패턴 여럿이면 글이 같은 규칙으로 견준다). 다른 갈래의 요청은 그대로
+        let rules = vec![rule(4, "", "/api/orders/**", "공개", false), rule(5, "", "(/api/orders|/api/carts)/.*", "인증 필요", true)];
+        let (access, note, hidden) = decide_access(&rules, "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains(&format!("뒤의 같은 경로 규칙 정규식 (/api/orders|/api/carts)/.* 인증 필요 ({cfg}:5)은 가려져")), "{access:?} {note}");
+        assert_eq!(decide_access(&rules, "GET", "/api/carts/{id}"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 정규식 (/api/orders|/api/carts)/.* 인증 필요 ({cfg}:5)"), false));
+        // 한 칸짜리 역할 규칙(정규식 `[0-9]+`·`[^/]+`, 경로 패턴 `/*`) 뒤의 `/**` 공개 규칙은 더 넓은 규칙이라 가려진 규칙이 아니다(확인 없이 역할 필요)
+        for (first, path) in [
+            (rule(4, "", "/api/orders/[0-9]+", "역할 필요", true), "/api/orders/42"),
+            (rule(4, "", "/api/orders/[^/]+", "역할 필요", true), "/api/orders/export"),
+            (rule(4, "", "/api/orders/*", "역할 필요", false), "/api/orders/{id}"),
+        ] {
+            let rules = vec![first.clone(), rule(5, "", "/api/orders/**", "공개", false)];
+            assert_eq!(decide_access(&rules, "GET", path), (role.clone(), format!("접근 기준: 기존 보안 설정 {}", access_rule_at(&first)), false), "{path}");
+        }
+        // 메서드를 정한 앞 규칙 뒤의 같은 경로 메서드 없는 규칙은 다른 메서드에 쓰이므로 가려진 규칙이 아니다
+        let rules = vec![rule(4, "GET", "/api/admin/**", "공개", false), rule(5, "", "/api/admin/.*", "역할 필요", true)];
+        assert_eq!(decide_access(&rules, "GET", admin), (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 GET /api/admin/** 공개 ({cfg}:4)"), false));
+        assert_eq!(decide_access(&rules, "DELETE", admin).0, role);
+        // 경로 패턴 꼴 견주기: 끝의 '/'·잇단 `**`·경로 값 칸을 맞추고, `**` 칸만 여러 칸을 받는다
+        let forms = |pattern: &str, regex: bool| rule_forms(&rule(1, "", pattern, "공개", regex)).unwrap();
+        assert_eq!(forms("/api/admin/**/", false), [vec!["api", "admin", "**"]]);
+        assert_eq!(forms("/api/**/**/x", false), [vec!["api", "**", "x"]]);
+        assert_eq!(forms("/api/orders/{id}", false), [vec!["api", "orders", "*"]]);
+        assert_eq!(forms("/api/(orders|admin)/.*", true), [vec!["api", "orders", "**"], vec!["api", "admin", "**"]]);
+        assert_eq!(forms("/api/orders/[0-9]+", true), [vec!["api", "orders", "*"]]);
+        assert_eq!(forms("/api/admin.*", true), [vec!["api", "admin*", "**"]]);
+        assert_eq!(forms(".*\\.js", true), [vec!["**", "*.js"]]);
+        let covers = |a: &[&str], b: &[&str]| ant_form_covers(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>(), &b.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(covers(&["api", "**"], &["api", "orders", "*"]) && covers(&["api", "**"], &["api"]) && covers(&["**", "*.js"], &["static", "app.js"]));
+        assert!(covers(&["api", "*", "x"], &["api", "v1", "x"]) && covers(&["api", "v*"], &["api", "v1"]) && covers(&["api", "**", "x"], &["api", "a", "**", "x"]));
+        assert!(!covers(&["api", "*"], &["api", "**"]) && !covers(&["api", "orders"], &["api", "orders", "**"]) && !covers(&["api", "v1"], &["api", "v*"]) && !covers(&["api", "**", "x"], &["api", "x", "y"]));
+        // 덮는다고 할 때 틀리지 않는다: 무작위 꼴 쌍에서 덮인 꼴에 맞는 경로는 모두 덮는 꼴에도 맞는다
+        const SEGS: [&str; 7] = ["api", "orders", "*", "**", "v*", "v1", "x"];
+        const PATH_SEGS: [&str; 5] = ["api", "orders", "v1", "v2", "x"];
+        let mut rng = Rng(0xc0fe_2026_1215);
+        let mut covered = 0;
+        for _ in 0..800 {
+            let mut form = || -> Vec<String> { (0..rng.below(5)).map(|_| SEGS[rng.below(SEGS.len())].to_string()).collect() };
+            let (a, b) = (form(), form());
+            if !ant_form_covers(&a, &b) {
+                continue;
+            }
+            covered += 1;
+            let (outer, inner) = (format!("/{}", a.join("/")), format!("/{}", b.join("/")));
+            for _ in 0..30 {
+                let path = format!("/{}", (0..rng.below(6)).map(|_| PATH_SEGS[rng.below(PATH_SEGS.len())]).collect::<Vec<_>>().join("/"));
+                assert!(!ant_match(&inner, &path) || ant_match(&outer, &path), "{outer} 가 {inner} 를 덮는다고 했지만 {path} 는 {inner} 에만 맞음");
+            }
+        }
+        assert!(covered > 40, "덮는 쌍이 너무 적음: {covered}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 앞 규칙에 가려진 규칙의 메모는 까닭(더 좁음·같은 경로·넓이를 모름)을 바르게 적는다. 넓이를 모르는 쪽이 앞 규칙이면 그렇다고 적고
+    /// 경로 패턴인 뒤 규칙을 정규식이라 하지 않으며, 둘 다 모르면 둘 다 적는다. 초안 경고와 'API 접근 기준 확인' 조건 글은 세 경우에 모두 맞는 글이다
+    /// ('더 좁은 규칙'·'앞의 넓은 규칙'이라 하지 않는다)
+    #[test]
+    fn hidden_rule_notes_and_draft_texts_name_the_actual_reason() {
+        let dir = temp_dir("sec-hidden-why");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let proj = dir.join("proj");
+        let warning = "기존 보안 설정에서 앞 규칙에 가려진 규칙이 있는 API 1건은 먼저 맞는 규칙(기존 동작)을 기준으로 두되 공개로는 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오";
+        let text = "기존 보안 설정에서 앞 규칙에 가려져 쓰이지 않는 규칙이 있는 API 1건은 먼저 맞는 규칙을 기준으로 두되 공개로는 두지 않음";
+        // 맞는지는 가르지만 넓이를 가를 수 없는 정규식: 옮긴 가지가 너무 많은 꼴(9×8 가지). (예전에는 낱말 경계 꼴 `/api/\b.*` 였는데, 이 도구가 읽지 못하는 꼴은
+        // 이제 경로 값 자리가 있는 API 에 맞음이 아니라 가를 수 없는 규칙이라 먼저 맞는 규칙이 되지 않는다)
+        let wide = "/(api|app|web|pub|adm|ops|sys|hub|bff)/(admin|orders|users|items|carts|files|posts|rooms)/.*";
+        for (name, chain, base, path, why) in [
+            (
+                "n1",
+                &*format!(".regexMatchers(\"{wide}\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")"),
+                "/api/admin/users",
+                "/api/admin/users/{id}",
+                format!("기존 보안 설정은 먼저 맞는 규칙 정규식 {wide} 공개 ({cfg}:4)을 쓰고, 뒤의 규칙 /api/admin/** 역할 필요 ({cfg}:5)은 가려져 쓰이지 않음(먼저 맞는 규칙이 넓이를 가를 수 없는 정규식이라 뒤의 규칙이 더 좁은지 알 수 없음)"),
+            ),
+            (
+                "n4",
+                ".antMatchers(\"/public/**\").permitAll()\n      .regexMatchers(\"/(?!public).*\").authenticated()",
+                "/public/x",
+                "/public/x/{id}",
+                format!("기존 보안 설정은 먼저 맞는 규칙 /public/** 공개 ({cfg}:4)을 쓰고, 뒤의 규칙 정규식 /(?!public).* 인증 필요 ({cfg}:5)은 더 좁은지 가를 수 없는 정규식이고 가려져 쓰이지 않음"),
+            ),
+            (
+                "both-unknown",
+                &*format!(".regexMatchers(\"{wide}\").permitAll()\n      .regexMatchers(\"/api/admin/(?!me).*\").hasRole(\"ADMIN\")"),
+                "/api/admin/users",
+                "/api/admin/users/{id}",
+                format!("기존 보안 설정은 먼저 맞는 규칙 정규식 {wide} 공개 ({cfg}:4)을 쓰고, 뒤의 규칙 정규식 /api/admin/(?!me).* 역할 필요 ({cfg}:5)은 가려져 쓰이지 않음(두 규칙 모두 넓이를 가를 수 없는 정규식이라 뒤의 규칙이 더 좁은지 알 수 없음)"),
+            ),
+            (
+                "same-path",
+                ".regexMatchers(\"/api/admin/.*\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")",
+                "/api/admin/users",
+                "/api/admin/users/{id}",
+                format!("기존 보안 설정은 먼저 맞는 규칙 정규식 /api/admin/.* 공개 ({cfg}:4)을 쓰고, 뒤의 같은 경로 규칙 /api/admin/** 역할 필요 ({cfg}:5)은 가려져 쓰이지 않음"),
+            ),
+            (
+                "narrower",
+                ".antMatchers(\"/api/**\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")",
+                "/api/admin/users",
+                "/api/admin/users/{id}",
+                format!("기존 보안 설정은 먼저 맞는 규칙 /api/** 공개 ({cfg}:4)을 쓰고, 뒤의 더 좁은 규칙 /api/admin/** 역할 필요 ({cfg}:5)은 가려져 쓰이지 않음"),
+            ),
+        ] {
+            write_tree(&dir.join(name), &[(cfg, security_java("SecurityConfig", chain)), ("src/main/java/com/acme/web/WebController.java", get_by_id_java("WebController", base))]);
+            let rep = analyze_codebase(&dir.join(name));
+            assert_eq!(decide_access(&rep.access_rules, "GET", path), (ApiAccess::Conditional, format!("접근 기준 확인 필요: {why}. 가려진 규칙과 어긋나 공개로 두지 않음"), true), "{name}");
+            let draft = synthesize_rebuild_design("주문", &rep, &DocExtractResult::default());
+            let model = write_checked(&proj, &draft);
+            let hidden_warnings: Vec<&str> = draft.warnings.iter().map(String::as_str).filter(|w| w.contains("가려")).collect();
+            assert_eq!(hidden_warnings, [warning], "{name}");
+            assert!(!draft.warnings.iter().any(|w| w.contains("더 좁은") || w.contains("넓은 규칙")), "{name}: {:?}", draft.warnings);
+            let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").cloned().expect("접근 기준 확인 조건");
+            let rule_text = rule["text"].as_str().unwrap();
+            assert!(rule_text.contains(text) && !rule_text.contains("넓은 규칙") && !rule_text.contains("더 좁은"), "{name}: {rule}");
+            assert!(rule["ask"].as_str().unwrap().contains("가려진 규칙의 뜻대로"), "{name}: {rule}");
+            // 회의용 글에는 내부 메모가 나가지 않는다
+            let meeting = meeting_text_of(&proj, &rep);
+            for bad in ["가려져 쓰이지 않음", "넓이를 가를 수 없는", ".java"] {
+                assert!(!meeting.contains(bad), "{name}: 회의용 글에 '{bad}'");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// WebFlux 의 anyExchange() 는 anyRequest() 처럼 나머지 요청 기본값으로 읽는다. 게이트웨이 설정('authorizeExchange().anyExchange().authenticated()')과
+    /// 나머지 요청을 여는 서비스(anyRequest().permitAll())를 합치면 어느 차례로 합쳐도 같은 결과로 확인 대상이 되고(나머지 요청 기본값끼리 어긋남),
+    /// WebFlux 단일 설정 '/api/admin/** 역할 필요 + anyExchange().permitAll()'은 다른 API 를 공개로 둔다
+    #[test]
+    fn webflux_any_exchange_is_read_as_the_default_for_the_remaining_requests() {
+        let dir = temp_dir("sec-webflux");
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let proj = dir.join("proj");
+        let webflux = |class: &str, chain: &str| format!("public class {class} {{\n  @Bean SecurityWebFilterChain chain(ServerHttpSecurity http) {{\n    return http.authorizeExchange()\n      {chain}\n      .and().build();\n  }}\n}}\n");
+        let read = |rep: &AsIsReport| -> Vec<(String, String, String, bool)> { rep.access_rules.iter().map(|r| (r.method.clone(), r.pattern.clone(), r.access.clone(), r.any_request)).collect() };
+        let row = |method: &str, pattern: &str, access: &str, any: bool| (method.to_string(), pattern.to_string(), access.to_string(), any);
+        let gw_sec = "src/main/java/com/acme/gateway/GatewaySecurity.java";
+        let gateway = repo("gateway", &[(gw_sec, webflux("GatewaySecurity", ".anyExchange().authenticated()"))]);
+        assert_eq!(read(&gateway), [row("", "/**", "인증 필요", true)]);
+        assert_eq!(gateway.access_rules[0].line, 4);
+        // 람다 꼴도 경로 규칙(선언 차례) → 나머지 요청 기본값 차례로 읽는다
+        let lambda = repo(
+            "gateway-lambda",
+            &[(gw_sec, "public class GatewaySecurity {\n  @Bean SecurityWebFilterChain chain(ServerHttpSecurity http) {\n    return http.authorizeExchange(exchanges -> exchanges\n      .pathMatchers(HttpMethod.GET, \"/api/products/**\").permitAll()\n      .anyExchange().hasRole(\"USER\"))\n      .build();\n  }\n}\n".to_string())],
+        );
+        assert_eq!(read(&lambda), [row("GET", "/api/products/**", "공개", false), row("", "/**", "역할 필요", true)]);
+        assert_eq!(lambda.access_rules[1].roles, ["USER"]);
+        // 게이트웨이와 나머지 요청을 여는 주문 서비스: 어느 차례로 합쳐도 공개로 두지 않고 확인 대상이며 결과·메모가 같다
+        let svc_sec = "src/main/java/com/acme/order/OrderSecurity.java";
+        let order_ctrl = ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders"));
+        let service = repo("service", &[(svc_sec, security_java("OrderSecurity", ".anyRequest().permitAll()")), order_ctrl.clone()]);
+        let ab = drafted_api_access(&proj, &merge_as_is_reports(vec![gateway.clone(), service.clone()]), "GET", "/api/orders/{id}");
+        let ba = drafted_api_access(&proj, &merge_as_is_reports(vec![service.clone(), gateway.clone()]), "GET", "/api/orders/{id}");
+        assert_eq!((ab.0.as_str(), ab.1.as_str(), ab.2), ("bearer", "인증된 사용자(접근 기준 확인 필요)", true), "확인 없이 공개로 설계하면 안 됨: {}", ab.4);
+        assert_eq!((&ab.0, &ab.1, ab.2, &ab.4), (&ba.0, &ba.1, ba.2, &ba.4), "원천 차례에 따라 달라짐");
+        assert_eq!(ab.4, format!("접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /** 인증 필요 ({gw_sec}:4)을 기준으로 두되, 다른 보안 설정은 /** 공개 ({svc_sec}:4)을 씀"));
+        for warnings in [&ab.3, &ba.3] {
+            assert!(warnings.iter().any(|w| w.contains("보안 설정끼리 접근 기준이 어긋나는 API 1건")), "{warnings:?}");
+        }
+        // WebFlux 단일 설정: '/api/admin/** 역할 필요' 다음 anyExchange().permitAll() 이면 다른 API 는 공개(확인 없음), 관리자 API 는 역할 필요
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let single = repo(
+            "webflux-single",
+            &[
+                (cfg, webflux("SecurityConfig", ".pathMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .anyExchange().permitAll()")),
+                order_ctrl.clone(),
+                ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users")),
+            ],
+        );
+        assert_eq!(decide_access(&single.access_rules, "GET", "/api/orders/{id}"), (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 /** 공개 ({cfg}:5)"), false));
+        let order = drafted_api_access(&proj, &single, "GET", "/api/orders/{id}");
+        assert_eq!((order.0.as_str(), order.1.as_str(), order.2), ("public", "누구나 호출 가능(공개 경로)", false));
+        assert!(!order.3.iter().any(|w| w.contains("접근 기준")), "{:?}", order.3);
+        let admin = drafted_api_access(&proj, &single, "GET", "/api/admin/users/{id}");
+        assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 정규식 규칙 견주기: 이 도구가 읽는 Java 정규식 꼴은 요청 경로 전체에 견줘 정규식 엔진과 같은 답을 내고(무작위 꼴로도 견준다),
+    /// 경로 값 자리는 정규식이 맞을 수 있는 값으로 본다(어떤 값을 넣어도 맞으면 맞음, 맞을 수 있는 값이 없으면 안 맞음, 그 밖은 가를 수 없음).
+    /// 읽지 못하는 꼴은 정규식 엔진으로 영문 경로만 견주거나 앞 글자가 어긋날 때만 안 맞음이고, 예전 분석의 정규식 꼴 규칙은 두 뜻이 다를 때 가를 수 없음이다
+    #[test]
+    fn regex_rule_matching_follows_java_regex_and_treats_path_values_as_any_value() {
+        // (1) 경로 값 없는 경로: 정규식 엔진과 같은 답
+        const PATTERNS: [&str; 22] = [
+            "/api/admin/.*",
+            "/api/.*",
+            "^/api/(orders|carts)/[0-9]+$",
+            "/api/v[0-9]+/.*",
+            ".*\\.(js|css)",
+            "/api/users/\\d{1,3}",
+            "/api/[^/]+/items",
+            "/a(b|c)*d",
+            "/x?y+",
+            "/api/(?:a|b)?c",
+            "/api/(?<kind>orders|carts)/.*",
+            "[a-z/]+",
+            "/api/admin/users/?",
+            "/api/\\w+-\\w+",
+            "/api/[\\w-]+/.*",
+            "/api/[^a-c/]{2,4}",
+            "/api/.+?/x",
+            "/api/\\.well-known/.*",
+            "/(a|b|)c{0,2}",
+            "/api/\\S+",
+            "/api/[-a]+",
+            "/api/x{2,}",
+        ];
+        const PATHS: [&str; 24] = [
+            "/api/admin/users",
+            "/api/admin",
+            "/api/admin/",
+            "/api/orders/12",
+            "/api/carts/x",
+            "/api/v2/items",
+            "/app.js",
+            "/api/users/123",
+            "/api/users/1234",
+            "/abcbd",
+            "/ad",
+            "/xyy",
+            "/y",
+            "/api/c",
+            "/api/ac",
+            "/api/a-b",
+            "/api/dd",
+            "/api/q/x",
+            "/api/.well-known/x",
+            "/c",
+            "/bcc",
+            "/api/-a-",
+            "/api/xxx",
+            "",
+        ];
+        for p in PATTERNS {
+            let engine = Regex::new(&format!("^(?:{p})$")).unwrap();
+            let rx = RxParser::parse(p).unwrap_or_else(|| panic!("읽어야 하는 꼴: {p}"));
+            for path in PATHS {
+                assert_eq!(rx_matches(&rx, &path_items(path)), engine.is_match(path), "{p} {path}");
+            }
+        }
+        // 무작위 꼴(글자·묶음·괄호·가지·수량자)과 무작위 경로
+        fn random_regex(rng: &mut Rng, depth: usize) -> String {
+            const ATOMS: [&str; 13] = ["a", "b", "/", "-", ".", "\\d", "\\w", "[a-c]", "[^/]", "[0-9-]", "\\.", "[/a]", "\\D"];
+            const QUANTS: [&str; 9] = ["", "", "", "*", "+", "?", "{0,2}", "{1,}", "*?"];
+            let branches = 1 + rng.below(2);
+            let mut alts = Vec::new();
+            for _ in 0..branches {
+                let mut seq = String::new();
+                for _ in 0..rng.below(4) {
+                    let atom = if depth < 2 && rng.below(4) == 0 { format!("({})", random_regex(rng, depth + 1)) } else { ATOMS[rng.below(ATOMS.len())].to_string() };
+                    seq.push_str(&atom);
+                    seq.push_str(QUANTS[rng.below(QUANTS.len())]);
+                }
+                alts.push(seq);
+            }
+            alts.join("|")
+        }
+        // 경로 값 자리: 어떤 값(경로 값 글자인 영문·숫자·'-'·'_' 로 된 짧은 값)으로 정규식 엔진이 맞히면 맞을 수 있는 것으로 본다
+        let fits_some_value = |p: &str, engine: &Regex, rx: &Rx, head: &str, tail: &str| {
+            const VALUE_CHARS: [char; 6] = ['a', 'b', 'A', '1', '-', '_'];
+            let mut values = VALUE_CHARS.iter().map(|c| c.to_string()).chain(VALUE_CHARS.iter().flat_map(|a| VALUE_CHARS.iter().map(move |b| format!("{a}{b}"))));
+            if let Some(v) = values.find(|v| engine.is_match(&format!("{head}{v}{tail}"))) {
+                assert!(rx_matches(rx, &path_items(&format!("{head}{{x}}{tail}"))), "{p} {head}{{x}}{tail} (값 {v} 이면 맞음)");
+            }
+        };
+        let mut rng = Rng(0x2e6e_2026_1215);
+        for _ in 0..3000 {
+            let p = random_regex(&mut rng, 0);
+            let engine = Regex::new(&format!("^(?:{p})$")).unwrap_or_else(|e| panic!("{p}: {e}"));
+            let rx = RxParser::parse(&p).unwrap_or_else(|| panic!("읽어야 하는 꼴: {p}"));
+            for _ in 0..8 {
+                let path: String = (0..rng.below(7)).map(|_| ['a', 'b', '1', '/', '-', '.', '_'][rng.below(7)]).collect();
+                assert_eq!(rx_matches(&rx, &path_items(&path)), engine.is_match(&path), "{p} {path:?}");
+            }
+            for _ in 0..2 {
+                let mut part = || -> String { (0..rng.below(4)).map(|_| ['a', 'b', '1', '/', '-', '.'][rng.below(6)]).collect() };
+                let (head, tail) = (part(), part());
+                fits_some_value(&p, &engine, &rx, &head, &tail);
+            }
+        }
+        // 인라인 플래그(`(?i)`·`(?-i)`·`(?i:…)`·s·m·u)를 섞은 꼴: Java 처럼 대소문자 무시는 영문 글자의 대·소문자를 함께 받고(뒤집은 묶음은 둘 다 받지 않는다),
+        // 묶음 안에서 바꾼 플래그는 그 묶음이 끝날 때까지 간다(가지 `|` 를 넘어서도 간다)
+        const FLAG_PATTERNS: [&str; 20] = [
+            "(?i)/api/admin/.*",
+            "(?i:/api/admin)/x",
+            "(?i)/api/(?-i)Admin",
+            "/api/(?i)ADMIN(?-i)/x",
+            "(?i)[^a]",
+            "(?i)[a-c]+",
+            "(?i)[^a-c/]+",
+            "a(?i)b|c",
+            "(a(?i)b)c",
+            "(?:(?i)a)|b",
+            "((?i)a|b)c",
+            "(?is)/api/.*",
+            "(?im)^/api$",
+            "(?iu)/api/x",
+            "(?-i)/api",
+            "(?i)\\w+-\\W",
+            "(?i)/(?<kind>orders|carts)/[A-Z0-9]+",
+            "(?i)[Z-a]",
+            "(?i)/api/[^/]+/(?-i:items)",
+            "(?u)/Api",
+        ];
+        const FLAG_PATHS: [&str; 34] = [
+            "/api/admin/users",
+            "/API/Admin/users",
+            "/api/ADMIN/x",
+            "/API/admin/x",
+            "/api/Admin",
+            "/API/ADMIN",
+            "a",
+            "A",
+            "b",
+            "B",
+            "C",
+            "c",
+            "aBc",
+            "ABC",
+            "abC",
+            "aC",
+            "/api",
+            "/API",
+            "/Api",
+            "/api/x",
+            "/API/X",
+            "x-!",
+            "X-_",
+            "/orders/A1",
+            "/ORDERS/a1",
+            "z",
+            "Z",
+            "_",
+            "`",
+            "/Api/o/items",
+            "/api/o/ITEMS",
+            "/",
+            "",
+            "/api/admin/",
+        ];
+        for p in FLAG_PATTERNS {
+            let engine = Regex::new(&format!("^(?:{p})$")).unwrap();
+            let rx = RxParser::parse(p).unwrap_or_else(|| panic!("읽어야 하는 꼴: {p}"));
+            for path in FLAG_PATHS {
+                assert_eq!(rx_matches(&rx, &path_items(path)), engine.is_match(path), "{p} {path}");
+            }
+        }
+        // 무작위 꼴(대·소문자 글자와 묶음, 플래그만 바꾸는 묶음, 플래그 묶음 `(?i:…)`)과 대·소문자를 섞은 무작위 경로
+        fn random_flag_regex(rng: &mut Rng, depth: usize) -> String {
+            const ATOMS: [&str; 12] = ["a", "B", "/", "-", ".", "\\w", "[a-c]", "[^b/]", "[B-D]", "[^A]", "\\W", "[_-a]"];
+            const QUANTS: [&str; 6] = ["", "", "*", "+", "?", "{0,2}"];
+            const FLAGS: [&str; 6] = ["(?i)", "(?-i)", "(?is)", "(?i-s)", "(?m)", "(?iu)"];
+            const GROUPS: [&str; 4] = ["(", "(?:", "(?i:", "(?-i:"];
+            let mut alts = Vec::new();
+            for _ in 0..1 + rng.below(2) {
+                let mut seq = String::new();
+                for _ in 0..rng.below(5) {
+                    match rng.below(6) {
+                        0 => seq.push_str(FLAGS[rng.below(FLAGS.len())]),
+                        1 if depth < 2 => {
+                            seq.push_str(GROUPS[rng.below(GROUPS.len())]);
+                            seq.push_str(&random_flag_regex(rng, depth + 1));
+                            seq.push(')');
+                            seq.push_str(QUANTS[rng.below(QUANTS.len())]);
+                        }
+                        _ => {
+                            seq.push_str(ATOMS[rng.below(ATOMS.len())]);
+                            seq.push_str(QUANTS[rng.below(QUANTS.len())]);
+                        }
+                    }
+                }
+                alts.push(seq);
+            }
+            alts.join("|")
+        }
+        let mut rng = Rng(0x9f1a_2026_1215);
+        for _ in 0..3000 {
+            let p = random_flag_regex(&mut rng, 0);
+            let engine = Regex::new(&format!("^(?:{p})$")).unwrap_or_else(|e| panic!("{p}: {e}"));
+            let rx = RxParser::parse(&p).unwrap_or_else(|| panic!("읽어야 하는 꼴: {p}"));
+            for _ in 0..8 {
+                let path: String = (0..rng.below(7)).map(|_| ['a', 'A', 'b', 'B', 'c', 'D', '/', '-', '.', '_', '`'][rng.below(11)]).collect();
+                assert_eq!(rx_matches(&rx, &path_items(&path)), engine.is_match(&path), "{p} {path:?}");
+            }
+            for _ in 0..2 {
+                let mut part = || -> String { (0..rng.below(4)).map(|_| ['a', 'B', '/', '-', '.'][rng.below(5)]).collect() };
+                let (head, tail) = (part(), part());
+                fits_some_value(&p, &engine, &rx, &head, &tail);
+            }
+        }
+        // 읽지 않는 꼴: 앞뒤 살피기·되짚기·소유 수량자·뜻이 바뀌는 플래그(x·U 등)와 빈 플래그·플래그 뒤 수량자·겹친 묶음·잇단 수량자,
+        // 유니코드 대소문자 무시에서 영문 밖 글자(영문 글자와 짝이 될 수 있다)
+        for p in [
+            "(?=x)", "(?<=x)a", "(?!x).*", "a*+", "[a[b]]", "[a-z&&[^e]]", "(?x)x", "(?x:x)", "(?U)x", "(?c)x", "(?)x", "(?-)x", "(?i)*x", "(?P<n>x)", "(?iu)ſ", "(?i)(?u)[^ſ]", "(?iu)[\\W]", "(a)\\1",
+            "a**", "x{1001}", "[z-a]", "[a-\\W]", "\\p{Lu}", "\\p{L", "\\p", "\\Qa\\E", "(a", "a)",
+        ] {
+            assert!(RxParser::parse(p).is_none(), "{p}");
+        }
+        // 대소문자 무시와 유니코드 대소문자를 함께 켠 꼴, 낱말 경계, `\p{…}` 는 읽되 영문 경로에만 쓴다
+        for (p, ascii_only) in [("(?iu)/x", true), ("(?i)/x(?u)", false), ("(?u)/x", false), ("(?i:/x)(?u)y", false), ("(?-x)/x", false), ("/x\\b", true), ("/\\pL", true), ("/[^\\P{N}]", true), ("/[\\S]", false)] {
+            assert_eq!(RxParser::read(p).map(|r| r.1), Some(ascii_only), "{p}");
+        }
+        // 영문자·숫자의 `\p{…}` 와 그 뒤집기(글자 묶음 안에서도)는 영문 경로에서 글자마다 받는지가 Java 와 같다
+        for (name, letters, digits) in [("L", true, false), ("{L}", true, false), ("{Alpha}", true, false), ("N", false, true), ("{Nd}", false, true), ("{Digit}", false, true), ("{Alnum}", true, true)] {
+            for c in ['a', 'Z', '0', '9', '_', '-'] {
+                let takes = (letters && c.is_ascii_alphabetic()) || (digits && c.is_ascii_digit());
+                for (p, want) in [(format!("/\\p{name}"), takes), (format!("/\\P{name}"), !takes), (format!("/[\\P{name}]"), !takes), (format!("/[^\\P{name}]"), takes)] {
+                    assert_eq!(regex_fit(&p, &format!("/{c}")), if want { RuleFit::Yes } else { RuleFit::No }, "{p} {c}");
+                }
+            }
+        }
+
+        // (2) 경로 값 자리
+        let by_value = RuleFit::Unsure(UNSURE_BY_VALUE);
+        let unreadable = RuleFit::Unsure(UNSURE_UNREADABLE);
+        for (p, path, want) in [
+            ("/api/admin/.*", "/api/admin/users/{id}", RuleFit::Yes),
+            ("/api/admin/users/[^/]+", "/api/admin/users/:id", RuleFit::Yes),
+            ("/api/admin/users/[\\w-]+", "/api/admin/users/<int:id>", RuleFit::Yes),
+            ("/api/admin/users/[0-9]+", "/api/admin/users/{id}", by_value),
+            ("/api/admin/users/\\d+", "/api/admin/users/{id:\\d+}", by_value),
+            ("/api/admin/users/\\w+", "/api/admin/users/{id}", by_value),
+            ("/api/admin/users/[0-9]+", "/api/admin/users/{id}/roles", RuleFit::No),
+            ("/api/files/[0-9a-f]{8}", "/api/files/{id}", by_value),
+            ("/api/files/[0-9a-f]{8}", "/api/files/{id}/meta", RuleFit::No),
+            ("/api/admin/.*", "/api/{x}", RuleFit::No),
+            ("/api/admin/.*", "/api/{x}/users", by_value),
+            ("/api/users/me", "/api/users/{id}", by_value),
+            ("/api/users/", "/api/users/{id}", RuleFit::No),
+            ("/api/a/b", "/api/{x}", RuleFit::No),
+            ("/api/[a-z]+/items", "/api/<kind>/items", by_value),
+            ("/api/orders/[0-9]+", "/api/orders/{id}?page=1", by_value),
+            // 겹친 큰 되풀이도 곧 끝난다(경로 값 자리는 몇 글자든 읽는다)
+            ("/api/(([^/]{1000}){1000}){1000}", "/api/{id}", by_value),
+            ("/api/(([^/]{1000}){1000}){1000}", "/api/abc", RuleFit::No),
+            // 대소문자 무시(`(?i)`·`(?i:…)`·중간의 `(?-i)`)도 이 도구가 읽는다: 앞 글자가 어긋나면 어떤 경로 값으로도 맞지 않는다
+            ("(?i)/API/admin/.*", "/api/admin/{id}", RuleFit::Yes),
+            ("(?i)/API/admin/.*", "/api/admin/users", RuleFit::Yes),
+            ("(?i)/API/admin/.*", "/api/orders", RuleFit::No),
+            ("(?i)/API/admin/.*", "/api/orders/{id}", RuleFit::No),
+            ("(?i:/api/admin)/.*", "/api/orders/{id}", RuleFit::No),
+            ("(?i:/api/admin)/x", "/API/ADMIN/x", RuleFit::Yes),
+            ("(?i:/api/admin)/x", "/api/admin/X", RuleFit::No),
+            ("(?i)/api/(?-i)admin/.*", "/API/admin/{id}", RuleFit::Yes),
+            ("(?i)/api/(?-i)admin/.*", "/API/ADMIN/{id}", RuleFit::No),
+            // 유니코드 대소문자 무시는 영문 경로만 이 도구로 견준다(영문 밖 경로는 지금처럼 앞 글자로만 가른다)
+            ("(?iu)/api/.*", "/API/x", RuleFit::Yes),
+            ("(?iu)/api/.*", "/api/공지", unreadable),
+            // 경로 값 자리는 경로 값 글자(영문·숫자·'-'·'_')로만 된다: 확장자 꼴 정규식은 경로 값 자리로 끝나는 경로에 맞지 않는다
+            (".*\\.(js|css)", "/api/orders/{id}", RuleFit::No),
+            (".*\\.(js|css)", "/api/files/{name}", RuleFit::No),
+            (".*\\.(js|css)", "/static/{name}.css", RuleFit::Yes),
+            ("/api/[^/.]+\\.json", "/api/{id}", RuleFit::No),
+            ("/api/[^/]+", "/api/{id}", RuleFit::Yes),
+            // 이 도구가 읽지 못해도 정규식 엔진이 읽는 꼴(`\p{Lu}`): 경로 값 자리가 없는 영문 경로는 엔진으로 견주고, 경로 값 자리가 있으면 머리의 플래그를 뗀
+            // 앞 글자가 어긋날 때만 안 맞음이다(예전 보기는 낱말 경계 `/API/admin/\b.*` 였는데 이제 이 도구가 읽는다: '-' 로 시작하는 값에는 맞지 않는다)
+            ("(?i)/API/admin/\\p{Lu}?.*", "/api/admin/{id}", unreadable),
+            ("(?i)/API/admin/\\p{Lu}?.*", "/Api/Admin/users", RuleFit::Yes),
+            ("(?i)/API/admin/\\p{Lu}?.*", "/api/orders/{id}", RuleFit::No),
+            ("(?i)/API/admin/\\b.*", "/api/admin/{id}", by_value),
+            ("(?i)/API/\\badmin/.*", "/api/admin/{id}", RuleFit::Yes),
+            // 낱말 경계와 `\p{…}` 는 영문 밖 경로에서는 뜻을 몰라 앞 글자로만 가른다
+            ("/api/\\badmin/.*", "/api/admin/공지", unreadable),
+            ("/api/[\\p{L}/]+", "/api/admin/공지", unreadable),
+            // 아무도 읽지 못하는 꼴(앞뒤 살피기): 앞 글자가 어긋날 때만 안 맞음(머리의 플래그를 떼고, 대소문자 무시면 대소문자를 가리지 않고 견준다.
+            // 경로 값 자리에 걸친 앞 글자도 경로 값 글자여야 한다)
+            ("/api/admin/(?!health).*", "/api/admin/users", unreadable),
+            ("/api/admin/(?!health).*", "/api/{x}/users", unreadable),
+            ("/api/admin/(?!health).*", "/api/orders/{id}", RuleFit::No),
+            ("/api/admin/(?!health).*", "/api", RuleFit::No),
+            ("(?i)/API/admin/(?!health).*", "/api/ADMIN/users", unreadable),
+            ("(?i)/API/admin/(?!health).*", "/api/orders/{id}", RuleFit::No),
+            ("/api/v1\\.0/(?!internal).*", "/api/{version}/users", RuleFit::No),
+            ("/api/v1\\.0/(?!internal).*", "/api/v1.0/users", unreadable),
+            // 영문 밖 글자가 든 경로(\w 는 영문·숫자만)
+            ("/api/\\w+/list", "/api/공지/list", RuleFit::No),
+            ("/api/[^/]+/list", "/api/공지/list", RuleFit::Yes),
+        ] {
+            assert_eq!(regex_fit(p, path), want, "{p} {path}");
+        }
+
+        // (3) 예전 분석(정규식 표시 없음)의 규칙: 정규식 꼴이면 두 뜻으로 견줘 같을 때만 그 결과
+        let legacy = |pattern: &str| AccessRule { pattern: pattern.into(), access: "역할 필요".into(), ..Default::default() };
+        assert_eq!(rule_fit(&legacy("/api/admin/.*"), "/api/admin/users"), RuleFit::Unsure(UNSURE_LEGACY));
+        assert_eq!(rule_fit(&legacy("/api/admin/.*"), "/api/orders"), RuleFit::No);
+        assert_eq!(rule_fit(&AccessRule { regex: true, ..legacy("/api/admin/.*") }, "/api/admin/users"), RuleFit::Yes);
+        assert_eq!(rule_fit(&legacy("/users/{id:[0-9]+}"), "/users/{id}"), RuleFit::Yes);
+        // 예전 분석은 글자열의 탈출 글자를 풀지 않고 적었다
+        assert_eq!(rule_fit(&legacy("/api/admin/\\\\d+"), "/api/admin/7"), RuleFit::Unsure(UNSURE_LEGACY));
+        assert_eq!(rule_fit(&legacy("/api/admin/\\\\d+"), "/api/admin/{id}"), RuleFit::Unsure(UNSURE_LEGACY));
+        assert_eq!(rule_fit(&legacy("/api/admin/\\\\d+"), "/api/admin/users"), RuleFit::No);
+        // 경로 패턴에 흔한 꼴은 정규식 꼴로 보지 않는다
+        for p in ["/api/**", "/**/*.js", "/*.*", "/static/**/*.*", "/users/{id:[0-9]+}", "/favicon.ico", "/api/v1.0/**", "/h2-console/**", "/login"] {
+            assert!(!looks_like_regex(p), "{p}");
+        }
+        for p in ["/api/admin/.*", ".*\\.js", "^/api/.*$", "/api/(a|b)/**", "/api/users/[0-9]+", "/api/v\\d/**", "/api/.+"] {
+            assert!(looks_like_regex(p), "{p}");
+        }
+
+        // (4) 글자열 탈출 풀기와 정규식이 반드시 앞에 두는 글자
+        assert_eq!(java_unescape("/api/\\\\d+"), "/api/\\d+");
+        assert_eq!(java_unescape("/api/\\u002Fx"), "/api//x");
+        assert_eq!(java_unescape("/api/\\d+"), "/api/\\d+");
+        let prefix = |p: &str, ci: bool| (p.to_string(), ci);
+        assert_eq!(regex_literal_prefix("^/api/admin/.*"), prefix("/api/admin/", false));
+        assert_eq!(regex_literal_prefix("/api/v1?/x"), prefix("/api/v", false));
+        assert_eq!(regex_literal_prefix("/api/a+b"), prefix("/api/a", false));
+        assert_eq!(regex_literal_prefix("/api/\\.well-known/.*"), prefix("/api/.well-known/", false));
+        assert_eq!(regex_literal_prefix("/a/.*|/b/.*"), prefix("", false));
+        assert_eq!(regex_literal_prefix("/a/[|]x"), prefix("/a/", false));
+        // 머리의 플래그는 떼고 본다(대소문자 무시면 대소문자를 가리지 않고 견준다). 묶음 꼴·뜻이 바뀌는 플래그·유니코드 대소문자 무시는 앞 글자가 없는 것으로 본다
+        assert_eq!(regex_literal_prefix("(?i)/x"), prefix("/x", true));
+        assert_eq!(regex_literal_prefix("^(?is)/x/.*"), prefix("/x/", true));
+        assert_eq!(regex_literal_prefix("(?i)(?-i)/x"), prefix("/x", false));
+        assert_eq!(regex_literal_prefix("(?m)/x/(?i)y"), prefix("/x/", false));
+        for p in ["(?i:/x)/y", "(?x:/x)/y", "(?iu)/x", "(?U)/x", "(?Ux)/x"] {
+            assert_eq!(regex_literal_prefix(p), prefix("", false), "{p}");
+        }
+        // 머리에서 x 플래그를 켜면 공백은 없는 글자이고(공백·주석 뒤의 수량자는 그 앞 글자의 수량자다), `#` 주석 앞에서 멈춘다. 탈출한 공백은 글자다
+        for (p, want, ci) in [
+            ("(?x)/x", "/x", false),
+            ("(?x) ^ (?i) /api/ users/ .*", "/api/users/", true),
+            ("(?x)/api/users */.*", "/api/user", false),
+            ("(?x)/api/users\n\t+/.*", "/api/users", false),
+            ("(?x)/api/v1 # 판\n ?/.*", "/api/v", false),
+            ("(?x) # 판\n/api/.*", "", false),
+            ("(?x)/a\\ b/ c.*", "/a b/c", false),
+            // 무시하는 공백은 영문 공백(탭·세로 탭·쪽 넘김도)뿐이다
+            ("(?x)/api/\u{b}\u{c}users/.*", "/api/users/", false),
+            ("(?x)/a\u{a0}b.*", "/a\u{a0}b", false),
+            ("(?x)(?-x)/a b/.*", "/a b/", false),
+            ("/a b/(?x) c.*", "/a b/", false),
+        ] {
+            assert_eq!(regex_literal_prefix(p), prefix(want, ci), "{p:?}");
+        }
+        // 정규식 규칙의 넓이는 경로 패턴 꼴로 옮겨 경로 패턴 규칙과 같은 잣대로 잰다(가지는 가장 넓은 것, 머리의 플래그는 뗀다)
+        let width = |p: &str| rule_weight(&AccessRule { regex: true, ..legacy(p) });
+        for (p, same) in [
+            ("/api/admin/.*", "/api/admin/**"),
+            ("/api/v[0-9]+/admin/.*", "/api/v*/admin/**"),
+            ("(/api/admin|/api/ops)/.*", "/api/ops/**"),
+            ("(?i)/api/admin/.*", "/api/admin/**"),
+            ("(?i:/api/admin)/.*", "/api/admin/**"),
+            ("/.*", "/**"),
+            ("^/api/orders/[0-9]+$", "/api/orders/*"),
+            (".*\\.(js|css)", "/**/*.js"),
+            ("/api/admin/users/?", "/api/admin/users"),
+            ("/api/.+", "/api/**"),
+            ("/api/files/[0-9a-f]{8}", "/api/files/*"),
+            ("/api/\\*/x", "/api/_/x"),
+        ] {
+            assert_eq!(width(p), Some(pattern_weight(same)), "{p}");
+        }
+        // 넓이를 가를 수 없음: 이 도구가 읽지 못하는 꼴, 옮긴 가지가 너무 많은 꼴
+        assert_eq!(width("/api/admin/(?!health).*"), None);
+        assert_eq!(width("/api/(a|b|c|d|e|f|g|h|i)(a|b|c|d|e|f|g|h|i)/.*"), None);
+        assert_eq!(width("/api/(([a-z]x){1000}){1000}"), None);
+        // 정규식 표시가 없는 예전 분석의 규칙은 지금처럼 경로 패턴으로 잰다
+        assert_eq!(rule_weight(&legacy("/api/admin/.*")), Some(pattern_weight("/api/admin/.*")));
+    }
+
+    /// 경로 값 자리가 있는 요청에서 정규식 규칙이 어떤 경로 값이든 맞는지는 흔한 값 몇 개만 넣어 보고 가르지 않는다. 소문자·숫자만 받거나
+    /// '_'·대문자를 받지 않거나 길이·첫 글자·끝 글자·몇몇 글자를 묶은 정규식(`[a-z0-9-]+`·`[^_/]+`·`.{1,3}`·`[^x].*`)은 경로 변수 API 에
+    /// 맞는지 가를 수 없는 규칙이라, 공개 규칙이어도 확인 없이 공개로 두지 않는다(Spring 5·6 의 정규식 꼴 모두, 보안 설정이 여럿이어도).
+    /// 모든 경로 값을 받는 꼴(`[\w-]+`·`[^/]+`·`.*`·`.+`·`[A-Za-z0-9_-]+`)은 그대로 맞음이다
+    #[test]
+    fn regex_rules_that_reject_some_path_values_do_not_count_as_matching_every_value() {
+        // 정규식 하나씩: 받지 않는 경로 값이 있는 꼴은 가를 수 없음, 모든 경로 값을 받는 꼴은 맞음
+        let by_value = RuleFit::Unsure(UNSURE_BY_VALUE);
+        for (p, path) in [
+            ("/api/posts/[a-z0-9-]+", "/api/posts/{slug}"),
+            ("(?i)/api/posts/[a-z0-9-]+", "/api/posts/{slug}"),
+            ("/api/items/[0-9a-f-]+", "/api/items/{id}"),
+            ("/api/users/.{1,3}", "/api/users/{id}"),
+            ("/api/users/[^_/]+", "/api/users/{id}"),
+            ("/api/posts/[a-zA-Z0-9-]+", "/api/posts/{slug}"),
+            ("/api/orders/[0-9a-f-]{1,36}", "/api/orders/{id}"),
+            ("/api/notices/[0-9a-z-]+", "/api/notices/:id"),
+            // 흔한 값보다 긴 값까지 받아도 길이를 묶으면 그보다 긴 경로 값에는 맞지 않는다
+            ("/api/users/[\\w-]{1,100}", "/api/users/{id}"),
+            // 첫 글자·끝 글자를 묶은 꼴, 글자 하나만 받지 않는 꼴(그 글자가 경로 값 글자 범위의 처음·끝이 아니어도)
+            ("/api/posts/\\w[\\w-]*", "/api/posts/{slug}"),
+            ("/api/posts/[\\w-]*\\w", "/api/posts/<slug>"),
+            ("/api/users/[^x]5{0,2}.*", "/api/users/{id}"),
+            ("/api/users/.*[^q]", "/api/users/{id}"),
+            ("/api/users/[^m]+", "/api/users/{id}"),
+            // 두 번째 글자를 묶은 꼴, '-' 가 둘 잇따르지 않는 꼴(흔한 값과 글자 하나로 된 값은 모두 맞는다)
+            ("/api/users/(?:.|.[^q].*)", "/api/users/{id}"),
+            ("/api/users/[^-]*(?:-[^-]+)*-?", "/api/users/{id}"),
+            // 경로 값 자리가 둘이면 자리마다 따로 본다
+            ("/api/(?:[a-z]+/[0-9]+|[0-9]+/[a-z]+)", "/api/{kind}/{id}"),
+            // 뒤집은 탈출과 `\p{…}` 가 받지 않는 글자('_'·숫자·영문자)
+            ("/api/posts/[\\W\\p{L}\\p{Nd}]+", "/api/posts/{slug}"),
+            ("/api/posts/[\\D]+", "/api/posts/{slug}"),
+            ("/api/posts/[^\\P{Digit}]+", "/api/posts/{slug}"),
+        ] {
+            assert_eq!(regex_fit(p, path), by_value, "{p} {path}");
+        }
+        // 이 도구가 읽지 못하는 꼴(`\p{Lu}`)은 받지 않는 값이 있든('Hello'·'x'·'__'), 모든 값을 받든(`/api/\p{Lu}?.*`) 읽지 못해 가를 수 없음이다
+        // (예전 보기는 낱말 경계였는데 이제 이 도구가 읽는다)
+        for (p, path) in [
+            ("/api/posts/\\p{Lu}?[a-z0-9-]+", "/api/posts/{slug}"),
+            ("/api/posts/\\p{Lu}?[^x].*", "/api/posts/{slug}"),
+            ("/api/orders/_?[^_]+.+\\p{Lu}?", "/api/orders/{id}/0"),
+            ("/api/\\p{Lu}?.*", "/api/posts/{slug}"),
+        ] {
+            assert_eq!(regex_fit(p, path), RuleFit::Unsure(UNSURE_UNREADABLE), "{p} {path}");
+        }
+        for (p, path) in [
+            ("/api/posts/[\\w-]+", "/api/posts/{slug}"),
+            ("/api/posts/[^/]+", "/api/posts/{slug}"),
+            ("/api/posts/.*", "/api/posts/{slug}"),
+            ("/api/posts/.+", "/api/posts/{slug}"),
+            ("/api/posts/[A-Za-z0-9_-]+", "/api/posts/{slug}"),
+            ("(?i)/api/posts/[a-z0-9_-]+", "/api/posts/{slug}"),
+            ("/api/posts/[^/]+/comments", "/api/posts/{slug}/comments"),
+            // 글자 묶음을 나눠 적거나 가지로 적어도 모든 값을 받으면 맞음
+            ("/api/posts/(?:[a-z]|[^a-z/])+", "/api/posts/{slug}"),
+            ("/api/posts/[\\w-]{1,3}[\\w-]*", "/api/posts/{slug}"),
+            ("/api/[^/]+/items/[^/]+", "/api/{kind}/items/{id}"),
+            ("^/api/posts/.+$", "/api/posts/{slug}"),
+            // 뒤집은 탈출이 든 글자 묶음과 영문자·숫자의 `\p{…}` 로 적은 '아무 글자' 도 모든 값을 받는다(예전에는 읽지 못해 확인 대상이었다)
+            ("/api/posts/[\\s\\S]+", "/api/posts/{slug}"),
+            ("/api/posts/[\\d\\D]*", "/api/posts/{slug}"),
+            ("/api/posts/[\\w\\W]*", "/api/posts/{slug}"),
+            ("/api/posts/[\\S]+", "/api/posts/{slug}"),
+            ("/api/posts/[^\\s/]+", "/api/posts/{slug}"),
+            ("/api/posts/[\\p{L}\\p{N}_-]+", "/api/posts/{slug}"),
+            ("/api/posts/[\\p{Alnum}\\W_]+", "/api/posts/{slug}"),
+            ("/api/posts/(?:\\pL|[^\\p{Alpha}])+", "/api/posts/{slug}"),
+        ] {
+            assert_eq!(regex_fit(p, path), RuleFit::Yes, "{p} {path}");
+        }
+
+        // 분석에서 초안까지: 경로 값에 따라 맞기도 하는 공개 정규식 뒤의 나머지 요청 규칙은 그 접근(인증 필요·역할 필요)으로 두고 확인한다
+        // (예전에는 '어떤 값이든 맞음'으로 보아 확인 없이 공개였다. 실제로는 'Hello'·'my_post' 같은 값이 정규식에 맞지 않아 나머지 요청 규칙이 맡는다)
+        let dir = temp_dir("sec-regex-values");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let proj = dir.join("proj");
+        let post_ctrl = (
+            "src/main/java/com/acme/post/PostController.java",
+            "@RestController\n@RequestMapping(\"/api/posts\")\npublic class PostController {\n  @GetMapping(\"/{slug}\")\n  public Post get(@PathVariable String slug) { return repo.findBySlug(slug); }\n}\n".to_string(),
+        );
+        let sec6 = |matcher: &str, tail: &str| {
+            format!("public class SecurityConfig {{\n  @Bean SecurityFilterChain chain(HttpSecurity http) throws Exception {{\n    http.authorizeHttpRequests(a -> a\n      {matcher}.permitAll()\n      {tail});\n    return http.build();\n  }}\n}}\n")
+        };
+        let user = ApiAccess::Role(vec!["USER".into()]);
+        for (name, text, want, label) in [
+            ("s5", security_java("SecurityConfig", ".regexMatchers(HttpMethod.GET, \"/api/posts/[a-z0-9-]+\").permitAll()\n      .anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("s6", sec6(".requestMatchers(RegexRequestMatcher.regexMatcher(HttpMethod.GET, \"/api/posts/[a-z0-9-]+\"))", ".anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("s6-new", sec6(".requestMatchers(new RegexRequestMatcher(\"/api/posts/[a-z0-9-]+\", \"GET\"))", ".anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("ci", security_java("SecurityConfig", ".regexMatchers(HttpMethod.GET, \"(?i)/api/posts/[a-z0-9-]+\").permitAll()\n      .anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("hex", security_java("SecurityConfig", ".regexMatchers(\"/api/posts/[0-9a-f-]+\").permitAll()\n      .anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("short", security_java("SecurityConfig", ".regexMatchers(\"/api/posts/.{1,3}\").permitAll()\n      .anyRequest().authenticated()"), ApiAccess::Auth, "인증된 사용자(접근 기준 확인 필요)"),
+            ("underscore", security_java("SecurityConfig", ".regexMatchers(\"/api/posts/[^_/]+\").permitAll()\n      .anyRequest().hasRole(\"USER\")"), user.clone(), "USER 역할이 있는 사용자(접근 기준 확인 필요)"),
+        ] {
+            write_tree(&dir.join(name), &[(cfg, text), post_ctrl.clone()]);
+            let rep = analyze_codebase(&dir.join(name));
+            let (access, note, hidden) = decide_access(&rep.access_rules, "GET", "/api/posts/{slug}");
+            assert!(access == want && hidden && note.contains(&format!("{ACCESS_UNSURE}. ")) && note.contains("경로 값에 따라 이 요청에 맞을 수 있음"), "{name}: 확인 없이 공개로 두면 안 됨: {access:?} {note}");
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/posts/{slug}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", label, true), "{name}: {}", got.4);
+            assert!(got.3.iter().any(|w| w.contains("맞는지 가를 수 없는 규칙") && w.contains("API 1건")), "{name}: {:?}", got.3);
+            if name == "s5" {
+                // 값을 적은 경로는 정규식대로: 맞는 값은 공개, 대문자가 든 값은 나머지 요청 규칙
+                assert_eq!(decide_access(&rep.access_rules, "GET", "/api/posts/hello-world").0, ApiAccess::Public);
+                assert_eq!(decide_access(&rep.access_rules, "GET", "/api/posts/Hello").0, ApiAccess::Auth);
+            }
+        }
+        // 보안 설정이 여럿: 공개 정규식이 경로 값에 따라 맞기도 하면 그 설정은 이 요청을 맞는 규칙 없이 남길 수 있다. 그 설정은 관리자 경로를 막으므로
+        // 다른 설정의 '/api/** 공개'만 보고 공개로 두지 않는다(예전에는 정규식을 그 설정의 고른 규칙으로 보아 확인 없이 공개였다)
+        write_tree(
+            &dir.join("multi"),
+            &[
+                ("src/main/java/com/acme/config/ApiSecurity.java", security_java("ApiSecurity", ".antMatchers(\"/api/**\").permitAll()")),
+                ("src/main/java/com/acme/config/PostSecurity.java", security_java("PostSecurity", ".regexMatchers(HttpMethod.GET, \"/api/posts/[a-z0-9-]+\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")")),
+                post_ctrl.clone(),
+            ],
+        );
+        let multi = analyze_codebase(&dir.join("multi"));
+        let (access, note, hidden) = decide_access(&multi.access_rules, "GET", "/api/posts/{slug}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains(ACCESS_CONFLICT) && note.contains("이 요청에 맞는 규칙이 없음"), "{access:?} {note}");
+        let got = drafted_api_access(&proj, &multi, "GET", "/api/posts/{slug}");
+        assert_eq!((got.0.as_str(), got.2), ("bearer", true), "{}", got.4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 이 도구가 읽지 못하는 정규식은 정규식 엔진에 값 몇 개를 넣어 모두 맞아도 경로 값 자리가 있는 요청에 맞음으로 보지 않는다(넣어 보지 않은 긴 값·
+    /// 글자 하나로 된 값·두 번째 글자 하나만 받지 않는 꼴을 놓친다). 경로에서 뜻이 같은 꼴(`\A`·`\z`·`\Z`·`\x2D`·`\u002D`)과 낱말 경계는 이 도구가 읽어
+    /// 정확히 가르므로, 모든 경로 값을 받는 꼴은 그대로 맞음이고 넓이도 잰다. 분석에서 초안까지: 모든 값을 받는다고 가르지 못한 공개 정규식 뒤의
+    /// 나머지 요청 인증은 인증 필요로 두고 확인한다(예전에는 넣어 보는 값이 모두 맞아 확인 없이 공개였다)
+    #[test]
+    fn regex_rules_read_only_by_the_regex_engine_do_not_count_as_matching_every_path_value() {
+        let by_value = RuleFit::Unsure(UNSURE_BY_VALUE);
+        let unreadable = RuleFit::Unsure(UNSURE_UNREADABLE);
+        // 받지 않는 경로 값이 있는 꼴(71자·65자·101자·1000자 값, 둘째 글자가 q 인 값, 글자 하나로 된 값): 뜻이 같은 꼴로 읽으면 경로 값에 따라 맞을 수 있음
+        // (기계나 자리 묶음 수가 너무 커서 가르지 못하는 꼴도 맞음이 아니다). 읽지 못하는 꼴(1000 넘는 횟수·글자 종류 이름·x 플래그)은
+        // 정규식 엔진이 흔한 값에 모두 맞는다고 해도, 정말 모든 값을 받아도(`/api/\p{Lu}?.*`) 알 수 없음이다
+        for (p, want) in [
+            ("\\A/api/users/[\\w-]{1,70}\\z", by_value),
+            ("\\A/api/users/[\\w-]{1,64}\\Z", by_value),
+            ("/api/users/[\\w\\x2D]{1,100}", by_value),
+            ("/api/users/[\\w\\u002D]{1,100}", by_value),
+            ("\\A/api/users/(?:.|.[^q].*)\\z", by_value),
+            ("\\A/api/users/[\\w-]{2,}\\z", by_value),
+            ("\\A/api/users/[^/]{1,999}\\z", by_value),
+            // 기계는 작아도 자리 묶음 수가 상한을 넘는 꼴(뒤에서 열두째 글자가 a 인 값만 받는다)
+            ("/api/users/[\\w-]*a[\\w-]{11}", by_value),
+            ("/api/users/.{1,2000}", unreadable),
+            ("/api/users/[\\p{IsLatin}\\d_-]{1,64}", unreadable),
+            ("(?x)/api/users/ [\\w-]{1,100}", unreadable),
+            ("(?x)/api/users/ [\\w-]{2,}", unreadable),
+            ("/api/\\p{Lu}?[\\w-]+/[\\w-]{2,}", unreadable),
+            ("/api/\\p{Lu}?.*", unreadable),
+        ] {
+            assert_eq!(regex_fit(p, "/api/users/{id}"), want, "{p}");
+        }
+        // 경로 값 자리가 없는 요청은 지금처럼 정규식 엔진으로 견준다(x 플래그를 켜는 꼴은 견주지 않는다)
+        let long = format!("/api/users/{}", "a".repeat(2001));
+        for (p, path, want) in [
+            ("/api/users/.{1,2000}", "/api/users/bob", RuleFit::Yes),
+            ("/api/users/.{1,2000}", long.as_str(), RuleFit::No),
+            ("/api/\\p{Lu}?[\\w-]+/[\\w-]{2,}", "/api/users/bob", RuleFit::Yes),
+            ("/api/\\p{Lu}?[\\w-]+/[\\w-]{2,}", "/api/users/b", RuleFit::No),
+            ("(?x)/api/users/ [\\w-]{1,100}", "/api/users/bob", unreadable),
+        ] {
+            assert_eq!(regex_fit(p, path), want, "{p} {path}");
+        }
+        // 뜻이 같은 꼴은 흔한 꼴과 똑같이 읽는다(모든 경로 값을 받는지·넓이가 같다): 글자 묶음 밖의 \A·\z·\Z, \x·\u 글자 탈출
+        for (p, plain, fit) in [
+            ("\\A/api/users/[\\w-]+\\z", "^/api/users/[\\w-]+$", RuleFit::Yes),
+            ("(?i)\\A/API/users/.+\\Z", "(?i)^/API/users/.+$", RuleFit::Yes),
+            ("/api/users/[\\w\\x2D]+", "/api/users/[\\w\\-]+", RuleFit::Yes),
+            ("/api/users/[\\x30-\\x39\\x41-\\x5A\\x61-\\x7A_\\u002D]+", "/api/users/[0-9A-Za-z_\\-]+", RuleFit::Yes),
+            ("/api/users/\\x{2D}?[^/]+", "/api/users/\\-?[^/]+", RuleFit::Yes),
+            ("\\x{0002F}api\\u002Fusers\\x2f[^\\x5D\\x5e/]+", "/api/users/[^\\]\\^/]+", RuleFit::Yes),
+        ] {
+            assert_eq!(format!("{:?}", RxParser::parse(p).unwrap()), format!("{:?}", RxParser::parse(plain).unwrap()), "{p}");
+            assert_eq!((regex_fit(p, "/api/users/{id}"), regex_weight(p)), (fit, regex_weight(plain)), "{p}");
+        }
+        // 낱말 경계는 앞뒤 글자의 낱말 글자(영문·숫자·`_`) 여부가 갈리는 자리(\b)나 같은 자리(\B)에서만 맞는다: 모든 경로 값을 받으면 맞음, '-' 로 시작하거나 끝나는 값에
+        // 갈리면 경로 값에 따라, 어떤 값으로도 갈리지 않으면 안 맞음이다. 넓이는 낱말 경계를 뺀 꼴과 같다(예전에는 앞뒤 글자로 늘 참인 것만 읽어 나머지는 확인 대상이었다)
+        for (p, plain, path, fit) in [
+            ("^/api/users\\b.*$", "^/api/users.*$", "/api/users/{id}", RuleFit::Yes),
+            (".*\\busers\\b.*", ".*users.*", "/api/users/{id}", RuleFit::Yes),
+            ("(?i)/API/\\busers/.*", "(?i)/API/users/.*", "/api/users/{id}", RuleFit::Yes),
+            ("/ap\\Bi/\\busers\\b/[^/]+", "/api/users/[^/]+", "/api/users/{id}", RuleFit::Yes),
+            ("/api/\\bu+\\Bser\\Bs+/.+", "/api/u+sers+/.+", "/api/users/{id}", RuleFit::Yes),
+            ("/api/(?:x|\\busers)\\b/\\b?.*", "/api/(?:x|users)/.*", "/api/users/{id}", RuleFit::Yes),
+            ("\\B/api/users/(?:\\b[\\w-]*|\\B-.*)", "/api/users/(?:[\\w-]*|-.*)", "/api/users/{id}", RuleFit::Yes),
+            ("\\B^/api/users/.*$\\b", "^/api/users/.*$", "/api/users/{id}/a", RuleFit::Yes),
+            ("/api/\\b.*", "/api/.*", "/api/{kind}", by_value),
+            ("/\\b.*", "/.*", "/{id}", by_value),
+            ("/\\B.*", "/.*", "/{id}", by_value),
+            ("/api/users/.*\\b", "/api/users/.*", "/api/users/{id}", by_value),
+            ("/api/users/(?:\\b[\\w-])+", "/api/users/(?:[\\w-])+", "/api/users/{id}", by_value),
+            ("/api/users/.*\\B", "/api/users/.*", "/api/users/{id}", by_value),
+            ("/api/[^/]+\\b-\\b[^/]+", "/api/[^/]+-[^/]+", "/api/{a}-{b}", by_value),
+            (".*\\badmin\\b.*", ".*admin.*", "/api/users/{id}", by_value),
+            ("/api\\x2F\\b(?i)USERS/[a-z]+", "/api/(?i)USERS/[a-z]+", "/api/users/{id}", by_value),
+            ("/api/user\\bs/.*", "/api/users/.*", "/api/users/{id}", RuleFit::No),
+            ("\\b/api/users/.*", "/api/users/.*", "/api/users/{id}", RuleFit::No),
+            ("/api/users/.*/\\b", "/api/users/.*/", "/api/users/{id}/", RuleFit::No),
+            ("/api/x\\B_\\b-\\B/\\.\\bo+", "/api/x_-/\\.o+", "/api/users/{id}", RuleFit::No),
+        ] {
+            assert_eq!((regex_fit(p, path), rx_ant_forms(&RxParser::parse(p).unwrap()).unwrap()), (fit, rx_ant_forms(&RxParser::parse(plain).unwrap()).unwrap()), "{p} {path}");
+        }
+        // 읽지 않는 꼴: 묶음 안의 \A·\b, 글 그대로 묶음, 틀린 탈출, 글자 덩이 경계(`\b{g}`)
+        for p in [
+            "/api/[\\A]", "/api/\\Q\\A\\E", "/api/\\xZZ", "/api/\\x4", "/api/\\u12", "/api/\\uD800", "/api/\\x{110000}", "/api/\\x{+41}", "/api/\\x+4", "/api/\\x{}", "/api/\\x{41", "/api/\\u{2d}",
+            "/api/\\b{g}x", "/api/[x\\b]-",
+        ] {
+            assert!(RxParser::parse(p).is_none(), "{p}");
+        }
+        assert_eq!(regex_literal_prefix("\\A(?i)/api/(?!me).*\\z"), ("/api/".to_string(), true));
+
+        // 낱말 경계는 정규식 엔진과 같은 경로에 맞는다: 글자 조각(되풀이·가지·묶음도 섞는다) 사이에 \b·\B 를 넣은 무작위 꼴을 조각 글자를 이어 만든
+        // 경로와 무작위 경로로 엔진과 견준다(어긋난 낱말 경계를 넘어가면 이어 만든 경로에서 어긋난다)
+        let mut rng = Rng(0x5eed_b0b0_2026);
+        let mut fits = 0;
+        for _ in 0..1500 {
+            const ATOMS: [(&str, &[char]); 9] = [("a", &['a']), ("/", &['/']), ("-", &['-']), ("_", &['_']), ("1", &['1']), ("x", &['x']), ("\\.", &['.']), ("(?:x|/)", &['x', '/']), ("[a-]", &['a', '-'])];
+            const QUANTS: [(&str, usize, usize); 7] = [("", 1, 1), ("", 1, 1), ("", 1, 1), ("+", 1, 2), ("?", 0, 1), ("*", 0, 2), ("{1,2}", 1, 2)];
+            let (mut p, mut units) = (String::new(), Vec::new());
+            for k in 0..2 + rng.below(5) {
+                if k > 0 && rng.below(5) < 2 {
+                    p.push_str(["\\b", "\\B"][rng.below(2)]);
+                }
+                let ((atom, chars), (quant, lo, hi)) = (ATOMS[rng.below(ATOMS.len())], QUANTS[rng.below(QUANTS.len())]);
+                p.push_str(atom);
+                p.push_str(quant);
+                units.push((chars, lo, hi));
+            }
+            if !p.contains("\\b") && !p.contains("\\B") {
+                continue;
+            }
+            let (engine, rx) = (Regex::new(&format!("^(?:{p})$")).unwrap(), RxParser::parse(&p).unwrap_or_else(|| panic!("읽어야 하는 꼴: {p}")));
+            for n in 0..24 {
+                let mut text = String::new();
+                if n % 3 == 0 {
+                    text = (0..rng.below(7)).map(|_| ['a', '/', '-', '_', '1', '.', 'x'][rng.below(7)]).collect();
+                } else {
+                    for &(chars, lo, hi) in &units {
+                        for _ in 0..lo + rng.below(hi - lo + 1) {
+                            text.push(chars[rng.below(chars.len())]);
+                        }
+                    }
+                }
+                assert_eq!(rx_matches(&rx, &path_items(&text)), engine.is_match(&text), "{p}: {text}");
+                fits += usize::from(engine.is_match(&text));
+            }
+        }
+        assert!(fits > 2000, "{fits}");
+
+        // 무작위 꼴: 글자를 16진 탈출로 적고 `\A…\z` 로 감싼 꼴은 흔한 글자로 적은 꼴과 똑같이 읽어 맞음·넓이가 같고, `(?x)` 를 켜고 조각·수량자 앞에 공백과
+        // 주석을 넣은 꼴은 맞음으로 보지 않으며 흔한 꼴이 안 맞는 요청에만 안 맞음이다
+        fn random_regex(rng: &mut Rng, depth: usize) -> [String; 3] {
+            const ATOMS: [(&str, &str); 14] = [
+                ("a", "\\x61"),
+                ("B", "\\x{42}"),
+                ("/", "\\x2F"),
+                ("-", "\\u002d"),
+                ("_", "_"),
+                (".", "."),
+                ("\\.", "\\x2e"),
+                ("\\d", "\\d"),
+                ("[a-c]", "[\\x61-\\u0063]"),
+                ("[^/]", "[^\\x{2F}]"),
+                ("[0-9-]", "[\\x30-9\\x2D]"),
+                ("[A-Z_]", "[A-\\x{5a}\\x5F]"),
+                ("(?i:b)", "(?i:\\x62)"),
+                ("[\\w-]", "[\\w\\u002D]"),
+            ];
+            const QUANTS: [&str; 9] = ["", "", "*", "+", "?", "{0,2}", "{1,}", "{2,3}", "{1,40}"];
+            const GAPS: [&str; 5] = ["", "", " ", "\n\t", " # 글\n"];
+            let mut alts: Vec<[String; 3]> = Vec::new();
+            for _ in 0..1 + rng.below(2) {
+                let mut alt: [String; 3] = Default::default();
+                for _ in 0..rng.below(4) {
+                    let quant = QUANTS[rng.below(QUANTS.len())];
+                    let atom = if depth < 2 && rng.below(4) == 0 {
+                        random_regex(rng, depth + 1).map(|x| format!("({x})"))
+                    } else {
+                        let (x, y) = ATOMS[rng.below(ATOMS.len())];
+                        [x, y, x].map(str::to_string)
+                    };
+                    let gaps = [0, 1].map(|_| GAPS[rng.below(GAPS.len())]);
+                    for (k, (out, x)) in alt.iter_mut().zip(atom).enumerate() {
+                        out.push_str(&if k == 2 { format!("{}{x}{}{quant}", gaps[0], gaps[1]) } else { x + quant });
+                    }
+                }
+                alts.push(alt);
+            }
+            [0, 1, 2].map(|k| alts.iter().map(|alt| alt[k].as_str()).collect::<Vec<_>>().join("|"))
+        }
+        let mut rng = Rng(0x3a9d_2026_1215);
+        let (mut every, mut with_holes, mut ruled_out) = (0, 0, 0);
+        for _ in 0..1500 {
+            let [plain, escaped, spaced] = random_regex(&mut rng, 0);
+            let (same, verbose) = (format!("\\A(?:{escaped})\\z"), format!("(?x){spaced}"));
+            if RxParser::parse(&plain).is_none() || same.len() > 300 {
+                continue;
+            }
+            assert_eq!(regex_weight(&same), regex_weight(&plain), "{same}");
+            for _ in 0..3 {
+                let holes = rng.below(3);
+                let mut part = || -> String { (0..rng.below(4)).map(|_| ['a', 'B', '1', '/', '-', '.'][rng.below(6)]).collect() };
+                let path = match holes {
+                    0 => part(),
+                    1 => format!("{}{{x}}{}", part(), part()),
+                    _ => format!("{}{{x}}{}{{y}}{}", part(), part(), part()),
+                };
+                let fit = regex_fit(&plain, &path);
+                with_holes += usize::from(holes > 0);
+                every += usize::from(holes > 0 && fit == RuleFit::Yes);
+                assert_eq!(regex_fit(&same, &path), fit, "{same} {path}");
+                let loose = regex_fit(&verbose, &path);
+                assert!(loose == unreadable || (loose, fit) == (RuleFit::No, RuleFit::No), "{verbose:?} {path}: {loose:?} / {fit:?}");
+                ruled_out += usize::from(loose == RuleFit::No);
+            }
+        }
+        assert!(every > 150 && with_holes > 2000 && ruled_out > 40, "{every} / {with_holes} / {ruled_out}");
+
+        // 분석에서 초안까지(정규식 요청 조건 생성자 꼴): 모든 값을 받는다고 가르지 못한 공개 정규식 뒤의 나머지 요청 인증은 인증 필요로 두고 확인한다
+        // (실제로는 71자·101자 값이 정규식에 맞지 않아 나머지 요청 규칙이 맡는다). 뜻이 같은 꼴로 모든 경로 값을 받는다고 가른 꼴은 그대로 공개다
+        let dir = temp_dir("sec-regex-engine-values");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let proj = dir.join("proj");
+        let ctrl = ("src/main/java/com/acme/user/UserController.java", get_by_id_java("UserController", "/api/users"));
+        let checked = ("bearer", "인증된 사용자(접근 기준 확인 필요)", true);
+        for (i, (p, want)) in [
+            ("\\A/api/users/[\\w-]{1,70}\\z", checked),
+            ("/api/users/[\\w\\x2D]{1,100}", checked),
+            ("(?x)/api/users/ [\\w-]{1,100}", checked),
+            ("\\A/api/users/[\\w-]{2,}\\z", checked),
+            ("/api/\\p{Lu}?[\\w-]+/[\\w-]{2,}", checked),
+            ("/api/users/\\b[\\w-]+", checked),
+            ("/api/users/[\\s\\S]+", ("public", "누구나 호출 가능(공개 경로)", false)),
+            (".*\\busers\\b.*", ("public", "누구나 호출 가능(공개 경로)", false)),
+            ("\\A/api/users/[\\w-]+\\z", ("public", "누구나 호출 가능(공개 경로)", false)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("engine{i}");
+            let chain = format!(".requestMatchers(new RegexRequestMatcher(\"{}\", null)).permitAll()\n      .anyRequest().authenticated()", p.replace('\\', "\\\\"));
+            write_tree(&dir.join(&name), &[(cfg, security_java("SecurityConfig", &chain)), ctrl.clone()]);
+            let rep = analyze_codebase(&dir.join(&name));
+            assert!(rep.access_rules.iter().any(|r| r.regex && r.pattern == p), "{p}: {:?}", rep.access_rules);
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/users/{id}");
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), want, "{p}: {}", got.4);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 경로 값 자리에 맞지 않는 값이 있는지 가르는 기계: 맞지 않는 값을 내놓으면 그 값(경로 값 글자로 된 빈 값이 아닌 값)은 정규식 엔진에서도 맞지 않고,
+    /// 어떤 값이든 맞는다고 하면 짧은 값 모두와 무작위 긴 값이 정규식 엔진에서 맞는다(무작위 꼴과 경로 값 자리가 없거나 하나·둘인 무작위 경로로 견준다).
+    /// 기계가 너무 크거나 읽어 보는 일이 너무 많으면 가르지 않는다
+    #[test]
+    fn missed_path_values_agree_with_the_regex_engine() {
+        let value_char = |c: char| HOLE_CHARS.iter().any(|&(lo, hi)| lo <= c && c <= hi);
+        // 경로 값 자리마다 값을 넣은 경로
+        let fill = |path: &str, values: &[String]| -> String {
+            let mut values = values.iter();
+            path_items(path).iter().map(|it| if let PathItem::Char(c) = it { c.to_string() } else { values.next().cloned().unwrap_or_default() }).collect()
+        };
+        // 정해 둔 꼴: 기계가 내놓는 맞지 않는 값은 정규식 엔진에서도 맞지 않는다
+        for (p, path) in [
+            ("/api/posts/[a-z0-9-]+", "/api/posts/{slug}"),
+            ("/api/users/[^x]5{0,2}.*", "/api/users/{id}"),
+            ("/api/users/.{1,3}", "/api/users/{id}"),
+            ("/api/users/(?:.|.[^q].*)", "/api/users/{id}"),
+            ("/api/(?:[a-z]+/[0-9]+|[0-9]+/[a-z]+)", "/api/{kind}/{id}"),
+            ("^/api/posts/[^_]+$", "/api/posts/{slug}"),
+        ] {
+            let rx = RxParser::parse(p).unwrap();
+            let values = rx_missed_values(&rx, &path_items(path)).flatten().unwrap_or_else(|| panic!("{p} {path}"));
+            let engine = Regex::new(&format!("^(?:{p})$")).unwrap();
+            assert!(values.len() == path_items(path).iter().filter(|it| **it == PathItem::Hole).count() && !engine.is_match(&fill(path, &values)), "{p} {path} {values:?}");
+        }
+        // 빈 경로는 맨 앞이자 맨 끝이다
+        assert_eq!(rx_missed_values(&RxParser::parse("\\B^$\\B").unwrap(), &[]), Some(None));
+        // 기계가 너무 크면 가르지 않는다(가를 수 없음)
+        assert_eq!(rx_missed_values(&RxParser::parse("/api/(([^/]{1000}){1000}){1000}").unwrap(), &path_items("/api/{id}")), None);
+        // 기계는 크지 않아도 읽어 보는 자리 묶음이 많고 커서 일이 너무 많으면 가르지 않는다(규칙 하나를 API 하나에 견주는 데 오래 걸리지 않게. 가를 수 없음)
+        let heavy = "/api/users/(?:[a-z0-9-]{1,30}){1,30}";
+        for path in ["/api/users/{id}", "/api/users/{a}-{b}"] {
+            assert_eq!(rx_missed_values(&RxParser::parse(heavy).unwrap(), &path_items(path)), None, "{path}");
+            assert_eq!(regex_fit(heavy, path), RuleFit::Unsure(UNSURE_BY_VALUE), "{path}");
+        }
+
+        // 무작위 꼴(글자·묶음·뒤집은 묶음·플래그 묶음·괄호·가지·수량자·맨 앞·맨 끝)
+        fn random_regex(rng: &mut Rng, depth: usize) -> String {
+            const ATOMS: [&str; 24] = [
+                "a", "B", "/", "-", "_", ".", "\\d", "\\w", "\\W", "[a-c]", "[^/]", "[^a]", "[0-9-]", "[A-Z_]", "(?i:b)", "\\D", "\\b", "\\b", "\\B", "[\\s\\S]", "[^\\D-]", "[\\W\\d]", "[\\p{L}_]", "\\P{L}",
+            ];
+            const QUANTS: [&str; 10] = ["", "", "", "*", "+", "?", "{0,2}", "{1,}", "{2,3}", "*?"];
+            let mut alts = Vec::new();
+            for _ in 0..1 + rng.below(2) {
+                let mut seq = String::new();
+                if rng.below(8) == 0 {
+                    seq.push('^');
+                }
+                for _ in 0..rng.below(5) {
+                    let atom = if depth < 2 && rng.below(4) == 0 { format!("({})", random_regex(rng, depth + 1)) } else { ATOMS[rng.below(ATOMS.len())].to_string() };
+                    seq.push_str(&atom);
+                    seq.push_str(QUANTS[rng.below(QUANTS.len())]);
+                }
+                if rng.below(8) == 0 {
+                    seq.push('$');
+                }
+                alts.push(seq);
+            }
+            alts.join("|")
+        }
+        // 무작위 꼴의 글자 조각이 가르는 경로 값 글자 갈래마다 한 글자
+        const VALUE: [char; 9] = ['a', 'b', 'c', 'd', 'B', 'Z', '1', '-', '_'];
+        let short: Vec<String> = VALUE.iter().map(|c| c.to_string()).chain(VALUE.iter().flat_map(|a| VALUE.iter().map(move |b| format!("{a}{b}")))).collect();
+        let mut rng = Rng(0x7c11_2026_1215);
+        let (mut every_value, mut some_missed) = (0, 0);
+        for _ in 0..2000 {
+            let p = random_regex(&mut rng, 0);
+            let (Some(rx), Ok(engine)) = (RxParser::parse(&p), Regex::new(&format!("^(?:{p})$"))) else { continue };
+            for _ in 0..4 {
+                let holes = rng.below(3);
+                let mut part = || -> String { (0..rng.below(4)).map(|_| ['a', 'B', '1', '/', '-', '.'][rng.below(6)]).collect() };
+                let path = match holes {
+                    0 => part(),
+                    1 => format!("{}{{x}}{}", part(), part()),
+                    _ => format!("{}{{x}}{}{{y}}{}", part(), part(), part()),
+                };
+                let items = path_items(&path);
+                match rx_missed_values(&rx, &items) {
+                    Some(Some(values)) => {
+                        some_missed += 1;
+                        assert!(values.len() == holes && values.iter().all(|v| !v.is_empty() && v.chars().all(value_char)), "{p} {path} {values:?}");
+                        assert!(!engine.is_match(&fill(&path, &values)), "{p} {path}: 맞지 않는다던 값 {values:?} 이 맞음");
+                    }
+                    Some(None) => {
+                        every_value += 1;
+                        assert!(rx_matches(&rx, &items), "{p} {path}");
+                        let mut tries: Vec<Vec<String>> = short.iter().map(|v| vec![v.clone(); holes]).collect();
+                        for _ in 0..8 {
+                            tries.push((0..holes).map(|_| (0..1 + rng.below(12)).map(|_| VALUE[rng.below(VALUE.len())]).collect()).collect());
+                        }
+                        for values in tries {
+                            assert!(engine.is_match(&fill(&path, &values)), "{p} {path}: 어떤 값이든 맞는다더니 {values:?} 는 맞지 않음");
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert!(every_value > 500 && some_missed > 1000, "{every_value} {some_missed}");
+    }
+
+    /// 정규식 규칙에 표시를 붙이기 전에 저장한 분석(규칙 차례 표시는 있고, 규칙의 정규식 표시와 보고서의 정규식 표시가 없음)에 정규식 꼴 규칙이 있으면
+    /// 초안은 그 규칙을 두 뜻으로 견줘 공개로 두지 않고, 다시 분석하라고 알린다(차례 표시도 없는 더 예전 분석과 같은 경고를 한 번만).
+    /// 새 분석과 정규식 꼴 규칙이 없는 예전 분석에는 알리지 않는다. 보고서의 정규식 표시는 저장했다 다시 읽어도 같고,
+    /// 병합은 규칙이 있는 원천이 모두 표시를 가질 때만 붙인다
+    #[test]
+    fn an_analysis_saved_before_regex_rules_were_marked_asks_to_analyze_again() {
+        let dir = temp_dir("sec-regex-legacy");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let proj = dir.join("proj");
+        let repo = |name: &str, chain: &str| {
+            write_tree(
+                &dir.join(name),
+                &[
+                    (cfg, security_java("SecurityConfig", chain)),
+                    ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users")),
+                    ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders")),
+                ],
+            );
+            analyze_codebase(&dir.join(name))
+        };
+        let again = "예전에 저장한 분석이라 API 접근 기준이 정확하지 않을 수 있습니다. 기존 코드를 다시 분석하십시오";
+        let warned = |rep: &AsIsReport| synthesize_rebuild_design("주문", rep, &DocExtractResult::default()).warnings.iter().filter(|w| *w == again).count();
+        let marked = |rep: &AsIsReport| serde_json::to_value(rep).unwrap().get("accessRulesRegexMarked") == Some(&json!(true));
+        // 저장 꼴에서 표시를 지운 예전 분석: 보고서의 정규식 표시와 규칙의 정규식 표시를 지우고, `older` 면 차례 표시도 지운다
+        let saved_before = |rep: &AsIsReport, older: bool| -> AsIsReport {
+            let mut stored = serde_json::to_value(rep).unwrap();
+            let obj = stored.as_object_mut().unwrap();
+            obj.remove("accessRulesRegexMarked");
+            if older {
+                obj.remove("accessRulesOrdered");
+            }
+            for r in obj.get_mut("accessRules").unwrap().as_array_mut().unwrap() {
+                r.as_object_mut().unwrap().remove("regex");
+            }
+            serde_json::from_value(stored).unwrap()
+        };
+        let fresh = repo("regex", ".regexMatchers(\"/api/admin/.*\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").authenticated()\n      .anyRequest().authenticated()");
+        // 새 분석: 보고서에 정규식 표시가 붙고, 저장했다 다시 읽어도 같다. 경고가 없고 관리자 API 는 역할 필요(확인 없음)
+        assert!(marked(&fresh), "{}", serde_json::to_value(&fresh).unwrap());
+        assert_eq!(serde_json::from_value::<AsIsReport>(serde_json::to_value(&fresh).unwrap()).unwrap(), fresh);
+        assert_eq!(warned(&fresh), 0);
+        let admin = drafted_api_access(&proj, &fresh, "GET", "/api/admin/users/{id}");
+        assert_eq!((admin.0.as_str(), admin.1.as_str(), admin.2), ("bearer", "ADMIN 역할이 있는 관리자", false), "{}", admin.4);
+        // 정규식 표시를 붙이기 전의 저장 꼴(차례 표시는 있음): 관리자 API 는 공개로 두지 않고 확인하며, 다시 분석하라는 경고가 한 번 나온다
+        let saved = saved_before(&fresh, false);
+        assert!(saved.access_rules_ordered && saved.access_rules.iter().all(|r| !r.regex) && !marked(&saved));
+        let got = drafted_api_access(&proj, &saved, "GET", "/api/admin/users/{id}");
+        assert!(got.0 == "bearer" && got.2 && got.4.contains(UNSURE_LEGACY), "{got:?}");
+        assert_eq!(got.3.iter().filter(|w| *w == again).count(), 1, "{:?}", got.3);
+        // 다시 저장해도 표시를 지어 붙이지 않는다
+        let resaved: AsIsReport = serde_json::from_value(serde_json::to_value(&saved).unwrap()).unwrap();
+        assert!(!marked(&resaved) && warned(&resaved) == 1);
+        // 차례 표시도 없는 더 예전 분석: 경고는 한 번
+        assert_eq!(warned(&saved_before(&fresh, true)), 1);
+        // 정규식 꼴 규칙이 없는 예전 분석: 차례 표시가 있으면 알리지 않는다(차례 표시가 없으면 지금처럼 알린다)
+        let plain = repo("plain", ".antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").authenticated()\n      .anyRequest().authenticated()");
+        assert_eq!((warned(&plain), warned(&saved_before(&plain, false)), warned(&saved_before(&plain, true))), (0, 0, 1));
+        // 병합: 규칙이 있는 원천이 모두 표시를 가질 때만 붙인다(규칙이 없는 원천은 표시가 없어도 상관없다)
+        let both = merge_as_is_reports(vec![fresh.clone(), plain.clone()]);
+        assert!(marked(&both) && warned(&both) == 0);
+        let with_saved = merge_as_is_reports(vec![fresh.clone(), saved.clone()]);
+        assert!(!marked(&with_saved) && warned(&with_saved) == 1);
+        let with_empty = merge_as_is_reports(vec![AsIsReport { files_scanned: 1, ..Default::default() }, fresh.clone()]);
+        assert!(marked(&with_empty) && warned(&with_empty) == 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 가를 수 없는 규칙의 초안 글은 무엇이 무엇에 맞는지 밝힌다: 개발자 경고와 'API 접근 기준 확인' 조건 글은 '기존 보안 설정에서 그 API 에 맞는지
+    /// 가를 수 없는 규칙'이고(가려진 규칙 글 '기존 보안 설정에서 앞 규칙에 가려져 …'과 같은 결), 묻는 글은 어느 규칙인지 앞 질문에 기대지 않는다.
+    /// 맞을 수 있는 규칙이 가를 수 없는 규칙뿐인 API 는 접근 기준을 찾지 못한 API 로 센다
+    #[test]
+    fn unsure_rule_texts_say_what_the_rule_may_match() {
+        let dir = temp_dir("sec-unsure-text");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let proj = dir.join("proj");
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", get_by_id_java("AdminController", "/api/admin/users"));
+        write_tree(&dir.join("ids"), &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/admin/users/[0-9]+\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()")), admin_ctrl.clone()]);
+        let rep = analyze_codebase(&dir.join("ids"));
+        let draft = synthesize_rebuild_design("주문", &rep, &DocExtractResult::default());
+        let model = write_checked(&proj, &draft);
+        let unsure: Vec<&str> = draft.warnings.iter().map(String::as_str).filter(|w| w.contains("가를 수 없는")).collect();
+        assert_eq!(unsure, ["기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞기도 하는 정규식 규칙 등)이 있는 API 1건은 공개로 두지 않았습니다. 'API 접근 기준 확인' 조건에서 정하십시오"]);
+        let rule = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").cloned().expect("접근 기준 확인 조건");
+        assert_eq!(rule["text"], "기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙(경로 값에 따라 맞기도 하는 규칙 등)이 있는 API 1건은 정할 때까지 공개로는 두지 않음");
+        assert_eq!(rule["ask"], "가를 수 없는 규칙이 그 API 에 맞는지와 맞을 때의 접근 기준을 확인 필요");
+        // 회의용 글에도 같은 글이 나간다
+        let meeting = meeting_text_of(&proj, &rep);
+        assert!(meeting.contains("기존 보안 설정에서 그 API 에 맞는지 가를 수 없는 규칙") && !meeting.contains("기존 보안 설정에 맞는지"), "{meeting}");
+        // 맞을 수 있는 규칙이 가를 수 없는 규칙뿐이면 접근 기준을 찾지 못한 API 로 센다(가를 수 없는 규칙 묶음에 넣지 않는다)
+        write_tree(&dir.join("only"), &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/admin/users/[0-9]+\").permitAll()")), admin_ctrl.clone()]);
+        let only = drafted_api_access(&proj, &analyze_codebase(&dir.join("only")), "GET", "/api/admin/users/{id}");
+        assert_eq!((only.0.as_str(), only.2), ("bearer", true), "{}", only.4);
+        assert!(only.3.iter().any(|w| w.contains("접근 기준을 찾지 못한 API 1건")) && !only.3.iter().any(|w| w.contains("가를 수 없는")), "{:?}", only.3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 가려진 규칙 메모는 경로 값 칸만 달리 적은 같은 경로(`/*`↔`/{id}`, `{id}`↔`{userId}`, `[^/]+`↔`{id}`)를 차례와 관계없이 '같은 경로 규칙'으로 적는다.
+    /// 뒤 규칙이 HTTP 메서드로만 좁거나(뒤 규칙만 메서드를 정함) 경로가 정말 더 좁으면(`/api/**` 뒤의 `/api/admin/**`) '더 좁은 규칙'이다. 판정은 그대로다
+    #[test]
+    fn hidden_rule_notes_call_a_path_written_with_another_path_value_name_the_same_path() {
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let rule = |line: usize, method: &str, pattern: &str, access: &str, regex: bool| AccessRule {
+            pattern: pattern.into(),
+            method: method.into(),
+            access: access.into(),
+            roles: if access == "역할 필요" { vec!["ADMIN".into()] } else { Vec::new() },
+            file: cfg.into(),
+            line,
+            regex,
+            ..Default::default()
+        };
+        let want = |first: &AccessRule, later: &AccessRule, kind: &str| {
+            let note = format!("접근 기준 확인 필요: 기존 보안 설정은 먼저 맞는 규칙 {}을 쓰고, 뒤의 {kind} 규칙 {}은 가려져 쓰이지 않음. 가려진 규칙과 어긋나 공개로 두지 않음", access_rule_at(first), access_rule_at(later));
+            (ApiAccess::Conditional, note, true)
+        };
+        for (first, later) in [
+            (rule(4, "", "/api/users/*", "공개", false), rule(5, "", "/api/users/{id}", "역할 필요", false)),
+            (rule(4, "", "/api/users/{id}", "공개", false), rule(5, "", "/api/users/{userId}", "역할 필요", false)),
+            (rule(4, "", "/api/users/[^/]+", "공개", true), rule(5, "", "/api/users/{id}", "역할 필요", false)),
+            // 앞 규칙만 메서드를 정해도 이 요청에서는 같은 경로다(뒤 규칙이 메서드로 넓을 뿐 좁지 않다)
+            (rule(4, "GET", "/api/users/*", "공개", false), rule(5, "", "/api/users/{id}", "역할 필요", false)),
+            (rule(4, "GET", "/api/users/*", "공개", false), rule(5, "GET", "/api/users/{id}", "역할 필요", false)),
+            // 차례를 뒤집어도 같은 경로다
+            (rule(4, "", "/api/users/{id}", "공개", false), rule(5, "", "/api/users/*", "역할 필요", false)),
+            (rule(4, "", "/api/users/{userId}", "공개", false), rule(5, "", "/api/users/{id}", "역할 필요", false)),
+            (rule(4, "", "/api/users/{id}", "공개", false), rule(5, "", "/api/users/[^/]+", "역할 필요", true)),
+        ] {
+            assert_eq!(decide_access(&[first.clone(), later.clone()], "GET", "/api/users/{id}"), want(&first, &later, "같은 경로"), "{} 뒤 {}", first.pattern, later.pattern);
+        }
+        // 메서드로만 좁은 뒤 규칙과 경로가 정말 더 좁은 뒤 규칙은 '더 좁은 규칙'이다
+        for (first, later, path) in [
+            (rule(4, "", "/api/users/*", "공개", false), rule(5, "GET", "/api/users/{id}", "역할 필요", false), "/api/users/{id}"),
+            (rule(4, "", "/api/users/**", "공개", false), rule(5, "GET", "/api/users/**", "역할 필요", false), "/api/users/{id}"),
+            (rule(4, "", "/api/**", "공개", false), rule(5, "", "/api/admin/**", "역할 필요", false), "/api/admin/users/{id}"),
+            (rule(4, "", "/api/users/**", "공개", false), rule(5, "", "/api/users/*", "역할 필요", false), "/api/users/{id}"),
+        ] {
+            assert_eq!(decide_access(&[first.clone(), later.clone()], "GET", path), want(&first, &later, "더 좁은"), "{} 뒤 {} {}", first.pattern, later.method, later.pattern);
+        }
+        // 분석에서 초안까지: 정규식 공개 규칙 뒤의 경로 패턴 역할 규칙(경로 값 칸만 다름)은 'API 접근 기준 확인' 조건의 내부 메모에도 같은 경로 규칙으로 적힌다
+        let dir = temp_dir("sec-hidden-same-path");
+        write_tree(
+            &dir.join("asis"),
+            &[
+                (cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/users/[^/]+\").permitAll()\n      .antMatchers(\"/api/users/{id}\").hasRole(\"ADMIN\")")),
+                ("src/main/java/com/acme/user/UserController.java", get_by_id_java("UserController", "/api/users")),
+            ],
+        );
+        let rep = analyze_codebase(&dir.join("asis"));
+        let (access, note, hidden) = decide_access(&rep.access_rules, "GET", "/api/users/{id}");
+        assert!(access == ApiAccess::Conditional && hidden && note.contains(&format!("뒤의 같은 경로 규칙 /api/users/{{id}} 역할 필요 ({cfg}:5)은 가려져")), "{access:?} {note}");
+        let model = write_checked(&dir.join("proj"), &synthesize_rebuild_design("회원", &rep, &DocExtractResult::default()));
+        let rule_note = model["rules"].as_array().unwrap().iter().find(|r| r["name"] == "API 접근 기준 확인").and_then(|r| r["internal"]["note"].as_str()).unwrap_or_default().to_string();
+        assert!(rule_note.contains("뒤의 같은 경로 규칙 /api/users/{id} 역할 필요") && !rule_note.contains("더 좁은"), "{rule_note}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 주석 처리한 보안 규칙(줄 주석·덩이 주석 안의 경로 패턴·정규식·요청 조건 꼴)은 살아 있는 규칙이 아니다: 주석 속 공개 규칙으로 요청을 열지 않는다.
+    /// 글자열 안의 `//`·`/*` 는 주석이 아니고, 주석을 떼어도 규칙의 줄 번호는 그대로다. Java 글 덩이, Kotlin 의 날 글자열·글자열 틀·겹친 덩이 주석도 바르게 가른다
+    #[test]
+    fn commented_out_security_rules_are_not_live_rules() {
+        let dir = temp_dir("sec-comment");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let repo = |name: &str, files: &[(&str, String)]| {
+            write_tree(&dir.join(name), files);
+            analyze_codebase(&dir.join(name))
+        };
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", "@RestController\npublic class AdminController {\n  @GetMapping(\"/api/admin/stats\")\n  public Object stats() { return null; }\n}\n".to_string());
+        let item_ctrl = (
+            "src/main/java/com/acme/item/ItemController.java",
+            "@RestController\n@RequestMapping(\"/api/items\")\npublic class ItemController {\n  @GetMapping(\"/{id}\")\n  public Object get(@PathVariable Long id) { return null; }\n  @DeleteMapping(\"/{id}\")\n  public void delete(@PathVariable Long id) { }\n}\n".to_string(),
+        );
+        // Spring Security 6 꼴 보안 설정(체인 `chain` 은 4번째 줄)
+        let sec6 = |chain: &str| format!("public class SecurityConfig {{\n  @Bean SecurityFilterChain chain(HttpSecurity http) throws Exception {{\n    http.authorizeHttpRequests(a -> a\n      {chain});\n    return http.build();\n  }}\n}}\n");
+        let read = |rep: &AsIsReport| -> Vec<(String, String, String, usize)> { rep.access_rules.iter().map(|r| (r.method.clone(), r.pattern.clone(), r.access.clone(), r.line)).collect() };
+        let rule = |method: &str, pattern: &str, access: &str, line: usize| (method.to_string(), pattern.to_string(), access.to_string(), line);
+        let auth = |file: &str, line: usize| (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({file}:{line})"), false);
+        let role = |r: &str, at: String| (ApiAccess::Role(vec![r.into()]), format!("접근 기준: 기존 보안 설정 {at}"), false);
+
+        // 재현: 주석 처리한 정규식 공개 규칙(Spring 5) 다음 줄의 GET 공개 규칙과 나머지 요청 인증. 관리자 API 는 인증 필요다
+        let regex = repo("regex", &[(cfg, security_java("SecurityConfig", "// .regexMatchers(\"/api/admin/.*\").permitAll()\n      .antMatchers(HttpMethod.GET, \"/api/posts/**\").permitAll()\n      .anyRequest().authenticated()")), admin_ctrl.clone()]);
+        assert_eq!(read(&regex), [rule("GET", "/api/posts/**", "공개", 5), rule("", "/**", "인증 필요", 6)]);
+        assert_eq!(decide_access(&regex.access_rules, "GET", "/api/admin/stats"), auth(cfg, 6));
+        let got = drafted_api_access(&proj, &regex, "GET", "/api/admin/stats");
+        assert_eq!((got.0.as_str(), got.2), ("bearer", false), "관리자 API 를 주석 속 규칙으로 공개하면 안 됨: {}", got.4);
+        // 경로 패턴 꼴 줄 주석, 덩이 주석 속 요청 조건 꼴(Spring 6), 주석 처리한 정규식 요청 조건(만드는 함수, 여러 줄 덩이 주석 속 생성자)
+        let ant = repo("ant", &[(cfg, security_java("SecurityConfig", "// .antMatchers(\"/api/admin/**\").permitAll()\n      .anyRequest().authenticated()"))]);
+        assert_eq!(decide_access(&ant.access_rules, "GET", "/api/admin/stats"), auth(cfg, 5));
+        let block = repo("block", &[(cfg, sec6("/* .requestMatchers(HttpMethod.DELETE, \"/api/items/**\").permitAll() */\n      .anyRequest().hasRole(\"USER\")")), item_ctrl.clone()]);
+        assert_eq!(decide_access(&block.access_rules, "DELETE", "/api/items/{id}"), role("USER", format!("/** 역할 필요 ({cfg}:5)")));
+        let got = drafted_api_access(&proj, &block, "DELETE", "/api/items/{id}");
+        assert_eq!((got.0.as_str(), got.2), ("bearer", false), "{}", got.4);
+        let regex_fn = repo("regex-fn", &[(cfg, sec6("// .requestMatchers(regexMatcher(\"/api/admin/.*\")).permitAll()\n      .anyRequest().authenticated()"))]);
+        assert_eq!(decide_access(&regex_fn.access_rules, "GET", "/api/admin/stats"), auth(cfg, 5));
+        let ctor = repo("regex-ctor", &[(cfg, sec6("/*\n      .requestMatchers(new RegexRequestMatcher(\"/api/admin/.*\", \"GET\")).permitAll()\n      */\n      .anyRequest().authenticated()"))]);
+        assert_eq!(read(&ctor), [rule("", "/**", "인증 필요", 7)]);
+        assert_eq!(decide_access(&ctor.access_rules, "GET", "/api/admin/stats"), auth(cfg, 7));
+        // 실제 규칙 위의 디버그 줄 하나가 API 를 모두 열지 않는다(관리자 API 는 확인 없이 역할 필요)
+        let debug = repo(
+            "debug",
+            &[
+                (cfg, security_java("SecurityConfig", "//.antMatchers(\"/**\").permitAll()\n      .antMatchers(\"/api/auth/**\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .anyRequest().authenticated()")),
+                item_ctrl.clone(),
+                admin_ctrl.clone(),
+            ],
+        );
+        for (method, path) in [("GET", "/api/items/{id}"), ("DELETE", "/api/items/{id}")] {
+            assert_eq!(decide_access(&debug.access_rules, method, path), auth(cfg, 7), "{method} {path}");
+            let got = drafted_api_access(&proj, &debug, method, path);
+            assert_eq!((got.0.as_str(), got.2), ("bearer", false), "{method} {path}: {}", got.4);
+        }
+        assert_eq!(decide_access(&debug.access_rules, "GET", "/api/admin/stats"), role("ADMIN", format!("/api/admin/** 역할 필요 ({cfg}:6)")));
+
+        // 글자열 안의 `/*`·`//`(탈출한 따옴표 뒤도)와 글자 상수의 따옴표는 주석·글자열을 열지 않는다: 그 규칙과 뒤 규칙을 제 줄 번호로 읽는다.
+        // 여러 줄 덩이 주석 뒤 규칙도 줄 번호가 그대로이고, 규칙 사이에 붙은 줄 주석은 규칙을 끊지 않는다
+        let live_lines = [
+            "public class SecurityConfig extends WebSecurityConfigurerAdapter {",
+            "  private static final String NOTE = \"\\\"/*\\\" 와 \\\"//\\\" 는 글이다\"; // .antMatchers(\"/api/items/**\").permitAll()",
+            "  private static final char QUOTE = '\"'; // .antMatchers(\"/api/items/**\").permitAll()",
+            "  protected void configure(HttpSecurity http) throws Exception {",
+            "    http.authorizeRequests() // 선언 차례로 견준다",
+            "      .antMatchers(\"/api/files/**/*.png\", \"/**/favicon.ico\").permitAll() /* 그림·아이콘 */",
+            "      .regexMatchers(\"/api/go/https?://.*\").denyAll() // 바깥 주소로 넘기는 요청",
+            "      /* 예전 규칙:",
+            "      .antMatchers(\"/api/admin/**\").permitAll()",
+            "      */",
+            "      .antMatchers(\"/api/admin/**\") // 관리자만",
+            "        .hasRole(\"ADMIN\")",
+            "      .anyRequest().authenticated();",
+            "  }",
+            "}",
+        ];
+        let live = repo("live", &[(cfg, live_lines.join("\n") + "\n")]);
+        assert_eq!(
+            read(&live),
+            [rule("", "/api/files/**/*.png", "공개", 6), rule("", "/**/favicon.ico", "공개", 6), rule("", "/api/go/https?://.*", "거부", 7), rule("", "/api/admin/**", "역할 필요", 11), rule("", "/**", "인증 필요", 13)]
+        );
+        assert_eq!(live.access_rules.iter().map(|r| r.regex).collect::<Vec<_>>(), [false, false, true, false, false]);
+        assert_eq!(decide_access(&live.access_rules, "GET", "/api/items/{id}"), auth(cfg, 13));
+        assert_eq!(decide_access(&live.access_rules, "GET", "/api/admin/stats"), role("ADMIN", format!("/api/admin/** 역할 필요 ({cfg}:11)")));
+        assert_eq!(decide_access(&live.access_rules, "GET", "/api/files/a/b.png").0, ApiAccess::Public);
+
+        // Java 글 덩이: 탈출한 따옴표(`\"""`)와 글 덩이 안의 `/*`·`//` 는 글이다
+        let text_block = [
+            "public class SecurityConfig extends WebSecurityConfigurerAdapter {",
+            "  private static final String HELP = \"\"\"",
+            "      예: \"/api/**\" 와 \\\"\"\" 는 글이다 // 주석 아님",
+            "      /* 이 줄도 글이다",
+            "      \"\"\";",
+            "  protected void configure(HttpSecurity http) throws Exception {",
+            "    http.authorizeRequests()",
+            "      .antMatchers(\"/api/auth/**\").permitAll()",
+            "      /* .antMatchers(\"/api/items/**\").permitAll() */",
+            "      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\") /* 관리자 */",
+            "      .anyRequest().authenticated();",
+            "  }",
+            "}",
+        ];
+        let java_block = repo("text-block", &[(cfg, text_block.join("\n") + "\n")]);
+        assert_eq!(read(&java_block), [rule("", "/api/auth/**", "공개", 8), rule("", "/api/admin/**", "역할 필요", 10), rule("", "/**", "인증 필요", 11)]);
+        assert_eq!(decide_access(&java_block.access_rules, "GET", "/api/items/{id}"), auth(cfg, 11));
+
+        // Kotlin: 겹친 덩이 주석 안의 규칙, 탈출이 없는 날 글자열과 그 안의 `/*`·`//`, 글자열 틀(`${…}`) 안의 글자열, `` `…` `` 이름 안의 따옴표.
+        // (Kotlin 은 덩이 주석 안의 `/*` 를 글자열 꼴이어도 겹친 주석으로 세므로 `/* "/api/**" */` 는 닫히지 않는다. 덩이 주석 속 규칙은 그런 글자가 없는 꼴로 둔다)
+        let kt = "src/main/kotlin/com/acme/config/SecurityConfig.kt";
+        let kotlin_lines = [
+            "@Configuration",
+            "class SecurityConfig {",
+            "    private val root = \"\"\"C:\\legacy\\\"\"\"",
+            "    private val help = \"\"\"",
+            "        예: \"/api/**\" 는 글이다 // 주석 아님",
+            "        /* 이 줄도 글이다",
+            "    \"\"\"",
+            "    private val greet = \"${ \"/*\" } 안녕 ${'$'}\"",
+            "    fun `user can't be a comment`() = Unit // .requestMatchers(\"/api/items/**\").permitAll()",
+            "    @Bean",
+            "    fun chain(http: HttpSecurity): SecurityFilterChain {",
+            "        http.authorizeHttpRequests {",
+            "            it.requestMatchers(\"/api/auth/**\").permitAll() // 로그인·가입",
+            "                /* 예전 규칙 /* 안쪽 주석 */",
+            "                .requestMatchers(\"/api/items/{id}\").permitAll()",
+            "                */",
+            "                .requestMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")",
+            "                .anyRequest().authenticated()",
+            "        }",
+            "        return http.build()",
+            "    }",
+            "}",
+        ];
+        let kotlin = repo("kotlin", &[(kt, kotlin_lines.join("\n") + "\n")]);
+        assert_eq!(read(&kotlin), [rule("", "/api/auth/**", "공개", 13), rule("", "/api/admin/**", "역할 필요", 17), rule("", "/**", "인증 필요", 18)]);
+        assert_eq!(decide_access(&kotlin.access_rules, "GET", "/api/items/{id}"), auth(kt, 18));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// CR 하나로 줄을 끝내는 보안 설정 파일(옛 Mac 줄끝)에서도 줄 주석은 그 줄에서 끝난다. 규칙 뒤에 붙은 주석이 뒤의 규칙을 모두 지워
+    /// 가려진 규칙 확인이 사라지거나(확인 없는 공개), 나머지 요청 기본값을 잃지 않는다. 같은 설정의 LF 줄끝 파일과 규칙·판정이 같다(줄 번호는 보지 않는다)
+    #[test]
+    fn line_comments_end_at_a_lone_cr_in_security_configs() {
+        let dir = temp_dir("sec-comment-cr");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", "@RestController\npublic class AdminController {\n  @GetMapping(\"/api/admin/stats\")\n  public Object stats() { return null; }\n}\n".to_string());
+        let read = |rep: &AsIsReport| -> Vec<(String, String, Vec<String>, bool)> { rep.access_rules.iter().map(|r| (r.pattern.clone(), r.access.clone(), r.roles.clone(), r.any_request)).collect() };
+        let rule = |pattern: &str, access: &str, roles: &[&str], any_request: bool| (pattern.to_string(), access.to_string(), roles.iter().map(|r| r.to_string()).collect::<Vec<_>>(), any_request);
+        for (name, eol) in [("lf", "\n"), ("cr", "\r")] {
+            // 재현: 공개 규칙 뒤 줄 주석 다음 줄의 관리자 규칙은 가려진 더 좁은 규칙이다(공개로 두지 않고 확인한다)
+            let open = security_java("SecurityConfig", ".antMatchers(\"/api/**\").permitAll() // 임시로 열어 둠\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .anyRequest().authenticated()");
+            write_tree(&dir.join(format!("open-{name}")), &[(cfg, open.replace('\n', eol)), admin_ctrl.clone()]);
+            let rep = analyze_codebase(&dir.join(format!("open-{name}")));
+            assert_eq!(read(&rep), [rule("/api/**", "공개", &[], false), rule("/api/admin/**", "역할 필요", &["ADMIN"], false), rule("/**", "인증 필요", &[], true)], "{name}");
+            let (access, note, checked) = decide_access(&rep.access_rules, "GET", "/api/admin/stats");
+            assert!(access == ApiAccess::Conditional && checked && note.contains("뒤의 더 좁은 규칙 /api/admin/** 역할 필요 (") && note.contains("공개로 두지 않음"), "{name}: {access:?} {note}");
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/admin/stats");
+            assert_eq!((got.0.as_str(), got.2), ("bearer", true), "{name}: 공개로 설계하면 안 됨: {}", got.4);
+            // 공개 규칙 뒤 주석과 여러 줄 덩이 주석이 나머지 요청 기본값을 지우지 않는다(다른 API 는 확인 없이 인증 필요)
+            let public = security_java("SecurityConfig", ".antMatchers(\"/api/public/**\").permitAll() // 공개\n      /* 관리자 규칙은\n      따로 둔다 */\n      .anyRequest().authenticated()");
+            write_tree(&dir.join(format!("public-{name}")), &[(cfg, public.replace('\n', eol))]);
+            let rep = analyze_codebase(&dir.join(format!("public-{name}")));
+            assert_eq!(read(&rep), [rule("/api/public/**", "공개", &[], false), rule("/**", "인증 필요", &[], true)], "{name}");
+            let (access, note, checked) = decide_access(&rep.access_rules, "GET", "/api/admin/stats");
+            assert!(access == ApiAccess::Auth && !checked && note.starts_with("접근 기준: 기존 보안 설정 /** 인증 필요 ("), "{name}: {access:?} {note}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Java 는 글을 읽기 전에 유니코드 탈출을 그 글자로 바꾼다: 줄 주석은 그 안의 `\u000a`·`\u000d` 에서 끝나고, 덩이 주석은 `\u002a\u002f` 로도 닫히고,
+    /// `\u0022` 는 글자열을 여닫는다. 그 뒤의 규칙은 살아 있는 규칙이고(예전에는 주석으로 지워 막는 규칙을 잃고 확인 없이 공개로 두거나, 공개 규칙을 잃었다),
+    /// 줄 번호는 원문 그대로다. Kotlin 은 글자열 밖 탈출을 풀지 않으므로 그 주석은 줄 끝까지다
+    #[test]
+    fn unicode_escapes_end_comments_and_strings_in_java_security_configs() {
+        let dir = temp_dir("sec-comment-escape");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let admin_ctrl = ("src/main/java/com/acme/admin/AdminController.java", "@RestController\npublic class AdminController {\n  @GetMapping(\"/api/admin/stats\")\n  public Object stats() { return null; }\n}\n".to_string());
+        let admin = ApiAccess::Role(vec!["ADMIN".into()]);
+        let rule = |pattern: &str, access: &str, line: usize| (pattern.to_string(), access.to_string(), line);
+        let read = |rep: &AsIsReport| -> Vec<(String, String, usize)> { rep.access_rules.iter().map(|r| (r.pattern.clone(), r.access.clone(), r.line)).collect() };
+        let same_text = format!(
+            "접근 기준 확인 필요: 보안 설정끼리 이 요청의 접근이 어긋남. 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:5)을 기준으로 두되, 다른 보안 설정은 /api/admin/** 공개 ({cfg}:4)을 씀"
+        );
+        for (name, chain, rules, want) in [
+            // 줄 주석 속 탈출로 적은 줄 끝 뒤의 관리자 규칙이 먼저 맞는다
+            (
+                "line-role",
+                "// 관리자 \\u000a .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()",
+                vec![rule("/api/admin/**", "역할 필요", 4), rule("/api/**", "공개", 5)],
+                (admin.clone(), format!("접근 기준: 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:4)"), false),
+            ),
+            // 같은 경로를 여는 살아 있는 규칙과 막는 규칙이 있으면 확인 없이 역할 필요로 두지 않는다
+            (
+                "line-open",
+                "// 임시 \\u000D .antMatchers(\"/api/admin/**\").permitAll()\n      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")",
+                vec![rule("/api/admin/**", "공개", 4), rule("/api/admin/**", "역할 필요", 5)],
+                (admin.clone(), same_text, true),
+            ),
+            // 덩이 주석이 탈출로 적은 끝에서 닫힌다
+            (
+                "block",
+                "/* 예전 \\u002a\\uu002F .antMatchers(\"/api/admin/**\").permitAll() /* 끝 */\n      .anyRequest().authenticated()",
+                vec![rule("/api/admin/**", "공개", 4), rule("/**", "인증 필요", 5)],
+                (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 /api/admin/** 공개 ({cfg}:4)"), false),
+            ),
+            // 규칙 가운데 줄 주석을 탈출로 끝내도 한 규칙으로 읽는다
+            (
+                "split",
+                ".antMatchers(\"/api/admin/**\") // 관리자만 \\u000a .hasRole(\"ADMIN\")\n      .antMatchers(\"/api/**\").permitAll()",
+                vec![rule("/api/admin/**", "역할 필요", 4), rule("/api/**", "공개", 5)],
+                (admin.clone(), format!("접근 기준: 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:4)"), false),
+            ),
+            // 짝을 이룬 역빗금 뒤의 u000a 는 탈출이 아니다: 주석은 줄 끝까지다
+            (
+                "not-escape",
+                "// C:\\\\u000a .antMatchers(\"/api/admin/**\").permitAll()\n      .anyRequest().authenticated()",
+                vec![rule("/**", "인증 필요", 5)],
+                (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({cfg}:5)"), false),
+            ),
+        ] {
+            write_tree(&dir.join(name), &[(cfg, security_java("SecurityConfig", chain)), admin_ctrl.clone()]);
+            let rep = analyze_codebase(&dir.join(name));
+            assert_eq!(read(&rep), rules, "{name}");
+            assert_eq!(decide_access(&rep.access_rules, "GET", "/api/admin/stats"), want, "{name}");
+            let got = drafted_api_access(&proj, &rep, "GET", "/api/admin/stats");
+            assert_eq!((got.0.as_str(), got.2), (if want.0 == ApiAccess::Public { "public" } else { "bearer" }, want.2), "{name}: {}", got.4);
+        }
+        // 탈출로 적은 따옴표로 닫은 글자열 뒤는 주석이다: 주석 속 공개 규칙은 읽지 않고, 뒤의 규칙은 잃지 않는다
+        let field = [
+            "public class SecurityConfig extends WebSecurityConfigurerAdapter {",
+            "  private String note = \"\\u0022; // .antMatchers(\"/api/admin/**\").permitAll()",
+            "  protected void configure(HttpSecurity http) throws Exception {",
+            "    http.authorizeRequests()",
+            "      .antMatchers(\"/api/admin/**\").hasRole(\"ADMIN\")",
+            "      .anyRequest().permitAll();",
+            "  }",
+            "}",
+        ];
+        write_tree(&dir.join("field"), &[(cfg, field.join("\n") + "\n"), admin_ctrl.clone()]);
+        let rep = analyze_codebase(&dir.join("field"));
+        assert_eq!(read(&rep), [rule("/api/admin/**", "역할 필요", 5), rule("/**", "공개", 6)]);
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/admin/stats"), (admin, format!("접근 기준: 기존 보안 설정 /api/admin/** 역할 필요 ({cfg}:5)"), false));
+        // Kotlin 의 줄 주석은 탈출 꼴에서 끝나지 않는다
+        let kt = "src/main/kotlin/com/acme/config/SecurityConfig.kt";
+        let kotlin = "class SecurityConfig {\n  @Bean\n  fun chain(http: HttpSecurity): SecurityFilterChain {\n    http.authorizeHttpRequests {\n      it // 임시 \\u000a .requestMatchers(\"/api/admin/**\").permitAll()\n        .anyRequest().authenticated()\n    }\n    return http.build()\n  }\n}\n";
+        write_tree(&dir.join("kotlin"), &[(kt, kotlin.to_string()), admin_ctrl]);
+        let rep = analyze_codebase(&dir.join("kotlin"));
+        assert_eq!(read(&rep), [rule("/**", "인증 필요", 6)]);
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/admin/stats"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({kt}:6)"), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 소유 수량자(`*+`·`++`·`?+`·`{n,m}+`)는 한번 읽은 글자를 돌려주지 않아(Java) 맞는 값이 탐욕 수량자보다 적다. 정규식 엔진은 이 꼴을 겹친 되풀이로 읽어
+    /// Java 에서 맞지 않는 경로도 맞히므로, 소유 수량자가 든 정규식은 엔진으로 견주지 않고 앞 글자로만 가른다(앞 글자가 맞으면 가를 수 없음, 넓이도 가를 수 없음).
+    /// 공개 규칙이면 공개로 두지 않는다. 흔한 꼴(`[^/]+`·`.+`·탈출한 `\+`·글자 묶음 안의 `+`)은 엔진으로 견주는 꼴에서도 지금처럼 견준다.
+    /// 숫자로 된 16진 탈출 뒤의 `+`(`\x{61}+`)는 소유 수량자가 아니다
+    #[test]
+    fn possessive_quantifiers_are_judged_by_the_literal_prefix_only() {
+        let unreadable = RuleFit::Unsure(UNSURE_UNREADABLE);
+        let regex_rule = |p: &str| AccessRule { pattern: p.into(), access: "공개".into(), regex: true, ..Default::default() };
+        for (p, path) in [
+            ("/api/v1/.*+\\.json", "/api/v1/report.json"),
+            ("/api/v1/[^/]++\\.json", "/api/v1/report.json"),
+            ("/api/v1/a*+a", "/api/v1/aaa"),
+            ("/api/v1/.++x", "/api/v1/abx"),
+            ("/api/v1/.?+x", "/api/v1/x"),
+            ("/api/v1/.{1,5}+x", "/api/v1/abx"),
+            ("/api/v1/.{2,}+x", "/api/v1/abx"),
+            ("/api/v1/(ab)++", "/api/v1/abab"),
+            ("/api/v1/[^/]++", "/api/v1/report"),
+            ("/api/v1/.*+\\.json", "/api/v1/{name}"),
+            ("(?i)/API/v1/.*+\\.json", "/api/v1/report.json"),
+        ] {
+            assert_eq!(regex_fit(p, path), unreadable, "{p} {path}");
+            assert_eq!(rule_weight(&regex_rule(p)), None, "{p}");
+        }
+        // 앞 글자가 어긋나면 안 맞음
+        for (p, path) in [("/api/v1/.*+\\.json", "/api/v2/report.json"), ("/api/v1/[^/]++", "/api/v2/report"), ("/api/v1/.*+\\.json", "/api/v10/report.json")] {
+            assert_eq!(regex_fit(p, path), RuleFit::No, "{p} {path}");
+        }
+        // 흔한 꼴은 그대로: 이 도구가 읽는 꼴, 이 도구가 읽지 못해 엔진으로 견주는 꼴(`\p{Lu}`. 예전 보기인 낱말 경계는 이제 이 도구가 읽는다)
+        for (p, path, want) in [
+            ("/api/v1/[^/]+", "/api/v1/report", RuleFit::Yes),
+            ("/api/v1/.+", "/api/v1/report", RuleFit::Yes),
+            ("/api/v1/a\\++", "/api/v1/a++", RuleFit::Yes),
+            ("/api/v1/[+]+", "/api/v1/++", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?[^/]+", "/api/v1/report", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?.+", "/api/v1/report", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?a\\++", "/api/v1/a++", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?x[+]+", "/api/v1/x++", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?\\w{2,}\\.json", "/api/v1/report.json", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?(a+)+", "/api/v1/aaa", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?.*\\.json", "/api/v1/report.json", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?.*\\.json", "/api/v1/report", RuleFit::No),
+            // 숫자로 된 16진 탈출(`\x{61}` 은 'a') 뒤의 `+` 는 탐욕 수량자다
+            ("/api/v1/\\x{61}+", "/api/v1/aaa", RuleFit::Yes),
+            ("/api/v1/\\x{61}+", "/api/v1/abc", RuleFit::No),
+            ("/api/v1/\\p{Lu}?\\x{61}+", "/api/v1/aaa", RuleFit::Yes),
+            ("/api/v1/\\p{Lu}?\\x{61}+", "/api/v1/abc", RuleFit::No),
+        ] {
+            assert_eq!(regex_fit(p, path), want, "{p} {path}");
+        }
+        assert_eq!(rule_weight(&regex_rule("/api/v1/[^/]+")), Some(pattern_weight("/api/v1/*")));
+
+        // 재현: 소유 수량자 공개 규칙 뒤 나머지 요청 인증. Java 에서는 어떤 경로에도 맞지 않는 규칙이라, 앞 글자가 맞는 요청은 공개로 두지 않고 확인한다
+        let dir = temp_dir("sec-possessive");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let report_ctrl = ("src/main/java/com/acme/report/ReportController.java", "@RestController\npublic class ReportController {\n  @GetMapping(\"/api/v1/report.json\")\n  public Object report() { return null; }\n}\n".to_string());
+        write_tree(&dir.join("possessive"), &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/v1/.*+\\\\.json\").permitAll()\n      .anyRequest().authenticated()")), report_ctrl]);
+        let rep = analyze_codebase(&dir.join("possessive"));
+        assert_eq!(
+            decide_access(&rep.access_rules, "GET", "/api/v1/report.json"),
+            (
+                ApiAccess::Auth,
+                format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 /** 인증 필요 ({cfg}:5)을 기준으로 두되, 정규식 /api/v1/.*+\\.json 공개 ({cfg}:4)은 이 도구가 읽지 못하는 정규식이라 이 요청에 맞는지 알 수 없음"),
+                true
+            )
+        );
+        let got = drafted_api_access(&proj, &rep, "GET", "/api/v1/report.json");
+        assert_eq!((got.0.as_str(), got.2), ("bearer", true), "공개로 설계하면 안 됨: {}", got.4);
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/v2/report.json"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({cfg}:5)"), false));
+        // 숫자로 된 16진 탈출 뒤의 `+`(`\x{61}+`)는 소유 수량자가 아니다: Java 처럼 맞는 요청은 확인 없이 공개, 안 맞는 요청은 나머지 요청 기본값
+        write_tree(&dir.join("hex"), &[(cfg, security_java("SecurityConfig", ".regexMatchers(\"/api/v1/\\\\x{61}+\").permitAll()\n      .anyRequest().authenticated()"))]);
+        let rep = analyze_codebase(&dir.join("hex"));
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/v1/aaa"), (ApiAccess::Public, format!("접근 기준: 기존 보안 설정 정규식 /api/v1/\\x{{61}}+ 공개 ({cfg}:4)"), false));
+        assert_eq!(decide_access(&rep.access_rules, "GET", "/api/v1/abc"), (ApiAccess::Auth, format!("접근 기준: 기존 보안 설정 /** 인증 필요 ({cfg}:5)"), false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// x 플래그(공백·`#` 주석 무시)를 켜는 정규식은 공백과 `#` 를 정규식 엔진과 Java 가 달리 읽어(수량자와 떨어진 `+`·`?`, 글자 묶음 안의 `#`, 플래그가 꺼진 곳의
+    /// `#`) 엔진으로 견주지 않고 앞 글자로만 가른다: 앞 글자가 맞으면 경로 값 자리가 없어도 가를 수 없음이고, 넓이도 가를 수 없다. 공개 규칙이면 공개로 두지 않는다.
+    /// `|` 가 든 꼴은 주석 속 괄호 때문에 맨 위 가지인지 가릴 수 없어 앞 글자가 없는 것으로 본다(글 그대로 묶음·묶음 머리의 `]`·겹친 묶음도 같다)
+    #[test]
+    fn regexes_that_enable_the_comments_flag_are_judged_by_the_literal_prefix_only() {
+        let unreadable = RuleFit::Unsure(UNSURE_UNREADABLE);
+        for (p, path) in [
+            // 플래그 앞이나 꺼진 곳에 `#` 글자가 있고, 켠 곳에 떨어진 소유 수량자·게으른 표시가 있는 다섯 꼴(Java 에서는 모두 맞지 않는데 엔진은 맞힌다)
+            ("/api/v1/[^#]*(?x).* +\\.json", "/api/v1/report.json"),
+            ("(?x)/api/v1/(?-x:#)?.* +\\.json", "/api/v1/report.json"),
+            ("/api/v1/(?:#)?(?x:.* +)\\.json", "/api/v1/report.json"),
+            ("/api/[^#]*(?x)(admin/)+ ?stats", "/api/stats"),
+            ("/api/(?-x:#)?(?x:(admin/)+ ?)stats", "/api/stats"),
+            // 수량자와 `+`·`?` 사이의 공백·주석, 범위 안의 공백
+            ("(?x)/api/v1/.* +\\.json", "/api/v1/report.json"),
+            ("(?x)/api/v1/.{1, 5} +x", "/api/v1/abx"),
+            ("(?x)/api/v1/.* # 확장자 앞까지\n+\\.json", "/api/v1/report.json"),
+            ("(?x)/api/(admin/)+ ?stats", "/api/stats"),
+            // 다른 플래그(대문자)와 섞어 켠 꼴
+            ("(?Ux)/api/v1/.* +\\.json", "/api/v1/report.json"),
+            // 엔진과 Java 의 답이 같은 꼴도 엔진으로 견주지 않는다(예전 기대값은 맞음)
+            ("(?x)/api/v1/ [^/]+ \\.json", "/api/v1/report.json"),
+            ("/api/v1/(?ix) [^/]+ \\.json", "/api/v1/report.json"),
+            // 가지가 주석 속 괄호 뒤에 있는 꼴: Java 에서는 둘째 가지로 맞는다
+            ("/api/admin/(?x).*#(\n|/api/orders/.*", "/api/orders/1"),
+        ] {
+            assert_eq!(regex_fit(p, path), unreadable, "{p} {path}");
+            assert_eq!(regex_weight(p), None, "{p}");
+        }
+        // 플래그를 켜기 전 앞 글자나, 머리에서 켰으면 공백을 뺀 앞 글자가 어긋나면 안 맞음(예전에는 머리에서 켠 꼴의 앞 글자를 읽지 않아 관계없는 API 도 확인 대상이었다)
+        for (p, path) in [
+            ("/api/v1/(?x).* +\\.json", "/api/v2/report.json"),
+            ("(?x)/api/v1/.* +\\.json", "/api/v2/report.json"),
+            ("(?x) /api/v1/ [^/]+ \\.json", "/api/{version}"),
+            ("(?ix) ^ /API/ v1/ .* # 확장자\n +\\.json", "/api/orders/{id}"),
+        ] {
+            assert_eq!(regex_fit(p, path), RuleFit::No, "{p} {path}");
+        }
+        // 공백 뒤의 수량자는 그 앞 글자의 수량자다(`s` 는 없어도 된다)
+        assert_eq!(regex_fit("(?x)/api/v1 s */.*", "/api/v1/{id}"), unreadable);
+        // x 플래그를 켜는지: 켠 자리와 다른 플래그를 섞은 꼴을 가리지 않고, 끄는 꼴·이름 붙인 묶음·앞뒤 살피기·글자 x 는 아니다
+        for p in ["(?x)a", "(?ix)a", "(?xi)a", "(?x-i)a", "(?x )a", "(?x:a)b", "a(?x)b", "(?i)(?x)a", "((?x)a)", "[#](?x)a"] {
+            assert!(enables_comments_flag(p), "{p}");
+        }
+        for p in ["a+ ?b", "(?-x)a", "(?i-x)a", "(?i)x", "(?i:x)", "(?:x)", "(?<x>a)", "(?=x)a", "(?!x)a", "(x)?x"] {
+            assert!(!enables_comments_flag(p), "{p}");
+        }
+        // 맨 위 가지인지 가릴 수 없는 `|` 가 있으면 앞 글자가 없는 것으로 본다. 묶음 안의 가지는 앞 글자에 들지 않는다
+        for p in ["/api/admin/(?x).*#(\n|/api/orders/.*", "/api/admin/(?x)(a|b)", "/api/admin/\\Q(\\E|/api/orders/.*", "/api/admin/[](]|/api/orders/.*", "/api/admin/[^](]|/api/orders/.*", "/api/admin/[a[b](]|/api/orders/.*"] {
+            assert_eq!(regex_literal_prefix(p), (String::new(), false), "{p}");
+            assert_eq!(regex_fit(p, "/api/orders/{id}"), unreadable, "{p}");
+        }
+        for p in ["/api/admin/(?!me|you).*", "/api/admin/(?x).* +a", "/api/admin/\\Qa.b\\E(?!c)"] {
+            assert_eq!(regex_literal_prefix(p), ("/api/admin/".to_string(), false), "{p}");
+        }
+
+        // 분석에서 초안까지: 그런 공개 정규식 뒤 나머지 요청 인증은 인증 필요로 두고 확인한다(Java 에서는 정규식이 맞지 않아 나머지 요청 규칙이 맡는다)
+        let dir = temp_dir("sec-comments-flag");
+        let proj = dir.join("proj");
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        for (name, p, path) in [
+            ("possessive", "/api/v1/[^#]*(?x).* +\\.json", "/api/v1/report.json"),
+            ("lazy", "/api/[^#]*(?x)(admin/)+ ?stats", "/api/stats"),
+            ("spaced", "(?x)/api/v1/.* +\\.json", "/api/v1/report.json"),
+        ] {
+            let ctrl = format!("@RestController\npublic class ReportController {{\n  @GetMapping(\"{path}\")\n  public Object report() {{ return null; }}\n}}\n");
+            let chain = format!(".regexMatchers(\"{}\").permitAll()\n      .anyRequest().authenticated()", p.replace('\\', "\\\\"));
+            write_tree(&dir.join(name), &[(cfg, security_java("SecurityConfig", &chain)), ("src/main/java/com/acme/report/ReportController.java", ctrl)]);
+            let rep = analyze_codebase(&dir.join(name));
+            assert_eq!(
+                decide_access(&rep.access_rules, "GET", path),
+                (
+                    ApiAccess::Auth,
+                    format!("접근 기준 확인 필요: 이 요청에 맞는지 가를 수 없는 규칙이 있음. 기존 보안 설정 /** 인증 필요 ({cfg}:5)을 기준으로 두되, 정규식 {p} 공개 ({cfg}:4)은 이 도구가 읽지 못하는 정규식이라 이 요청에 맞는지 알 수 없음"),
+                    true
+                ),
+                "{name}"
+            );
+            let got = drafted_api_access(&proj, &rep, "GET", path);
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), ("bearer", "인증된 사용자(접근 기준 확인 필요)", true), "{name}: 공개로 설계하면 안 됨: {}", got.4);
+        }
+        // 머리에서 켠 꼴도 앞 글자가 어긋나는 API 는 확인하지 않는다
+        write_tree(
+            &dir.join("head"),
+            &[
+                (cfg, security_java("SecurityConfig", ".regexMatchers(\"(?x) /api/users/ .* # 사용자\").permitAll()\n      .anyRequest().authenticated()")),
+                ("src/main/java/com/acme/user/UserController.java", get_by_id_java("UserController", "/api/users")),
+                ("src/main/java/com/acme/order/OrderController.java", get_by_id_java("OrderController", "/api/orders")),
+            ],
+        );
+        let rep = analyze_codebase(&dir.join("head"));
+        for (path, want) in [("/api/users/{id}", ("bearer", "인증된 사용자(접근 기준 확인 필요)", true)), ("/api/orders/{id}", ("bearer", "인증된 사용자", false))] {
+            let got = drafted_api_access(&proj, &rep, "GET", path);
+            assert_eq!((got.0.as_str(), got.1.as_str(), got.2), want, "{path}: {}", got.4);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 주석을 공백으로 바꾼 글은 길이·줄바꿈(LF·CR) 자리가 원문과 같고(규칙의 줄 번호가 그대로다), 주석 밖 글자는 바뀌지 않는다.
+    /// 글자열·글자 상수·Java 글 덩이·Kotlin 날 글자열과 글자열 틀·`` `…` `` 이름 안은 주석으로 보지 않는다
+    #[test]
+    fn comment_blanking_keeps_strings_and_line_positions() {
+        let check = |src: &str, kotlin: bool, want: &str| {
+            let out = blank_comments(src, kotlin);
+            assert_eq!(out.len(), src.len(), "{src:?}");
+            assert!(out.bytes().zip(src.bytes()).all(|(a, b)| (a == b'\n') == (b == b'\n') && (a == b'\r') == (b == b'\r') && (a == b || a == b' ')), "{src:?} → {out:?}");
+            assert_eq!(out.split_whitespace().collect::<Vec<_>>().join(" "), want, "{src:?} → {out:?}");
+        };
+        // Java: 덩이 주석은 처음 `*/` 에서 닫힌다(겹치지 않는다). 닫지 않은 홑 글자열은 줄 끝에서, 닫지 않은 덩이 주석은 글 끝에서 끝난다
+        check("a(\"http://x/*y*/\"); // 주석\nb(); /* 여러\n줄 */ c();", false, "a(\"http://x/*y*/\"); b(); c();");
+        check("char q = '\"'; char e = '\\''; s = \"\\\"//\\\"\"; // 끝", false, "char q = '\"'; char e = '\\''; s = \"\\\"//\\\"\";");
+        check("c = '\"'; x(); // 주석 \"", false, "c = '\"'; x();");
+        check("/* a /* b */ c */", false, "c */");
+        check("t = \"\"\"\n  /* 글 */ // 글 \\\"\"\" 글\n  \"\"\"; // 주석", false, "t = \"\"\" /* 글 */ // 글 \\\"\"\" 글 \"\"\";");
+        check("s = \"닫지 않은 // 글\nx(); // 주석", false, "s = \"닫지 않은 // 글 x();");
+        check("x(); /* 닫지 않은 주석\ny();", false, "x();");
+        check("a(`b`); // `c`", false, "a(`b`);");
+        // 덩이 주석 안의 글자열 꼴은 글자열이 아니다: Java 는 그 안의 `/*` 를 보지 않고, Kotlin 은 겹친 주석으로 센다
+        check("/* f(\"/a/**\") */ x() */ y()", false, "x() */ y()");
+        check("/* f(\"/a/**\") */ x() */ y()", true, "y()");
+        // Kotlin: 덩이 주석은 겹친다. 날 글자열은 탈출이 없고 닫는 따옴표 셋 앞의 따옴표는 글이다. 글자열 틀 안은 코드다
+        check("/* a /* b */ c */ d()", true, "d()");
+        check("r = \"\"\"C:\\x\\\"\"\" // 주석", true, "r = \"\"\"C:\\x\\\"\"\"");
+        check("q = \"\"\"\"인용\"\"\"\" // 주석", true, "q = \"\"\"\"인용\"\"\"\"");
+        check("s = \"${ \"/*\" + f(\"}\") } // 글 ${'$'} \\${ // 글\" // 주석", true, "s = \"${ \"/*\" + f(\"}\") } // 글 ${'$'} \\${ // 글\"");
+        check("r = \"\"\"${ m[\"k\"] /* 틀 안 주석 */ } /* 글 */\"\"\" // 주석", true, "r = \"\"\"${ m[\"k\"] } /* 글 */\"\"\"");
+        check("fun `can't \"be\"`() = 1 // 주석", true, "fun `can't \"be\"`() = 1");
+        // 줄 끝은 CR 하나(옛 Mac 줄끝)와 CRLF 도 된다: 줄 주석과 홑 글자열·글자 상수·`` `…` `` 이름은 그 줄에서 끝나고, 홑 글자열의 탈출은 줄 끝을 넘지 않는다
+        check("a(); // 주석\rb(); /* 여러\r줄 */ c(); // 끝\r", false, "a(); b(); c();");
+        check("a(); // 주석\r\nb(); /* 여러\r\n줄 */ c();", false, "a(); b(); c();");
+        check("s = \"닫지 않은 // 글\rx(); // 주석 \"", false, "s = \"닫지 않은 // 글 x();");
+        check("s = \"끝이 탈출 \\\rx(); // 주석 \"", false, "s = \"끝이 탈출 \\ x();");
+        check("c = 'a\rx(); // 주석 '\ry();", false, "c = 'a x(); y();");
+        check("c = '\\\rx(); // 주석 '\ry();", false, "c = '\\ x(); y();");
+        check("fun `a\rx() // 주석 `\ry()", true, "fun `a x() y()");
+        // Java 유니코드 탈출은 그 글자다: 줄 주석을 끝내는 탈출 줄 끝까지 지우고, 탈출로 적은 주석 시작·끝과 따옴표·역빗금도 그 글자로 가른다
+        check("a(); // 주석 \\u000a b(); // 주석 \\uuu000D c();", false, "a(); b(); c();");
+        check("a(); \\u002f\\u002F 주석\nb(); \\u002f* 주석 *\\u002f c(); /* 주석 \\u002a/ d();", false, "a(); b(); c(); d();");
+        check("s = \"\\u0022; // \"주석\nt = \\u0022// 글\\u0022; // 주석", false, "s = \"\\u0022; t = \\u0022// 글\\u0022;");
+        check("s = \"\\u005c\" // 글\"; c = '\\u0022'; d = '\\u005c''; // 주석", false, "s = \"\\u005c\" // 글\"; c = '\\u0022'; d = '\\u005c'';");
+        check("c = '\"\\u0027; // 주석\nx();", false, "c = '\"\\u0027; x();");
+        check("t = \\u0022\"\\u0022\n // 글 \\u005c\"\"\" 글\n \"\"\\u0022; // 주석", false, "t = \\u0022\"\\u0022 // 글 \\u005c\"\"\" 글 \"\"\\u0022;");
+        // 짝을 이룬 역빗금 뒤의 u, 16진 4자리가 아닌 꼴, 다른 탈출이 만든 역빗금 뒤의 u 는 탈출이 아니다
+        check("s = \"\\\\u0022; // 주석\"; // 주석 \\\\u000a x();", false, "s = \"\\\\u0022; // 주석\";");
+        check("a(); // \\u00 \\u00g0 \\u+00a \\u \\u005cu000a 주석\nb();", false, "a(); b();");
+        // 영문 밖 글자를 만드는 탈출은 가르는 글자가 아니다
+        check("a(\\u012f\\u012f, \\u0122); // 주석", false, "a(\\u012f\\u012f, \\u0122);");
+        check("a(); // \\uad00\\ub9ac b();\nc();", false, "a(); c();");
+        // 짝은 탈출로 적은 역빗금도 함께 세고, 탈출로 적은 역빗금 바로 뒤와 짝을 이룬 역빗금 뒤의 탈출은 탈출이다(javac 와 같다)
+        check("a(); // \\u005c\\u000a b(); // \\\\\\u000a c(); // \\u005c\\\\u000a d();", false, "a(); b(); c(); d();");
+        // Kotlin 은 글자열 밖 탈출을 풀지 않는다
+        check("a() // 주석 \\u000a b()\nc()", true, "a() c()");
+    }
+
+    /// 소유 수량자 찾기는 탈출한 글자, 글자 묶음 안의 글자, 묶음을 여는 `(?` 의 `?`, 수량자가 아닌 `{…}` 뒤를 소유 수량자로 보지 않는다.
+    /// 덩이로 된 탈출(`\x{61}`·`\p{L}`·`\Q…\E`)은 한 글자다. 수량자와 `+` 사이의 공백은 글자다(x 플래그를 켜는 꼴은 `enables_comments_flag` 가 따로 가른다.
+    /// 예전에는 여기서 x 플래그 뜻으로도 찾았다)
+    #[test]
+    fn possessive_quantifier_detection_skips_escapes_and_classes() {
+        for p in ["/api/v1/.*+\\.json", "[^/]++", "a*+a", ".++x", ".?+x", ".{1,5}+x", "x{2}+", "x{2,}+", "(ab)++", "\\d++", "[a[b]]++", "\\+++"] {
+            assert!(has_possessive_quantifier(p), "{p}");
+        }
+        for p in ["/api/v1/[^/]+", ".+", "a\\++", "[+]+", "[*+?]{2}", "\\++\\*+", "(?:a)+", "(?i)a+", "x{2}", "x{2,3}", "x{a}+", "[]+]+", "[^]+]+", "a+?", "(a+)+", "/api/v1/\\b\\w{2,}\\.json"] {
+            assert!(!has_possessive_quantifier(p), "{p}");
+        }
+        // 덩이로 된 탈출 뒤의 `+` 는 그 탈출 글자의 수량자다(`\x{61}` 의 `{61}` 은 수량자가 아니다). `\Q…\E` 안은 글자다
+        for p in ["\\x{61}++", "\\p{Alpha}++", "\\Qab\\E++", "\\Q.\\E*+"] {
+            assert!(has_possessive_quantifier(p), "{p}");
+        }
+        for p in ["/api/v1/\\x{61}+", "\\x{61}{2}", "\\x{2F}+", "\\p{Alpha}+", "\\P{L}+x", "\\N{LATIN SMALL LETTER A}+", "\\Q.*+\\E", "\\Qa\\E+"] {
+            assert!(!has_possessive_quantifier(p), "{p}");
+        }
+        for p in [".* +x", "a+ ?b", "(?i).* +x", "(?-x).* +x", ".*\\ +x"] {
+            assert!(!has_possessive_quantifier(p), "{p}");
+        }
+    }
+
     /// 시험용 의사 난수(선형 합동). 같은 씨앗이면 같은 차례
     struct Rng(u64);
 
@@ -9576,8 +13926,68 @@ paths:
         }
     }
 
-    /// 무작위 보안 설정 한 벌: 경로 규칙 0~3개(선언 차례)와, 반쯤은 나머지 요청 기본값
-    fn random_security_config(rng: &mut Rng, file: &str) -> Vec<AccessRule> {
+    /// 무작위 보안 설정에 넣는 정규식 꼴: 경로 값과 상관없이 맞는 것, 값에 따라 맞기도 하는 것, 이 도구가 읽지 못하는 것(앞뒤 살피기), 대소문자 무시
+    const RANDOM_REGEXES: [&str; 13] = [
+        "/api/orders/.*",
+        "/api/orders/[0-9]+",
+        "/api/(orders|rooms)/[^/]+",
+        "/api/.*/join",
+        "/api/auth/(login|token)",
+        "/api/[a-z]+/me",
+        ".*",
+        "/api/notices/\\d+",
+        "/api/rooms/[0-9a-f]{8}(/join)?",
+        "/(health|login)",
+        "/api/orders/(?!join).*",
+        "(?i)/API/PUBLIC/.*",
+        "/api/orders",
+    ];
+
+    /// 위 꼴에 넓이를 경로 패턴 꼴로 재는 꼴(묶음·가지·글자 묶음 뒤 글자·플래그·넓은 끝 정규식), 확장자 꼴, 넓이를 가를 수 없는 꼴(정규식 엔진에 맡기는 `\p{…}`)을 더한 것
+    const RANDOM_REGEXES_WIDE: [&str; 23] = [
+        "/api/orders/.*",
+        "/api/orders/[0-9]+",
+        "/api/(orders|rooms)/[^/]+",
+        "/api/.*/join",
+        "/api/auth/(login|token)",
+        "/api/[a-z]+/me",
+        ".*",
+        "/api/notices/\\d+",
+        "/api/rooms/[0-9a-f]{8}(/join)?",
+        "/(health|login)",
+        "/api/orders/(?!join).*",
+        "(?i)/API/PUBLIC/.*",
+        "/api/orders",
+        "(/api/orders|/api/rooms)/.*",
+        "/api/[a-z]+s/[0-9a-z]+/join",
+        "(?i)/api/ORDERS/.*",
+        "(?i:/api/auth)/.*",
+        "/api/(?i)Rooms(?-i)/[^/]+",
+        "/.*",
+        "(/api/notices|/api/public)/.*",
+        ".*\\.(js|css)",
+        "/api/orders/\\p{Lu}?.*",
+        "/api/[^/]+/\\p{Ll}[a-z]*",
+    ];
+
+    /// 무작위 경로 패턴(`/api/orders/**`·`/api/orders/*`·`/api/**`·`/**`)과 같은 경로를 맡거나 그 안에 드는 규칙을 자주 만드는 정규식 꼴
+    /// (갈래·대소문자 무시·한 칸짜리·칸 끝에 붙인 `.*`)과 넓이를 가를 수 없는 꼴
+    const RANDOM_REGEXES_SAME_PATH: [&str; 10] = [
+        "/api/orders/.*",
+        "(/api/orders|/api/rooms)/.*",
+        "(?i)/api/ORDERS/.*",
+        "/api/orders/[0-9]+",
+        "/api/orders/[^/]+",
+        "/api/.*",
+        "/.*",
+        "/api/orders.*",
+        "/api/(orders|notices)/.*",
+        "/api/orders/\\p{Lu}?.*",
+    ];
+
+    /// 무작위 보안 설정 한 벌: 경로 규칙 0~3개(선언 차례)와, 반쯤은 나머지 요청 기본값.
+    /// `regexes` 가 있으면 경로 규칙의 반쯤을 그 정규식 꼴로 두고, 그 반은 정규식 규칙으로, 나머지 반은 예전 분석처럼 정규식 표시 없이 둔다
+    fn random_security_config(rng: &mut Rng, file: &str, regexes: &[&str]) -> Vec<AccessRule> {
         const PATTERNS: [&str; 8] = ["/api/**", "/api/orders/**", "/api/orders/*", "/api/notices/**", "/api/auth/**", "/login", "/**", "/api/public/**"];
         const METHODS: [&str; 4] = ["", "", "GET", "POST"];
         let access = |rng: &mut Rng| -> (String, Vec<String>) {
@@ -9592,7 +14002,10 @@ paths:
         let mut rules = Vec::new();
         for line in 1..=rng.below(4) {
             let (access, roles) = access(rng);
-            rules.push(AccessRule { pattern: PATTERNS[rng.below(PATTERNS.len())].into(), method: METHODS[rng.below(METHODS.len())].into(), access, roles, file: file.into(), line, ..Default::default() });
+            // 0·1: 경로 패턴, 2: 정규식 규칙, 3: 예전 분석의 정규식 꼴 규칙(정규식 표시 없음)
+            let kind = if regexes.is_empty() { 0 } else { rng.below(4) };
+            let pattern = if kind >= 2 { regexes[rng.below(regexes.len())] } else { PATTERNS[rng.below(PATTERNS.len())] };
+            rules.push(AccessRule { pattern: pattern.into(), method: METHODS[rng.below(METHODS.len())].into(), access, roles, file: file.into(), line, regex: kind == 2, ..Default::default() });
         }
         if rng.below(2) == 0 {
             let (access, roles) = access(rng);
@@ -9601,18 +14014,31 @@ paths:
         rules
     }
 
-    /// 보안 설정 한 벌에서 이 요청에 처음 맞는 규칙(경로 규칙의 선언 차례, 없으면 나머지 요청 기본값)
-    fn first_rule_for<'a>(config: &'a [AccessRule], method: &str, path: &str) -> Option<&'a AccessRule> {
-        let fits = |r: &&AccessRule| (r.method.is_empty() || r.method == method) && ant_match(&r.pattern, path);
-        config.iter().filter(|r| !r.any_request).find(fits).or_else(|| config.iter().filter(|r| r.any_request).find(fits))
+    /// 보안 설정 한 벌에서 이 요청에 처음 맞을 수 있는 규칙들(경로 규칙의 선언 차례, 다음 나머지 요청 기본값)과, 맞는 규칙이 없을 수 있는지.
+    /// 경로 값에 따라 맞기도 하는 규칙은 맞을 때와 안 맞을 때를 모두 본다(반드시 맞는 규칙에서 멈춘다)
+    fn possible_first_rules<'a>(config: &'a [AccessRule], method: &str, path: &str) -> (Vec<&'a AccessRule>, bool) {
+        let mut firsts = Vec::new();
+        for r in config.iter().filter(|r| !r.any_request).chain(config.iter().filter(|r| r.any_request)) {
+            match if r.method.is_empty() || r.method == method { rule_fit(r, path) } else { RuleFit::No } {
+                RuleFit::No => {}
+                RuleFit::Yes => {
+                    firsts.push(r);
+                    return (firsts, false);
+                }
+                RuleFit::Unsure(_) => firsts.push(r),
+            }
+        }
+        (firsts, true)
     }
 
     /// 무작위 보안 설정 묶음에서: 설정(파일)의 차례를 바꾸거나 설정 사이에 규칙을 섞어 이어도, 같은 상대 경로에 설정을 둔 원천을 어느 차례로 합쳐도
     /// 접근 기준이 같다. 공개로 둔 요청은 어느 설정이 처음 맞는 규칙도 비공개가 아니다(인증 시작 경로의 다른 설정 기본값만 뺀다.
-    /// 로그인 꼴 낱말로 끝나는 업무 API 는 빼지 않는다)
+    /// 로그인 꼴 낱말로 끝나는 업무 API 는 빼지 않는다). 공개 규칙(경로 규칙이나 나머지 요청 기본값)으로 공개가 된 요청은 무언가를 막는 다른 설정이
+    /// 맞는 규칙 없이 남기지 않고, 어느 설정에도 맞는 규칙이 없는 요청은 인증 시작 경로만 공개다.
+    /// 무작위 묶음 뒤에, 나머지 요청 기본값이 공개인 설정과 경로 규칙만 가진 막는 설정을 함께 둔 꼴도 늘 견준다
     #[test]
     fn access_decisions_do_not_depend_on_config_or_source_order() {
-        const REQUESTS: [(&str, &str); 11] = [
+        const REQUESTS: [(&str, &str); 16] = [
             ("GET", "/api/orders/{id}"),
             ("POST", "/api/orders"),
             ("GET", "/api/notices/{id}"),
@@ -9624,6 +14050,11 @@ paths:
             ("POST", "/api/auth/token"),
             ("POST", "/api/orders/{id}/join"),
             ("POST", "/api/orders/join"),
+            ("GET", "/api/rooms/{id}"),
+            ("POST", "/api/rooms/{id}/join"),
+            ("GET", "/API/Orders/{id}"),
+            ("GET", "/api/files/{name}"),
+            ("GET", "/static/app.js"),
         ];
         let orders_of = |n: usize| -> Vec<Vec<usize>> {
             match n {
@@ -9632,13 +14063,26 @@ paths:
                 _ => vec![vec![0, 1, 2], vec![0, 2, 1], vec![1, 0, 2], vec![1, 2, 0], vec![2, 0, 1], vec![2, 1, 0]],
             }
         };
-        let closed_somewhere = |configs: &[Vec<AccessRule>], method: &str, path: &str| configs.iter().filter_map(|c| first_rule_for(c, method, path)).any(|f| f.access != "공개" && !(f.any_request && auth_entry_path(path)));
-        let mut rng = Rng(0x5ec_2026_1208);
-        // 보안 설정 파일 1~3개(저장소 하나 또는 경로가 다른 원천)
-        let files = ["a/ASecurity.java", "b/BSecurity.java", "c/CSecurity.java"];
-        for _ in 0..1500 {
-            let n = 1 + rng.below(3);
-            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f)).collect();
+        // 어느 설정에서 이 요청에 처음 맞을 수 있는 규칙이 공개가 아니다(경로 값에 따라 맞기도 하는 규칙도 든다. 인증 시작 경로의 나머지 요청 기본값은 뺀다)
+        let closed_somewhere = |configs: &[Vec<AccessRule>], method: &str, path: &str| configs.iter().flat_map(|c| possible_first_rules(c, method, path).0).any(|f| f.access != "공개" && !(f.any_request && auth_entry_path(path)));
+        // 어느 설정이 이 요청에 맞는데(경로 규칙이든 나머지 요청 기본값이든), 공개가 아닌 규칙을 가진(무언가를 막는) 다른 설정에는 이 요청에 맞는 규칙이 없을 수 있다(인증 시작 경로는 뺀다)
+        let left_to_a_blocking_config = |configs: &[Vec<AccessRule>], method: &str, path: &str| {
+            !auth_entry_path(path)
+                && configs.iter().any(|c| !possible_first_rules(c, method, path).0.is_empty())
+                && configs.iter().any(|c| possible_first_rules(c, method, path).1 && c.iter().any(|r| r.access != "공개"))
+        };
+        // 어느 설정에도 이 요청에 맞는 규칙이 없을 수 있고 인증 시작 경로도 아니다
+        let no_rule_and_no_auth_entry = |configs: &[Vec<AccessRule>], method: &str, path: &str| !auth_entry_path(path) && configs.iter().all(|c| possible_first_rules(c, method, path).1);
+        let rule_access = |r: &AccessRule| match r.access.as_str() {
+            "공개" => ApiAccess::Public,
+            "인증 필요" => ApiAccess::Auth,
+            "역할 필요" => ApiAccess::Role(r.roles.clone()),
+            "거부" => ApiAccess::Deny,
+            _ => ApiAccess::Conditional,
+        };
+        // 보안 설정 묶음 하나: 설정(파일)의 차례를 모두 바꾸거나 설정 사이에 규칙을 섞어 이어도 같고, 공개로 둔 요청이 위 조건을 어기지 않는다
+        let check_configs = |configs: &[Vec<AccessRule>], rng: &mut Rng| {
+            let n = configs.len();
             let mut orders: Vec<Vec<AccessRule>> = orders_of(n).iter().map(|o| o.iter().flat_map(|&i| configs[i].clone()).collect()).collect();
             let (mut mixed, mut at) = (Vec::new(), vec![0; n]);
             loop {
@@ -9656,25 +14100,221 @@ paths:
                 for rules in &orders[1..] {
                     assert_eq!(decide_access(rules, method, path), want, "차례에 따라 달라짐: {method} {path} {configs:?}");
                 }
-                assert!(want.0 != ApiAccess::Public || !closed_somewhere(&configs, method, path), "다른 설정이 막는 요청을 공개로 둠: {method} {path} {configs:?}");
+                assert!(want.0 != ApiAccess::Public || !closed_somewhere(configs, method, path), "다른 설정이 막는 요청을 공개로 둠: {method} {path} {configs:?}");
+                assert!(want.0 != ApiAccess::Public || !left_to_a_blocking_config(configs, method, path), "막는 설정이 맞는 규칙 없이 남긴 요청을 공개로 둠: {method} {path} {configs:?}");
+                assert!(want.0 != ApiAccess::Public || !no_rule_and_no_auth_entry(configs, method, path), "맞는 규칙이 없는 업무 API 를 공개로 둠: {method} {path} {configs:?}");
+                // 보안 설정이 하나면 확인 없이 정한 접근은 이 요청에 처음 맞을 수 있는 어느 규칙과도 같다(경로 값에 따라 맞기도 하는 규칙이 접근을 바꾸면 확인한다)
+                if n == 1 && !want.2 && want.0 != ApiAccess::Unknown {
+                    let (firsts, none) = possible_first_rules(&configs[0], method, path);
+                    assert!(firsts.iter().all(|f| rule_access(f) == want.0), "맞을 수 있는 규칙과 다른 접근을 확인 없이 정함: {method} {path} {want:?} {configs:?}");
+                    assert!(!none || (want.0 == ApiAccess::Public && auth_entry_path(path)), "맞는 규칙이 없을 수 있는데 확인 없이 정함: {method} {path} {want:?} {configs:?}");
+                }
             }
-        }
-        // 원천 2~3개를 합침: 보안 설정이 대개 같은 상대 경로에 있다
-        for _ in 0..600 {
-            let n = 2 + rng.below(2);
-            let parts: Vec<AsIsReport> = (0..n)
-                .map(|_| {
-                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { "src/main/java/com/acme/config/SecurityConfig.java" };
-                    AsIsReport { access_rules: random_security_config(&mut rng, file), access_rules_ordered: true, ..Default::default() }
-                })
-                .collect();
+        };
+        // 원천 묶음 하나: 어느 차례로 합쳐도 같고, 공개로 둔 요청이 위 조건을 어기지 않는다
+        let check_merges = |parts: &[AsIsReport]| {
+            let n = parts.len();
             let configs: Vec<Vec<AccessRule>> = parts.iter().map(|p| p.access_rules.clone()).collect();
             let merged: Vec<AsIsReport> = orders_of(n).iter().map(|o| merge_as_is_reports(o.iter().map(|&i| parts[i].clone()).collect())).collect();
             for (method, path) in REQUESTS {
                 let got: Vec<(ApiAccess, bool)> = merged.iter().map(|m| decide_access(&m.access_rules, method, path)).map(|(access, _, hidden)| (access, hidden)).collect();
                 assert!(got.iter().all(|g| *g == got[0]), "원천 차례에 따라 달라짐: {method} {path} {got:?} {configs:?}");
                 assert!(got[0].0 != ApiAccess::Public || !closed_somewhere(&configs, method, path), "다른 원천이 막는 요청을 공개로 둠: {method} {path} {configs:?}");
+                assert!(got[0].0 != ApiAccess::Public || !left_to_a_blocking_config(&configs, method, path), "막는 원천이 맞는 규칙 없이 남긴 요청을 공개로 둠: {method} {path} {configs:?}");
+                assert!(got[0].0 != ApiAccess::Public || !no_rule_and_no_auth_entry(&configs, method, path), "맞는 규칙이 없는 업무 API 를 공개로 둠: {method} {path} {configs:?}");
             }
+        };
+        let mut rng = Rng(0x5ec_2026_1208);
+        // 보안 설정 파일 1~3개(저장소 하나 또는 경로가 다른 원천)
+        let files = ["a/ASecurity.java", "b/BSecurity.java", "c/CSecurity.java"];
+        for _ in 0..1500 {
+            let n = 1 + rng.below(3);
+            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f, &[])).collect();
+            check_configs(&configs, &mut rng);
+        }
+        // 원천 2~3개를 합침: 보안 설정이 대개 같은 상대 경로에 있다
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        for _ in 0..600 {
+            let n = 2 + rng.below(2);
+            let parts: Vec<AsIsReport> = (0..n)
+                .map(|_| {
+                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { cfg };
+                    AsIsReport { access_rules: random_security_config(&mut rng, file, &[]), access_rules_ordered: true, ..Default::default() }
+                })
+                .collect();
+            check_merges(&parts);
+        }
+        // 정해 둔 꼴: 나머지 요청 기본값이 공개인 설정(로컬 프로필 등)과 경로 규칙만 가진 막는 설정. 운영 설정(나머지 요청 인증)이나 공개 규칙만 가진 설정을 함께 둔 꼴도 견준다.
+        // 설정 파일이 다른 저장소 하나로도, 같은 상대 경로에 설정을 둔 원천의 병합으로도 본다
+        let rule = |file: &str, line: usize, pattern: &str, access: &str| AccessRule {
+            pattern: pattern.into(),
+            access: access.into(),
+            roles: if access == "역할 필요" { vec!["ADMIN".into()] } else { Vec::new() },
+            file: file.into(),
+            line,
+            ..Default::default()
+        };
+        let any = |file: &str, access: &str| AccessRule { any_request: true, ..rule(file, 9, "/**", access) };
+        let fixed: Vec<Vec<Vec<AccessRule>>> = vec![
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/admin/**", "역할 필요")]],
+            vec![vec![rule(files[0], 1, "/actuator/**", "역할 필요")], vec![any(files[1], "공개")]],
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/api/orders/**", "인증 필요"), rule(files[1], 2, "/admin/**", "역할 필요")]],
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/admin/**", "역할 필요")], vec![rule(files[2], 1, "/css/**", "공개")]],
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/admin/**", "역할 필요")], vec![rule(files[2], 1, "/api/notices/**", "공개")]],
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/api/auth/**", "공개"), rule(files[1], 2, "/admin/**", "역할 필요"), any(files[1], "인증 필요")]],
+            vec![vec![any(files[0], "공개")], vec![rule(files[1], 1, "/css/**", "공개")]],
+        ];
+        for configs in &fixed {
+            check_configs(configs, &mut rng);
+            let parts: Vec<AsIsReport> = configs.iter().map(|c| AsIsReport { access_rules: c.iter().map(|r| AccessRule { file: cfg.into(), ..r.clone() }).collect(), access_rules_ordered: true, ..Default::default() }).collect();
+            check_merges(&parts);
+        }
+        // 정규식 규칙(경로 값에 따라 맞기도 하는 것·읽지 못하는 것)과 예전 분석의 정규식 꼴 규칙을 섞은 묶음도 같은 조건을 지킨다
+        let mut rng = Rng(0x2e6e_2026_1215);
+        for _ in 0..1500 {
+            let n = 1 + rng.below(3);
+            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f, &RANDOM_REGEXES)).collect();
+            check_configs(&configs, &mut rng);
+        }
+        for _ in 0..600 {
+            let n = 2 + rng.below(2);
+            let parts: Vec<AsIsReport> = (0..n)
+                .map(|_| {
+                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { cfg };
+                    AsIsReport { access_rules: random_security_config(&mut rng, file, &RANDOM_REGEXES), access_rules_ordered: true, ..Default::default() }
+                })
+                .collect();
+            check_merges(&parts);
+        }
+        // 정해 둔 정규식 꼴: 앞에 적은 정규식 역할 규칙 뒤 '/api/** 공개', 값에 따라 맞는 공개 정규식 뒤 나머지 요청 인증, 예전 분석의 정규식 꼴 규칙,
+        // 정규식 규칙만 가진 설정과 나머지 요청을 여는 설정
+        let re = |file: &str, line: usize, pattern: &str, access: &str| AccessRule { regex: true, ..rule(file, line, pattern, access) };
+        let fixed: Vec<Vec<Vec<AccessRule>>> = vec![
+            vec![vec![re(files[0], 1, "/api/orders/.*", "역할 필요"), rule(files[0], 2, "/api/**", "공개")]],
+            vec![vec![re(files[0], 1, "/api/orders/[0-9]+", "역할 필요"), rule(files[0], 2, "/api/**", "공개")]],
+            vec![vec![re(files[0], 1, "/api/notices/\\d+", "공개"), any(files[0], "인증 필요")]],
+            vec![vec![rule(files[0], 1, "/api/orders/.*", "역할 필요"), rule(files[0], 2, "/api/**", "공개")]],
+            vec![vec![re(files[0], 1, "/api/rooms/[0-9a-f]{8}(/join)?", "역할 필요")], vec![any(files[1], "공개")]],
+            vec![vec![re(files[0], 1, "/api/orders/(?!join).*", "역할 필요"), any(files[0], "공개")]],
+        ];
+        for configs in &fixed {
+            check_configs(configs, &mut rng);
+            let parts: Vec<AsIsReport> = configs.iter().map(|c| AsIsReport { access_rules: c.iter().map(|r| AccessRule { file: cfg.into(), ..r.clone() }).collect(), access_rules_ordered: true, ..Default::default() }).collect();
+            check_merges(&parts);
+        }
+        // 앞의 셋은 공개로 두지 않는다
+        assert_eq!(decide_access(&fixed[0][0], "GET", "/api/orders/{id}").0, ApiAccess::Role(vec!["ADMIN".into()]));
+        assert_eq!(decide_access(&fixed[1][0], "GET", "/api/orders/{id}").0, ApiAccess::Conditional);
+        assert_eq!(decide_access(&fixed[2][0], "GET", "/api/notices/{id}").0, ApiAccess::Auth);
+        // 넓이를 경로 패턴 꼴로 재는 정규식 꼴(묶음·가지·글자 묶음 뒤 글자·플래그·넓은 끝 정규식)과 확장자 꼴, 넓이를 가를 수 없는 꼴을 더해도 같은 조건을 지킨다
+        let mut rng = Rng(0x7a1d_2026_1215);
+        for _ in 0..1000 {
+            let n = 1 + rng.below(3);
+            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f, &RANDOM_REGEXES_WIDE)).collect();
+            check_configs(&configs, &mut rng);
+        }
+        for _ in 0..400 {
+            let n = 2 + rng.below(2);
+            let parts: Vec<AsIsReport> = (0..n)
+                .map(|_| {
+                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { cfg };
+                    AsIsReport { access_rules: random_security_config(&mut rng, file, &RANDOM_REGEXES_WIDE), access_rules_ordered: true, ..Default::default() }
+                })
+                .collect();
+            check_merges(&parts);
+        }
+        // 정해 둔 꼴: 넓은 공개 규칙 뒤의 더 좁은 정규식 역할 규칙(가지·대소문자 무시), 좁은 정규식 역할 규칙 뒤의 넓은 공개 규칙, 넓은 끝 정규식,
+        // 넓이를 가를 수 없는 정규식이 고른 규칙이 되는 설정과 다른 설정(옮긴 가지가 너무 많지만 맞는지는 가르는 꼴.
+        // 이 도구가 읽지 못하는 꼴은 경로 값 자리가 있는 요청에 맞음이 아니라 가를 수 없는 규칙이므로 뒤에 따로 둔다)
+        let many = "/api/(orders|notices|rooms|files|users|items|carts|posts|pages)(/|/v[0-9]/|/a/|/b/|/c/|/d/|/e/|/f/).*";
+        assert_eq!(regex_weight(many), None);
+        let fixed: Vec<Vec<Vec<AccessRule>>> = vec![
+            vec![vec![rule(files[0], 1, "/api/**", "공개"), re(files[0], 2, "(/api/orders|/api/rooms)/.*", "역할 필요")]],
+            vec![vec![rule(files[0], 1, "/api/**", "공개"), re(files[0], 2, "(?i)/api/orders/.*", "역할 필요")]],
+            vec![vec![re(files[0], 1, "(/api/orders|/api/rooms)/.*", "역할 필요"), rule(files[0], 2, "/api/**", "공개")]],
+            vec![vec![re(files[0], 1, "(?i)/api/orders/.*", "역할 필요"), rule(files[0], 2, "/api/**", "공개")]],
+            vec![vec![rule(files[0], 1, "/api/public/**", "공개"), re(files[0], 2, "/.*", "인증 필요")]],
+            vec![vec![re(files[0], 1, many, "공개")], vec![rule(files[1], 1, "/api/orders/**", "역할 필요")]],
+            vec![vec![re(files[0], 1, many, "역할 필요")], vec![any(files[1], "공개")], vec![rule(files[2], 1, "/api/**", "인증 필요")]],
+            vec![vec![re(files[0], 1, "/api/orders/\\p{Lu}?.*", "공개")], vec![rule(files[1], 1, "/api/orders/**", "역할 필요")]],
+            vec![vec![re(files[0], 1, "/api/orders/\\p{Lu}?.*", "역할 필요")], vec![any(files[1], "공개")], vec![rule(files[2], 1, "/api/**", "인증 필요")]],
+        ];
+        for configs in &fixed {
+            check_configs(configs, &mut rng);
+            let parts: Vec<AsIsReport> = configs.iter().map(|c| AsIsReport { access_rules: c.iter().map(|r| AccessRule { file: cfg.into(), ..r.clone() }).collect(), access_rules_ordered: true, ..Default::default() }).collect();
+            check_merges(&parts);
+        }
+        let admin = ApiAccess::Role(vec!["ADMIN".into()]);
+        for (configs, method, path, want) in [
+            (&fixed[0][0], "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+            (&fixed[1][0], "GET", "/API/Orders/{id}", (ApiAccess::Conditional, true)),
+            (&fixed[2][0], "GET", "/api/rooms/{id}", (admin.clone(), false)),
+            (&fixed[2][0], "GET", "/api/public/x", (ApiAccess::Public, false)),
+            (&fixed[3][0], "GET", "/API/Orders/{id}", (admin.clone(), false)),
+            (&fixed[4][0], "GET", "/api/public/x", (ApiAccess::Public, false)),
+            (&fixed[4][0], "GET", "/api/orders/{id}", (ApiAccess::Auth, false)),
+        ] {
+            let (access, note, hidden) = decide_access(configs, method, path);
+            assert_eq!((access, hidden), want, "{method} {path}: {note}");
+        }
+        // 넓이를 가를 수 없는 정규식이 후보에 있으면 넓이가 같은 것처럼 더 엄한 접근을 기준으로 두고, 접근이 어긋나 확인한다
+        let mixed: Vec<AccessRule> = fixed[5].concat();
+        let (access, note, hidden) = decide_access(&mixed, "GET", "/api/orders/{id}");
+        assert!(access == admin && hidden && note.contains(ACCESS_CONFLICT), "{access:?} {note}");
+        let (access, note, hidden) = decide_access(&fixed[6].concat(), "GET", "/api/orders/{id}");
+        assert!(access == admin && hidden && note.contains(ACCESS_CONFLICT), "{access:?} {note}");
+        // 경로 값 바로 앞의 낱말 경계는 '-' 로 시작하는 경로 값에 맞지 않는다: 그 정규식은 이 요청에 맞는지 가를 수 없는 규칙이라 고른 규칙이 되지 않고,
+        // 접근이 다르면 확인한다(공개로 두지 않는다)
+        let (access, note, hidden) = decide_access(&fixed[7].concat(), "GET", "/api/orders/{id}");
+        assert!(access == admin && hidden && note.contains(ACCESS_UNSURE), "{access:?} {note}");
+        let (access, note, hidden) = decide_access(&fixed[8].concat(), "GET", "/api/orders/{id}");
+        assert!(access == ApiAccess::Auth && hidden && note.contains(ACCESS_UNSURE), "{access:?} {note}");
+        // 같은 경로를 정규식과 경로 패턴으로 달리 적은 규칙, 앞 규칙이 맡는 경로 안에 드는 규칙(`/**` 뒤의 `/*`·한 칸짜리 정규식), 칸 끝에 붙인 `.*`,
+        // 글이 같은 규칙을 자주 만드는 묶음도 같은 조건을 지킨다
+        let mut rng = Rng(0x5a3e_2026_1215);
+        for _ in 0..1000 {
+            let n = 1 + rng.below(3);
+            let configs: Vec<Vec<AccessRule>> = files[..n].iter().map(|f| random_security_config(&mut rng, f, &RANDOM_REGEXES_SAME_PATH)).collect();
+            check_configs(&configs, &mut rng);
+        }
+        for _ in 0..400 {
+            let n = 2 + rng.below(2);
+            let parts: Vec<AsIsReport> = (0..n)
+                .map(|_| {
+                    let file = if rng.below(4) == 0 { "src/main/java/com/acme/web/WebSecurity.java" } else { cfg };
+                    AsIsReport { access_rules: random_security_config(&mut rng, file, &RANDOM_REGEXES_SAME_PATH), access_rules_ordered: true, ..Default::default() }
+                })
+                .collect();
+            check_merges(&parts);
+        }
+        // 정해 둔 꼴: 앞의 공개 정규식(갈래·대소문자 무시)이나 경로 패턴과 같은 경로의 뒤 역할 규칙, `/**` 뒤의 `/*` 역할 규칙,
+        // 한 칸짜리 정규식 역할 규칙 뒤의 `/**` 공개 규칙, 같은 경로의 뒤 규칙이 있는 설정과 나머지 요청을 여는 다른 설정
+        let fixed: Vec<Vec<Vec<AccessRule>>> = vec![
+            vec![vec![re(files[0], 1, "/api/orders/.*", "공개"), rule(files[0], 2, "/api/orders/**", "역할 필요")]],
+            vec![vec![re(files[0], 1, "(/api/orders|/api/rooms)/.*", "공개"), rule(files[0], 2, "/api/orders/**", "역할 필요")]],
+            vec![vec![rule(files[0], 1, "/api/orders/**", "공개"), re(files[0], 2, "/api/orders/.*", "역할 필요")]],
+            vec![vec![re(files[0], 1, "(?i)/api/ORDERS/.*", "공개"), rule(files[0], 2, "/api/orders/**", "역할 필요")]],
+            vec![vec![rule(files[0], 1, "/api/orders/**", "공개"), rule(files[0], 2, "/api/orders/*", "역할 필요")]],
+            vec![vec![re(files[0], 1, "/api/orders/[0-9]+", "역할 필요"), rule(files[0], 2, "/api/orders/**", "공개")]],
+            vec![vec![re(files[0], 1, "/api/orders/.*", "공개"), rule(files[0], 2, "/api/orders/**", "역할 필요")], vec![any(files[1], "공개")]],
+        ];
+        for configs in &fixed {
+            check_configs(configs, &mut rng);
+            let parts: Vec<AsIsReport> = configs.iter().map(|c| AsIsReport { access_rules: c.iter().map(|r| AccessRule { file: cfg.into(), ..r.clone() }).collect(), access_rules_ordered: true, ..Default::default() }).collect();
+            check_merges(&parts);
+        }
+        for (configs, method, path, want) in [
+            (fixed[0][0].clone(), "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+            (fixed[1][0].clone(), "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+            (fixed[1][0].clone(), "GET", "/api/rooms/{id}", (ApiAccess::Public, false)),
+            (fixed[2][0].clone(), "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+            (fixed[3][0].clone(), "GET", "/API/Orders/{id}", (ApiAccess::Conditional, true)),
+            (fixed[4][0].clone(), "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+            (fixed[5][0].clone(), "GET", "/api/orders/42", (admin.clone(), false)),
+            (fixed[6].concat(), "GET", "/api/orders/{id}", (ApiAccess::Conditional, true)),
+        ] {
+            let (access, note, hidden) = decide_access(&configs, method, path);
+            assert_eq!((access, hidden), want, "{method} {path}: {note}");
         }
     }
 

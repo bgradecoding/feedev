@@ -81,9 +81,14 @@ const tell = (message) => {
 };
 // 앱에 화면이 떴다고(ready) 알렸는지. 앱은 이 알림을 받기 전에는 버전·모드 같은 명령을 보내지 않고 버린다(데스크톱 review/mod.rs page)
 let readySent = false;
+// 실제로 고른 세션도 알린다(주소의 세션을 받지 못해 고르지 못했으면 null). 앱은 자기가 고른 세션과 다를 때만 세션을 다시 보낸다.
+// first 는 이 화면을 읽은 뒤 처음 보내는 ready 인지다. 앱은 화면을 한 번 읽을 때마다 같은 세션을 한 번만 다시 보낸다
+// (웹뷰가 스스로 다시 읽혀도 새 화면에는 다시 보내고, 같은 화면이 [다시 시도]로 ready 를 또 보내면 되풀이하지 않는다).
+// 같은 화면이 ready 를 또 보낼 때는 주소의 세션을 다시 고르지 않고 지금 세션을 싣는다(앱이 다시 보낸 세션을 되돌리지 않게. openInitial)
 const tellReady = (empty) => {
+  const first = !readySent;
   readySent = true;
-  tell({ type: 'ready', empty });
+  tell({ type: 'ready', empty, session: S.session?.id ?? null, first });
 };
 // 앱이 볼 버전을 고르는지(끼워 넣기에서 ready 를 알린 뒤). 알리기 전(처음 열기에 실패함 등)에는 앱의 왼쪽 [버전]이 이 화면에 닿지 않으므로
 // 브라우저처럼 받아 오기(10초)가 저절로 열고, 가운데 안내는 왼쪽 [버전] 대신 가운데 [다시 시도]를 가리킨다
@@ -300,9 +305,18 @@ const currentState = () => frameDoc()?.querySelector('.state[data-state]:not([hi
 const findVisible = (rid) => [...(frameDoc()?.querySelectorAll(`[data-rid="${rid}"]`) ?? [])].find((el) => el.getClientRects().length > 0);
 const screen = () => S.ix?.screens.get(S.screenId);
 
+// 화면을 보일 폭. 고른 폭은 앱별로 기억하고, 그 앱에 없는 폭이면 첫 폭을 쓴다
+const widthFor = (sc) => {
+  const widths = S.model.apps.find((a) => a.id === sc.app).widths;
+  return widths.includes(S.widthByApp[sc.app]) ? S.widthByApp[sc.app] : widths[0];
+};
+// 셸이 스스로 다시 읽는 중인 화면(reloadScreen). 새 문서를 다 읽을 때까지 그 문서가 보내는 동작은 사람이 한 것이 아니라 화면이 열리며 저절로 낸 것이므로
+// 호출 흐름과 앱에 알리지 않는다. path: 새 문서의 주소, seen: 사람이 보던 문서(거기서 누른 동작은 알린다), old: 곧 바뀔 문서(이 문서를 다 읽은 것으로는 끝나지 않는다)
+let reread = null;
 const go = (screenId, state) => {
   const sc = S.ix.screens.get(screenId);
   if (!sc) return;
+  reread = null; // 사람이 연 화면이 열리며 내는 동작은 알린다
   lint?.close();
   if (S.docId || S.stepId) {
     S.docId = null;
@@ -311,8 +325,7 @@ const go = (screenId, state) => {
     renderNav();
   }
   S.screenId = screenId;
-  const widths = S.model.apps.find((a) => a.id === sc.app).widths;
-  S.width = widths.includes(S.widthByApp[sc.app]) ? S.widthByApp[sc.app] : widths[0]; // 폭은 앱별로 기억한다
+  S.width = widthFor(sc);
   frame.src = `${BASE}/v/${S.versionId}/${sc.file}${state ? `#${state}` : ''}`; // 상태를 지정하면 첫 상태라도 주소에 적는다(화면이 진행 상황에 맞춰 바꾸지 않게)
   renderStageBar();
   fit();
@@ -322,31 +335,71 @@ const setState = (state) => {
   const win = frame.contentWindow;
   if (win) win.location.hash = state === screen()?.states[0].id ? '' : `#${state}`;
 };
+// 보던 화면의 HTML 을 새로 읽는다(보던 상태는 그대로). 주소의 # 뒤만 바꿔서는 문서를 다시 읽지 않으므로, 지금 문서가 그 화면이면 상태를 주소에 적고 직접 다시 읽는다.
+// 문서나 시스템 단계를 보는 중이면 가려진 화면만 다시 읽는다(화면으로 돌아갈 때 옛 HTML 이 보이지 않게)
+const reloadScreen = () => {
+  const sc = screen() ?? S.model.screens[0];
+  if (!sc) return;
+  const covered = Boolean(S.docId || S.stepId);
+  const path = new URL(`${BASE}/v/${S.versionId}/${sc.file}`, location.href).pathname;
+  const doc = frameDoc();
+  const state = sc.states.find((st) => st.id === currentState())?.id ?? '';
+  if (doc?.location.pathname === path) {
+    lint?.close();
+    if (!covered) {
+      S.width = widthFor(sc);
+      renderStageBar();
+      fit();
+    }
+    // 아직 읽는 중인 문서의 상태는 화면이 정한 것이 아니므로 주소에 적힌 상태를 둔다. 그 문서를 사람이 열었으면 열리며 내는 동작도 아직이므로 새 문서의 것을 알린다
+    const loading = doc.readyState === 'loading';
+    if (!loading) doc.location.hash = state;
+    if (!loading || reread) reread = { path, old: doc, seen: loading ? reread.seen : doc };
+    doc.location.reload();
+  } else if (!covered) {
+    // 다른 화면으로 옮기는 중이면 가려던 주소로 다시 간다. 그 밖(파일 이름이 바뀜 등)에는 그 화면을 연다
+    if (new URL(frame.src || 'about:blank').pathname === path) frame.src += '';
+    else {
+      go(sc.id, sc.id === S.screenId ? state : '');
+      reread = { path, old: doc, seen: doc };
+    }
+  }
+};
 const fit = () => {
   const d = DEVICES[S.width];
   const area = $('stage-area');
-  const pad = lint?.active() ? (S.width === 'phone' ? 40 : 24) : S.width === 'phone' ? 64 : 40;
-  const availW = Math.max(200, area.clientWidth - pad);
-  // 진입 API 버튼이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
-  const availH = Math.max(120, area.clientHeight - pad - (S.mode === 'backend' ? 30 : 0));
+  const inBackend = S.mode === 'backend';
+  const phone = S.width === 'phone';
+  const areaW = area.clientWidth;
+  // API 패널을 넓혀 무대가 접혔으면 다시 펼 때 맞춘다
+  if (inBackend && areaW < 60) return;
+  const pad = lint?.active() ? (phone ? 40 : 24) : phone ? 64 : 40;
+  // 무대가 좁으면(앱 기본 창) 옆 여백을 기기 테두리와 강조 테두리만큼만 남긴다
+  const availW = inBackend && areaW < 400 ? areaW - (phone ? 34 : 16) : Math.max(200, areaW - pad);
+  // 화면 진입 단추와 강조한 API 의 설명 줄이 시연 화면의 마지막 줄을 가리지 않도록 기기 아래에 자리를 남긴다.
+  const below = inBackend ? backend?.roomBelow(areaW, $('stage-split').clientWidth) ?? 0 : 0;
+  const availH = Math.max(120, area.clientHeight - pad - below);
   let height = d.h;
   if (lint?.active()) {
     // 검사 목록을 펼칠 때 원래의 기기 뷰포트를 유지한다. 표시 배율만 줄여 반응형 분기를 바꾸지 않는다.
     height = lint.height();
     S.scale = Math.min(1, availW / d.w, availH / height);
-  } else if (S.width === 'phone') S.scale = Math.min(1, availW / d.w, availH / d.h);
+  } else if (phone) S.scale = Math.min(1, availW / d.w, availH / d.h);
   else {
-    S.scale = Math.min(1, availW / d.w);
+    // 무대가 위쪽 띠로 줄어든 백엔드 모드에서는 PC 폭의 가장 낮은 높이도 다 들어오게 줄인다(강조한 곳이 무대 밖이면 카드에 마우스를 올린 채로는 굴려 볼 수 없다)
+    S.scale = Math.min(1, availW / d.w, inBackend ? availH / 600 : 1);
     height = Math.max(600, Math.round(availH / S.scale)); // PC 폭은 세로를 남는 높이에 맞춘다
   }
   const fr = $('frame');
-  fr.classList.toggle('phone', S.width === 'phone');
+  fr.classList.toggle('phone', phone);
   fr.style.width = `${d.w}px`;
   fr.style.height = `${height}px`;
   fr.style.transform = `scale(${S.scale})`;
   $('frame-box').style.width = `${d.w * S.scale}px`;
   $('frame-box').style.height = `${height * S.scale}px`;
   lastPins = '';
+  // 움직임을 줄인 환경에서는 크기가 한 번에 바뀐다. 0.25초마다 맞추는 것을 기다리지 않고 다음 프레임에 X-Ray 상자를 함께 옮긴다
+  if (inBackend) requestAnimationFrame(() => backend?.tickLayout());
 };
 
 const targetOfElement = (rid) => {
@@ -408,6 +461,12 @@ const onKey = (e) => {
 frame.addEventListener('load', () => {
   lint?.close();
   const doc = frameDoc();
+  // 셸이 다시 읽은 화면을 다 읽었다. 읽는 사이 보낸 동작이 이 뒤에 올 수 있으므로 한 차례 뒤부터 다시 알린다
+  const done = reread;
+  if (done && doc !== done.old)
+    setTimeout(() => {
+      if (reread === done) reread = null;
+    });
   if (!doc?.body) return;
   S.screenId = doc.body.dataset.screen ?? S.screenId;
   for (const type of ['click', 'mousedown', 'pointerdown']) doc.addEventListener(type, blockInComment, true);
@@ -463,7 +522,8 @@ const layoutPins = () => {
 setInterval(layoutPins, 250);
 
 // ---- 모드, 대상 선택 ------------------------------------------------------
-const setMode = (mode) => {
+// quiet: 앱에 알리지 않는다(앱의 모드 명령을 세션보다 먼저 적용할 때. 세션을 받은 뒤 한 번 알린다)
+const setMode = (mode, quiet = false) => {
   if (mode === 'comment' && (!isOpen() || !canComment())) {
     toast(commentHint(), 5000);
     mode = 'demo';
@@ -483,7 +543,7 @@ const setMode = (mode) => {
   $('mode-hint').title = $('mode-hint').textContent;
   if (mode !== 'comment') showHover(null);
   backend?.onModeChanged(prev, mode);
-  tell({ type: 'mode', mode });
+  if (!quiet) tell({ type: 'mode', mode });
 };
 // 고치던 코멘트에 저장하지 않은 수정이 있는지(글·종류·발언자·내부 메모 표시)
 const editChanged = () => {
@@ -962,7 +1022,8 @@ const renderComposer = () => {
     const keep = S.target.id;
     S.target = null;
     S.editing = null;
-    await reloadSession();
+    // 다시 받는 사이 다른 세션을 골랐으면 그 세션을 두고 단 코멘트의 대상을 강조하지 않는다
+    if (!(await reloadSession())) return;
     S.focusId = keep;
     renderComments();
   });
@@ -1060,13 +1121,13 @@ const renderComments = () => {
   if (S.stepId) renderStep();
   backend?.onCommentsChanged();
 };
-// 코멘트 지우기. 되돌릴 수 없으므로 한 번 더 묻는다(코멘트 목록과 검토 · 확정 표가 함께 쓴다). 지운 것은 서버가 세션 기록에 남긴다
+// 코멘트 지우기. 되돌릴 수 없으므로 한 번 더 묻는다(코멘트 목록과 검토 · 확정 표가 함께 쓴다). 지운 것은 서버가 세션 기록에 남긴다.
+// 지우고 다시 받은 세션을 반영했으면 true(다시 받는 사이 다른 세션을 골랐으면 false 라 검토 · 확정 표를 다시 그리지 않는다)
 const deleteComment = async (c) => {
   const answer = await confirmBox({ title: '코멘트 삭제', text: `${c.id} 코멘트를 지웁니다. 되돌릴 수 없습니다. 세션 기록에 지운 사람과 글 앞부분이 남습니다.`, ok: '삭제' });
   if (!answer.ok) return false;
   await api('DELETE', `/api/sessions/${S.session.id}/comments/${c.id}`);
-  await reloadSession();
-  return true;
+  return reloadSession();
 };
 const editComment = (c) => {
   S.target = c.target;
@@ -1209,6 +1270,9 @@ const playAction = (id, screenId) => {
 };
 window.addEventListener('message', (e) => {
   if (e.origin !== location.origin || !['isos-demo', 'feedev-demo'].includes(e.data?.source) || e.data.type !== 'action') return;
+  // 셸이 다시 읽은 화면이 열리며 저절로 낸 동작
+  const doc = frameDoc();
+  if (reread && doc !== reread.seen && doc?.location.pathname === reread.path) return;
   playAction(String(e.data.id), typeof e.data.screen === 'string' ? e.data.screen : null);
 });
 
@@ -1497,11 +1561,19 @@ const openFailed = (err, { quiet = false } = {}) => {
   const [title, reason, pick] = openFailNotice(err.message);
   toast(`${title}: ${reason}. ${pick}`, 6000);
 };
+// 사람이 버전을 고른 횟수([버전], 앱의 버전 명령, 백엔드 인스펙터의 [작업본 편집] 같은 작업본 열기). 세션을 받는 사이 버전을 골랐으면
+// 세션 고르기는 그 세션의 버전으로 옮기지 않는다(selectSession)
+let versionPicks = 0;
+// 사람이 고른 버전으로 옮긴다(고른 횟수로 센다). 받지 못하면 selectVersion 이 보던 버전으로 되돌리고 예외를 올린다(까닭은 부른 쪽이 알린다)
+const selectPickedVersion = (id) => {
+  versionPicks += 1;
+  return selectVersion(id);
+};
 // 위의 [버전](앱 안에서는 앱의 왼쪽 [버전])에서 고른 버전을 연다. 아직 연 버전이 없을 때 열지 못하면 가운데·인스펙터 안내와 알림을 그 까닭으로 맞춘다.
 // 보던 버전이 있으면 selectVersion 이 그 버전으로 되돌리므로 까닭만 알린다(guard)
 const pickVersion = async (id) => {
   try {
-    await selectVersion(id);
+    await selectPickedVersion(id);
   } catch (err) {
     if (S.versionId) throw err;
     openFailed(err);
@@ -1555,8 +1627,8 @@ const pollReview = async () => {
     }
     if (S.meetingSession !== before) {
       if (!EMBED && S.meetingSession && !isOwner() && S.session?.id !== S.meetingSession && !S.target && !S.draft.text) {
-        await selectSession(S.meetingSession);
-        toast('담당자가 연 회의 세션으로 바꿨습니다');
+        // 받는 사이 사람이 다른 세션을 골랐으면 그 세션을 두고 바꿨다고 알리지 않는다
+        if (await selectSession(S.meetingSession)) toast('담당자가 연 회의 세션으로 바꿨습니다');
         return;
       }
       renderSelectors();
@@ -1564,11 +1636,13 @@ const pollReview = async () => {
   } catch {
     // 잠깐 끊겨도 다음 차례에 다시 받는다
   }
-  if (!S.session) return;
+  const seen = S.session;
+  if (!seen) return;
   try {
-    const fresh = await api('GET', `/api/sessions/${S.session.id}`);
-    if (!S.session || fresh.id !== S.session.id || signature(fresh) === signature(S.session)) return;
-    const statusChanged = fresh.status !== S.session.status;
+    const fresh = await api('GET', `/api/sessions/${seen.id}`);
+    // 받는 사이 다른 세션을 골랐거나 이 세션을 다시 받았으면(코멘트 등록 등) 늦게 온 응답으로 덮지 않는다
+    if (S.session !== seen || signature(fresh) === signature(seen)) return;
+    const statusChanged = fresh.status !== seen.status;
     S.session = fresh;
     // 다른 사람이 세션을 확정·폐기했으면 코멘트 칸과 [코멘트] 단추도 맞춘다(쓰던 칸에 계속 쓰다 409 를 받지 않게)
     if (statusChanged) {
@@ -1584,19 +1658,113 @@ const pollReview = async () => {
 setInterval(() => {
   if (!document.hidden) void pollReview();
 }, 10_000);
+// 세션 고르기의 차례 번호. 고르기가 겹치면(처음 열기·받아 오기의 회의 세션·앱의 명령·사람의 고르기) 마지막에 시작한 것만 반영한다
+let sessionSeq = 0;
+// 마지막으로 세션을 바꾼 고르기의 차례 번호와, 가장 나중에 시작해 아직 끝나지 않은 고르기(약속). 다시 받기가 나중의 고르기를 기다릴 때 쓴다
+let sessionSetSeq = 0;
+let sessionPicking = null;
+// 검토 기록과 고른 세션을 다시 받는다(코멘트 등록·고치기·삭제, 검토 · 확정 표의 고치기·확정·공유 취소·폐기 뒤, 앱의 refresh 명령). 반영했으면 true.
+// 받는 사이 세션 고르기가 새로 시작되었으면 그 고르기가 끝나기를 기다린다. 그 고르기가 세션을 바꿨거나, 먼저 시작한 고르기가 그사이 끝나 다른 세션이
+// 골라졌으면 false: 늦게 온 옛 세션으로 고른 세션을 덮지 않고 화면도 바꾸지 않으며, 받지 못했어도 알리지 않는다(고른 세션이 반영한다).
+// 나중의 고르기가 실패해 세션이 그대로면 받은 세션을 반영한다(등록·삭제한 코멘트가 다음 받아 오기를 기다리지 않고 보이게). 받지 못했으면 알린다
 const reloadSession = async () => {
-  await refreshState();
-  if (S.session) S.session = await api('GET', `/api/sessions/${S.session.id}`);
+  const seq = sessionSeq;
+  // 다시 받는 세션(검토 기록을 받기 전에는 정하지 않는다)
+  let id;
+  let fresh = null;
+  let failure = null;
+  try {
+    await refreshState();
+    id = S.session?.id ?? null;
+    if (id) fresh = await api('GET', `/api/sessions/${id}`);
+  } catch (err) {
+    failure = err;
+  }
+  while (sessionPicking && seq !== sessionSeq && sessionSetSeq <= seq) await sessionPicking.catch(() => {});
+  if (sessionSetSeq > seq || (id !== undefined && (S.session?.id ?? null) !== id)) return false;
+  if (failure) throw failure;
+  if (fresh) S.session = fresh;
+  renderAll();
+  return true;
+};
+// 세션 고르기가 실패했을 때 지금 세션으로 세션 칸·코멘트 목록·코멘트 칸·모드를 맞춘다(칸만 고르려던 세션을 가리킨 채 남거나, 코멘트가 칸과 다른 세션으로 가지 않게)
+const showSession = () => {
+  if (!isOpen() && S.mode === 'comment') setMode('demo');
   renderAll();
 };
-const selectSession = async (id) => {
-  S.session = id ? await api('GET', `/api/sessions/${id}`) : null;
+// 세션을 고르고 그 세션의 기준 버전으로 옮긴다. 반영했으면 true.
+// 세션을 받는 사이 더 나중의 고르기가 시작되었으면 false: 세션·대상·화면·저장값을 바꾸지 않고 그 실패도 알리지 않는다(나중의 고르기가 반영한다).
+// 세션의 버전으로 옮기는 사이 더 나중의 고르기가 시작되어도 false 이다. 이미 시작한 버전 받기는 멈추지 않아 받으면 그 버전으로 옮긴다(나중의 고르기가
+// 세션을 뺐어도). 받지 못했으면 그 받기를 이어받을 더 새 받기가 없을 때만 까닭을 알린다(세션을 뺀 뒤라도 실패를 묻어 두지 않게).
+// 고르지 못해 예외로 끝나면(앞질리지 않음) 지금 세션으로 화면을 맞춘 뒤 예외를 올린다(showSession). 세션을 받지 못했을 때 다른 고르기가 시작한
+// 버전 받기가 아직 끝나지 않았으면 세션 칸·목록은 곧바로 맞추고, 모드·코멘트 칸은 그 받기가 끝난 뒤의 버전으로 맞춘 뒤 알린다(그사이 앞질리면 false).
+// 세션을 받는 사이 [버전]에서 버전을 골랐으면 고른 버전을 두고 세션은 읽기 전용으로 둔다.
+// 그 버전을 아직 받는 중이면 받기가 끝난 뒤의 버전으로 모드·화면·저장값을 정한다(받지 못해 보던 버전으로 되돌아가면 그 버전으로).
+// 세션의 버전으로 옮기는 사이 [버전]에서 다른 버전을 골랐을 때도 같다
+const selectSession = (id) => {
+  const pick = pickSession(id);
+  sessionPicking = pick;
+  const done = () => {
+    if (sessionPicking === pick) sessionPicking = null;
+  };
+  pick.then(done, done);
+  return pick;
+};
+const pickSession = async (id) => {
+  const seq = ++sessionSeq;
+  const picks = versionPicks;
+  const stale = () => seq !== sessionSeq;
+  let session = null;
+  try {
+    if (id) session = await api('GET', `/api/sessions/${id}`);
+  } catch (err) {
+    if (stale()) return false;
+    // 다른 고르기([버전]·앱의 버전 명령 등)가 시작한 버전 받기가 아직 끝나지 않았으면 세션 칸·목록만 곧바로 지금 세션으로 맞추고,
+    // 모드·코멘트 칸은 그 받기가 끝난 뒤의 버전으로 맞춘다(받는 중인 버전으로 정하면, 받지 못해 보던 버전으로 되돌아가도 시연 모드와 '읽기만' 안내가 남는다)
+    if (S.versionId !== shownModel.versionId) {
+      renderSelectors();
+      renderComments();
+      await modelSettled();
+      if (stale()) return false;
+    }
+    showSession();
+    throw err;
+  }
+  if (stale()) return false;
+  S.session = session;
+  sessionSetSeq = seq;
   S.target = null;
   S.focusId = null;
-  if (S.session && S.session.versionId !== S.versionId) await selectVersion(S.session.versionId);
+  // 그 버전을 아직 받는 중이면(앞선 고르기·[버전]이 시작한 받기) 이 고르기가 다시 받는다(그 받기가 실패해도 세션이 다른 버전에 남지 않게)
+  if (session && picks === versionPicks && (session.versionId !== S.versionId || session.versionId !== shownModel.versionId)) {
+    const load = selectVersion(session.versionId);
+    // 이 고르기가 시작한 받기의 차례 번호(selectVersion 은 곧바로 받기를 시작한다)
+    const loadSeq = modelSeq;
+    let drawn;
+    try {
+      drawn = await load;
+    } catch (err) {
+      if (!stale()) showSession();
+      else if (loadSeq !== modelSeq) return false;
+      throw err;
+    }
+    if (stale()) return false;
+    // 옮기는 사이 다른 받기([버전]에서 고른 버전 등)가 앞질렀으면 그 받기가 끝나기를 기다린다. 받는 중인 버전을 저장하거나 코멘트 칸에 남기지 않고,
+    // 받지 못해 보던 버전으로 되돌아가면 그 버전으로 정한다(받지 못한 까닭은 그 고르기가 알린다)
+    if (!drawn) {
+      await modelSettled();
+      if (stale()) return false;
+    }
+  } else if (picks !== versionPicks && S.versionId !== shownModel.versionId) {
+    // 세션을 받는 사이 [버전]에서 고른 버전을 아직 받는 중이다. 그 버전으로 코멘트 모드를 풀거나 저장하지 않고 받기가 끝나기를 기다린다
+    // (받지 못한 까닭은 그 고르기가 알린다)
+    await modelSettled();
+    if (stale()) return false;
+  }
   if (!isOpen() && S.mode === 'comment') setMode('demo');
   renderAll();
   savePrefs();
+  return true;
 };
 const syncViewButtons = () => {
   $('view-external').setAttribute('aria-pressed', String(S.view === 'external'));
@@ -1658,9 +1826,9 @@ $('form-session').addEventListener('submit', async (e) => {
     $('ns-title').value = '';
     $('ns-attendees').value = '';
     await refreshState();
-    await selectSession(s.id);
-    // 세션을 시작하면 곧바로 코멘트를 달 수 있게 코멘트 모드로 둔다. 백엔드 API 모드에서는 인스펙터를 닫지 않는다(데스크톱 앱과 같음)
-    if (S.mode !== 'backend') setMode('comment');
+    // 세션을 시작하면 곧바로 코멘트를 달 수 있게 코멘트 모드로 둔다. 백엔드 API 모드에서는 인스펙터를 닫지 않는다(데스크톱 앱과 같음).
+    // 받는 사이 다른 세션을 골랐으면 그 세션을 두고 모드는 바꾸지 않는다
+    if ((await selectSession(s.id)) && S.mode !== 'backend') setMode('comment');
     toast(`${s.id} 세션을 시작했습니다. 구성원 화면도 이 세션으로 열립니다`);
   } catch (err) {
     $('ns-error').textContent = err.message;
@@ -1669,10 +1837,10 @@ $('form-session').addEventListener('submit', async (e) => {
 });
 
 // ---- 검토 · 확정 ----------------------------------------------------------
+// 검토 · 확정 표의 고치기·확정·공유 취소·폐기 뒤에도 다시 받는 사이 다른 세션을 골랐으면 표와 모드를 그 결과로 바꾸지 않는다(reloadSession)
 const patchComment = guard(async (c, body) => {
   await api('PATCH', `/api/sessions/${S.session.id}/comments/${c.id}`, body);
-  await reloadSession();
-  renderReview();
+  if (await reloadSession()) renderReview();
 });
 const renderReview = () => {
   const s = S.session;
@@ -1760,10 +1928,11 @@ $('rv-share').addEventListener(
     const answer = await confirmBox({ title: '피드백 확정 및 공유', text: `기준 버전 ${s.versionId} · 코멘트 ${s.comments.length}건 중 ${included}건을 확정해 공유합니다. 공유한 뒤에는 이 세션의 코멘트를 고칠 수 없습니다.`, ok: '확정 및 공유' });
     if (!answer.ok) return;
     await api('POST', `/api/sessions/${s.id}/share`);
-    await reloadSession();
-    // 확정한 세션에는 코멘트를 달 수 없으므로 코멘트 모드만 시연으로 돌린다(백엔드 API 모드는 그대로)
-    if (S.mode === 'comment') setMode('demo');
-    renderReview();
+    // 확정한 세션에는 코멘트를 달 수 없으므로 코멘트 모드만 시연으로 돌린다(백엔드 API 모드는 그대로). 확정은 했으므로 알림은 늘 띄운다
+    if (await reloadSession()) {
+      if (S.mode === 'comment') setMode('demo');
+      renderReview();
+    }
     toast('피드백을 확정해 공유했습니다');
   }),
 );
@@ -1773,8 +1942,7 @@ $('rv-unshare').addEventListener(
     const answer = await confirmBox({ title: '공유 취소', text: '공유를 취소하고 세션을 다시 엽니다. 코멘트를 고친 뒤 다시 확정할 수 있습니다.', ok: '공유 취소' });
     if (!answer.ok) return;
     await api('POST', `/api/sessions/${S.session.id}/unshare`);
-    await reloadSession();
-    renderReview();
+    if (await reloadSession()) renderReview();
   }),
 );
 $('rv-discard').addEventListener(
@@ -1783,9 +1951,10 @@ $('rv-discard').addEventListener(
     const answer = await confirmBox({ title: '세션 폐기', text: '이 세션의 피드백을 없던 것으로 합니다. 코멘트 기록은 남지만 반영 대상에서 빠집니다. 되돌릴 수 없습니다.', ok: '세션 폐기', input: '사유' });
     if (!answer.ok) return;
     await api('POST', `/api/sessions/${S.session.id}/discard`, { reason: answer.value });
-    await reloadSession();
-    if (S.mode === 'comment') setMode('demo');
-    renderReview();
+    if (await reloadSession()) {
+      if (S.mode === 'comment') setMode('demo');
+      renderReview();
+    }
   }),
 );
 
@@ -1896,12 +2065,14 @@ backend = createBackendController({
   findVisible,
   currentState,
   setState,
+  go,
   setTarget,
   focusTarget,
   playAction,
   fit,
   setMode,
-  selectVersion,
+  // 인스펙터의 작업본 열기는 사람이 버전을 고른 것으로 센다(세션을 받는 사이 눌러도 세션 고르기가 그 세션의 버전으로 되돌리지 않게)
+  selectPickedVersion,
   confirmBox,
   EMBED,
   tell,
@@ -1927,15 +2098,44 @@ backend = createBackendController({
 });
 
 if (EMBED) {
+  // 앱이 보낸 세션 고르기 중 받는 중인 것(약속)과 앱의 모드 명령 수. 세션을 받는 사이 온 코멘트 모드 명령은 앱의 마지막 세션 고르기가 끝난 뒤에 적용한다
+  // (ready 뒤 앱이 세션을 다시 보내고 곧바로 코멘트 모드를 보내도 세션이 없다는 안내를 띄우고 시연으로 바꾸지 않게).
+  // 그사이 더 나중의 모드 명령이 오면 적용하지 않는다(나중 것이 정한다). 시연·백엔드는 세션이 없어도 되므로 곧바로 바꾼다
+  // (받는 사이 사람이 누른 화면과 앱이 이어 보낸 린트·대상 명령을 앱에서 고른 모드로 받게). 앱에는 세션을 받은 뒤 마지막 모드만 알린다
+  let appSessionPick = null;
+  let appModeCmds = 0;
+  let modeBefore = null; // 앱이 보낸 세션을 받기 시작할 때의 모드
   const commands = {
     lint: () => lint.start(),
     'lint-close': () => lint.close(),
     theme: (c) => applyTheme(c.dark),
     // 아직 연 버전이 없을 때 열지 못하면 가운데·인스펙터 안내와 알림을 그 까닭으로 맞춘다(위의 [버전]으로 고를 때와 같다)
     version: (c) => S.versions.some((v) => v.id === c.id) && pickVersion(c.id),
-    session: (c) => selectSession(c.id || null),
+    session: (c) => {
+      if (!appSessionPick) modeBefore = S.mode;
+      const pick = selectSession(c.id || null);
+      appSessionPick = pick;
+      return pick.finally(() => {
+        if (appSessionPick === pick) appSessionPick = null;
+      });
+    },
     view: (c) => ['external', 'internal'].includes(c.view) && !(S.meeting && c.view === 'internal') && setView(c.view),
-    mode: (c) => ['demo', 'comment', 'backend'].includes(c.mode) && setMode(c.mode),
+    mode: async (c) => {
+      if (!['demo', 'comment', 'backend'].includes(c.mode)) return;
+      const n = ++appModeCmds;
+      if (!appSessionPick) return setMode(c.mode);
+      // 코멘트 모드도 받기 전부터 그 모드였으면 곧바로 되돌린다(그사이 시연·백엔드를 눌렀다가 돌아옴)
+      if (c.mode !== 'comment' || (modeBefore === 'comment' && isOpen() && canComment())) setMode(c.mode, true);
+      // 그사이 앱이 세션을 또 보내면 그 고르기까지 기다린다(앱의 모드는 나중에 고른 세션을 두고 정해져 있다)
+      while (appSessionPick) {
+        await appSessionPick.catch(() => {});
+        if (n !== appModeCmds) return;
+      }
+      // 마지막에 고른 세션에서 코멘트를 달 수 없으면(앱이 세션을 뺌, 닫힌 세션을 고름, 세션을 받지 못함) 안내를 띄우지 않고 지금 모드를 앱에 알려 맞춘다
+      // (앱은 알린 모드를 따르고 명령을 다시 보내지 않는다. 세션을 받지 못한 까닭은 그 고르기가 알린다). 시연·백엔드는 이미 바꿨으므로 알리기만 한다
+      if (c.mode === 'comment' && isOpen() && canComment()) return setMode('comment');
+      tell({ type: 'mode', mode: S.mode });
+    },
     screen: (c) => go(String(c.id), c.state ? String(c.state) : undefined),
     state: (c) => screen()?.states.some((st) => st.id === c.state) && setState(c.state),
     doc: (c) => openDoc(String(c.id), c.focus ? String(c.focus) : undefined),
@@ -1964,22 +2164,25 @@ if (EMBED) {
     refresh: () => reloadSession(),
     // 작업 탭에서 돌아오면 새 버전과 코멘트를 즉시 확인한다. 고정 버전은 보던 화면을 그대로 둔다.
     resume: async () => {
-      const wasWork = S.versionId === 'work';
+      // 작업본을 그려 둔 채 다른 버전을 받는 중이어도 센다(그 버전을 받지 못하면 작업본으로 되돌아온다)
+      const wasWork = S.versionId === 'work' || shownModel.versionId === 'work';
       await pollReview();
-      if (wasWork && S.versionId === 'work' && S.versions.some((v) => v.work)) {
-        backend?.forgetBundle();
-        const state = currentState();
-        const seq = modelSeq;
+      if (!wasWork) return;
+      if (S.versionId !== 'work') await modelSettled();
+      if (S.versionId !== 'work' || !S.versions.some((v) => v.work)) return;
+      backend?.forgetBundle();
+      // 받는 사이 앱의 버전·보기 명령이 앞질렀으면 그 받기가 끝나기를 기다린다. 다른 버전으로 옮겼으면 그쪽이 그린 대로 두고,
+      // 그 받기가 실패해 작업본의 옛 원본이 그대로면 다시 받는다
+      const old = S.model;
+      do {
         await setView(S.view);
-        // 작업본 HTML도 새로 읽는다. 그 사이 버전이나 보기를 바꿨다면 그쪽에서 그린다.
-        if (modelSeq !== seq + 1 || S.docId || S.stepId) return;
-        const sc = screen() ?? S.model.screens[0];
-        if (sc) {
-          const prev = frame.src;
-          go(sc.id, sc.id === S.screenId && sc.states.some((st) => st.id === state) ? state : undefined);
-          if (frame.src === prev) frame.contentWindow?.location.reload();
-        }
-      }
+        await modelSettled();
+        // 받는 사이 백엔드 모드를 떠났으면 받아 둔 번들은 옛 것이다
+        backend?.forgetBundle();
+        if (S.versionId !== 'work') return;
+      } while (S.model === old);
+      // 작업본 HTML도 새로 읽는다
+      reloadScreen();
     },
     reset: () => $('btn-reset-demo').click(),
   };
@@ -2014,19 +2217,26 @@ const openInitial = async () => {
   if (EMBED && QUERY.get('view') === 'internal' && !S.meeting) S.view = 'internal';
   const versionId = S.versions.some((v) => v.id === wanted) ? wanted : (fixed.at(-1) ?? S.versions.at(-1)).id;
   initialOpens += 1;
+  // 처음 열기를 시작할 때의 세션 고르기 차례 번호. 앞질린 뒤 그사이 세션을 고른 적이 있으면(골랐다가 뺀 것도) 그 고르기를 둔다
+  const seq = sessionSeq;
   let drawn;
+  let picked = false;
   try {
     drawn = await selectVersion(versionId, false);
     if (!drawn) {
       // 앱 안에서 앞지른 받기는 다른 처음 열기(받아 오기·[다시 시도])나 ready 뒤 앱의 명령이라 세션 고르기·ready 는 그쪽이 한다
       if (EMBED) return false;
-      // 앞지른 받기가 아직 받는 중이면 끝나기를 기다린다. 같은 버전을 그렸고 그사이 고른 세션이 없을 때만 세션 고르기를 이어 간다
+      // 앞지른 받기가 아직 받는 중이면 끝나기를 기다린다. 같은 버전을 그렸고 그사이 고른 세션이 없을 때만 세션 고르기를 이어 간다.
+      // 그사이 고른 세션이 있으면 저장 세션·회의 세션을 고르지 않고 저장값만 고른 대로 맞춘다(뺀 세션을 열기 동안 남겨 둔 저장 세션으로 되살리지 않게)
       await modelSettled();
-      if (shownModel.versionId !== versionId || S.session) return false;
+      if (shownModel.versionId !== versionId) return false;
+      picked = Boolean(S.session) || seq !== sessionSeq;
     }
     if (EMBED) {
       try {
-        if (QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
+        // 이 화면이 ready 를 이미 알렸거나(그 뒤로는 앱이 세션을 고른다) 이 열기가 시작된 뒤 세션을 고른 적이 있으면(겹친 다른 처음 열기·앱의 명령)
+        // 주소의 세션을 다시 고르지 않고 지금 세션을 알린다(받아 오기와 [다시 시도]의 열기가 겹쳐도 앱이 바꾼 세션을 주소의 옛 세션으로 되돌리지 않게)
+        if (!readySent && seq === sessionSeq && QUERY.get('s') && S.sessions.some((s) => s.id === QUERY.get('s'))) await selectSession(QUERY.get('s'));
       } finally {
         // 처음 열기에 실패한 뒤 [다시 시도]·받아 오기로 열었을 때도 여기서 알린다. 앱은 이 알림을 받고서야 명령을 보내며, 그사이 앱에서 바꾼 버전·세션·보기·모드를 맞춘다.
         // 버전은 열었으므로 세션을 고르지 못해도(세션 받기 실패, 다른 버전의 세션이라 그 원본을 받지 못함) 알린다. 까닭은 예외로 올려 알린다
@@ -2034,8 +2244,10 @@ const openInitial = async () => {
       }
       return true;
     }
-    if (S.meetingSession) await selectSession(S.meetingSession);
-    else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
+    if (!picked) {
+      if (S.meetingSession) await selectSession(S.meetingSession);
+      else if (prefs.sessionId && S.sessions.some((s) => s.id === prefs.sessionId && s.versionId === S.versionId)) await selectSession(prefs.sessionId);
+    }
   } finally {
     initialOpens -= 1;
   }

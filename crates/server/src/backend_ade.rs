@@ -68,6 +68,24 @@ pub struct ElementApiBinding {
     pub path: String,
 }
 
+/// 화면에서 API 로 받아 온 데이터가 보이는 요소(데이터 영역)나, 쓰기 API 로 보내는 값을 넣는 요소(보내는 값 영역).
+/// 그 API 를 부르는 요소(호출 영역)는 `ElementApiBinding` 이다. 스스로 조회해 보이는 목록·표시·카드는 두 쪽에 모두 든다
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DataElementBinding {
+    pub element_id: String,
+    pub element_label: String,
+    pub element_type: String,
+    pub interface_id: String,
+    /// 그 데이터를 가져오는 동작(같은 API 를 여러 동작이 부르면 근거를 준 동작)
+    pub action_id: String,
+    /// `data`(받아 온 데이터가 보이는 곳) · `input`(GET 이 아닌 API 로 보내는 값을 넣는 입력·선택)
+    pub role: String,
+    /// `explicit`(요소의 `data` 칸에 적음) · `caller`(그 조회를 부르는 목록·표시·카드 자신) · `function`(같은 기능) ·
+    /// `result`(동작의 결과 글에 요소 이름이 듦) · `list`(결과가 목록이고 화면의 목록 요소가 하나). `explicit` 말고는 짐작이다
+    pub basis: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenBackendBinding {
@@ -79,6 +97,9 @@ pub struct ScreenBackendBinding {
     pub entities: Vec<String>,
     pub system_actions: Vec<String>,
     pub elements: Vec<ElementApiBinding>,
+    /// 이 화면이 부르는 API 마다 그 데이터가 보이는(보내는 값을 넣는) 요소. 원본의 요소 순서. 이 칸을 모르는 옛 화면은 읽지 않는다
+    #[serde(default)]
+    pub data_elements: Vec<DataElementBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -484,59 +505,250 @@ pub fn build_interface_samples(iface: &Value, entities: &[Value], linked_entity_
     })
 }
 
-/// `GET /p/{slug}/api/versions/{version}/backend`
-pub async fn version_backend(
-    State(state): State<Shared>,
-    user: AuthUser,
-    headers_in: HeaderMap,
-    Path((slug, version)): Path<(String, String)>,
-    Query(q): Query<BackendViewQuery>,
-) -> AppResult<Json<Value>> {
-    let ctx = project_ctx(&state, &user, &slug).await?;
-    let _guard = state.project_lock(ctx.id).read_owned().await;
-    let rv = rv_of(&ctx, &user)?;
-    let internal_view = q.view == "internal" && rv.internal;
-    let model = rv.model(&version, internal_view)?;
+/// 화면 하나가 부르는 API 하나와, 이 화면에서 그 API 를 부르는 동작(화면 진입 동작 먼저, 그다음 요소 순서)
+struct ScreenCall<'a> {
+    interface_id: &'a str,
+    /// 원본의 인터페이스(이름·주소·기능을 짐작에 쓴다)
+    iface: &'a Value,
+    /// 대문자 메서드(GET 이 아니면 입력·선택 요소를 보내는 값 영역으로 본다)
+    method: String,
+    /// 화면에 들어올 때 부르는지
+    on_load: bool,
+    actions: Vec<&'a Value>,
+}
 
-    let spec_bundle = spec::generate_bundle_from_model(&model);
-    let interfaces = list(&model, "interfaces");
-    let actions = list(&model, "actions");
-    let entities = list(&model, "entities");
-    let screens = list(&model, "screens");
-    let processes = list(&model, "processes");
+impl ScreenCall<'_> {
+    /// 값을 받아 오는 조회인지
+    fn reads(&self) -> bool {
+        self.method == "GET"
+    }
 
+    /// 목록에서 고른 한 건을 받아 오는 조회인지(화면 진입 때 부르지 않고 주소가 `{번호}` 꼴로 끝남)
+    fn picks_one(&self) -> bool {
+        !self.on_load && s(self.iface, "path").trim_end_matches('/').rsplit('/').next().is_some_and(|last| last.starts_with(['{', ':']))
+    }
+
+    /// 그 조회로 받아 온 것을 고쳐 보내는 쓰기인지(같은 주소의 PUT·PATCH)
+    fn edits(&self, read: &ScreenCall<'_>) -> bool {
+        matches!(self.method.as_str(), "PUT" | "PATCH") && s(self.iface, "path") == s(read.iface, "path")
+    }
+
+    /// 되돌리기만 하고 값은 보내지 않는 쓰기인지(DELETE 이거나 이름에 취소·삭제가 듦)
+    fn takes_back(&self) -> bool {
+        self.method == "DELETE" || self.actions.iter().map(|a| s(a, "label")).chain([s(self.iface, "name")]).any(names_undoing)
+    }
+
+    /// 결과가 이 화면에 보이는지. 결과 글이 모두 다른 화면 이야기면 보이지 않는다(글이 비었으면 보인다고 본다)
+    fn shown_here(&self) -> bool {
+        self.actions.iter().any(|a| s(a, "result").trim().is_empty() || result_here(a).contains(char::is_alphanumeric))
+    }
+}
+
+/// 화면이 부르는 API 목록에 동작 하나를 더한다(화면 진입 동작을 먼저). API 가 없는 동작은 넣지 않고, 이미 있는 API 면 그 API 를 부르는 동작에 더한다
+fn add_call<'a>(calls: &mut Vec<ScreenCall<'a>>, act: &'a Value, on_load: bool, if_by_id: &HashMap<&str, &'a Value>) {
+    let iid = s(act, "interface");
+    let Some(iface) = if_by_id.get(iid) else { return };
+    match calls.iter_mut().find(|c| c.interface_id == iid) {
+        Some(call) if call.actions.iter().any(|a| s(a, "id") == s(act, "id")) => {}
+        Some(call) => call.actions.push(act),
+        None => calls.push(ScreenCall { interface_id: iid, iface, method: s(iface, "method").to_ascii_uppercase(), on_load, actions: vec![act] }),
+    }
+}
+
+/// 이름 끝에 흔히 붙는 말. 데이터 영역을 동작의 결과 글로 짐작할 때 거듭 떼어 낸다('신청 접수 결과 표시' → '신청 접수')
+const LABEL_TAILS: [&str; 10] = ["표시", "결과", "목록", "버튼", "안내", "영역", "칸", "정보", "내용", "요약"];
+/// 이름을 견줄 때 `LABEL_TAILS` 와 함께 세지 않는 낱말. 요소의 종류나 조회 API 의 이름에 거의 다 들어 겹쳐도 뜻이 없다
+const COMMON_WORDS: [&str; 4] = ["입력", "선택", "조회", "검색"];
+/// 결과 글로 짐작할 때 뗀 이름이 빈칸을 빼고 이만큼은 되어야 한다(두 글자 낱말은 아무 결과 글에나 든다)
+const MIN_RESULT_STEM: usize = 3;
+
+/// 이름이 취소·삭제를 말하는지
+fn names_undoing(name: &str) -> bool {
+    name.contains("취소") || name.contains("삭제")
+}
+
+/// 결과 글의 한 마디가 다른 화면 이야기인지: 다른 곳으로 가거나 새 창에 보임, 다른 화면에서 일어나는 일('환자 화면의 목록에 반영').
+/// '…결과를 화면에 표시'라고 한 마디는 그 앞에 무슨 이름이 있어도 이 화면 이야기로 본다(리빌드 초안의 결과 글이 이 꼴이다)
+fn tells_other_screen(clause: &str) -> bool {
+    let words: Vec<&str> = clause.split_whitespace().collect();
+    let another = |pair: &[&str]| matches!(pair[1], "화면의" | "화면은" | "화면도" | "화면으로") && !matches!(pair[0], "이" | "현재" | "전체");
+    !words.contains(&"화면에") && (["로 이동", "새 창", "새 탭"].iter().any(|away| clause.contains(away)) || words.windows(2).any(another))
+}
+
+/// 동작의 결과 글에서 이 화면 이야기만 남긴 글(마침표·쉼표·쌍반점·줄로 나눈 마디마다 본다)
+fn result_here(act: &Value) -> String {
+    s(act, "result").split_inclusive(['.', ',', ';', '\n']).filter(|clause| !tells_other_screen(clause)).collect()
+}
+
+/// 요소 이름에서 끝의 흔한 말을 거듭 뗀 말(앞뒤 빈칸 없이)
+fn label_stem(label: &str) -> &str {
+    let mut stem = label.trim();
+    while let Some(rest) = LABEL_TAILS.iter().find_map(|tail| stem.strip_suffix(tail)) {
+        stem = rest.trim_end();
+    }
+    stem
+}
+
+/// 빈칸을 모두 뺀 글. 띄어쓰기만 다른 말('신청접수' · '신청 접수')을 같게 본다
+fn without_spaces(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// 요소 이름의 뜻 있는 낱말(두 글자 이상, 흔한 말은 뺌)이나 이름 통째가 그 API 를 부르는 동작의 이름·때·결과 글이나 API 이름에 드는지
+fn shares_a_word(el: &Value, call: &ScreenCall<'_>) -> bool {
+    let label = s(el, "label");
+    let whole = without_spaces(label);
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .chain([whole.as_str()])
+        .filter(|w| w.chars().count() >= 2 && !LABEL_TAILS.contains(w) && !COMMON_WORDS.contains(w))
+        .collect();
+    call.actions.iter().any(|a| {
+        [s(call.iface, "name"), s(a, "label"), s(a, "trigger"), &result_here(a)].iter().any(|text| {
+            let text = without_spaces(text);
+            words.iter().any(|w| text.contains(w))
+        })
+    })
+}
+
+/// 값을 보이는 요소. 제 동작으로 조회하면 받아 온 값이 제 자리에 보이고, 제 동작이 있어도 다른 API 의 데이터가 될 수 있다
+fn shows_values(el: &Value) -> bool {
+    matches!(s(el, "type"), "목록" | "표시" | "카드")
+}
+
+/// 값을 넣는 요소. 쓰기 API 에는 보내는 값이 된다
+fn takes_values(el: &Value) -> bool {
+    matches!(s(el, "type"), "입력" | "선택")
+}
+
+/// 요소의 `data` 칸(설계에 적은 데이터 영역): 그 데이터를 가져오는 동작 번호 목록. 글자 하나도 받는다.
+/// 칸이 없으면(또는 null) `None` 이라 짐작한다. 빈 목록은 '어느 API 의 데이터 영역도 아님'이다
+fn declared_data(el: &Value) -> Option<Vec<&str>> {
+    match el.get("data")? {
+        Value::String(one) => Some(vec![one.as_str()]),
+        Value::Array(items) => Some(items.iter().filter_map(Value::as_str).collect()),
+        _ => None,
+    }
+}
+
+/// 같은 기능의 요소와 API 가 데이터(보내는 값)로 짝이 맞는지. 한 기능에 화면의 여러 요소와 API 가 들므로 기능만으로 모자란 짝은 더 본다
+fn pairs_up(el: &Value, call: &ScreenCall<'_>, edited: bool) -> bool {
+    match (call.reads(), takes_values(el)) {
+        (true, false) => true,
+        // 받아 온 것을 이 화면에서 고치면 칸은 그 값으로 채워져 있다. 그 밖의 입력은 찾는 말이기 쉽고, 선택은 고를 것을 받아 오기도 해 이름을 본다
+        (true, true) => edited || (s(el, "type") == "선택" && shares_a_word(el, call)),
+        // 취소·삭제에는 보내는 값이 없다. 취소 사유처럼 이름에 그 말이 든 칸만 잇는다
+        (false, true) => !call.takes_back() || names_undoing(s(el, "label")),
+        (false, false) => shares_a_word(el, call),
+    }
+}
+
+/// 그 API 의 데이터(보내는 값) 영역인지 짐작한 근거와 그 근거를 준 동작. 같은 기능 → 결과 글 → 화면의 하나뿐인 목록 차례로 본다.
+/// 같은 기능과 하나뿐인 목록은 그 요소와 API 에서 근거가 될 때만 본다(`by_function` · `by_list`, `data_elements_of` 가 정함)
+fn guess_basis<'a>(el: &Value, call: &ScreenCall<'a>, by_function: bool, by_list: bool) -> Option<(&'a str, &'static str)> {
+    let function = s(el, "function");
+    if by_function
+        && !function.is_empty()
+        && let Some(act) = call.actions.iter().find(|a| s(a, "function") == function || s(call.iface, "function") == function)
+    {
+        return Some((s(act, "id"), "function"));
+    }
+    let stem = without_spaces(label_stem(s(el, "label")));
+    if stem.chars().count() >= MIN_RESULT_STEM
+        && let Some(act) = call.actions.iter().find(|a| without_spaces(&result_here(a)).contains(&stem))
+    {
+        return Some((s(act, "id"), "result"));
+    }
+    if by_list && let Some(act) = call.actions.iter().find(|a| result_here(a).contains("목록")) {
+        return Some((s(act, "id"), "list"));
+    }
+    None
+}
+
+/// 화면의 데이터 영역: 그 화면이 부르는 API 마다, 그 API 로 받아 온 데이터가 보이는 요소(GET 이 아닌 API 면 보내는 값을 넣는 입력·선택도).
+/// - 요소에 `data` 칸이 있으면 그 칸이 가리키는 동작의 API 에만 잇고 짐작하지 않는다(빈 목록이면 어디에도 잇지 않음). 그 API 를 부르는 요소여도 같다
+/// - 제 동작으로 조회해 결과를 이 화면에 보이는 목록·표시·카드는 그 조회의 데이터 영역이다(`caller`). 그 밖에 API 를 부르는 요소는 호출 영역일 뿐이다
+/// - 나머지는 짐작한다(`guess_basis`). 단추와 제 동작이 있는 입력·안내, 결과가 모두 다른 화면 이야기인 API 의 데이터는 짐작하지 않는다
+///
+/// 한 요소·한 API 는 한 번만 넣고(같은 API 를 화면 진입과 단추가 함께 불러도), 차례는 원본의 요소 순서다
+fn data_elements_of(sc: &Value, calls: &[ScreenCall<'_>], act_by_id: &HashMap<&str, &Value>) -> Vec<DataElementBinding> {
+    let elements = list(sc, "elements");
+    // 동작이 부르는 API(없는 동작이거나 API 가 없는 동작이면 빈 글)
+    let api_of = |action_id: &str| act_by_id.get(action_id).map_or("", |a| s(a, "interface"));
+    // 요소마다, 제 동작으로 불러 받아 온 값을 제 자리에 보이는 조회(없으면 None). `data` 칸이 있으면 그 칸을 따른다.
+    // 목록에서 고른 한 건은 그 목록이 아니라 상세를 보이는 다른 요소에 보인다
+    let own_reads: Vec<Option<&str>> = elements
+        .iter()
+        .map(|el| {
+            let own = calls.iter().find(|c| c.reads() && c.interface_id == api_of(s(el, "action")))?;
+            let shows = match declared_data(el) {
+                Some(ids) => ids.iter().any(|aid| api_of(aid) == own.interface_id),
+                None => shows_values(el) && own.shown_here() && !(s(el, "type") == "목록" && own.picks_one()),
+            };
+            shows.then_some(own.interface_id)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (el, own_read) in elements.iter().zip(&own_reads) {
+        let eid = s(el, "id");
+        if eid.is_empty() {
+            continue;
+        }
+        let declared = declared_data(el);
+        let own_action = s(el, "action");
+        for call in calls {
+            let role = if !call.reads() && takes_values(el) { "input" } else { "data" };
+            let found = match &declared {
+                Some(ids) => ids.iter().find(|aid| api_of(aid) == call.interface_id).map(|aid| (*aid, "explicit")),
+                None if api_of(own_action) == call.interface_id => own_read.map(|_| (own_action, "caller")),
+                None if !shows_values(el) && (!own_action.is_empty() || s(el, "type") == "버튼") => None,
+                None if role == "data" && !call.shown_here() => None,
+                None => {
+                    // 스스로 조회해 채우는 요소는 다른 조회의 자리가 아니다(결과 글이 그 이름을 부를 때만 잇는다)
+                    let filled = call.reads() && own_read.is_some();
+                    // 부르는 요소가 제 자리에 보이는 조회는 그 요소의 것으로 둔다(화면 진입 때도 부르는 조회는 다른 요소도 채운다)
+                    let settled = !call.on_load && own_reads.contains(&Some(call.interface_id));
+                    let edited = calls.iter().any(|c| c.edits(call));
+                    let only_list = s(el, "type") == "목록" && elements.iter().filter(|e| s(e, "type") == "목록" && api_of(s(e, "action")) != call.interface_id).count() == 1;
+                    guess_basis(el, call, !filled && !settled && pairs_up(el, call, edited), !filled && only_list)
+                }
+            };
+            let Some((action_id, basis)) = found else { continue };
+            out.push(DataElementBinding {
+                element_id: eid.to_string(),
+                element_label: s(el, "label").to_string(),
+                element_type: s(el, "type").to_string(),
+                interface_id: call.interface_id.to_string(),
+                action_id: action_id.to_string(),
+                role: role.to_string(),
+                basis: basis.to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// 화면마다 부르는 API(화면 진입 동작과 요소 동작의 API)와 부르는 요소, 데이터 영역, 연결 엔티티, 같은 프로세스의 시스템 동작을 묶는다
+/// (`GET …/backend` 의 `screenBindings`). 보기에 맞게 거른 원본(`Rv::model`)을 받는다
+fn screen_bindings(model: &Value, interface_entities: &BTreeMap<String, Vec<String>>) -> Vec<ScreenBackendBinding> {
+    let interfaces = list(model, "interfaces");
+    let actions = list(model, "actions");
+    let processes = list(model, "processes");
     let act_by_id: HashMap<&str, &Value> = actions.iter().map(|a| (s(a, "id"), a)).collect();
     let if_by_id: HashMap<&str, &Value> = interfaces.iter().map(|i| (s(i, "id"), i)).collect();
 
-    let mut interface_entities: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut samples: BTreeMap<String, Value> = BTreeMap::new();
-    for iface in interfaces {
-        let iid = s(iface, "id");
-        if iid.is_empty() {
-            continue;
-        }
-        let ent_ids = infer_entities_for_interface(iface, entities);
-        samples.insert(iid.to_string(), build_interface_samples(iface, entities, &ent_ids));
-        interface_entities.insert(iid.to_string(), ent_ids);
-    }
-
     let mut screen_bindings = Vec::new();
-    for sc in screens {
+    for sc in list(model, "screens") {
         let sc_id = s(sc, "id");
         let sc_title = s(sc, "title");
         let on_load_act = s(sc, "onLoad");
-        let on_load_if = act_by_id
-            .get(on_load_act)
-            .map(|a| s(a, "interface"))
-            .unwrap_or("");
+        let on_load_if = act_by_id.get(on_load_act).map(|a| s(a, "interface")).unwrap_or("");
 
-        let mut if_set = Vec::new();
-        let mut push_if = |iid: &str| {
-            if !iid.is_empty() && if_by_id.contains_key(iid) && !if_set.iter().any(|x| x == iid) {
-                if_set.push(iid.to_string());
-            }
-        };
-        push_if(on_load_if);
+        // 이 화면이 부르는 API(화면 진입 먼저, 그다음 요소 순서). 같은 API 를 여러 동작이 부르면 하나로 합친다
+        let mut calls: Vec<ScreenCall> = Vec::new();
+        if let Some(&act) = act_by_id.get(on_load_act) {
+            add_call(&mut calls, act, true, &if_by_id);
+        }
 
         let mut elem_bindings = Vec::new();
         for el in list(sc, "elements") {
@@ -544,10 +756,10 @@ pub async fn version_backend(
             if act_id.is_empty() {
                 continue;
             }
-            if let Some(act) = act_by_id.get(act_id) {
+            if let Some(&act) = act_by_id.get(act_id) {
                 let iid = s(act, "interface");
                 if let Some(iface) = if_by_id.get(iid) {
-                    push_if(iid);
+                    add_call(&mut calls, act, false, &if_by_id);
                     elem_bindings.push(ElementApiBinding {
                         element_id: s(el, "id").to_string(),
                         element_label: s(el, "label").to_string(),
@@ -561,6 +773,8 @@ pub async fn version_backend(
                 }
             }
         }
+        let if_set: Vec<String> = calls.iter().map(|c| c.interface_id.to_string()).collect();
+        let data_elements = data_elements_of(sc, &calls, &act_by_id);
 
         // 같은 프로세스에 속한 백그라운드/시스템 동작 수집
         let mut sys_actions = Vec::new();
@@ -599,8 +813,44 @@ pub async fn version_backend(
             entities: ent_set,
             system_actions: sys_actions,
             elements: elem_bindings,
+            data_elements,
         });
     }
+    screen_bindings
+}
+
+/// `GET /p/{slug}/api/versions/{version}/backend`
+pub async fn version_backend(
+    State(state): State<Shared>,
+    user: AuthUser,
+    headers_in: HeaderMap,
+    Path((slug, version)): Path<(String, String)>,
+    Query(q): Query<BackendViewQuery>,
+) -> AppResult<Json<Value>> {
+    let ctx = project_ctx(&state, &user, &slug).await?;
+    let _guard = state.project_lock(ctx.id).read_owned().await;
+    let rv = rv_of(&ctx, &user)?;
+    let internal_view = q.view == "internal" && rv.internal;
+    let model = rv.model(&version, internal_view)?;
+
+    let spec_bundle = spec::generate_bundle_from_model(&model);
+    let interfaces = list(&model, "interfaces");
+    let entities = list(&model, "entities");
+
+    let mut interface_entities: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut samples: BTreeMap<String, Value> = BTreeMap::new();
+    for iface in interfaces {
+        let iid = s(iface, "id");
+        if iid.is_empty() {
+            continue;
+        }
+        let ent_ids = infer_entities_for_interface(iface, entities);
+        samples.insert(iid.to_string(), build_interface_samples(iface, entities, &ent_ids));
+        interface_entities.insert(iid.to_string(), ent_ids);
+    }
+
+    // 보기에 맞게 거른 원본으로 묶는다(회의용 보기·고객에게는 내부 메모를 뺀 원본)
+    let screen_bindings = screen_bindings(&model, &interface_entities);
 
     let can_edit_work = ctx.can(perm::DESIGN_WORK)
         && ctx.design_source == "folder"
@@ -7361,5 +7611,613 @@ mod tests {
         assert!(fail.message.starts_with("연결 실패(그 주소·포트에서 듣는 서버가 없음)"), "{}", fail.message);
         let side = side_json(&Err(fail), 1).to_string();
         assert!(!side.contains("SEKRIT"), "{side}");
+    }
+
+    // ---- 화면 연결의 데이터 영역(dataElements) ----
+
+    /// 데이터 영역 시험용 원본. 화면 진입 GET(기관 목록), 신청 POST, 변경 확인 GET(목록 다시 조회), 목록 조회 GET, 검색 GET, 현황판 GET,
+    /// 같은 API 를 부르는 두 동작(사용자 목록: 화면 진입과 [검색])
+    fn data_area_model() -> Value {
+        json!({
+            "interfaces": [
+                { "id": "IF-T-01", "name": "기관 목록", "method": "GET", "path": "/institutions", "function": "FN-T-01" },
+                { "id": "IF-T-02", "name": "예약 신청", "method": "POST", "path": "/requests", "function": "FN-T-02" },
+                { "id": "IF-T-03", "name": "변경 확인", "method": "GET", "path": "/board/changes", "function": "FN-T-03" },
+                { "id": "IF-T-04", "name": "예약 목록", "method": "GET", "path": "/appointments", "function": "FN-T-04" },
+                { "id": "IF-T-05", "name": "기관 검색", "method": "GET", "path": "/institutions/search", "function": "FN-T-05" },
+                { "id": "IF-T-07", "name": "현황판", "method": "get", "path": "/board", "function": "FN-T-07" },
+                { "id": "IF-T-08", "name": "사용자 목록", "method": "GET", "path": "/users", "function": "FN-T-08" }
+            ],
+            "actions": [
+                { "id": "ACT-T-01", "label": "기관 목록 조회", "trigger": "화면 진입", "function": "FN-T-01", "interface": "IF-T-01", "result": "기관 목록 표시(이미지 포함)" },
+                { "id": "ACT-T-02", "label": "예약 신청", "trigger": "[신청하기] 누름", "function": "FN-T-02", "interface": "IF-T-02", "result": "신청 접수 표시(상태: 확정 대기)" },
+                { "id": "ACT-T-03", "label": "변경 확인", "trigger": "[지금 갱신] 누름", "function": "FN-T-03", "interface": "IF-T-03", "result": "변경이 있으면 목록 다시 조회, 새신청 표시" },
+                { "id": "ACT-T-04", "label": "예약 목록 조회", "trigger": "화면 진입", "function": "FN-T-04", "interface": "IF-T-04", "result": "상태별 목록 표시" },
+                { "id": "ACT-T-05", "label": "기관 검색", "trigger": "[검색] 누름", "function": "FN-T-05", "interface": "IF-T-05", "result": "검색한 기관 표시" },
+                { "id": "ACT-T-07", "label": "현황판 조회", "trigger": "화면 진입", "function": "FN-T-07", "interface": "IF-T-07", "result": "확정 대기 신청, 오늘 진료 표시" },
+                { "id": "ACT-T-08", "label": "사용자 목록 조회", "trigger": "화면 진입", "function": "FN-T-08", "interface": "IF-T-08", "result": "사용자 표시" },
+                { "id": "ACT-T-09", "label": "사용자 검색", "trigger": "[검색] 누름", "function": "FN-T-09", "interface": "IF-T-08", "result": "찾은 사용자 표시" },
+                { "id": "ACT-T-10", "label": "주기 정리", "trigger": "매일 0시", "function": "FN-T-10", "system": true, "result": "지난 기록 정리" }
+            ],
+            "screens": [
+                { "id": "UI-T-010", "title": "기관 선택", "onLoad": "ACT-T-01", "elements": [
+                    { "id": "UI-T-010-01", "label": "진행 단계 표시", "type": "표시" },
+                    { "id": "UI-T-010-02", "label": "기관 목록", "type": "목록", "function": "FN-T-01" },
+                    { "id": "UI-T-010-03", "label": "기관 이미지", "type": "표시", "function": "FN-T-01" },
+                    { "id": "UI-T-010-04", "label": "검색 버튼", "type": "버튼", "function": "FN-T-01", "action": "ACT-T-05" }
+                ] },
+                { "id": "UI-T-020", "title": "신청 확인", "elements": [
+                    { "id": "UI-T-020-01", "label": "증상 메모", "type": "입력", "function": "FN-T-02" },
+                    { "id": "UI-T-020-02", "label": "신청하기 버튼", "type": "버튼", "function": "FN-T-02", "action": "ACT-T-02" },
+                    { "id": "UI-T-020-03", "label": "신청 접수 결과", "type": "표시" },
+                    { "id": "UI-T-020-04", "label": "확정 방식 안내", "type": "안내" },
+                    { "id": "UI-T-020-05", "label": "상담 방식", "type": "선택", "function": "FN-T-02" }
+                ] },
+                { "id": "UI-T-030", "title": "내 예약", "onLoad": "ACT-T-04", "elements": [
+                    { "id": "UI-T-030-01", "label": "예약 현황", "type": "목록" },
+                    { "id": "UI-T-030-02", "label": "상태 탭", "type": "선택" }
+                ] },
+                { "id": "UI-T-031", "title": "내 예약(두 목록)", "onLoad": "ACT-T-04", "elements": [
+                    { "id": "UI-T-031-01", "label": "예약 현황", "type": "목록" },
+                    { "id": "UI-T-031-02", "label": "지난 예약", "type": "목록" }
+                ] },
+                { "id": "UI-T-040", "title": "예약 현황판", "onLoad": "ACT-T-07", "elements": [
+                    { "id": "UI-T-040-01", "label": "새 신청 표시", "type": "표시" },
+                    { "id": "UI-T-040-02", "label": "갱신 표시", "type": "표시", "function": "FN-T-03", "action": "ACT-T-03" },
+                    { "id": "UI-T-040-03", "label": "신청 목록", "type": "목록", "function": "FN-T-07" },
+                    { "id": "UI-T-040-04", "label": "오늘 진료 목록", "type": "목록", "function": "FN-T-07" }
+                ] },
+                { "id": "UI-T-050", "title": "사용자", "onLoad": "ACT-T-08", "elements": [
+                    { "id": "UI-T-050-01", "label": "검색 버튼", "type": "버튼", "function": "FN-T-09", "action": "ACT-T-09" },
+                    { "id": "UI-T-050-02", "label": "사용자 목록", "type": "목록", "function": "FN-T-09" },
+                    { "id": "UI-T-050-03", "label": "찾은 사용자 요약", "type": "표시" }
+                ] },
+                { "id": "UI-T-070", "title": "도움말", "elements": [
+                    { "id": "UI-T-070-01", "label": "기관 목록 안내", "type": "안내", "function": "FN-T-01" }
+                ] }
+            ]
+        })
+    }
+
+    /// 화면 연결 하나(번호로)
+    fn binding_of<'a>(bindings: &'a [ScreenBackendBinding], screen: &str) -> &'a ScreenBackendBinding {
+        bindings.iter().find(|b| b.screen_id == screen).unwrap_or_else(|| panic!("{screen} 화면 연결이 없음"))
+    }
+
+    /// 데이터 영역을 (요소, API, 동작, 구분, 근거)로 줄여 견준다
+    fn areas(b: &ScreenBackendBinding) -> Vec<(&str, &str, &str, &str, &str)> {
+        b.data_elements.iter().map(|d| (d.element_id.as_str(), d.interface_id.as_str(), d.action_id.as_str(), d.role.as_str(), d.basis.as_str())).collect()
+    }
+
+    #[test]
+    fn label_stems_drop_common_tails_repeatedly() {
+        assert_eq!(label_stem(" 신청 접수 결과 표시 "), "신청 접수");
+        assert_eq!(label_stem("기관목록"), "기관");
+        assert_eq!(label_stem("새 신청 표시"), "새 신청");
+        assert_eq!(label_stem("결과"), "");
+        assert_eq!(label_stem("공식 사이트 링크"), "공식 사이트 링크");
+        for tail in ["표시", "결과", "목록", "버튼", "안내", "영역", "칸", "정보", "내용", "요약"] {
+            assert_eq!(label_stem(&format!("신청 접수 {tail}")), "신청 접수", "{tail}");
+        }
+        assert_eq!(without_spaces(" 신청 접수 "), "신청접수");
+    }
+
+    /// 짐작: 같은 기능(R2) → 결과 글(R3) → 화면의 하나뿐인 목록(R4). 제 동작이 있는 단추·입력은 빼고(R0), 스스로 조회하는 목록·표시·카드는 그 조회의 데이터로 넣는다(caller).
+    /// GET 이 아닌 API 의 입력·선택은 보내는 값(input), 나머지는 데이터(data)
+    #[test]
+    fn data_areas_are_guessed_from_function_result_and_the_only_list() {
+        let bindings = screen_bindings(&data_area_model(), &BTreeMap::new());
+        // R2 같은 기능. 검색 버튼은 같은 기능이지만 제 동작으로 다른 API 를 부르는 단추라 빼고, 제가 부르는 검색 API 의 데이터 영역도 아니다
+        let pick = binding_of(&bindings, "UI-T-010");
+        assert_eq!(pick.interfaces, ["IF-T-01", "IF-T-05"]);
+        assert_eq!(areas(pick), [("UI-T-010-02", "IF-T-01", "ACT-T-01", "data", "function"), ("UI-T-010-03", "IF-T-01", "ACT-T-01", "data", "function")]);
+        // 쓰기 API: 같은 기능의 입력·선택은 보내는 값, 결과 글에 이름이 든 표시는 데이터. 신청하기 버튼(부르는 요소)과 안내는 넣지 않는다
+        let confirm = binding_of(&bindings, "UI-T-020");
+        assert_eq!(
+            areas(confirm),
+            [("UI-T-020-01", "IF-T-02", "ACT-T-02", "input", "function"), ("UI-T-020-03", "IF-T-02", "ACT-T-02", "data", "result"), ("UI-T-020-05", "IF-T-02", "ACT-T-02", "input", "function")]
+        );
+        assert_eq!(confirm.elements.iter().map(|e| e.element_id.as_str()).collect::<Vec<_>>(), ["UI-T-020-02"]);
+        // R4: 결과 글에 '목록'이 들고 화면의 목록 요소가 하나면 그 요소. 목록이 둘이면 짐작하지 않는다
+        assert_eq!(areas(binding_of(&bindings, "UI-T-030")), [("UI-T-030-01", "IF-T-04", "ACT-T-04", "data", "list")]);
+        assert!(areas(binding_of(&bindings, "UI-T-031")).is_empty());
+        // 현황판: '새 신청 표시'는 변경 확인의 결과 글('새신청 표시', 띄어쓰기만 다름)로, 갱신 표시는 변경 확인을 부르는 표시라 그 데이터로(caller).
+        // 변경 확인의 결과 글에 '목록'이 들지만 목록이 둘이라 짐작하지 않고, 목록 둘은 같은 기능으로 현황판 조회(메서드가 소문자 get)에 잇는다
+        let board = binding_of(&bindings, "UI-T-040");
+        assert_eq!(board.interfaces, ["IF-T-07", "IF-T-03"]);
+        assert_eq!(
+            areas(board),
+            [
+                ("UI-T-040-01", "IF-T-03", "ACT-T-03", "data", "result"),
+                ("UI-T-040-02", "IF-T-03", "ACT-T-03", "data", "caller"),
+                ("UI-T-040-03", "IF-T-07", "ACT-T-07", "data", "function"),
+                ("UI-T-040-04", "IF-T-07", "ACT-T-07", "data", "function"),
+            ]
+        );
+        // 부르는 API 가 없는 화면에는 데이터 영역이 없다(같은 기능의 요소가 있어도)
+        let help = binding_of(&bindings, "UI-T-070");
+        assert!(help.interfaces.is_empty() && help.data_elements.is_empty());
+        // 다른 화면의 요소는 섞이지 않는다
+        for b in &bindings {
+            assert!(b.data_elements.iter().all(|d| d.element_id.starts_with(&format!("{}-", b.screen_id))), "{}: {:?}", b.screen_id, areas(b));
+        }
+    }
+
+    /// 같은 API 를 화면 진입과 단추가 함께 부르면 API 하나로 합치고, 요소마다 한 번만 넣는다(근거를 준 동작으로)
+    #[test]
+    fn one_api_called_by_entry_and_button_is_merged() {
+        let bindings = screen_bindings(&data_area_model(), &BTreeMap::new());
+        let users = binding_of(&bindings, "UI-T-050");
+        assert_eq!(users.interfaces, ["IF-T-08"]);
+        assert_eq!(users.on_load_interface, "IF-T-08");
+        assert_eq!(users.elements.len(), 1);
+        // 사용자 목록은 [검색] 동작과 기능이 같다. 찾은 사용자 요약은 [검색] 동작의 결과 글('찾은 사용자 표시')로
+        assert_eq!(areas(users), [("UI-T-050-02", "IF-T-08", "ACT-T-09", "data", "function"), ("UI-T-050-03", "IF-T-08", "ACT-T-09", "data", "result")]);
+    }
+
+    /// 요소의 data 칸(동작 번호 목록, 글자 하나도 받음)이 있으면 그 칸만 따른다: 가리킨 동작의 API 에만 잇고 짐작하지 않는다.
+    /// 빈 목록은 어느 API 의 데이터 영역도 아니다. 제 동작이 있는 단추라도, 제가 부르는 API 라도 적어 두면 잇는다
+    #[test]
+    fn declared_data_overrides_guesses() {
+        let mut model = data_area_model();
+        model["screens"].as_array_mut().unwrap().push(json!({ "id": "UI-T-060", "title": "기관 신청", "onLoad": "ACT-T-01", "elements": [
+            { "id": "UI-T-060-01", "label": "기관 목록", "type": "목록", "function": "FN-T-01", "data": [] },
+            { "id": "UI-T-060-02", "label": "안내 문구", "type": "안내", "data": "ACT-T-01" },
+            { "id": "UI-T-060-03", "label": "기관 이미지", "type": "표시", "function": "FN-T-01", "data": ["ACT-T-99", "ACT-T-03"] },
+            { "id": "UI-T-060-04", "label": "신청 버튼", "type": "버튼", "action": "ACT-T-02", "data": ["ACT-T-01", "ACT-T-02"] },
+            { "id": "UI-T-060-05", "label": "메모", "type": "입력", "data": ["ACT-T-02"] },
+            { "id": "UI-T-060-06", "label": "기관 수", "type": "표시", "function": "FN-T-01", "data": null }
+        ] }));
+        let bindings = screen_bindings(&model, &BTreeMap::new());
+        assert_eq!(
+            areas(binding_of(&bindings, "UI-T-060")),
+            [
+                // 글자 하나로 적은 data
+                ("UI-T-060-02", "IF-T-01", "ACT-T-01", "data", "explicit"),
+                // 가리킨 동작 가운데 이 화면이 부르는 API 의 것만. 제가 부르는 신청 API 도 적었으면 잇는다
+                // (예전에는 뺐다. 원본 검사는 통과하는데 말없이 버리면 적은 사람이 알 길이 없다)
+                ("UI-T-060-04", "IF-T-01", "ACT-T-01", "data", "explicit"),
+                ("UI-T-060-04", "IF-T-02", "ACT-T-02", "data", "explicit"),
+                ("UI-T-060-05", "IF-T-02", "ACT-T-02", "input", "explicit"),
+                // data: null 은 적지 않은 것과 같아 짐작한다
+                ("UI-T-060-06", "IF-T-01", "ACT-T-01", "data", "function"),
+            ]
+        );
+        // 같은 API 를 부르는 다른 동작을 적어도 그 API 로 잇고, 적은 동작을 근거로 남긴다
+        let mut model = data_area_model();
+        model["screens"][5]["elements"][2]["data"] = json!(["ACT-T-08"]);
+        let bindings = screen_bindings(&model, &BTreeMap::new());
+        assert_eq!(areas(binding_of(&bindings, "UI-T-050"))[1], ("UI-T-050-03", "IF-T-08", "ACT-T-08", "data", "explicit"));
+    }
+
+    /// 화면 하나의 데이터 영역을 '요소 ← API 구분 근거' 글로 뽑는다. API 는 (번호, 메서드, 이름, 기능, 결과 글)이고 메서드 뒤에 주소를 적을 수 있다(없으면 API 마다 다름).
+    /// 그 API 를 부르는 동작은 하나씩이다(번호 앞에 A 를 붙임. 이름은 API 이름과 같고, 기능과 부르는 때는 비워 둔다). 요소는 (이름, 종류, 기능, 제 동작)
+    fn areas_on(on_load: &str, apis: &[(&str, &str, &str, &str, &str)], elements: &[(&str, &str, &str, &str)]) -> Vec<String> {
+        let elements: Vec<Value> =
+            elements.iter().map(|(label, kind, function, action)| json!({ "id": label, "label": label, "type": kind, "function": function, "action": action })).collect();
+        areas_with(on_load, apis, json!(elements))
+    }
+
+    /// `areas_on` 과 같되 요소를 원본 꼴로 받는다(`data` 칸을 적을 때)
+    fn areas_with(on_load: &str, apis: &[(&str, &str, &str, &str, &str)], elements: Value) -> Vec<String> {
+        let interface = |(id, call, name, function, _): &(&str, &str, &str, &str, &str)| {
+            let (method, path) = call.split_once(' ').map_or((*call, format!("/{id}")), |(method, path)| (method, path.to_string()));
+            json!({ "id": id, "method": method, "name": name, "path": path, "function": function })
+        };
+        let model = json!({
+            "interfaces": apis.iter().map(interface).collect::<Vec<_>>(),
+            "actions": apis.iter().map(|(id, _, name, _, result)| json!({ "id": format!("A{id}"), "label": name, "interface": id, "result": result })).collect::<Vec<_>>(),
+            "screens": [{ "id": "UI-T-100", "title": "시험 화면", "onLoad": on_load, "elements": elements }]
+        });
+        let bindings = screen_bindings(&model, &BTreeMap::new());
+        bindings[0].data_elements.iter().map(|d| format!("{} ← {} {} {}", d.element_label, d.interface_id, d.role, d.basis)).collect()
+    }
+
+    /// 제 동작으로 조회하는 목록·표시·카드는 호출 영역이면서 그 조회의 데이터 영역이다(caller). 단추·링크·안내·입력·선택과, 쓰기를 부르는 요소는 호출 영역일 뿐이다
+    #[test]
+    fn elements_that_load_their_own_data_are_data_areas_too() {
+        let apis = [("R", "get", "주문 조회", "F1", "주문 표시"), ("W", "POST", "주문 등록", "F2", "주문 추가")];
+        let kinds = ["목록", "표시", "카드", "버튼", "링크", "안내", "입력", "선택"];
+        let reading: Vec<_> = kinds.iter().map(|k| (*k, *k, "", "AR")).collect();
+        assert_eq!(areas_on("", &apis, &reading), ["목록 ← R data caller", "표시 ← R data caller", "카드 ← R data caller"]);
+        let writing: Vec<_> = kinds.iter().map(|k| (*k, *k, "", "AW")).collect();
+        assert!(areas_on("", &apis, &writing).is_empty());
+        // 적은 data 가 있으면 그 칸을 따른다: 빈 목록이면 넣지 않고, 다른 조회만 적었으면 그 조회에만, 제 조회를 적었으면 적은 것으로
+        let apis = [("R", "GET", "주문 조회", "F1", "주문 표시"), ("S", "GET", "합계 조회", "F2", "합계 표시"), ("M", "post", "메시지 보내기", "F3", "메시지 추가")];
+        assert_eq!(
+            areas_with(
+                "AS",
+                &apis,
+                json!([
+                    { "id": "1", "label": "비움", "type": "목록", "action": "AR", "data": [] },
+                    { "id": "2", "label": "다른 조회", "type": "목록", "action": "AR", "data": ["AS"] },
+                    { "id": "3", "label": "제 조회", "type": "버튼", "action": "AR", "data": ["AR"] },
+                    { "id": "4", "label": "메시지 입력", "type": "입력", "action": "AM", "data": "AM" }
+                ])
+            ),
+            ["다른 조회 ← S data explicit", "제 조회 ← R data explicit", "메시지 입력 ← M input explicit"]
+        );
+    }
+
+    /// 목록에서 고른 한 건을 부르는 조회(주소가 `{번호}` 꼴로 끝남)는 그 목록이 아니라 상세를 보이는 요소의 데이터이고, 목록은 화면 진입 조회의 데이터로 남는다.
+    /// 여러 건을 받는 조회나 화면 진입 조회를 부르는 목록, 한 건을 부르는 카드는 받아 온 값을 제 자리에 보인다
+    #[test]
+    fn a_list_that_opens_one_item_does_not_show_it() {
+        let screen = [("접수함", "목록", "F1", "AR"), ("받는 곳", "표시", "F1", "")];
+        let on = |detail: &str| areas_on("AL", &[("L", "GET /orders", "주문 조회", "F1", "접수된 주문 표시"), ("R", detail, "주문 상세 조회", "F1", "품목과 주소 표시")], &screen);
+        for one in ["GET /orders/{주문}", "GET /orders/{주문}/", "GET /orders/:id"] {
+            assert_eq!(on(one), ["접수함 ← L data function", "받는 곳 ← L data function", "받는 곳 ← R data function"], "{one}");
+        }
+        for many in ["GET /orders/{주문}/items", "GET /orders/latest"] {
+            assert_eq!(on(many), ["접수함 ← R data caller", "받는 곳 ← L data function"], "{many}");
+        }
+        let day = [("R", "GET /schedules/{날짜}", "일정 조회", "F1", "일정 표시")];
+        assert_eq!(areas_on("AR", &day, &[("일정", "목록", "F1", "AR")]), ["일정 ← R data caller"]);
+        assert_eq!(areas_on("", &day, &[("일정", "카드", "F1", "AR"), ("달력", "표시", "F1", "AR")]), ["일정 ← R data caller", "달력 ← R data caller"]);
+    }
+
+    /// 단추에는 받아 온 값이 보이지 않는다(제 동작이 없어 다른 화면으로 보내기만 하는 단추도). 링크는 주소를 받아 오기도 해 짐작한다
+    #[test]
+    fn buttons_are_not_data_areas() {
+        let apis = [("R", "GET", "상품 조회", "F1", "상품 등록 안내 표시")];
+        assert_eq!(areas_on("AR", &apis, &[("상품 등록", "버튼", "F1", ""), ("상품 등록", "버튼", "", ""), ("상품 등록", "링크", "F1", "")]), ["상품 등록 ← R data function"]);
+        assert_eq!(areas_with("AR", &apis, json!([{ "id": "1", "label": "상품 등록", "type": "버튼", "data": "AR" }])), ["상품 등록 ← R data explicit"]);
+    }
+
+    /// 제 동작이 있는 단추·입력은 다른 API 의 데이터로 짐작하지 않지만, 값을 보이는 목록·표시·카드는 짐작한다.
+    /// 쓰기를 부르는 목록도 화면 진입 조회의 데이터이고, 스스로 조회하는 목록도 쓰기의 데이터다
+    #[test]
+    fn elements_with_their_own_action_can_show_other_data() {
+        let apis = [("R", "GET", "상품 조회", "F1", "상품 표시"), ("W", "POST", "담기", "F2", "")];
+        let kinds: Vec<_> = ["목록", "표시", "카드", "버튼", "링크", "안내", "입력"].iter().map(|k| (*k, *k, "F1", "AW")).collect();
+        assert_eq!(areas_on("AR", &apis, &kinds), ["목록 ← R data function", "표시 ← R data function", "카드 ← R data function"]);
+        let apis = [("R", "GET", "메시지 조회", "F1", "주고받은 메시지 표시"), ("W", "POST", "메시지 보내기", "F1", "기록에 메시지 추가")];
+        assert_eq!(
+            areas_on("", &apis, &[("메시지 기록", "목록", "F1", "AR"), ("메시지 입력", "입력", "F1", "AW")]),
+            ["메시지 기록 ← R data caller", "메시지 기록 ← W data function"]
+        );
+    }
+
+    /// 구분은 메서드로 정한다: GET 에 이어진 입력·선택은 받아 온 값이 보이는 곳(data), 쓰기에 이어진 입력·선택은 보내는 값(input). 메서드의 대소문자는 가리지 않는다.
+    /// 받아 온 것을 고치는 화면(같은 주소의 PUT·PATCH)의 칸은 이름이 겹치지 않아도 받아 온 값으로 채워져 있다
+    #[test]
+    fn fields_show_what_a_read_brings_and_send_what_a_write_takes() {
+        let fields = [("기준 일수", "입력", "F1", ""), ("이월 여부", "선택", "F1", ""), ("저장", "버튼", "F1", "AW")];
+        let on = |read: &str, write: &str| areas_on("AR", &[("R", read, "규정 조회", "F1", ""), ("W", write, "규정 저장", "F1", "")], &fields);
+        for (read, write) in [("GET /rules", "PUT /rules"), ("get /rules", "patch /rules")] {
+            assert_eq!(on(read, write), ["기준 일수 ← R data function", "기준 일수 ← W input function", "이월 여부 ← R data function", "이월 여부 ← W input function"]);
+        }
+        // 다른 것을 고치거나 새로 만드는 화면의 칸은 비어 있다
+        for write in ["PUT /holidays", "POST /rules", "post /rules"] {
+            assert_eq!(on("GET /rules", write), ["기준 일수 ← W input function", "이월 여부 ← W input function"], "{write}");
+        }
+    }
+
+    /// 같은 기능은 동작이나 API 어느 쪽의 기능이어도 된다(`areas_on` 의 동작에는 기능이 없다). 동작에만 적은 기능은 사용자 화면(UI-T-050)이 본다
+    #[test]
+    fn the_function_may_be_written_on_the_action_or_the_api() {
+        assert_eq!(areas_on("AR", &[("R", "GET", "공지 조회", "F1", "")], &[("공지", "목록", "F1", ""), ("배너", "표시", "F2", ""), ("머리말", "표시", "", "")]), ["공지 ← R data function"]);
+    }
+
+    /// 결과 글이 '목록'이면 그 API 를 부르지 않는 목록이 하나뿐일 때 그 목록으로 짐작한다. 스스로 부르는 목록은 세지 않는다
+    #[test]
+    fn the_only_list_does_not_count_the_list_that_calls_the_api() {
+        let apis = [("W", "POST", "담기", "F1", "담은 목록에 추가")];
+        assert_eq!(areas_on("", &apis, &[("추천 상품", "목록", "", "AW"), ("장바구니", "목록", "", "")]), ["장바구니 ← W data list"]);
+        assert!(areas_on("", &apis, &[("추천 상품", "목록", "", "AW"), ("장바구니", "목록", "", ""), ("찜", "목록", "", "")]).is_empty());
+        assert!(areas_on("", &apis, &[("담기", "버튼", "", "AW"), ("장바구니", "표시", "", "")]).is_empty());
+    }
+
+    /// 결과 글에서 다른 화면 이야기인 마디만 뺀다. 마디는 마침표·쉼표·쌍반점·줄로 나눈다
+    #[test]
+    fn clauses_about_other_screens_are_left_out() {
+        let here = |result: &str| result_here(&json!({ "result": result }));
+        for away in [
+            "예약 현황판으로 이동",
+            "문서를 새 창으로 표시",
+            "명세를 새 탭에 엶",
+            "환자 화면의 기관 목록에 반영",
+            "환자 화면은 종료 안내로 전환",
+            "환자 화면도 진료 중으로 전환",
+            "종료 안내 화면으로 전환",
+        ] {
+            assert_eq!(here(away), "", "{away}");
+            for end in [".", ",", ";", "\n"] {
+                assert_eq!(here(&format!("저장 완료 표시{end} {away}{end} 이력에 추가")), format!("저장 완료 표시{end} 이력에 추가"), "{away}");
+            }
+        }
+        for kept in [
+            // 이 화면에 보인다고 했으면 앞에 무슨 이름이 있어도 남긴다(리빌드 초안의 결과 글)
+            "경로 이동 이력 조회 결과를 화면에 표시하고 상태를 갱신함",
+            "환자 화면의 알림 조회 결과를 화면에 표시하고 상태를 갱신함",
+            "화면의 목록 갱신",
+            "이 화면의 목록 갱신",
+            "현재 화면의 목록 갱신",
+            "사진을 전체 화면으로 표시",
+            "상세 화면 표시",
+        ] {
+            assert_eq!(here(kept), kept);
+        }
+    }
+
+    /// 다른 화면의 목록이나 옮겨 갈 화면의 이름은 이 화면 요소의 근거가 아니다(결과 글 · 하나뿐인 목록)
+    #[test]
+    fn results_told_about_other_screens_do_not_point_here() {
+        let list = [("소속 의료진 목록", "목록", "", ""), ("저장", "버튼", "", "AW")];
+        assert!(areas_on("", &[("W", "PUT", "기관 정보 수정", "F1", "저장 완료 표시. 환자 화면의 기관 목록에 반영")], &list).is_empty());
+        assert_eq!(areas_on("", &[("W", "PUT", "기관 정보 수정", "F1", "환자 화면에 알림. 목록에 반영")], &list), ["소속 의료진 목록 ← W data list"]);
+        let list = [("의료기관 목록", "목록", "", ""), ("등록", "버튼", "", "AW")];
+        assert!(areas_on("", &[("W", "POST", "기관 등록", "F1", "등록 완료 표시. 의료기관 상세 화면으로 이동")], &list).is_empty());
+        assert_eq!(areas_on("", &[("W", "POST", "기관 등록", "F1", "등록한 의료기관 표시")], &list), ["의료기관 목록 ← W data result"]);
+    }
+
+    /// 결과가 모두 다른 화면·새 창 이야기인 API 는 이 화면에 데이터 영역이 없다(부르는 요소도, 같은 기능의 요소도). 보내는 값은 그대로 짐작한다
+    #[test]
+    fn calls_that_only_lead_elsewhere_have_no_data_area_here() {
+        let elements = [("첨부 파일", "목록", "F1", "AR"), ("파일 설명", "표시", "F1", "")];
+        for away in ["파일을 새 창으로 표시. ", "파일 상세 화면으로 이동"] {
+            assert!(areas_on("AR", &[("R", "GET", "파일 받기", "F1", away)], &elements).is_empty(), "{away}");
+        }
+        for here in ["", "파일 표시", "파일을 새 창으로 표시. 받은 때 표시"] {
+            assert_eq!(areas_on("AR", &[("R", "GET", "파일 받기", "F1", here)], &elements), ["첨부 파일 ← R data caller", "파일 설명 ← R data function"], "{here}");
+        }
+        let elements = [("기관 이름", "입력", "F1", ""), ("기관 등록 안내", "안내", "F1", ""), ("등록", "버튼", "F1", "AW")];
+        assert_eq!(areas_on("", &[("W", "POST", "기관 등록", "F1", "기관 상세 화면으로 이동")], &elements), ["기관 이름 ← W input function"]);
+        // 새 창으로 여는 목록은 스스로 채우는 목록이 아니므로, 화면 진입 조회의 데이터로 짐작한다
+        let apis = [("R", "GET", "진료 조회", "F1", "진료 정보 표시"), ("D", "GET", "파일 받기", "F1", "파일을 새 창으로 표시")];
+        assert_eq!(areas_on("AR", &apis, &[("첨부 파일", "목록", "F1", "AD")]), ["첨부 파일 ← R data function"]);
+        // 같은 API 를 부르는 동작 가운데 하나라도 이 화면에 보이면 데이터 영역이 있다
+        let mut model = data_area_model();
+        model["actions"][7]["result"] = json!("찾은 사용자를 새 창으로 표시");
+        let bindings = screen_bindings(&model, &BTreeMap::new());
+        assert_eq!(areas(binding_of(&bindings, "UI-T-050")), [("UI-T-050-02", "IF-T-08", "ACT-T-09", "data", "function")]);
+    }
+
+    /// 스스로 조회해 채우는 요소는 다른 조회의 데이터로 보지 않는다(같은 기능 · 하나뿐인 목록). 다른 조회의 결과 글이 그 이름을 부르면 잇는다
+    #[test]
+    fn self_loading_elements_are_not_guessed_for_other_reads() {
+        let files = ("올린 파일 목록", "목록", "F1", "AR");
+        let read = ("R", "GET", "파일 목록 조회", "F1", "이름과 크기 표시");
+        assert_eq!(areas_on("AO", &[read, ("O", "GET", "보관함 조회", "F1", "보관함 목록 표시")], &[files]), ["올린 파일 목록 ← R data caller"]);
+        assert_eq!(
+            areas_on("AO", &[read, ("O", "GET", "보관함 조회", "F1", "올린 파일 표시")], &[files]),
+            ["올린 파일 목록 ← O data result", "올린 파일 목록 ← R data caller"]
+        );
+        // 쓰기의 결과는 스스로 채우는 목록에도 보인다
+        let list = ("보관함", "목록", "", "AR");
+        assert_eq!(areas_on("", &[read, ("W", "POST", "보관", "F2", "목록에 추가")], &[list, ("보관", "버튼", "", "AW")]), ["보관함 ← R data caller", "보관함 ← W data list"]);
+        // 제 조회가 이 화면의 데이터가 아니라고 적었으면 스스로 채우는 목록이 아니다
+        let declared = json!([{ "id": "1", "label": "보관함", "type": "목록", "function": "F1", "action": "AR", "data": [] }, { "id": "2", "label": "보관 수", "type": "표시", "function": "F1" }]);
+        assert_eq!(areas_with("", &[read], declared), ["보관 수 ← R data function"]);
+    }
+
+    /// 같은 기능만으로는 짝이 맞을 때만 잇는다(조회 → 보이는 요소, 값을 보내는 쓰기 → 입력·선택).
+    /// 조회 → 선택과 쓰기 → 보이는 요소는 요소 이름의 뜻 있는 낱말이 동작의 이름·때·결과 글이나 API 이름에 들어야 하고,
+    /// 조회 → 입력(찾는 말)은 이름이 겹쳐도 잇지 않으며, 취소·삭제 → 입력·선택은 이름에 취소·삭제가 든 칸만 잇는다
+    #[test]
+    fn same_function_is_not_enough_for_a_loose_pair() {
+        let send = [("보내기", "버튼", "F1", "AW")];
+        let one = |api: (&str, &str, &str, &str, &str), label: &str, kind: &str| {
+            let api = [api];
+            let on_load = if api[0].0 == "R" { "AR" } else { "" };
+            areas_on(on_load, &api, &[&[(label, kind, "F1", "")][..], if api[0].0 == "W" { &send[..] } else { &[] }].concat())
+        };
+        let terms = ("R", "GET", "약관 조회", "F1", "동의 항목 표시");
+        assert_eq!(one(terms, "약관 동의", "선택"), ["약관 동의 ← R data function"]);
+        assert!(one(terms, "가입 경로", "선택").is_empty());
+        assert!(one(terms, "약관 동의", "입력").is_empty());
+        assert_eq!(one(terms, "가입 경로", "표시"), ["가입 경로 ← R data function"]);
+        // 흔한 말(요소의 종류, 조회 API 이름에 거의 다 드는 말)과 한 글자 낱말은 겹쳐도 세지 않는다. 이름 통째는 짧은 낱말로 되어 있어도 센다
+        for common in ["입력", "선택", "조회", "검색", "표시", "결과", "목록", "버튼", "안내", "영역", "정보", "내용", "요약"] {
+            let name = format!("새 약관 {common}");
+            assert!(one(("R", "GET", &name, "F1", ""), &format!("{common} 값"), "선택").is_empty(), "{common}");
+            assert!(one(("R", "GET", &name, "F1", ""), common, "선택").is_empty(), "{common}");
+        }
+        assert!(one(("R", "GET", "새 약관 조회", "F1", ""), "새 값", "선택").is_empty());
+        assert_eq!(one(("R", "GET", "새 값 조회", "F1", ""), "새 값", "선택"), ["새 값 ← R data function"]);
+        // 쓰기 → 보이는 요소
+        let print = ("W", "POST", "문서 출력 요청", "F1", "문서 준비 표시. 상세 화면의 미리 보기 갱신");
+        assert_eq!(one(print, "문서 상태", "표시"), ["문서 상태 ← W data function"]);
+        assert!(one(print, "미리 보기", "표시").is_empty());
+        assert_eq!(one(print, "미리 보기", "입력"), ["미리 보기 ← W input function"]);
+        assert_eq!(one(("W", "PUT", "내 정보 수정", "F1", "바뀐 번호 표시"), "내 정보", "표시"), ["내 정보 ← W data function"]);
+        assert!(one(("W", "PUT", "내 메모 수정", "F1", "바뀐 번호 표시"), "내 정보", "표시").is_empty());
+        // 취소·삭제 → 입력·선택
+        for back in [("W", "POST", "요청 취소", "F1", ""), ("W", "POST", "요청 삭제 처리", "F1", ""), ("W", "DELETE", "요청 거두기", "F1", "")] {
+            assert!(one(back, "요청 금액", "입력").is_empty(), "{back:?}");
+            assert_eq!(one(back, "취소 사유", "선택"), ["취소 사유 ← W input function"], "{back:?}");
+            assert_eq!(one(back, "삭제 사유", "입력"), ["삭제 사유 ← W input function"], "{back:?}");
+        }
+        assert_eq!(one(("W", "POST", "결제 요청", "F1", ""), "진료비", "입력"), ["진료비 ← W input function"]);
+    }
+
+    /// 이름은 API 이름, 동작의 이름, 부르는 때, 결과 글 어디에 들어도 된다. 취소·삭제인지도 API 와 동작 어느 쪽의 이름으로든 안다
+    #[test]
+    fn names_are_looked_up_on_both_the_action_and_the_api() {
+        let linked = |method: &str, api: &str, action: &str, label: &str| {
+            let model = json!({
+                "interfaces": [{ "id": "R", "method": method, "name": api, "path": "/x", "function": "F1" }],
+                "actions": [{ "id": "AR", "label": action, "trigger": "화면 진입, 의료기관 선택", "interface": "R", "result": "지난 이력 표시" }],
+                "screens": [{ "id": "UI", "title": "시험", "onLoad": "AR", "elements": [{ "id": "1", "label": label, "type": "선택", "function": "F1" }] }]
+            });
+            !screen_bindings(&model, &BTreeMap::new())[0].data_elements.is_empty()
+        };
+        for (label, want) in [("조건 선택", true), ("기준 선택", true), ("의료기관 선택", true), ("이력 선택", true), ("시작일·기준 선택", true), ("시작일 선택", false)] {
+            assert_eq!(linked("GET", "예약 조건", "기준 불러오기", label), want, "{label}");
+        }
+        for (api, action, want) in [("예약 취소", "되돌리기", false), ("되돌리기", "예약 취소", false), ("되돌리기", "예약 보내기", true)] {
+            assert_eq!(linked("POST", api, action, "시작일 선택"), want, "{api} · {action}");
+        }
+    }
+
+    /// 부르는 요소가 제 자리에 보이는 조회는 그 요소의 것으로 두고 같은 기능의 다른 요소로 퍼뜨리지 않는다. 화면 진입 때도 부르는 조회는 다른 요소도 채운다
+    #[test]
+    fn a_read_shown_by_its_caller_is_not_spread_by_function() {
+        let read = [("R", "GET", "문서 상태 조회", "F1", "준비되면 [열기] 표시")];
+        let state = ("문서 상태", "표시", "F1", "AR");
+        let preview = ("미리 보기", "표시", "F1", "");
+        assert_eq!(areas_on("", &read, &[preview, state]), ["문서 상태 ← R data caller"]);
+        assert_eq!(areas_on("AR", &read, &[preview, state]), ["미리 보기 ← R data function", "문서 상태 ← R data caller"]);
+        // 단추가 부르는 조회는 그 단추에 보이지 않으니 같은 기능의 요소가 데이터다
+        assert_eq!(areas_on("", &read, &[preview, ("상태 확인", "버튼", "F1", "AR")]), ["미리 보기 ← R data function"]);
+        // 결과 글이 부르는 이름은 그대로 잇는다
+        assert_eq!(areas_on("", &[("R", "GET", "문서 상태 조회", "F1", "미리 보기 표시")], &[preview, state]), ["미리 보기 ← R data result", "문서 상태 ← R data caller"]);
+    }
+
+    /// 기존 코드로 만든 리빌드 초안은 모든 요소가 제 동작을 가진다(화면 진입 조회는 목록, 다른 조회는 카드, 쓰기는 버튼).
+    /// 그래도 화면이 부르는 조회마다 그 조회를 부르는 요소 하나가 데이터 영역으로 나오고, 결과 글에 '목록'이 든 다른 조회가 화면 진입 목록을 가리키지 않는다
+    #[test]
+    fn every_read_on_a_rebuild_draft_has_its_data_area() {
+        use feedev_core::design::analyze;
+        let root = std::env::temp_dir().join(format!("feedev-data-area-draft-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let page = "export default function Page() { return <main>orders</main>; }\n";
+        let routes = "import express from 'express';\nconst router = express.Router();\nrouter.get('/api/orders', listOrders);\nrouter.get('/api/orders/statuses', listStatuses);\nrouter.get('/api/orders/:id', getOrder);\nrouter.get('/api/orders/:id/items', listItems);\nrouter.post('/api/orders', createOrder);\nrouter.delete('/api/orders/:id', removeOrder);\nexport default router;\n";
+        for (rel, body) in [
+            ("package.json", "{\"name\":\"shop\",\"dependencies\":{\"express\":\"^4.19.0\",\"next\":\"^14.2.0\",\"react\":\"^18.3.0\"}}"),
+            ("src/routes/orders.ts", routes),
+            ("app/orders/page.tsx", page),
+            ("app/orders/[id]/page.tsx", page),
+        ] {
+            let file = root.join(rel);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, body).unwrap();
+        }
+        let draft = analyze::synthesize_rebuild_design("주문 관리 리빌드", &analyze::analyze_codebase(&root), &analyze::DocExtractResult::default());
+        fs::remove_dir_all(&root).unwrap();
+        let model: Value = serde_json::from_str(&draft.files.iter().find(|f| f.path == "design/model.json").unwrap().content).unwrap();
+        let reads: HashSet<&str> = list(&model, "interfaces").iter().filter(|i| s(i, "method") == "GET").map(|i| s(i, "id")).collect();
+        let bindings = screen_bindings(&model, &BTreeMap::new());
+        let mut seen = Vec::new();
+        for b in &bindings {
+            for iid in &b.interfaces {
+                let areas: Vec<_> = b.data_elements.iter().filter(|d| d.interface_id == *iid).map(|d| (d.element_type.as_str(), d.role.as_str(), d.basis.as_str())).collect();
+                if reads.contains(iid.as_str()) {
+                    assert!(matches!(areas[..], [("목록" | "카드", "data", "caller")]), "{} {iid}: {areas:?}", b.screen_title);
+                    seen.push(areas[0].0);
+                } else {
+                    assert!(areas.is_empty(), "{} {iid}: {areas:?}", b.screen_title);
+                }
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, ["목록", "카드", "카드", "카드"]);
+    }
+
+    /// 시연 설계(ISOS v0.25)의 데이터 영역 80곳. 짐작 규칙은 이 설계의 모든 화면과 API 를 하나씩 읽어 보며 정했다. 규칙을 고쳐 여기가 달라지면 그 요소의 설명을 읽고 맞는지 본다.
+    /// 한 줄은 화면 · API · 요소 번호 끝자리(구분이 data 가 아니면 붙임):근거
+    #[test]
+    fn data_areas_of_the_isos_example_stay_as_reviewed() {
+        let file = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/isos/versions/v0.25/model.json");
+        let model: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()))).unwrap();
+        let mut got: Vec<String> = Vec::new();
+        for b in screen_bindings(&model, &BTreeMap::new()) {
+            for iid in &b.interfaces {
+                let areas: Vec<String> = b
+                    .data_elements
+                    .iter()
+                    .filter(|d| d.interface_id == *iid)
+                    .map(|d| format!("{}{}:{}", d.element_id.trim_start_matches(&format!("{}-", b.screen_id)), if d.role == "data" { "" } else { "(보냄)" }, d.basis))
+                    .collect();
+                if !areas.is_empty() {
+                    got.push(format!("{} {iid} {}", b.screen_id, areas.join(" ")));
+                }
+            }
+        }
+        let want = "\
+UI-PT-210 IF-BK-01 03:function 05:function 06:function
+UI-PT-220 IF-BK-02 02:function 03:function
+UI-PT-230 IF-BK-03 01:function
+UI-PT-240 IF-BK-04 05:result
+UI-PT-250 IF-BK-05 02:function
+UI-PT-250 IF-BK-06 02:list
+UI-MD-110 IF-BK-07 04:function 06:function
+UI-MD-110 IF-BK-08 02:result 03:caller
+UI-MD-120 IF-BK-09 01:function
+UI-MD-120 IF-BK-10 06:result
+UI-PT-310 IF-VS-01 02:function
+UI-PT-310 IF-VS-03 05:list
+UI-PT-310 IF-VS-02 02(보냄):function
+UI-PT-330 IF-VS-05 02:function
+UI-PT-340 IF-VS-06 02:function
+UI-PT-340 IF-VS-11 07:caller
+UI-PT-340 IF-VS-10 07:function
+UI-PT-340 IF-VS-12 09:caller
+UI-PT-350 IF-VS-05 01:function
+UI-MD-130 IF-VS-14 01:function
+UI-MD-210 IF-VS-14 01:function
+UI-MD-210 IF-VS-08 14:result
+UI-AD-100 IF-AD-01 01:function 02:function
+UI-AD-210 IF-AD-02 03:function
+UI-AD-210 IF-AD-03 03:list
+UI-AD-210 IF-AD-05 03:list
+UI-AD-310 IF-AD-06 02:function
+UI-AD-320 IF-AD-08 01:function 07:function
+UI-AD-320 IF-AD-09 02(보냄):function 04(보냄):function
+UI-AD-330 IF-AD-13 01:function 02:function 05:function
+UI-AD-330 IF-AD-14 01(보냄):function 02(보냄):function 05:function
+UI-AD-410 IF-AD-15 01:function 02:function
+UI-AD-410 IF-AD-16 02:result
+UI-AD-510 IF-AD-17 04:function
+UI-AD-510 IF-AD-18 06:function
+UI-AD-510 IF-AD-20 06:caller
+UI-AD-520 IF-AD-19 02:function
+UI-PT-020 IF-MB-01 02:function
+UI-PT-020 IF-MB-02 02(보냄):function 04(보냄):function
+UI-PT-610 IF-MB-03 01:function
+UI-PT-610 IF-MB-04 01:function
+UI-MD-010 IF-MB-06 07:function
+UI-MD-220 IF-CL-01 01:function 05:function 08:function
+UI-MD-220 IF-CL-02 02(보냄):function
+UI-MD-220 IF-CL-03 05:result
+UI-MD-220 IF-CL-04 08:result
+UI-MD-230 IF-CL-06 01:function 06:function
+UI-MD-230 IF-CL-07 02(보냄):function
+UI-MD-230 IF-CL-08 06:result
+UI-MD-240 IF-CL-10 03:function 04:function
+UI-MD-240 IF-CL-13 03:caller
+UI-MD-250 IF-PY-03 01:function 04:function 06:function
+UI-MD-250 IF-PY-01 02(보냄):function
+UI-MD-310 IF-CL-11 02:caller 03:function
+UI-PT-410 IF-PY-03 01:function 02:function
+UI-PT-420 IF-PY-03 01:function
+UI-PT-510 IF-CL-12 01:function 02:function
+";
+        assert_eq!(got.join("\n"), want.trim_end());
+    }
+
+    /// 회의용 보기·고객에게는 내부 메모를 뺀 원본으로 묶는다(Rv::model 의 거르기). 내부 메모에 적은 것(data 꼴이어도)은 어느 보기에서도
+    /// 데이터 영역을 정하지 않고, 고객에게 가는 화면 연결에 내부 메모의 글이 실리지 않는다
+    #[test]
+    fn customer_view_bindings_carry_nothing_from_internal_notes() {
+        let mut model = data_area_model();
+        model["screens"][1]["elements"][3]["internal"] = json!({ "note": "확정 방식은 발주처 확인 전(SEKRIT-NOTE)", "data": ["ACT-T-02"] });
+        model["screens"][1]["internal"] = json!({ "note": "시연에서는 접수 결과만 흉내 냄(SEKRIT-NOTE)" });
+        let customer = check::strip_legacy_paths(crate::review::strip_internal(model.clone()));
+        let inside = screen_bindings(&model, &BTreeMap::new());
+        let outside = screen_bindings(&customer, &BTreeMap::new());
+        for (a, b) in inside.iter().zip(&outside) {
+            assert_eq!(a.data_elements, b.data_elements, "{}", a.screen_id);
+        }
+        // 내부 메모의 data 는 설계에 적은 데이터 영역이 아니다(안내는 짐작으로도 잇지 않는다)
+        assert!(!binding_of(&inside, "UI-T-020").data_elements.iter().any(|d| d.element_id == "UI-T-020-04"));
+        let sent = serde_json::to_string(&outside).unwrap();
+        assert!(!sent.contains("SEKRIT") && !sent.contains("internal"), "{sent}");
+    }
+
+    /// 화면 연결의 데이터 영역은 dataElements(camelCase)로 나가고, 이 칸이 없는 옛 화면 연결도 읽힌다
+    #[test]
+    fn data_elements_go_out_in_camel_case_and_old_bindings_still_read() {
+        let bindings = screen_bindings(&data_area_model(), &BTreeMap::new());
+        let out = serde_json::to_value(binding_of(&bindings, "UI-T-020")).unwrap();
+        assert_eq!(
+            out["dataElements"][0],
+            json!({ "elementId": "UI-T-020-01", "elementLabel": "증상 메모", "elementType": "입력", "interfaceId": "IF-T-02", "actionId": "ACT-T-02", "role": "input", "basis": "function" })
+        );
+        let old: ScreenBackendBinding = serde_json::from_value(json!({
+            "screenId": "UI-T-020", "screenTitle": "신청 확인", "onLoadAction": "", "onLoadInterface": "", "interfaces": [], "entities": [], "systemActions": [], "elements": []
+        }))
+        .unwrap();
+        assert!(old.data_elements.is_empty());
     }
 }

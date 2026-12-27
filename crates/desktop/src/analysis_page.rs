@@ -584,11 +584,13 @@ pub fn stack_label(it: &StackItem) -> String {
     label
 }
 
-/// 보안 설정에서 읽은 접근 규칙: '/api/** 인증 필요', 'POST /admin/** 역할 필요(ADMIN)'
+/// 보안 설정에서 읽은 접근 규칙: '/api/** 인증 필요', 'POST /admin/** 역할 필요(ADMIN)'.
+/// 정규식 규칙은 메서드 뒤에 '정규식 '을 붙인다('GET 정규식 /api/admin/.* 역할 필요(ADMIN)', 09 보안·권한 설계서와 같은 차례)
 pub fn access_rule_label(r: &AccessRule) -> String {
     let method = if r.method.is_empty() { String::new() } else { format!("{} ", r.method) };
+    let kind = if r.regex { "정규식 " } else { "" };
     let roles = if r.roles.is_empty() { String::new() } else { format!("({})", r.roles.join(", ")) };
-    format!("{method}{} {}{roles}", r.pattern, r.access)
+    format!("{method}{kind}{} {}{roles}", r.pattern, r.access)
 }
 
 /// 접근 규칙의 위치('파일:줄'). 병합에서 같은 상대 경로의 다른 원천 설정으로 가른 규칙이면 몇 번째 분석 대상인지 덧붙인다
@@ -1084,8 +1086,13 @@ fn joined_or(list: &[String], none: &str) -> String {
 }
 
 fn more_line(md: &mut String, total: usize, cap: usize) {
+    more_line_at(md, "", total, cap);
+}
+
+/// 남은 수 줄('… N건 더'). 들여 쓴 목록이면 `indent` 로 목록과 같은 들여쓰기를 맞춘다
+fn more_line_at(md: &mut String, indent: &str, total: usize, cap: usize) {
     if total > cap {
-        md.push_str(&format!("- … {}건 더\n", total - cap));
+        md.push_str(&format!("{indent}- … {}건 더\n", total - cap));
     }
 }
 
@@ -1132,11 +1139,13 @@ pub fn analysis_markdown(rep: &AnalysisReportRecord, source: Option<&AnalysisSou
     md.push_str(&format!("- 인증 신호: {}\n", joined_or(&a.auth_signals, none)));
     if !a.access_rules.is_empty() {
         md.push_str("- 접근 규칙(보안 설정에서 읽음):\n");
-        // 같은 규칙·위치·원천의 줄은 한 번만 적고, 상한은 거른 뒤의 줄로 센다
+        // 같은 규칙·위치·원천의 줄은 한 번만 적고, 상한과 남은 수는 거른 뒤의 줄로 센다(남은 수 줄은 이 목록의 들여쓰기로)
         let mut seen = BTreeSet::new();
-        for row in a.access_rules.iter().map(|r| format!("  - {} — {}\n", access_rule_label(r), access_rule_location(r))).filter(|row| seen.insert(row.clone())).take(CAP) {
-            md.push_str(&row);
+        let rows: Vec<String> = a.access_rules.iter().map(|r| format!("  - {} — {}\n", access_rule_label(r), access_rule_location(r))).filter(|row| seen.insert(row.clone())).collect();
+        for row in rows.iter().take(CAP) {
+            md.push_str(row);
         }
+        more_line_at(&mut md, "  ", rows.len(), CAP);
     }
     md.push_str(&format!("- 외부 연계: {}\n", joined_or(&a.integrations, none)));
     md.push_str(&format!("- 주기·비동기 작업: {}\n", joined_or(&a.background_jobs, none)));
@@ -3375,6 +3384,32 @@ mod tests {
         let roles = AccessRule { roles: vec!["ADMIN".into()], ..rule("", "/api/**", "역할 필요", "A", 3) };
         assert_eq!(access_rule_chips(&[rule("", "/api/**", "인증 필요", "A", 1), rule("POST", "/api/**", "인증 필요", "A", 2), roles]).len(), 3);
         assert!(access_rule_chips(&[]).is_empty());
+        // 정규식 규칙은 메서드 뒤에 '정규식 '을 붙여 같은 글의 경로 패턴 규칙과 가른다(두 파일에 따로 남은 같은 정규식 규칙은 한 번만)
+        let regex = |file: &str, line: usize| AccessRule { regex: true, roles: vec!["ADMIN".into()], ..rule("GET", "/api/admin/.*", "역할 필요", file, line) };
+        let plain = AccessRule { roles: vec!["ADMIN".into()], ..rule("GET", "/api/admin/.*", "역할 필요", "A", 6) };
+        assert_eq!(access_rule_chips(&[regex("A", 4), regex("B", 4), plain]), vec!["GET 정규식 /api/admin/.* 역할 필요(ADMIN)".to_string(), "GET /api/admin/.* 역할 필요(ADMIN)".into()]);
+    }
+
+    /// 정규식 규칙은 분석 화면의 칩과 분석 내보내기 글에서도 09 보안·권한 설계서처럼 메서드 뒤에 '정규식 '을 붙여 보인다(경로 패턴 규칙처럼 보이지 않는다)
+    #[test]
+    fn regex_access_rules_read_the_same_on_chips_export_and_the_security_doc() {
+        let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
+        let rules = vec![
+            AccessRule { pattern: "/api/admin/.*".into(), method: "GET".into(), access: "역할 필요".into(), roles: vec!["ADMIN".into()], file: cfg.into(), line: 4, regex: true, ..Default::default() },
+            AccessRule { pattern: "/api/**".into(), access: "공개".into(), file: cfg.into(), line: 5, ..Default::default() },
+        ];
+        let label = "GET 정규식 /api/admin/.* 역할 필요(ADMIN)";
+        assert_eq!(access_rule_label(&rules[0]), label);
+        assert_eq!(access_rule_chips(&rules), vec![label.to_string(), "/api/** 공개".into()]);
+        let mut rep = report(Vec::new(), 0);
+        rep.as_is.access_rules = rules;
+        rep.as_is.access_rules_ordered = true;
+        let md = analysis_markdown(&rep, None, None);
+        assert!(md.contains(&format!("  - {label} — {cfg}:4\n  - /api/** 공개 — {cfg}:5\n")), "{md}");
+        // 09 보안·권한 설계서의 규칙 줄과 같은 글이다
+        let draft = feedev_core::design::analyze::synthesize_rebuild_design("주문", &rep.as_is, &DocExtractResult::default());
+        let doc09 = draft.files.iter().find(|f| f.path.ends_with("09-보안-권한-설계서.md")).map(|f| f.content.clone()).expect("09 보안·권한 설계서");
+        assert!(doc09.contains(&format!("기존 보안 설정의 경로 규칙: {label}, /api/** 공개")), "{doc09}");
     }
 
     #[test]
@@ -3384,6 +3419,7 @@ mod tests {
         assert_eq!(stack_label(&StackItem { kind: "빌드 도구".into(), name: "Maven".into(), ..Default::default() }), "빌드 도구 Maven");
         assert_eq!(access_rule_label(&AccessRule { pattern: "/api/**".into(), access: "인증 필요".into(), ..Default::default() }), "/api/** 인증 필요");
         assert_eq!(access_rule_label(&AccessRule { pattern: "/admin/**".into(), method: "POST".into(), access: "역할 필요".into(), roles: vec!["ADMIN".into()], ..Default::default() }), "POST /admin/** 역할 필요(ADMIN)");
+        assert_eq!(access_rule_label(&AccessRule { pattern: "/api/reports/\\d{4}".into(), access: "인증 필요".into(), regex: true, ..Default::default() }), "정규식 /api/reports/\\d{4} 인증 필요");
         let f = CodeFinding { kind: "물리 삭제".into(), text: "public void cancel(Long id) { orders.deleteById(id); }".into(), symbol: "cancel".into(), count: 3, file: "src/OrderService.java".into(), line: 40 };
         assert_eq!(finding_label(&f), "[물리 삭제] public void cancel(Long id) { orders.deleteById(id); } — cancel · 3곳");
         assert_eq!(job_label(&ScheduledJob { name: "exportDailyOrders".into(), schedule: "0 0 2 * * *".into(), when: "매일 02:00".into(), ..Default::default() }), "exportDailyOrders — 매일 02:00 (0 0 2 * * *)");
@@ -3432,7 +3468,10 @@ mod tests {
             SkippedGroup { reason: "빌드 산출물·설계 폴더로 보고 뺀 폴더".into(), count: 2, examples: vec!["target".into()], affects_result: false },
         ];
         a.stack = vec![StackItem { kind: "프레임워크".into(), name: "Spring Boot".into(), version: "2.3.12.RELEASE".into(), support: "지원 종료".into(), note: "3 이상으로 올리려면 Java 17".into(), file: "pom.xml".into(), line: 9 }];
-        a.access_rules = vec![AccessRule { pattern: "/api/**".into(), access: "인증 필요".into(), file: "src/SecurityConfig.java".into(), line: 21, ..Default::default() }];
+        a.access_rules = vec![
+            AccessRule { pattern: "/api/admin/.*".into(), method: "DELETE".into(), access: "역할 필요".into(), roles: vec!["ADMIN".into()], file: "src/SecurityConfig.java".into(), line: 20, regex: true, ..Default::default() },
+            AccessRule { pattern: "/api/**".into(), access: "인증 필요".into(), file: "src/SecurityConfig.java".into(), line: 21, ..Default::default() },
+        ];
         a.rule_candidates = vec![CodeFinding { kind: "물리 삭제".into(), text: "orders.deleteById(id)".into(), symbol: "cancel".into(), file: "src/OrderService.java".into(), line: 40, count: 1 }];
         a.scheduled_jobs = vec![ScheduledJob { name: "exportDailyOrders".into(), schedule: "0 0 2 * * *".into(), when: "매일 02:00".into(), file: "src/Jobs.java".into(), line: 7 }];
         a.ops_dependencies = vec![OpsDependency { kind: "메일".into(), name: "메일 발송".into(), detail: "spring.mail.host".into(), file: "src/main/resources/application.properties".into(), line: 4 }];
@@ -3447,6 +3486,7 @@ mod tests {
             "주의: 부분 분석: 1개 파일·폴더를 읽지 못했습니다",
             "프레임워크 Spring Boot 2.3.12.RELEASE · 지원 종료 (3 이상으로 올리려면 Java 17) — pom.xml:9",
             "인증 신호: 감지 못함",
+            "DELETE 정규식 /api/admin/.* 역할 필요(ADMIN) — src/SecurityConfig.java:20",
             "/api/** 인증 필요 — src/SecurityConfig.java:21",
             "시험: 시험 파일 1개 · 시험 0개",
             "먼저 레거시 동작을 고정하는 시험이 필요하다",
@@ -3468,7 +3508,7 @@ mod tests {
     }
 
     /// 병합에서 같은 상대 경로의 두 원천 보안 설정을 가르면 두 원천에 공통인 규칙도 둘 다 남는다. 분석 글은 뒤 원천의 규칙에 몇 번째
-    /// 분석 대상인지 덧붙여 가르고, 같은 규칙·위치·원천의 줄은 한 번만 적는다(앞 200줄 상한도 거른 뒤로 센다). 원천 표시가 없는 분석의 글은 예전과 같다
+    /// 분석 대상인지 덧붙여 가르고, 같은 규칙·위치·원천의 줄은 한 번만 적는다(앞 200줄 상한과 남은 수 줄도 거른 뒤로 센다). 원천 표시가 없는 분석의 글은 예전과 같다
     #[test]
     fn analysis_markdown_tells_apart_merged_sources_of_the_same_security_file() {
         let cfg = "src/main/java/com/acme/config/SecurityConfig.java";
@@ -3511,9 +3551,19 @@ mod tests {
         let before: Vec<String> = plain.access_rules.iter().map(|r| format!("  - {} — {}", access_rule_label(r), location_label(&r.file, Some(r.line)))).collect();
         assert_eq!(rule_lines(&plain), before);
         assert_eq!(rule_lines(&feedev_core::design::analyze::merge_as_is_reports(vec![plain.clone(), plain.clone()])), before, "같은 원천을 두 번 합쳐도 같다");
-        // 앞 200줄만 적는 상한은 겹침을 거른 뒤의 줄로 센다
-        let many = part((1..=250).flat_map(|k| [rule(&format!("/p{k}/**"), "인증 필요", k), rule(&format!("/p{k}/**"), "인증 필요", k)]).collect());
-        assert_eq!(rule_lines(&many), (1..=200).map(|k| format!("  - /p{k}/** 인증 필요 — {cfg}:{k}")).collect::<Vec<_>>());
+        // 앞 200줄만 적는 상한은 겹침을 거른 뒤의 줄로 세고, 남은 수는 목록과 같은 들여쓰기의 '… N건 더' 줄로 적는다(500건을 넣어도 겹침을 거른 250줄에서 센다)
+        let rows = |n: usize| -> AsIsReport { part((1..=n).flat_map(|k| [rule(&format!("/p{k}/**"), "인증 필요", k), rule(&format!("/p{k}/**"), "인증 필요", k)]).collect()) };
+        let first = |n: usize| -> Vec<String> { (1..=n).map(|k| format!("  - /p{k}/** 인증 필요 — {cfg}:{k}")).collect() };
+        let many = rows(250);
+        assert_eq!(rule_lines(&many), [first(200), vec!["  - … 50건 더".to_string()]].concat());
+        let mut rep = report(Vec::new(), 0);
+        rep.as_is = many.clone();
+        let md = analysis_markdown(&rep, None, None);
+        assert!(md.contains(&format!("  - /p200/** 인증 필요 — {cfg}:200\n  - … 50건 더\n- 외부 연계:")), "남은 수 줄은 목록 끝에 같은 들여쓰기로 온다:\n{md}");
+        assert_eq!(rule_lines(&rows(201)), [first(200), vec!["  - … 1건 더".to_string()]].concat());
+        // 겹침을 거른 뒤 200줄 이하면 남은 수 줄이 없다
+        assert_eq!(rule_lines(&rows(200)), first(200));
+        assert!(!rule_lines(&rows(3)).iter().any(|l| l.contains("건 더")));
     }
 
     #[test]

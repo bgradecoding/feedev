@@ -1,6 +1,8 @@
 // 매트릭스 백엔드 · API X-Ray 인스펙터 모듈.
 // 화면 위 요소([data-rid])와 백엔드 API(IF-*), 입출력 계약(contract), DB 엔티티(ENT-*), 실시간 로컬 서버 호출을 하나로 잇는다.
 
+import { belowRoom, callerNames, explainPlace, pathForms, pickState, placePill, placePills, placeTag } from './xray-layout.js';
+
 const GLYPHS = '01アイウエオカキクケコサシスセソタチツテトGETPOST200SQLAPI{}[]';
 
 // 데스크톱 앱(core::review::API_COMMENT_PRESETS)과 같아야 한다(시험이 맞춰 본다). 회의에서 합의한 것처럼 보이지 않게 '합의'는 쓰지 않는다
@@ -68,7 +70,7 @@ const today = () => {
 };
 
 export function createBackendController(ctx) {
-  const { $, h, icon, api, S, toast, guard, isOpen, comments, countFor, frameDoc, findVisible, currentState, setState, setTarget, focusTarget, playAction, reloadModelAndRender, selectVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
+  const { $, h, icon, api, S, toast, guard, isOpen, comments, countFor, frameDoc, currentState, setState, go, setTarget, focusTarget, playAction, reloadModelAndRender, selectPickedVersion, confirmBox, EMBED, tell, emptyNotice, retryOpen } = ctx;
 
   const B = {
     bundle: null,
@@ -85,7 +87,22 @@ export function createBackendController(ctx) {
     query: '',
     expanded: false,
     selectedIf: null,
+    // 마우스를 올린 카드나 키보드 초점이 간 카드의 API. 마우스 자리와 초점에서 다시 찾는다(syncHover)
     hoverIf: null,
+    // 인스펙터 위의 마지막 마우스 자리({ x, y }). 카드를 새로 그려 mouseleave 가 오지 않아도 마우스 아래 카드를 다시 찾는다. 인스펙터를 떠나면 null
+    pointer: null,
+    // 마지막으로 카드를 가리킨 길('pointer' | 'focus'). 마우스와 키보드 초점이 다른 카드에 있으면 나중에 움직인 쪽을 따른다
+    hoverVia: '',
+    // 앞서 그린 강조 API 와 마우스·초점 여부. 바뀔 때만 상자·가림막이 나타나는 움직임을 준다(스크롤로 다시 그릴 때는 움직이지 않게)
+    lastActiveIf: null,
+    lastHovering: false,
+    // 키보드로 옮긴 초점인지(초점이 갈 때 정한다), 인스펙터를 다시 그리는 중인지
+    focusByKey: false,
+    redrawing: false,
+    // 꼬리표·꼬리 단추를 둔 쪽(같은 API·크기에서는 그대로 둔다), 설명 줄이 차지할 높이({ key, screen, place, h }), 앞서 fit 에 준 기기 아래 자리
+    xraySides: { key: '', of: new Map() },
+    explainRoom: { key: '', of: '', screen: null, place: '', h: 0 },
+    roomUsed: 0,
     tab: 'payload', // 'payload' | 'runner' | 'entities' | 'amend'
     scenario: 'ok', // 'ok' | 'empty' | '400' | '401' | '403' | '500'
     // 실행기 상태
@@ -426,108 +443,787 @@ export function createBackendController(ctx) {
     return true;
   };
 
+  // ---- 2-1. 강조한 API 의 호출·데이터·보내는 값 영역 ------------------------------------
+  // 강조할 API 는 마우스를 올린 카드나 키보드 초점이 간 카드의 API(B.hoverIf), 없으면 고른 API(B.selectedIf)다.
+  // 호출 영역은 그 API 를 부르는 요소(화면 진입 API 면 시연 화면 테두리와 기기 아래 '화면 진입' 단추)이고, 데이터 영역은 서버가 화면 연결에
+  // 넣어 준 dataElements(설계에 적은 data, 없으면 스스로 조회하는 요소와 기능·결과 글) 가운데 그 API 의 것이다. 부르는 요소가 곧 데이터가 보이는
+  // 곳이면(새로고침하는 목록) 상자를 하나만 그리고 두 꼬리표를 함께 단다.
+  // 마우스·초점이 있는 동안에는 강조 영역에 구멍을 낸 가림막으로 나머지를 살짝 어둡게 하고, 다른 API 는 꼬리 단추 없이 흐린 상자만 남긴다.
+  // 고른 API 만 있으면 가림막 없이 상자만 두고(시연 화면을 계속 쓸 수 있게), 다른 API 의 꼬리 단추는 강조한 것을 가리지 않는 것만 둔다.
+  // 무엇을 강조했는지는 설명 줄이 글로 적는다(둘 곳은 xray-layout.js explainPlace)
+  const AREA_TAG = { call: '호출', data: '데이터', input: '보내는 값' };
+  const css = (el) => el.ownerDocument.defaultView.getComputedStyle(el);
+
+  // 그 점에서 el 을 가리는 요소(배경이 비치지 않는 것). 맨 위에 el 이나 el 의 안팎 요소가 있으면 null. 대화 상자 뒤의 반투명 막은 가리는 것으로 치지 않는다
+  const coverAt = (el, x, y) => {
+    let found = null;
+    for (let hit = el.ownerDocument.elementFromPoint(x, y); hit && !el.contains(hit) && !hit.contains(el); hit = hit.parentElement) {
+      const s = css(hit);
+      const alpha = (/^rgba\(.*,\s*([\d.]+)\)$/.exec(s.backgroundColor) ?? /\/\s*([\d.]+)\)$/.exec(s.backgroundColor))?.[1];
+      if (s.backgroundImage !== 'none' || Number(alpha ?? 1) > 0.6 || /^(IMG|VIDEO|CANVAS|IFRAME)$/.test(hit.tagName)) found = hit;
+    }
+    return found;
+  };
+
+  // 요소에서 지금 시연 화면에 보이는 부분(iframe 좌표). 스크롤 칸 밖으로 나간 부분과 붙박이 단추·머리띠에 가린 부분은 뺀다.
+  // 남는 것이 없으면 어느 쪽으로 굴리면 보이는지(above·below·side), 굴려도 보이지 않으면 hidden
+  const seenPart = (el, viewW, viewH) => {
+    const root = el.ownerDocument.documentElement;
+    const full = el.getBoundingClientRect();
+    const box = { l: full.left, t: full.top, r: full.right, b: full.bottom };
+    const minW = Math.min(6, full.width);
+    const minH = Math.min(6, full.height);
+    const gone = () => box.r - box.l < minW || box.b - box.t < minH;
+    const clip = (c) => {
+      box.l = Math.max(box.l, c.l);
+      box.t = Math.max(box.t, c.t);
+      box.r = Math.min(box.r, c.r);
+      box.b = Math.min(box.b, c.b);
+      return gone();
+    };
+    const away = (c, node) => {
+      const tall = node.scrollHeight > node.clientHeight + 1;
+      if (tall && full.bottom - minH < c.t) return 'above';
+      if (tall && full.top + minH > c.b) return 'below';
+      return node.scrollWidth > node.clientWidth + 1 && (full.right - minW < c.l || full.left + minW > c.r) ? 'side' : 'hidden';
+    };
+    const view = { l: 0, t: 0, r: viewW, b: viewH };
+    let room = view;
+    let roller = root;
+    let pos = css(el).position;
+    for (let p = el.parentElement; p && p !== el.ownerDocument.body && p !== root; p = p.parentElement) {
+      const s = css(p);
+      // 떠 있는 요소(absolute·fixed)는 그 기준이 되는 조상부터 자른다
+      if ((pos === 'fixed' && s.transform === 'none') || (pos === 'absolute' && s.position === 'static' && s.transform === 'none')) continue;
+      if (s.overflowX !== 'visible' || s.overflowY !== 'visible') {
+        const r = p.getBoundingClientRect();
+        const c = { l: r.left + p.clientLeft, t: r.top + p.clientTop };
+        c.r = c.l + p.clientWidth;
+        c.b = c.t + p.clientHeight;
+        const rolls = /auto|scroll/.test(`${s.overflowX} ${s.overflowY}`);
+        if (clip(c)) return { where: rolls ? away(c, p) : 'hidden' };
+        if (rolls && roller === root && p.scrollHeight > p.clientHeight + 1) [room, roller] = [c, p];
+      }
+      pos = s.position;
+    }
+    if (clip(view)) return { where: away(view, root) };
+    // 위에 겹쳐 붙은 것: 옆으로 다 덮고 위나 아래 끝에 붙어 있으면 그만큼 잘라 내고, 다 가렸으면 보이지 않는 것으로 친다
+    const covers = [[0.5, 0.5], [0.08, 0.08], [0.92, 0.08], [0.08, 0.92], [0.92, 0.92]].map(([fx, fy]) => coverAt(el, box.l + (box.r - box.l) * fx, box.t + (box.b - box.t) * fy));
+    if (covers.some(Boolean)) {
+      let bar = null;
+      for (const c of new Set(covers.filter(Boolean))) {
+        const q = c.getBoundingClientRect();
+        if (q.left > box.l + 2 || q.right < box.r - 2) continue;
+        if (q.top <= box.t + 2) box.t = Math.max(box.t, q.bottom);
+        else if (q.bottom >= box.b - 2) box.b = Math.min(box.b, q.top);
+        else continue;
+        bar = q;
+      }
+      if (bar && gone()) {
+        const strip = bar.height < (room.b - room.t) * 0.6;
+        if (strip && bar.bottom >= room.b - 2 && roller.scrollTop + roller.clientHeight < roller.scrollHeight - 1) return { where: 'below' };
+        if (strip && bar.top <= room.t + 2 && roller.scrollTop > 0) return { where: 'above' };
+        return { where: 'hidden' };
+      }
+      if (!bar && covers.every(Boolean)) return { where: 'hidden' };
+    }
+    // rolls: 시연 화면을 굴리면 나갈 수 있는 자리(설명 줄에 덧말이 붙을 수 있다)
+    return { where: 'in', x: Math.round(box.l), y: Math.round(box.t), w: Math.round(box.r - box.l), h: Math.round(box.b - box.t), rolls: roller.scrollHeight > roller.clientHeight + 1 };
+  };
+
+  const copiesOf = (rid) => [...(frameDoc()?.querySelectorAll(`[data-rid="${CSS.escape(rid)}"]`) ?? [])];
+  // 지금 상태에서 그려진 사본인지(가려졌거나 스크롤 밖이어도 그려진 것이다)
+  const isDrawn = (el) => {
+    const r = el.getClientRects().length ? el.getBoundingClientRect() : null;
+    return Boolean(r) && r.width >= 4 && r.height >= 4 && css(el).visibility === 'visible';
+  };
+
+  // 요소가 어느 상태에서 실제로 보였는지. 스크립트가 상태마다 다르게 채우는 칸(진료실의 채팅·파일)은 지금 문서만 보고는 알 수 없어, 상태를 옮겨 다니며 본 것을 적어 둔다.
+  // seen·missed 는 지금 문서에서 마지막으로 보았을 때 보인 상태와 보이지 않은 상태(다시 안내하지 않는다), was 는 앞서 연 문서에서 보인 상태다
+  const sights = new Map();
+  let arrived = { key: '', at: 0 };
+  const sightOf = (rid) => {
+    const key = [S.versionId, S.view, S.screenId, S.width, rid].join('|');
+    if (!sights.has(key)) sights.set(key, { seen: new Set(), missed: new Set(), was: new Set() });
+    return sights.get(key);
+  };
+  const noteSights = () => {
+    const cur = currentState();
+    if (!cur || frameDoc()?.body?.dataset.screen !== S.screenId) return;
+    const key = [S.versionId, S.screenId, S.width, cur].join('|');
+    const now = performance.now();
+    if (arrived.key !== key) arrived = { key, at: now };
+    // 상태나 폭을 바꾼 직후에는 아직 그리는 중일 수 있다
+    if (now - arrived.at < 600) return;
+    for (const el of S.ix?.screens.get(S.screenId)?.elements ?? []) {
+      const s = sightOf(el.id);
+      const drawn = copiesOf(el.id).some(isDrawn);
+      s[drawn ? 'seen' : 'missed'].add(cur);
+      s[drawn ? 'missed' : 'seen'].delete(cur);
+    }
+  };
+  const forgetSights = () => {
+    arrived = { key: '', at: 0 };
+    for (const s of sights.values()) {
+      for (const id of s.seen) s.was.add(id);
+      s.seen.clear();
+      s.missed.clear();
+    }
+  };
+
+  // 시연 화면의 상태 이름(원본 screens[].states 의 label)
+  const stateLabel = (id) => S.ix?.screens.get(S.screenId)?.states?.find((st) => st.id === id)?.label || id;
+
+  // 그 상태 구역이 나오기만 하면 보일 사본인지(구역 안에서 탭·옆 칸·접힌 묶음이 따로 감추지 않았는지)
+  const opensWith = (el, section) => {
+    for (let p = el; p && p !== section; p = p.parentElement) {
+      const s = css(p);
+      if (s.display === 'none' || s.visibility !== 'visible') return false;
+      if (p !== el && p.tagName === 'DETAILS' && !p.open && !p.querySelector(':scope > summary')?.contains(el)) return false;
+    }
+    return true;
+  };
+  // 안에 든 것이 없는 칸(동작을 한 뒤에 스크립트가 채운다). 상태만 바꿔서는 보이지 않는다
+  const isBlank = (el) => !el.childElementCount && !el.textContent.trim() && !/^(input|textarea|select|button|img|video|audio|canvas|iframe|svg|hr|progress|meter)$/i.test(el.tagName);
+  const stateFor = (rid, copies) => {
+    const cur = currentState();
+    const shown = new Set();
+    const buried = new Set();
+    for (const el of copies) {
+      const section = el.closest('.state[data-state]');
+      if (section && section.dataset.state !== cur) (opensWith(el, section) && !isBlank(el) ? shown : buried).add(section.dataset.state);
+    }
+    const { seen, was, missed } = sightOf(rid);
+    const order = (S.ix?.screens.get(S.screenId)?.states ?? []).map((st) => st.id).filter((id) => id !== cur);
+    return pickState({ order, shown, buried, seen: new Set([...was, ...seen]), missed, absent: !copies.length, label: S.ix?.elements.get(rid)?.label ?? '', nameOf: stateLabel });
+  };
+
+  // 요소 하나가 지금 시연 화면 어디에 있는지. 같은 번호가 여러 곳이면(목록의 줄마다) 시연 화면 안에 보이는 첫 자리.
+  // in: 보이는 부분의 상자(iframe 좌표) · above/below/side: 굴리면 보임 · state: 다른 상태에서 보임(그 상태 번호, sure 가 거짓이면 짐작) · hidden: 지금은 보이지 않음
+  const locateElement = (rid, viewW, viewH) => {
+    if (!rid) return { where: 'hidden' };
+    const copies = copiesOf(rid);
+    let off = null;
+    for (const el of copies) {
+      if (!isDrawn(el)) continue;
+      const at = seenPart(el, viewW, viewH);
+      if (at.where === 'in') return at;
+      if (at.where !== 'hidden') off ??= at;
+    }
+    if (off) return off;
+    const other = stateFor(rid, copies);
+    return other ? { where: 'state', ...other } : { where: 'hidden' };
+  };
+
+  // 데이터 영역의 근거(설계 작업자의 툴팁): 설계에 적음 · 스스로 조회함 · 같은 기능 · 동작 결과 글 · 화면의 목록 하나
+  const basisNote = (d) => {
+    if (d.basis === 'explicit') return `설계에 적음(${d.actionId})`;
+    if (d.basis === 'caller') return `이 요소가 스스로 조회함(${d.actionId})`;
+    if (d.basis === 'function') return `같은 기능 ${S.ix?.elements.get(d.elementId)?.function ?? ''}`.trim();
+    if (d.basis === 'result') return `동작 결과 글(${d.actionId})`;
+    if (d.basis === 'list') return `화면의 목록 하나(${d.actionId})`;
+    return d.basis;
+  };
+  // 설계에 적었거나 스스로 조회하는 요소는 짐작이 아니다
+  const isGuess = (d) => !['explicit', 'caller'].includes(d.basis);
+
+  // 지금 보이지 않는 영역의 덧말. 고른 API(눌러서 고정)면 상태 이름을 단추로 두어 누르면 그 상태로 바꾼다
+  const whereNote = (at, pinned) => {
+    const say = (...text) => [' ', h('span', { class: 'xr-where' }, '(', ...text, ')')];
+    if (at.where === 'state') {
+      const label = stateLabel(at.state);
+      const name = pinned
+        ? h('button', { type: 'button', class: 'xray-go', 'data-state': at.state, 'data-fk': `xray-state-${at.state}`, title: `${label} 상태로 바꾸기`, onclick: (ev) => (ev.stopPropagation(), setState(at.state)) }, label)
+        : label;
+      return say(name, at.sure ? ' 상태에서 보임' : ' 상태에서 보일 수 있음');
+    }
+    if (at.where === 'above') return say('위로 스크롤하면 보임');
+    if (at.where === 'below') return say('아래로 스크롤하면 보임');
+    if (at.where === 'side') return say('옆으로 스크롤하면 보임');
+    if (at.where === 'hidden') return say('지금은 보이지 않음');
+    return [];
+  };
+
+  // 강조한 API 의 사실: 이 화면에서 부르는지, 부르는 요소·데이터·보내는 값 영역(지금 자리까지), 이 화면에서 부르지 않으면 부르는 화면
+  const factsOf = (iid, sb, viewW, viewH) => {
+    const at = (list) => list.map((e) => ({ ...e, at: locateElement(e.elementId, viewW, viewH) }));
+    const calledHere = (sb.interfaces ?? []).includes(iid);
+    const calls = at((sb.elements ?? []).filter((e) => e.interfaceId === iid));
+    const areas = at((sb.dataElements ?? []).filter((d) => d.interfaceId === iid)).map((d) => ({ ...d, byCaller: calls.some((c) => c.elementId === d.elementId) }));
+    const callers = calledHere
+      ? []
+      : callerNames(
+          (B.bundle?.screenBindings ?? [])
+            .filter((b) => b.screenId !== S.screenId && (b.interfaces ?? []).includes(iid))
+            .map((b) => {
+              const sc = S.ix.screens.get(b.screenId);
+              return { id: b.screenId, title: b.screenTitle || sc?.title || b.screenId, app: (S.model?.apps ?? []).find((a) => a.id === sc?.app)?.label ?? '' };
+            }),
+          S.ix.screens.get(S.screenId)?.title ?? '',
+        );
+    return { itf: S.ix.interfaces.get(iid), sb, calledHere, onLoadHere: sb.onLoadInterface === iid, calls, areas, callers };
+  };
+
+  // 설명 줄: 'GET /institutions · 호출: 화면 진입 · 데이터: 기관 목록, 기관 이미지'. 툴팁은 고객에게는 보이는 글 그대로,
+  // 설계 작업자에게는 요소 번호와 짐작 근거까지 적는다. 지금 강조한 API 의 카드 단추가 aria-describedby 로 이 줄을 가리킨다
+  const explainLine = ({ itf, sb, calledHere, onLoadHere, calls, areas, callers }, { pinned, tool, enter = '', id = 'xray-explain' }) => {
+    const head = `${String(itf.method ?? '').toUpperCase()} ${itf.path}`;
+    const tips = [tool ? `${head} (${itf.id})` : head];
+    const parts = [h('span', { class: 'xr-api' }, head)];
+    const notes = [];
+    // 가름점은 앞 낱말에 붙이고(줄 첫머리에 오지 않게), 색 견본과 이름표('호출:')는 한 덩어리로 둔다
+    const SEP = '\u00a0· ';
+    const key = (role, text) => h('span', { class: 'xr-key' }, h('span', { class: `xr-sw is-${role}`, 'aria-hidden': 'true' }), text);
+    const names = (entries) =>
+      entries.flatMap((e, i) => [i ? ', ' : '', h('span', { class: 'xr-name', title: tool ? e.tip : null }, e.text, ...whereNote(e.at, pinned))]);
+    if (!calledHere) {
+      parts.push(SEP, h('span', { class: 'xr-miss' }, '이 화면에서는 부르지 않습니다'));
+      tips.push('이 화면에서는 부르지 않습니다');
+      if (callers.length) {
+        const shown = callers.slice(0, 3);
+        const more = callers.length > shown.length ? ` 외 ${callers.length - shown.length}곳` : '';
+        parts.push(
+          SEP,
+          '부르는 화면: ',
+          ...shown.flatMap((c, i) => [
+            i ? ', ' : '',
+            pinned
+              ? h('button', { type: 'button', class: 'xray-go', 'data-screen': c.id, 'data-fk': `xray-screen-${c.id}`, title: `${tool ? `${c.id} ` : ''}${c.name} 화면으로 가기`, onclick: (ev) => (ev.stopPropagation(), go(c.id)) }, c.name)
+              : h('span', { class: 'xr-name', title: tool ? c.id : null }, c.name),
+          ]),
+          more,
+        );
+        tips.push(`부르는 화면: ${callers.map((c) => (tool ? `${c.id} ${c.name}` : c.name)).join(', ')}`);
+      } else {
+        parts.push(SEP, '어느 화면에서도 부르지 않습니다');
+        tips.push('어느 화면에서도 부르지 않습니다');
+      }
+    } else {
+      // 호출 시점: 화면 진입 동작과 부르는 요소의 동작 trigger(같은 글은 하나로). 부르는 요소가 지금 보이지 않으면 어디서 보이는지 덧붙인다
+      const triggers = [];
+      if (onLoadHere) {
+        const act = S.ix?.actions.get(sb.onLoadAction);
+        triggers.push({ text: String(act?.trigger ?? '').trim() || '화면 진입', at: { where: 'in' }, tip: `화면 진입 → ${sb.onLoadAction}` });
+      }
+      for (const c of calls) {
+        const act = S.ix?.actions.get(c.actionId);
+        const text = String(act?.trigger ?? '').trim() || `[${c.elementLabel}] 누름`;
+        const same = triggers.find((t) => t.text === text);
+        if (same) {
+          if (same.at.where !== 'in' && c.at.where === 'in') same.at = c.at;
+          continue;
+        }
+        triggers.push({ text, at: c.at, tip: `${c.elementId} ${c.elementLabel} → ${c.actionId}` });
+      }
+      if (triggers.length) {
+        parts.push(SEP, key('call', '호출: '), ...names(triggers));
+        tips.push(`호출: ${triggers.map((t) => (tool ? `${t.text}(${t.tip})` : t.text)).join(', ')}`);
+      }
+      const nameOf = (d) => `${d.elementLabel}${d.byCaller ? '(부르는 곳)' : ''}`;
+      const entry = (d) => ({ text: nameOf(d), at: d.at, tip: `${d.elementId} · ${basisNote(d)}` });
+      const data = areas.filter((d) => d.role !== 'input');
+      const inputs = areas.filter((d) => d.role === 'input');
+      if (data.length) parts.push(SEP, key('data', '데이터: '), ...names(data.map(entry)));
+      if (inputs.length) parts.push(SEP, key('input', '보내는 값: '), ...names(inputs.map(entry)));
+      for (const d of areas) {
+        const what = d.role === 'input' ? '보내는 값' : '데이터';
+        tips.push(tool ? `${what}: ${d.elementId} ${nameOf(d)} · ${basisNote(d)}` : `${what}: ${nameOf(d)}`);
+      }
+      if (!data.length) notes.push('데이터를 보여 주는 영역을 설계에서 찾지 못했습니다');
+      if (areas.some(isGuess)) notes.push('점선은 설계의 기능·결과 글로 짐작한 영역입니다');
+    }
+    tips.push(...notes);
+    return h(
+      'div',
+      { id, class: `xray-explain${pinned ? ' is-pinned' : ''}${enter}`, title: tips.join('\n') },
+      h('div', { class: 'xr-line' }, ...parts),
+      notes.length ? h('div', { class: 'xr-note' }, notes.join(SEP)) : null,
+    );
+  };
+
+  // 강조 영역에 구멍을 낸 가림막(iframe 좌표). 겹친 상자(목록 안의 이미지)도 구멍이 메워지지 않게 마스크로 뚫는다
+  const scrimOf = (holes, viewW, viewH, enter) => {
+    const NS = 'http://www.w3.org/2000/svg';
+    const el = (tag, attrs) => {
+      const node = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+      return node;
+    };
+    const svg = el('svg', { class: `xray-scrim${enter}`, width: viewW, height: viewH, viewBox: `0 0 ${viewW} ${viewH}`, 'aria-hidden': 'true', focusable: 'false' });
+    const defs = el('defs', {});
+    const mask = el('mask', { id: 'xray-scrim-mask', maskUnits: 'userSpaceOnUse', x: 0, y: 0, width: viewW, height: viewH });
+    mask.append(el('rect', { x: 0, y: 0, width: viewW, height: viewH, fill: '#fff' }));
+    for (const b of holes) mask.append(el('rect', { x: b.x - 4, y: b.y - 4, width: b.w + 8, height: b.h + 8, rx: 7, fill: '#000' }));
+    defs.append(mask);
+    svg.append(defs, el('rect', { x: 0, y: 0, width: viewW, height: viewH, fill: 'rgba(1, 9, 5, 0.55)', mask: 'url(#xray-scrim-mask)' }));
+    return svg;
+  };
+
+  // 글 폭(px). 꼬리 단추·꼬리표를 그리기 전에 자리를 정하려고 미리 잰다
+  const inkWidth = (() => {
+    const kept = new Map();
+    let pen = null;
+    return (text, font) => {
+      const key = `${font}|${text}`;
+      if (!kept.has(key)) {
+        pen ??= document.createElement('canvas').getContext('2d');
+        pen.font = font;
+        if (kept.size > 800) kept.clear();
+        kept.set(key, pen.measureText(text).width);
+      }
+      return kept.get(key);
+    };
+  })();
+  const FONTS = {};
+  const textWidth = (text, size, family) => {
+    FONTS[family] ??= getComputedStyle(document.documentElement).getPropertyValue(family).trim() || 'sans-serif';
+    return inkWidth(text, `800 ${size}px ${FONTS[family]}`);
+  };
+  // 시연 화면에 보이는 글의 자리(iframe 좌표). 꼬리표가 제목이나 값을 덮지 않는 자리를 고르는 데만 쓴다
+  const demoTexts = (viewW, viewH) => {
+    const doc = frameDoc();
+    const out = [];
+    const walker = doc.createTreeWalker(doc.body, 4 /* SHOW_TEXT */);
+    const range = doc.createRange();
+    for (let n = walker.nextNode(), i = 0; n && i < 2500; n = walker.nextNode(), i++) {
+      if (!n.nodeValue.trim()) continue;
+      range.selectNodeContents(n);
+      for (const r of range.getClientRects()) {
+        if (r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < viewH && r.right > 0 && r.left < viewW) out.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+      }
+    }
+    // 입력 칸에 적힌 값과 안내 글은 글 마디가 아니다. 칸과 함께 그 글의 자리도 글 폭으로 어림해 센다(칸의 빈 쪽을 덮는 편이 낫다)
+    for (const el of doc.querySelectorAll('input, select, textarea')) {
+      const r = el.getClientRects().length ? el.getBoundingClientRect() : null;
+      if (!r || r.bottom <= 0 || r.top >= viewH) continue;
+      out.push({ x: r.left, y: r.top, w: r.width, h: r.height });
+      const text = el.tagName === 'SELECT' ? el.selectedOptions[0]?.textContent.trim() : /^(checkbox|radio|range|color|file)$/.test(el.type) ? '' : el.value || el.placeholder;
+      if (!text) continue;
+      const s = css(el);
+      const x = r.left + parseFloat(s.borderLeftWidth) + parseFloat(s.paddingLeft);
+      const h = Math.min(r.height, parseFloat(s.fontSize) * 1.4);
+      const y = el.tagName === 'TEXTAREA' ? r.top + parseFloat(s.paddingTop) : r.top + (r.height - h) / 2;
+      out.push({ x, y, w: Math.max(4, Math.min(inkWidth(text, `${s.fontWeight} ${s.fontSize} ${s.fontFamily}`), r.right - x)), h });
+    }
+    return out;
+  };
+
+  // 설명 줄이 지금 말하는 API 의 카드만 그 줄을 가리킨다(다른 카드를 읽을 때 엉뚱한 설명을 읽지 않게)
+  const describeCard = (iid) => {
+    const host = $('backend-inspector');
+    const mine = iid ? host?.querySelector(`.bx-api-card[data-if="${CSS.escape(iid)}"] .bx-api-pick`) : null;
+    for (const b of host?.querySelectorAll('.bx-api-pick[aria-describedby]') ?? []) if (b !== mine) b.removeAttribute('aria-describedby');
+    if (mine && !mine.hasAttribute('aria-describedby')) mine.setAttribute('aria-describedby', 'xray-explain');
+  };
+
+  // 다시 그려 사라지는 단추(상태·화면 이름, 꼬리 단추)에 초점이 있었으면 기억했다가, 그린 뒤 같은 단추로 돌려준다. 없어졌으면 같은 종류의 단추나
+  // 지금 API 의 카드로 준다(키보드로 누른 뒤 초점이 문서 처음으로 튀지 않게). 그사이 사람이 다른 곳에 초점을 두었으면 그대로 둔다
+  let heldFocus = null;
+  const holdFocus = () => {
+    const el = document.activeElement;
+    if (el && ($('xray-layer').contains(el) || explainSlot.contains(el))) heldFocus = { fk: el.dataset.fk ?? '', kind: el.dataset.state ? 'state' : el.dataset.screen ? 'screen' : '', until: performance.now() + 5000 };
+  };
+  const giveFocus = (iid) => {
+    if (!heldFocus) return;
+    const { fk, kind, until } = heldFocus;
+    const free = !document.activeElement || document.activeElement === document.body;
+    const all = [...$('xray-layer').querySelectorAll('button'), ...explainSlot.querySelectorAll('button')];
+    const next = free
+      ? all.find((b) => fk && b.dataset.fk === fk) ??
+        (kind ? all.find((b) => b.dataset[kind]) ?? $('backend-inspector')?.querySelector(`.bx-api-card[data-if="${CSS.escape(iid ?? '')}"] .bx-api-pick`) : null)
+      : null;
+    // 시연 화면을 새로 여는 사이에는 돌려줄 곳이 아직 없다. 다음에 그릴 때 다시 본다
+    if (!free || next || !kind || performance.now() > until) heldFocus = null;
+    next?.focus({ preventScroll: true });
+  };
+
+  // 무대가 좁을 때 설명 줄을 두는 자리(API 카드 목록 바로 아래). 인스펙터를 다시 그려도 같은 마디를 다시 끼운다(place)
+  const explainSlot = h('div', { class: 'bx-explain', hidden: true });
+  // 설명 줄을 넣거나 비운다. 보기·버전을 바꿔 시연 화면이나 번들을 다시 받는 사이(waiting)에는 글만 비우고 자리는 그대로 둔다. 자리가 사라졌다 생기면
+  // 그사이 다시 그린 아래 본문의 읽던 자리(restoreView)가 그 높이만큼 당겨진다
+  const fillSlot = (line, waiting) => {
+    explainSlot.replaceChildren(...(line ? [line] : []));
+    explainSlot.hidden = !line && !(waiting && !explainSlot.hidden);
+  };
+
+  // 설명 줄이 차지할 높이. 지금 목록의 API 설명을 지금 폭·상태로 모두 재어 가장 높은 것에 맞춘다(시연 화면을 굴리면 붙을 덧말까지). 카드마다 맞추면
+  // 마우스를 옮길 때마다 시연 화면 크기나 아래 탭의 자리가 흔들린다. 같은 화면·폭에서 상태나 목록 범위를 바꾸면 다시 재되 늘리기만 한다
+  const fitExplain = ({ place, host, lineW, line, facts, tool }) => {
+    const key = [S.versionId, S.view, S.screenId, place, lineW].join('|');
+    const of = `${currentState()}|${B.scope}`;
+    const room = B.explainRoom;
+    if (room.key !== key) B.explainRoom = { key, of: '', screen: S.screenId, place, h: 0 };
+    if (B.explainRoom.of !== of) {
+      const far = (list) => list.map((e) => (e.at.rolls ? { ...e, at: { where: 'below' } } : e));
+      const probe = h(
+        'div',
+        { class: 'xray-probe', 'aria-hidden': 'true', style: `width:${lineW}px` },
+        ...facts().map((f) => explainLine({ ...f, calls: far(f.calls), areas: far(f.areas) }, { pinned: true, tool, id: null })),
+      );
+      host.append(probe);
+      B.explainRoom.h = Math.max(B.explainRoom.h, ...[...probe.children].map((el) => el.offsetHeight));
+      B.explainRoom.of = of;
+      probe.remove();
+    }
+    B.explainRoom.h = Math.max(B.explainRoom.h, line.offsetHeight);
+  };
+
+  // 시연 화면 크기가 바뀌는 중인 때의 끝(아래 transitionrun)
+  let resizeUntil = 0;
   const layoutXray = () => {
     const layer = $('xray-layer');
     if (!layer) return;
-    const active = S.mode === 'backend' && !S.docId && !S.stepId && Boolean(frameDoc()?.body);
+    const ready = !S.docId && !S.stepId && Boolean(frameDoc()?.body);
+    if (ready) noteSights();
+    const active = S.mode === 'backend' && ready;
     layer.hidden = !active;
     if (!active) {
+      if (S.mode === 'backend') holdFocus();
+      else heldFocus = null;
+      // 숨긴 층의 설명 줄도 비운다(카드의 aria-describedby 가 옛 설명을 읽지 않게, 다시 보일 때 옛 강조가 잠깐 남지 않게)
+      if (layer.firstChild) layer.replaceChildren();
+      fillSlot(null, S.mode === 'backend' && !S.docId && !S.stepId);
+      describeCard(null);
       B.lastXraySig = '';
+      B.lastActiveIf = null;
+      B.lastHovering = false;
       return;
     }
     const fr = $('frame');
+    const viewW = fr.clientWidth;
+    const viewH = fr.clientHeight;
+    // 크기가 바뀌는 동안에는(0.38초 전환) 지금 그려진 배율로 맞추고, 꼬리표가 글을 피하는 셈은 다 바뀐 뒤에 한다
+    const moving = performance.now() < resizeUntil;
+    const scale = Math.round((fr.getBoundingClientRect().width / fr.offsetWidth) * 1e4) / 1e4 || S.scale;
+    const stage = $('stage-area');
+    const place = explainPlace(stage.clientWidth, $('stage-split').clientWidth);
+    const belowW = Math.max(150, stage.clientWidth - (place === 'panel' ? 8 : 40));
     const sb = screenBinding();
+    const tool = designer();
+    const hoverIf = B.hoverIf && S.ix?.interfaces.has(B.hoverIf) ? B.hoverIf : null;
+    const activeIf = hoverIf || (B.selectedIf && S.ix?.interfaces.has(B.selectedIf) ? B.selectedIf : null);
+    const hovering = Boolean(hoverIf);
+    const pinned = Boolean(activeIf) && activeIf === B.selectedIf;
+
+    // 모든 API 의 호출 요소. 시연 화면 안에 보이는 것만
     const items = [];
     for (const eb of sb?.elements ?? []) {
-      const el = findVisible(eb.elementId);
-      if (!el) continue;
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > fr.clientHeight) continue;
-      items.push({
-        rid: eb.elementId,
-        iid: eb.interfaceId,
-        method: eb.method,
-        path: eb.path,
-        x: Math.round(r.left),
-        y: Math.round(r.top),
-        w: Math.round(r.width),
-        h: Math.round(r.height),
-      });
+      const at = locateElement(eb.elementId, viewW, viewH);
+      if (at.where !== 'in') continue;
+      items.push({ rid: eb.elementId, label: eb.elementLabel, iid: eb.interfaceId, method: eb.method, path: eb.path, x: at.x, y: at.y, w: at.w, h: at.h });
     }
-    const activeIf = B.hoverIf || B.selectedIf;
-    const sig = JSON.stringify([S.screenId, sb?.onLoadInterface, items, activeIf, S.scale, S.width, designer(), S.session?.comments?.length ?? 0]);
+    // 지금 버전의 화면 연결이 없으면(번들을 받는 중) 앞 번들로 그리지 않는다
+    const facts = activeIf && sb ? factsOf(activeIf, sb, viewW, viewH) : null;
+    describeCard(facts ? activeIf : null);
+    const sig = JSON.stringify([
+      S.screenId, S.versionId, S.view, currentState(), Boolean(sb), sb?.onLoadInterface, items, activeIf, hovering, pinned,
+      facts?.calls.map((c) => [c.elementId, c.at]), facts?.areas.map((d) => [d.elementId, d.role, d.basis, d.at]), facts?.callers.map((c) => c.id),
+      scale, moving, S.width, viewW, viewH, place, belowW, explainSlot.parentElement?.clientWidth ?? 0, tool, S.session?.comments?.length ?? 0,
+    ]);
     if (sig === B.lastXraySig) return;
     B.lastXraySig = sig;
+    // 강조가 바뀔 때만 나타나는 움직임을 준다(스크롤·크기 바뀜으로 다시 그릴 때는 그대로 둔다)
+    const enter = activeIf !== B.lastActiveIf || hovering !== B.lastHovering ? ' is-enter' : '';
+    B.lastActiveIf = activeIf;
+    B.lastHovering = hovering;
 
     const nodes = [];
-    if (sb?.onLoadInterface && S.ix?.interfaces.has(sb.onLoadInterface)) {
-      const itf = S.ix.interfaces.get(sb.onLoadInterface);
-      const cCnt = interfaceCountComments(itf.id);
+    // 화면 진입 API 면 시연 화면 테두리 전체를 강조한다. 마우스·초점이 있을 때는 '화면 진입 때 호출' 꼬리표도 단다
+    if (facts?.onLoadHere) {
       nodes.push(
+        h('div', { class: `xray-ring${hovering ? ' is-hover' : ''}${enter}`, 'aria-hidden': 'true' }, hovering ? h('span', { class: 'xray-ring-tag' }, '화면 진입 때 호출') : null),
+      );
+    }
+
+    // 요소 상자·꼬리표는 시연 화면과 같은 비율로 맞춘다(iframe 좌표). 테두리 굵기와 꼬리표·꼬리 단추는 화면에서 같은 크기로 보이게 거꾸로 키운다(k).
+    // 시연 화면이 작게 보이면(PC 폭, 좁은 창) 작은 꼬리표를 쓴다
+    const k = 1 / scale;
+    const mini = scale < 0.5 || viewW * scale < 240;
+    const size = mini ? { tag: 9.5, tagH: 13, pill: 9.5, pillH: 16, chip: 9, pad: 10 } : { tag: 10.5, tagH: 17, pill: 11, pillH: 20, chip: 10.5, pad: 16 };
+    const view = { w: viewW, h: viewH };
+    // 강조 테두리는 요소 바깥에 두른다(안쪽에 두르면 여백 없는 글의 첫 글자가 덮인다). 시연 화면 끝에 닿은 것은 바깥 테두리가 잘리므로 안쪽에 두른다.
+    // 꼬리표와 꼬리 단추는 그 테두리만큼 더 띄운다
+    const atEdge = (b) => Math.min(b.x, b.y, viewW - b.x - b.w, viewH - b.y - b.h) < 3 * k;
+    const gapOf = (b, chips = 0) => (atEdge(b) ? 2 : chips ? 5 : 3) * k;
+    const calls = items.filter((it) => it.iid === activeIf);
+    const areas = (facts?.areas ?? []).filter((d) => d.at.where === 'in');
+    // 부르는 요소가 곧 데이터(보내는 값) 영역이면 상자를 하나 더 그리지 않고 호출 상자에 그 꼬리표를 함께 단다
+    const merged = (item) => ['data', 'input'].flatMap((role) => areas.find((d) => d.elementId === item.rid && (d.role === 'input') === (role === 'input')) ?? []);
+    const apart = areas.filter((d) => !calls.some((c) => c.rid === d.elementId));
+    const keep = [...calls, ...apart.map((d) => d.at)];
+    const lit = keep.length > 0;
+    const taken = [];
+    let texts = null;
+    const demo = () => (texts ??= moving ? [] : demoTexts(viewW, viewH));
+    // 앞서 고른 쪽을 기억해 시연 화면을 굴리거나 마우스를 뗄 때 꼬리표가 옮겨 다니지 않게 한다. API·상태·크기가 바뀌면 새로 고른다
+    const sidesKey = moving ? '' : [S.screenId, currentState(), activeIf, scale, viewW, viewH].join('|');
+    if (B.xraySides.key !== sidesKey) B.xraySides = { key: sidesKey, of: new Map() };
+    const sides = B.xraySides.of;
+
+    const boxOf = (item, on, spot, chips) => {
+      const count = interfaceCountComments(item.iid);
+      const full = `${item.method} ${item.path}`;
+      return h(
+        'div',
+        {
+          class: `xray-box${on ? ` is-active${enter}` : ''}${chips.map((c) => ` has-${c.role}`).join('')}${on && atEdge(item) ? ' is-edge' : ''}${hovering && !on ? ' is-dim' : ''}`,
+          'data-el': item.rid,
+          style: `left:${item.x}px;top:${item.y}px;width:${item.w}px;height:${item.h}px`,
+        },
+        spot
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: `xray-pill${mini ? ' is-mini' : ''}`,
+                'data-side': spot.side,
+                'data-fk': `xray-pill-${item.rid}`,
+                'aria-label': `${full} 열기${count ? `, 코멘트 ${count}건` : ''}`,
+                style: `left:${spot.x - item.x}px;top:${spot.y - item.y}px;max-width:${viewW * scale}px;transform:scale(${k})`,
+                // 고객에게는 요소 번호 대신 이름을 보인다
+                title: [
+                  `${tool ? `${item.rid} → ${item.iid}` : `${item.label} →`} ${full} (클릭: 데이터 보기, Shift+클릭: 코멘트)`,
+                  ...chips.map((c) => `${AREA_TAG[c.role]}: ${tool ? `${c.elementId} ${c.elementLabel} · ${basisNote(c)}` : c.elementLabel}`),
+                ].join('\n'),
+                onclick: (ev) => {
+                  ev.stopPropagation();
+                  pickInterface(item.iid, true);
+                  if (ev.shiftKey) {
+                    const itfOf = S.ix.interfaces.get(item.iid);
+                    setTarget({
+                      type: 'interface',
+                      id: item.iid,
+                      label: `${itfOf.method} ${itfOf.path}`,
+                      context: `화면 항목 ${item.rid}`,
+                      screen: S.screenId ?? '',
+                      state: currentState(),
+                    });
+                  }
+                },
+              },
+              on ? h('span', { class: 'xray-tag is-call', 'aria-hidden': 'true' }, AREA_TAG.call) : null,
+              ...chips.map((c) => h('span', { class: `xray-tag is-chip is-${c.role}`, 'aria-hidden': 'true' }, AREA_TAG[c.role])),
+              spot.text ? h('span', { class: 'xr-path' }, spot.text) : null,
+              count ? h('span', {}, `💬${count}`) : null,
+            )
+          : null,
+      );
+    };
+    const formsOf = (item, on, chips) => {
+      const count = interfaceCountComments(item.iid);
+      const tagsW = [...(on ? [AREA_TAG.call] : []), ...chips.map((c) => AREA_TAG[c.role])].reduce((sum, t) => sum + textWidth(t, size.chip, '--font') + 10 + 5, 0);
+      const rest = size.pad + 3 + tagsW + (count ? textWidth(`💬${count}`, size.pill, '--mono') + 5 : 0);
+      // 강조한 API 의 이름은 설명 줄에도 있으므로, 경로까지 놓을 자리가 없으면 메서드만, 부르는 요소가 여럿이거나 시연 화면이 아주 작으면(위쪽 띠) '호출' 꼬리표만으로도 줄인다.
+      // 강조한 것이 없어 모두 달아야 할 때는 다른 API 의 것도 서로 겹칠 때만 메서드만 남긴다
+      const words = [...pathForms(item.path).map((p) => `${item.method} ${p}`), ...(on || !lit ? [item.method] : []), ...(on && (calls.length > 1 || viewW * scale < 100) ? [''] : [])];
+      return words.map((text) => ({ text, w: (text ? rest + textWidth(text, size.pill, '--mono') : rest - 5) * k, dear: !on && text === item.method ? 3 : 0 }));
+    };
+
+    const regions = [];
+    const tags = [];
+    const own = [];
+    for (const item of calls) {
+      const chips = merged(item).map((d) => ({ ...d, role: d.role === 'input' ? 'input' : 'data' }));
+      const spot = placePill(item, {
+        forms: formsOf(item, true, chips), h: size.pillH * k, gap: gapOf(item, chips.length), view, taken, texts: demo(), last: sides.get(`call|${item.rid}`),
+        keep: keep.filter((b) => b !== item),
+      });
+      if (spot) {
+        taken.push(spot);
+        sides.set(`call|${item.rid}`, spot.side);
+      }
+      own.push(boxOf(item, true, spot, chips));
+    }
+    // 데이터·보내는 값 영역. 설계에 적은 것은 실선, 짐작한 것은 점선. 꼬리표는 강조한 영역을 가리지 않는 자리에만 단다
+    for (const d of apart) {
+      const role = d.role === 'input' ? 'input' : 'data';
+      const label = AREA_TAG[role];
+      const { at } = d;
+      regions.push(
+        h('div', {
+          class: `xray-area is-${role}${isGuess(d) ? ' is-guess' : ''}${atEdge(at) ? ' is-edge' : ''}${enter}`,
+          'data-el': d.elementId,
+          'data-role': role,
+          'data-basis': d.basis,
+          style: `left:${at.x}px;top:${at.y}px;width:${at.w}px;height:${at.h}px`,
+        }),
+      );
+      const spot = placeTag(at, {
+        w: (textWidth(label, size.tag, '--font') + (mini ? 8 : 14)) * k, h: size.tagH * k, gap: gapOf(at), view, keep, taken, texts: demo(), last: sides.get(`${role}|${d.elementId}`),
+      });
+      if (!spot) continue;
+      taken.push(spot);
+      sides.set(`${role}|${d.elementId}`, spot.side);
+      tags.push(
+        h(
+          'span',
+          {
+            class: `xray-tag is-${role}${mini ? ' is-mini' : ''}${enter}`,
+            'aria-hidden': 'true',
+            'data-el': d.elementId,
+            style: `left:${spot.x}px;top:${spot.y}px;transform:scale(${k})`,
+          },
+          label,
+        ),
+      );
+    }
+    // 다른 API 의 상자. 마우스·초점이 있는 동안에는 꼬리 단추를 달지 않고, 고른 API 만 있으면 강조한 것을 가리지 않는 꼬리 단추만 단다.
+    // 강조한 것이 없으면(이 화면이 부르지 않는 API 를 고른 때 포함) 예전처럼 모두 단다
+    // 강조한 호출 요소 바로 위아래에는 다른 API 의 꼬리 단추를 두지 않는다(그 요소의 것으로 읽힌다)
+    const near = (size.pillH + 4) * k;
+    const clear = [...keep, ...calls.map((c) => ({ x: c.x, y: c.y - near, w: c.w, h: c.h + near * 2 }))];
+    const rest = items.filter((it) => it.iid !== activeIf);
+    const spots = hovering
+      ? []
+      : placePills(
+          rest.map((it) => ({ box: it, forms: formsOf(it, false, []), last: sides.get(`other|${it.rid}`) })),
+          { h: size.pillH * k, gap: 2 * k, view, keep: clear, taken, texts: demo(), must: !lit },
+        );
+    spots.forEach((spot, i) => spot && sides.set(`other|${rest[i].rid}`, spot.side));
+    const others = rest.map((it, i) => boxOf(it, false, spots[i] ?? null, []));
+    if (items.length || regions.length) {
+      const scrim = hovering && lit ? scrimOf(keep, viewW, viewH, enter) : null;
+      nodes.push(
+        h('div', { class: 'xray-regions', style: `width:${viewW}px;height:${viewH}px;transform:scale(${scale});--k:${k}` }, scrim, ...others, ...regions, ...own, ...tags),
+      );
+    }
+
+    // 기기 아래: 화면 진입 API 단추와 설명 줄(시연 화면의 강조 영역을 가리지 않는 자리). 무대가 좁으면 설명 줄은 카드 목록 아래에 둔다
+    const below = [];
+    if (sb?.onLoadInterface && S.ix?.interfaces.has(sb.onLoadInterface)) {
+      const ol = S.ix.interfaces.get(sb.onLoadInterface);
+      const cCnt = interfaceCountComments(ol.id);
+      const isHi = activeIf === ol.id;
+      below.push(
         h(
           'button',
           {
             type: 'button',
-            class: `xray-onload${activeIf === itf.id ? ' is-active' : ''}`,
-            title: `화면 진입 시 호출 · ${itf.id} · ${itf.method} ${itf.path}`,
-            'aria-label': `화면 진입 시 호출 · ${itf.method} ${itf.path} 열기`,
-            onclick: (ev) => (ev.stopPropagation(), pickInterface(itf.id, true)),
+            class: `xray-onload${isHi ? ' is-active' : ''}${hovering && !isHi ? ' is-dim' : ''}`,
+            'data-fk': 'xray-onload',
+            // 고객에게는 인터페이스 번호를 빼고 보인다
+            title: `화면 진입 시 호출 · ${tool ? `${ol.id} · ` : ''}${ol.method} ${ol.path}`,
+            'aria-label': `화면 진입 시 호출 · ${ol.method} ${ol.path} 열기`,
+            onclick: (ev) => (ev.stopPropagation(), pickInterface(ol.id, true)),
           },
-          `${designer() ? 'onLoad' : '화면 진입'} · ${itf.method}`,
+          `${tool ? 'onLoad' : '화면 진입'} · ${ol.method}`,
           cCnt ? ` (${cCnt})` : '',
         ),
       );
     }
-
-    // 진입 API는 기기 아래에 두고, 요소 배지만 시연 화면과 같은 비율로 맞춘다.
-    const regions = [];
-    for (const item of items) {
-      const isHi = activeIf === item.iid;
-      const cCnt = interfaceCountComments(item.iid);
-      regions.push(
-        h(
-          'div',
-          {
-            class: `xray-box${isHi ? ' is-active' : ''}`,
-            style: `left:${item.x}px;top:${item.y}px;width:${item.w}px;height:${item.h}px`,
-          },
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'xray-pill',
-              style: `transform:translateY(-100%) scale(${1 / S.scale})`,
-              title: `${item.rid} → ${item.iid} ${item.method} ${item.path} (클릭: 데이터 보기, Shift+클릭: 코멘트)`,
-              onclick: (ev) => {
-                ev.stopPropagation();
-                pickInterface(item.iid, true);
-                if (ev.shiftKey) {
-                  const itf = S.ix.interfaces.get(item.iid);
-                  setTarget({
-                    type: 'interface',
-                    id: item.iid,
-                    label: `${itf.method} ${itf.path}`,
-                    context: `화면 항목 ${item.rid}`,
-                    screen: S.screenId ?? '',
-                    state: currentState(),
-                  });
-                }
-              },
-            },
-            `${item.method} ${item.path}`,
-            cCnt ? ` · 💬${cCnt}` : '',
-          ),
-        ),
-      );
-    }
-    if (regions.length) {
-      nodes.push(h('div', {
-        class: 'xray-regions',
-        style: `width:${100 / S.scale}%;height:${100 / S.scale}%;transform:scale(${S.scale})`,
-      }, ...regions));
-    }
+    const line = facts ? explainLine(facts, { pinned, tool, enter }) : null;
+    if (line && place !== 'panel') below.push(line);
+    if (below.length) nodes.push(h('div', { class: `xray-below${place === 'beside' ? ' is-inline' : ''}`, style: `width:${belowW}px` }, ...below));
+    layer.classList.toggle('is-hovering', hovering && Boolean(facts));
+    holdFocus();
     layer.replaceChildren(...nodes);
+    // 설명 줄의 자리가 늘어도 끝까지 내려 둔 인스펙터 본문은 끝에 둔다
+    const body = $('backend-inspector')?.querySelector(':scope > .bx-body');
+    const atEnd = Boolean(body?.scrollTop) && body.scrollTop + body.clientHeight >= body.scrollHeight - 1;
+    fillSlot(place === 'panel' ? line : null, place === 'panel' && !bundleFresh());
+    if (line?.isConnected) {
+      const inner = (el) => el.clientWidth - parseFloat(getComputedStyle(el).paddingLeft) - parseFloat(getComputedStyle(el).paddingRight);
+      const button = place === 'beside' ? layer.querySelector('.xray-onload')?.offsetWidth ?? 0 : 0;
+      fitExplain({
+        place, line, tool, host: place === 'panel' ? explainSlot : layer,
+        lineW: place === 'panel' ? inner(explainSlot) : Math.min(760, belowW - (button ? button + 8 : 0)),
+        facts: () => visibleInterfaces().map((itf) => factsOf(itf.id, sb, viewW, viewH)),
+      });
+      explainSlot.style.minHeight = place === 'panel' ? `${B.explainRoom.h}px` : '';
+    }
+    if (atEnd) body.scrollTop = body.scrollHeight;
+    if (roomBelow(place) !== B.roomUsed) ctx.fit?.();
+    giveFocus(activeIf);
   };
+  // 기기 아래에 남길 자리. 설명 줄의 높이는 이 화면에서 잰 것만 쓴다(다른 화면에서 잰 높이로 크기를 잡았다가 다시 바꾸지 않게)
+  const roomBelow = (place) => belowRoom(place, B.explainRoom.screen === S.screenId && B.explainRoom.place === place ? B.explainRoom.h : 0);
+
+  // 인스펙터의 마우스 자리·키보드 초점으로 강조할 카드(API)를 다시 찾는다. 카드를 새로 그려 mouseleave 가 오지 않아도
+  // (검색·범위·다시 그리기) 지금 마우스 아래·초점에 있는 카드를 따르고, 없으면 고른 API 로 돌아간다
+  const cardIfAt = (x, y) => document.elementFromPoint(x, y)?.closest?.('#backend-inspector .bx-api-card[data-if]')?.dataset.if ?? null;
+  // 키보드로 초점이 간 카드. 마우스로 눌러 생긴 초점은 강조로 치지 않는다(누른 뒤 마우스를 떼면 고른 API 로 돌아간다).
+  // 어느 쪽인지는 초점이 갈 때 한 번 정한다(B.focusByKey). 나중에 다시 물으면 Shift 같은 키만 눌러도 :focus-visible 이 켜진다
+  const focusedCardIf = () => {
+    const el = document.activeElement;
+    return B.focusByKey && el?.matches?.('#backend-inspector .bx-api-pick') ? el.closest('.bx-api-card[data-if]')?.dataset.if ?? null : null;
+  };
+  const syncHover = (relayout = false) => {
+    let next = null;
+    if (S.mode === 'backend') {
+      const pointed = B.pointer ? cardIfAt(B.pointer.x, B.pointer.y) : null;
+      const focused = focusedCardIf();
+      next = (B.hoverVia === 'focus' ? focused || pointed : pointed || focused) || null;
+    } else {
+      B.pointer = null;
+    }
+    if (next !== B.hoverIf) {
+      B.hoverIf = next;
+      relayout = true;
+    }
+    if (relayout) layoutXray();
+  };
+  {
+    const host = $('backend-inspector');
+    let pressing = false;
+    host?.addEventListener('pointermove', (e) => {
+      if (e.pointerType === 'touch') return;
+      B.pointer = { x: e.clientX, y: e.clientY };
+      const pointed = cardIfAt(e.clientX, e.clientY);
+      if (pointed && pointed !== B.hoverIf) B.hoverVia = 'pointer';
+      syncHover();
+    });
+    host?.addEventListener('pointerleave', () => {
+      B.pointer = null;
+      syncHover();
+    });
+    host?.addEventListener(
+      'pointerdown',
+      () => {
+        pressing = true;
+        setTimeout(() => (pressing = false), 0);
+      },
+      true,
+    );
+    host?.addEventListener('focusin', (e) => {
+      // 인스펙터를 다시 그리며 되돌린 초점은 처음 정한 대로 둔다
+      if (!B.redrawing) {
+        let byKey = !pressing;
+        try {
+          byKey &&= e.target.matches(':focus-visible');
+        } catch {
+          // :focus-visible 을 모르는 브라우저
+        }
+        B.focusByKey = byKey;
+      }
+      if (focusedCardIf()) B.hoverVia = 'focus';
+      syncHover();
+    });
+    host?.addEventListener('focusout', () => setTimeout(() => syncHover(), 0));
+    // 카드 목록을 굴리면 마우스 아래 카드가 바뀐다(스크롤은 거품이 일지 않으므로 잡아서 듣는다)
+    host?.addEventListener('scroll', () => B.pointer && syncHover(), true);
+  }
+  // 시연 화면을 굴리면 상자가 바로 따라간다(250ms 마다 맞추는 것보다 빨리)
+  let xrayFrame = 0;
+  const followFrameScroll = () => {
+    if (xrayFrame || S.mode !== 'backend') return;
+    xrayFrame = requestAnimationFrame(() => {
+      xrayFrame = 0;
+      layoutXray();
+    });
+  };
+  // 시연 화면 크기가 바뀌는 동안(폭 단추, 창 크기, 패널 여닫기) 프레임마다 다시 맞춘다. 상자가 바뀐 크기의 자리에 먼저 가 있거나 뒤늦게 따라가지 않게
+  $('frame')?.addEventListener('transitionrun', (e) => {
+    if (S.mode !== 'backend' || e.target !== e.currentTarget || !['width', 'height', 'transform'].includes(e.propertyName)) return;
+    const running = performance.now() < resizeUntil;
+    resizeUntil = performance.now() + 450;
+    if (running) return;
+    const step = () => {
+      const more = performance.now() < resizeUntil;
+      layoutXray();
+      if (more && S.mode === 'backend') requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
 
   // ---- 3. 백엔드 데이터 번들 로드 ----------------------------------------------
   // 요청마다 번호를 둔다. 응답이 왔을 때 더 새 요청이 있으면 버리고(그 요청이 그린다), 그사이 버전·보기가 바뀌었으면
@@ -760,7 +1456,8 @@ export function createBackendController(ctx) {
       return true;
     }
     try {
-      await selectVersion('work', true);
+      // 사람이 버전을 고른 것으로 센다(세션을 받는 사이 눌러도 세션 고르기가 그 세션의 버전으로 되돌리지 않게)
+      await selectPickedVersion('work');
       return true;
     } catch (err) {
       // 버전을 옮기지 못하면 보던 버전에 그대로 있다(selectVersion 이 되돌린다). 작업본 보이기가 막 꺼진 때 등
@@ -3380,7 +4077,17 @@ export function createBackendController(ctx) {
     }
   };
 
-  const renderInspector = ({ keepToolbar = false } = {}) => {
+  // 인스펙터를 다시 그린 뒤에는 마우스 아래·초점에 있는 카드로 강조를 다시 맞춘다(옛 카드의 mouseleave 는 오지 않는다)
+  const renderInspector = (opts) => {
+    B.redrawing = true;
+    try {
+      drawInspector(opts);
+    } finally {
+      B.redrawing = false;
+    }
+    syncHover(true);
+  };
+  const drawInspector = ({ keepToolbar = false } = {}) => {
     const host = $('backend-inspector');
     if (!host) return;
     if (S.mode !== 'backend') return;
@@ -3511,18 +4218,13 @@ export function createBackendController(ctx) {
             const boundEls = (sb?.elements ?? []).filter((e) => e.interfaceId === item.id);
             const cCnt = interfaceCountComments(item.id);
             const permRow = (B.bundle?.permissions ?? []).find((p) => p.interfaceId === item.id);
+            // 카드에 마우스를 올리거나 키보드 초점을 두면 시연 화면에 그 API 의 호출·데이터 영역을 보인다.
+            // 마우스 자리와 초점은 인스펙터 전체에서 듣는다(syncHover: 카드를 새로 그려도 남은 강조가 없게)
             return h(
               'div',
               {
                 class: `bx-api-card${B.selectedIf === item.id ? ' is-active' : ''}`,
-                onmouseenter: () => {
-                  B.hoverIf = item.id;
-                  layoutXray();
-                },
-                onmouseleave: () => {
-                  B.hoverIf = null;
-                  layoutXray();
-                },
+                'data-if': item.id,
               },
               // 키보드로도 API를 고를 수 있게 한다. 코멘트는 선택한 API에 한 번만 노출한다.
               h(
@@ -3533,14 +4235,6 @@ export function createBackendController(ctx) {
                   'aria-pressed': String(B.selectedIf === item.id),
                   'data-fk': `api-${item.id}`,
                   onclick: () => pickInterface(item.id, false),
-                  onfocus: () => {
-                    B.hoverIf = item.id;
-                    layoutXray();
-                  },
-                  onblur: () => {
-                    B.hoverIf = null;
-                    layoutXray();
-                  },
                 },
                 h('span', { class: `m-badge ${item.method.toUpperCase()}` }, item.method.toUpperCase()),
                 h(
@@ -3603,7 +4297,7 @@ export function createBackendController(ctx) {
     };
 
     if (!itf) {
-      place(h('div', { class: 'bx-body' },
+      place(explainSlot, h('div', { class: 'bx-body' },
         h('p', { class: 'meta', role: 'status', 'data-fk': 'no-api' },
           allIfs.length ? '검색 결과가 없습니다. 다른 검색어를 입력하세요.' : '이 버전에 등록된 API가 없습니다.',
         ),
@@ -3664,7 +4358,7 @@ export function createBackendController(ctx) {
       ...bodyParts.filter(Boolean),
     );
 
-    place(apiStrip, tabs, body);
+    place(apiStrip, explainSlot, tabs, body);
     // [작업본에서 계약에 반영]으로 작업본에 왔으면 같은 요청을 작업본 계약으로 다시 보낸다(1-클릭 등록·이름 바꾸기 단추가 작업본에서 나오게)
     // 작업본 번들로 처음 그릴 때 한 번만 본다(그 사이 다른 API 로 바뀌었으면 다시 보내지 않는다)
     if (B.rerunIf && tool && S.versionId === 'work') {
@@ -3688,7 +4382,10 @@ export function createBackendController(ctx) {
       } else {
         B.expanded = false;
         $('stage-split')?.classList.remove('is-expanded');
-        $('xray-layer') && ($('xray-layer').hidden = true);
+        // 백엔드 모드를 떠나면 마우스·초점 강조를 잊고 X-Ray 층을 숨기며 비운다
+        B.pointer = null;
+        B.hoverVia = '';
+        syncHover(true);
       }
       syncInert();
       setTimeout(() => ctx.fit?.(), 60);
@@ -3696,6 +4393,9 @@ export function createBackendController(ctx) {
     },
     onFrameLoaded() {
       syncIframeXray();
+      forgetSights();
+      // 시연 화면을 굴리면 상자가 바로 따라간다(새 문서마다 단다)
+      frameDoc()?.addEventListener('scroll', followFrameScroll, { capture: true, passive: true });
       B.lastXraySig = '';
       layoutXray();
       if (S.mode === 'backend') renderInspector();
@@ -3794,5 +4494,7 @@ export function createBackendController(ctx) {
     },
     handleFrameClick: onIframeClickInBackend,
     tickLayout: layoutXray,
+    // 기기 아래에 남길 자리(화면 진입 단추와 설명 줄). shell.js fit 이 묻는다
+    roomBelow: (stageW, splitW) => (B.roomUsed = roomBelow(explainPlace(stageW, splitW))),
   };
 }

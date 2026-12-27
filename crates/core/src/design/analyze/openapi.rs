@@ -3,7 +3,7 @@
 
 use super::{DiscoveredEndpoint, RE_YAML_METHOD, RE_YAML_PATH, sanitize_public};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 pub struct OpenApiContract {
     pub(super) public: Option<bool>,
     pub(super) roles: Vec<String>,
+    /// FEEDEV 가 내보낸 문서의 사용자 유형(`x-feedev-roles`). 허용 역할 칸에만 옮기고 접근은 이 이름으로 정하지 않는다.
+    pub(super) user_types: Vec<String>,
     pub(super) params: Vec<Value>,
     pub(super) request: Option<Vec<Value>>,
     pub(super) request_required: Option<bool>,
@@ -247,6 +249,43 @@ impl<'a> Projection<'a, '_> {
     }
 }
 
+/// FEEDEV 가 내보낸 동작에서 사용자 유형을 적는 칸.
+const USER_TYPES: &str = "x-feedev-roles";
+
+fn names(list: Option<&Value>) -> Vec<String> {
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|s| identifier(s))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// 동작을 부를 수 있는 역할(`x-…-roles`). FEEDEV 가 내보낸 문서는 그 칸에 역할이 아니라 사용자 유형('사용자')을 적으므로,
+/// 함께 적은 접근 권한 글(`접근 권한: ADMIN·OPS 역할이 있는 관리자`)에서 역할을 읽는다.
+fn roles(op: &Map<String, Value>) -> Vec<String> {
+    let declared = op
+        .iter()
+        .find(|(key, _)| key.starts_with("x-") && key.ends_with("-roles") && *key != USER_TYPES);
+    if declared.is_some() || !op.contains_key(USER_TYPES) {
+        return names(declared.map(|(_, list)| list));
+    }
+    let access = op
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(|text| Some(text.rsplit_once("접근 권한: ")?.1));
+    let Some((roles, _)) = access.and_then(|text| text.split_once(" 역할이 있는 ")) else {
+        return Vec::new();
+    };
+    let roles: Vec<_> = roles.split('·').map(str::to_owned).collect();
+    if roles.iter().all(|name| identifier(name)) {
+        roles
+    } else {
+        Vec::new()
+    }
+}
+
 fn contract(
     doc: &Value,
     path_item: &Value,
@@ -272,20 +311,10 @@ fn contract(
                 .iter()
                 .any(|v| v.as_object().is_some_and(|o| o.is_empty()))
     });
-    let roles = op
-        .as_object()?
-        .iter()
-        .find(|(key, _)| key.starts_with("x-") && key.ends_with("-roles"))
-        .and_then(|(_, v)| v.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| identifier(s))
-        .map(str::to_owned)
-        .collect();
     let mut result = OpenApiContract {
         public,
-        roles,
+        roles: roles(op.as_object()?),
+        user_types: names(op.get(USER_TYPES)),
         params: projection.parameters(path_item, op),
         ..Default::default()
     };
@@ -375,6 +404,52 @@ pub(super) fn extract(filename: &str, text: &str) -> Option<Vec<DiscoveredEndpoi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 사용자 유형 칸(`x-feedev-roles`)은 역할로 읽지 않는다. 역할은 다른 `x-…-roles` 칸에서, 없으면 FEEDEV 가 함께 내보낸 접근 권한 글에서 읽는다.
+    #[test]
+    fn user_types_of_exported_documents_are_not_roles() {
+        for (op, roles, user_types) in [
+            (json!({"x-app-roles": ["editor"]}), vec!["editor"], vec![]),
+            (
+                json!({"x-feedev-roles": ["환자"], "description": "기능: FN-01 예약 · 접근 권한: 로그인한 환자"}),
+                vec![],
+                vec!["환자"],
+            ),
+            (
+                json!({"x-feedev-roles": ["관리자"], "description": "기능: FN-02 회원 · 접근 권한: ADMIN·OPS 역할이 있는 관리자(접근 기준 확인 필요)"}),
+                vec!["ADMIN", "OPS"],
+                vec!["관리자"],
+            ),
+            // 기능 이름에 같은 글이 있어도 맨 뒤의 접근 권한에서 읽는다.
+            (
+                json!({"x-feedev-roles": ["관리자"], "description": "기능: FN-03 접근 권한: 편집 · 접근 권한: ADMIN 역할이 있는 관리자"}),
+                vec!["ADMIN"],
+                vec!["관리자"],
+            ),
+            // 이름이 아닌 글, 사용자 유형 칸이 없는 다른 문서의 설명은 역할로 읽지 않는다.
+            (
+                json!({"x-feedev-roles": ["직원"], "description": "접근 권한: 본인 또는 담당 역할이 있는 직원"}),
+                vec![],
+                vec!["직원"],
+            ),
+            (
+                json!({"security": [], "description": "접근 권한: ADMIN 역할이 있는 관리자"}),
+                vec![],
+                vec![],
+            ),
+            (
+                json!({"x-feedev-roles": ["관리자"], "x-app-roles": ["editor"], "description": "접근 권한: ADMIN 역할이 있는 관리자"}),
+                vec!["editor"],
+                vec!["관리자"],
+            ),
+        ] {
+            let doc = json!({"openapi": "3.1.0"});
+            let mut remaining = DOCUMENT_BUDGET;
+            let contract = contract(&doc, &Value::Null, &op, &mut remaining).unwrap();
+            assert_eq!(contract.roles, roles, "{op}");
+            assert_eq!(contract.user_types, user_types, "{op}");
+        }
+    }
 
     #[test]
     fn recursive_and_reused_schemas_have_per_operation_and_document_limits() {
