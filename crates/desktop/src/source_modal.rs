@@ -21,7 +21,7 @@ use feedev_core::{
         check,
         slice::{
             self, AsIsHint, CodeSlice, ScopeAnchor, ScopeRequest, ScopeSummary, ScopedLens,
-            SliceGroup, SliceLink,
+            SliceGroup, SliceLink, SliceMerge,
         },
         source,
     },
@@ -51,6 +51,8 @@ const DRAWER_W_WIDE: f32 = 1180.;
 const REGION_MAP_W: f32 = 256.;
 const SLIDE_MS: u64 = 180;
 const MAX_HISTORY: usize = 32;
+/// 읽고 쓰는 사이에 파일이 또 바뀌었을 때 다시 해 보는 횟수
+const SAVE_TRIES: usize = 3;
 
 /// 모달을 열 때 현재 검토·작업 맥락에서 넘기는 ADE 초점 정보
 #[derive(Debug, Clone, Default)]
@@ -154,6 +156,85 @@ enum PendingDiscard {
     },
     StepHistory(usize),
     SwitchVersion(String),
+}
+
+/// 저장하려는 영역이 그 사이 바뀌었을 때, 사용자가 고를 때까지 들고 있는 지금 파일의 내용
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SliceConflict {
+    path: String,
+    /// 지금 파일 전체
+    file: String,
+    /// 지금 파일에서 이 영역을 가리키는 키와 본문
+    key: String,
+    code: String,
+}
+
+/// 저장 직전에 다시 읽은 작업본 파일
+struct LatestFile {
+    content: String,
+    revision: Option<String>,
+}
+
+/// 영역 저장의 결과
+#[derive(Debug, PartialEq, Eq)]
+enum SliceSave {
+    Saved {
+        content: String,
+        key: String,
+        others_changed: bool,
+    },
+    Conflict {
+        file: String,
+        key: String,
+        code: String,
+    },
+    Missing,
+}
+
+/// 파일을 다시 읽어 편집한 영역만 얹어 저장한다. 읽고 쓰는 사이에 파일이 또 바뀌면 바뀐 내용에 다시 얹는다
+fn save_onto_latest(
+    path: &str,
+    read: impl Fn() -> Result<LatestFile, String>,
+    merge: impl Fn(&str) -> Result<SliceMerge, String>,
+    write: impl Fn(&LatestFile, &str) -> Result<String, String>,
+) -> Result<SliceSave, String> {
+    let mut latest = read()?;
+    for _ in 0..SAVE_TRIES {
+        let (content, key, others_changed) = match merge(&latest.content)? {
+            SliceMerge::Ready { content, key, others_changed } => (content, key, others_changed),
+            SliceMerge::Changed { key, code } => {
+                return Ok(SliceSave::Conflict { file: latest.content, key, code });
+            }
+            SliceMerge::Missing => return Ok(SliceSave::Missing),
+        };
+        if content == latest.content {
+            return Ok(SliceSave::Saved { content, key, others_changed });
+        }
+        source::validate_content(path, &content)?;
+        let failed = match write(&latest, &content) {
+            Ok(content) => return Ok(SliceSave::Saved { content, key, others_changed }),
+            Err(err) => err,
+        };
+        // 파일이 그대로면 다른 까닭으로 실패한 것이다
+        match read() {
+            Ok(again) if again.content != latest.content => latest = again,
+            _ => return Err(failed),
+        }
+    }
+    Err("다른 곳에서 같은 파일을 계속 고치고 있어 저장하지 못했습니다. 잠시 뒤 다시 저장하십시오.".into())
+}
+
+fn read_local_latest(root: &Path, path: &str) -> Result<LatestFile, String> {
+    source::read_file(root, "work", path).map(|content| LatestFile { content, revision: None })
+}
+
+/// 로컬 폴더에는 서버의 대조가 없으므로 쓰기 바로 앞에서 파일이 그대로인지 한 번 더 본다
+fn write_local_latest(root: &Path, path: &str, latest: &LatestFile, content: &str) -> Result<String, String> {
+    if source::read_file(root, "work", path)? != latest.content {
+        return Err("그 사이 파일이 바뀌어 저장하지 않았습니다. 다시 저장하십시오.".into());
+    }
+    source::write_work_file(root, path, content)?;
+    Ok(content.to_string())
 }
 
 /// 검사 오류 문자열(예: `screens/ex-010.html: ...` 또는 `model.json: ...`)에서 관련 논리 경로를 추출한다.
@@ -279,6 +360,7 @@ pub struct SourceModalView {
     error: Option<String>,
     notice: Option<String>,
     pending_discard: Option<PendingDiscard>,
+    conflict: Option<SliceConflict>,
     phase: SlidePhase,
     anim_seq: u64,
     saved_any: bool,
@@ -377,6 +459,7 @@ impl SourceModalView {
             error: None,
             notice: None,
             pending_discard: None,
+            conflict: None,
             phase: SlidePhase::Opening,
             anim_seq: 1,
             saved_any: false,
@@ -714,6 +797,7 @@ impl SourceModalView {
         self.current_key = Some(sl.key.clone());
         self.saved_slice_code = sl.code.clone();
         self.error = None;
+        self.conflict = None;
 
         if push_history {
             let stop = NavStop {
@@ -881,6 +965,10 @@ impl SourceModalView {
     // -------------------------------------------------------------------------
 
     fn revert_current_slice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conflict.is_some() {
+            self.show_latest_slice(window, cx);
+            return;
+        }
         let saved = self.saved_slice_code.clone();
         self.pending_discard = None;
         self.error = None;
@@ -889,41 +977,26 @@ impl SourceModalView {
         cx.notify();
     }
 
+    /// 편집한 영역만 지금 파일에 합쳐 저장한다. 같은 영역이 그 사이 바뀌었으면 저장하지 않고 묻는다.
+    /// `replace` 는 사용자가 그 바뀐 내용을 알고도 자기 내용으로 바꾸기로 골랐다는 뜻이다
     fn save_current_slice(
         &mut self,
         after: Option<PendingDiscard>,
+        replace: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.saving || !self.can_edit_current_slice() {
             return;
         }
-        let Some(sl) = self.current_slice().cloned() else {
+        let (Some(sl), Some(lens)) = (self.current_slice().cloned(), self.lens.clone()) else {
             return;
         };
-        let Some(orig_file) = self.files_cache.get(&sl.origin_path).cloned() else {
-            self.error = Some(format!(
-                "원본 파일 캐시({})를 찾을 수 없습니다. 닫았다가 다시 열어 주십시오.",
-                sl.origin_path
-            ));
-            cx.notify();
-            return;
+        let base = match self.conflict.take() {
+            Some(seen) if replace => seen.code,
+            _ => self.saved_slice_code.clone(),
         };
-
-        let edited_slice = self.editor.read(cx).value().to_string();
-        let patched_full = match slice::apply_slice_patch(&orig_file, &sl.patch, &edited_slice) {
-            Ok(full) => full,
-            Err(err) => {
-                self.error = Some(err);
-                cx.notify();
-                return;
-            }
-        };
-        if let Err(err) = source::validate_content(&sl.origin_path, &patched_full) {
-            self.error = Some(err);
-            cx.notify();
-            return;
-        }
+        let edited = self.editor.read(cx).value().to_string();
 
         self.saving = true;
         self.error = None;
@@ -931,69 +1004,87 @@ impl SourceModalView {
         let use_local = self.uses_local_git_workspace("work");
         let local_ws = self.local_workspace.clone();
         let (api, slug) = (self.api.clone(), self.slug.clone());
-        let save_path = sl.origin_path.clone();
-        let slice_title = sl.title.clone();
-        let keep_key = sl.key.clone();
-        let to_write = patched_full.clone();
+        let files = self.files_cache.clone();
+        let (anchor, keep_key, slice_title) = (lens.anchor.clone(), sl.key.clone(), sl.title);
+        let (path, save_path) = (sl.origin_path.clone(), sl.origin_path);
 
         ui::run_in(
             window,
             cx,
             move || {
+                let merge = |latest: &str| {
+                    slice::merge_slice_into_latest(&lens, &files, &sl.key, &base, &edited, latest)
+                };
                 if use_local && let Some(root) = local_ws {
-                    source::write_work_file(&root, &save_path, &to_write)?;
-                    return Ok((save_path, to_write));
+                    return save_onto_latest(
+                        &save_path,
+                        || read_local_latest(&root, &save_path),
+                        merge,
+                        |latest, content| write_local_latest(&root, &save_path, latest, content),
+                    );
                 }
-                let saved = api.write_design_file(
-                    &slug,
-                    &WriteDesignSourceFile {
-                        path: save_path,
-                        content: to_write,
+                save_onto_latest(
+                    &save_path,
+                    || {
+                        let now = api.design_file(&slug, "work", &save_path)?;
+                        Ok(LatestFile { content: now.file.content, revision: now.revision })
                     },
-                )?;
-                Ok((saved.path, saved.content))
+                    merge,
+                    |latest, content| {
+                        let body = WriteDesignSourceFile {
+                            path: save_path.clone(),
+                            content: content.to_string(),
+                        };
+                        Ok(api.write_design_file(&slug, &body, latest.revision.as_deref())?.content)
+                    },
+                )
             },
             move |this, res, window, cx| {
                 this.saving = false;
+                // 저장하는 동안 다른 영역이나 버전으로 옮겨 갔으면 지금 편집기의 내용은 건드리지 않는다
+                let same_target = this.version == "work"
+                    && this.lens.as_ref().is_some_and(|l| l.anchor == anchor);
+                let here = same_target && this.current_key.as_deref() == Some(keep_key.as_str());
                 match res {
-                    Ok((written_path, written_content)) => {
+                    Ok(SliceSave::Saved { content, key, others_changed }) => {
+                        let mut after = after;
                         this.saved_any = true;
                         this.pending_discard = None;
-                        this.files_cache.insert(written_path.clone(), written_content);
-                        // 줄 수가 달라졌을 수 있으므로 캐시에서 모든 형제 영역의 바이트·줄 범위를 즉시 다시 계산한다
-                        if let Some(anchor) = this.lens.as_ref().map(|l| l.anchor.clone()) {
-                            let mut rebuilt = slice::build_scoped_lens(&anchor, &this.files_cache);
-                            append_as_is_slices(&mut rebuilt, this.as_is_workspace.as_deref());
-                            if let Some(updated_sl) = rebuilt.find(&keep_key) {
-                                this.saved_slice_code = updated_sl.code.clone();
-                                if after.is_none() {
-                                    let fresh_code = updated_sl.code.clone();
-                                    this.editor.update(cx, |ed, cx| ed.set_value(fresh_code, window, cx));
-                                }
+                        if this.version == "work" {
+                            let follow = match &mut after {
+                                Some(PendingDiscard::SelectSlice { key, .. }) => Some(key),
+                                _ => None,
+                            };
+                            let moved = same_target.then_some((keep_key.as_str(), key.as_str()));
+                            this.replace_file(&path, content, moved, follow);
+                        }
+                        if here && let Some(code) = this.current_slice().map(|s| s.code.clone()) {
+                            this.saved_slice_code = code.clone();
+                            if after.is_none() {
+                                this.editor.update(cx, |ed, cx| ed.set_value(code, window, cx));
                             }
-                            this.lens = Some(rebuilt);
                         }
-                        if written_path == "design/model.json"
-                            && let Some(avail) = this
-                                .list_meta
-                                .as_ref()
-                                .map(|l| l.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
-                        {
-                            let model_val: Value = this
-                                .files_cache
-                                .get("design/model.json")
-                                .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(Value::Null);
-                            this.available_scopes = slice::list_available_scopes(&model_val, &avail);
-                        }
-                        this.notice = Some(format!(
-                            "‘{}’ 영역을 {} 에 부분 병합 저장했습니다",
-                            slice_title, written_path
-                        ));
+                        this.notice = Some(if others_changed {
+                            format!("‘{slice_title}’ 영역을 저장했습니다. 그 사이 바뀐 다른 부분은 그대로 두었습니다.")
+                        } else {
+                            format!("‘{slice_title}’ 영역을 {path} 에 부분 병합 저장했습니다")
+                        });
                         cx.emit(SourceModalEvent::Saved);
-                        if let Some(next) = after {
+                        if here && let Some(next) = after {
                             this.perform_discard_target(next, window, cx);
                         }
+                    }
+                    Ok(SliceSave::Conflict { file, key, code }) => {
+                        if here {
+                            this.pending_discard = None;
+                            this.conflict = Some(SliceConflict { path, file, key, code });
+                        }
+                    }
+                    Ok(SliceSave::Missing) => {
+                        this.error = Some(
+                            "지금 파일에서 이 영역을 찾지 못해 저장하지 않았습니다. 그 사이 지워졌거나 제목이 바뀌었을 수 있습니다. 쓰던 내용을 복사해 두고 창을 닫았다가 다시 여십시오."
+                                .into(),
+                        );
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -1001,6 +1092,64 @@ impl SourceModalView {
                 }
             },
         );
+    }
+
+    /// 바뀐 파일 하나를 반영해 지금 대상의 영역을 다시 나눈다. 줄 수가 달라졌을 수 있으므로 모든 영역의 범위를 다시 계산하고,
+    /// 앞에 다른 영역이 늘거나 줄어 키가 옮겨 간 영역은 지금 영역 · 탐색 이력 · `follow` 의 키도 따라 옮긴다.
+    /// `moved` 는 이미 아는 (앞선 키, 새 키)다
+    fn replace_file(
+        &mut self,
+        path: &str,
+        content: String,
+        moved: Option<(&str, &str)>,
+        follow: Option<&mut String>,
+    ) {
+        self.files_cache.insert(path.to_string(), content);
+        if let Some(old) = self.lens.take() {
+            let mut now = slice::build_scoped_lens(&old.anchor, &self.files_cache);
+            append_as_is_slices(&mut now, self.as_is_workspace.as_deref());
+            let renew = |key: &mut String| match moved {
+                Some((from, to)) if key == from => *key = to.to_string(),
+                _ => {
+                    if let Some(next) = slice::key_after_rebuild(&old, &now, key) {
+                        *key = next;
+                    }
+                }
+            };
+            self.history
+                .iter_mut()
+                .filter(|stop| stop.anchor == old.anchor)
+                .for_each(|stop| renew(&mut stop.slice_key));
+            self.current_key.iter_mut().chain(follow).for_each(renew);
+            self.lens = Some(now);
+        }
+        if path == "design/model.json"
+            && let Some(avail) = self
+                .list_meta
+                .as_ref()
+                .map(|l| l.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
+        {
+            let model_val: Value = self
+                .files_cache
+                .get("design/model.json")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or(Value::Null);
+            self.available_scopes = slice::list_available_scopes(&model_val, &avail);
+        }
+    }
+
+    /// 그 사이 바뀐 이 영역의 지금 내용을 편집기에 불러온다(쓰던 내용은 지워진다)
+    fn show_latest_slice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(seen), Some(from)) = (self.conflict.take(), self.current_key.clone()) else {
+            return;
+        };
+        self.pending_discard = None;
+        self.replace_file(&seen.path, seen.file, Some((&from, &seen.key)), None);
+        if let Some(lens) = self.lens.take() {
+            self.apply_loaded_lens(lens, Some(seen.key), false, window, cx);
+        }
+        self.notice = Some("최신 내용을 불러왔습니다.".into());
+        cx.notify();
     }
 
     fn perform_discard_target(
@@ -1688,7 +1837,7 @@ impl SourceModalView {
                             .label("영역 저장 후 이동")
                             .disabled(self.saving)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.save_current_slice(Some(target_for_save.clone()), window, cx);
+                                this.save_current_slice(Some(target_for_save.clone()), false, window, cx);
                             })),
                     )
                     .child(
@@ -1708,6 +1857,61 @@ impl SourceModalView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.pending_discard = None;
                                 cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// 저장하려는 영역이 그 사이 바뀌었을 때 어떻게 할지 묻는 띠
+    fn render_conflict_bar(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_1p5()
+            .px_3()
+            .py_2()
+            .bg(cx.theme().secondary)
+            .border_b_1()
+            .border_color(cx.theme().warning)
+            .child(div().text_xs().font_semibold().child(
+                "이 영역은 창을 연 뒤 다른 사람이나 에이전트가 먼저 고쳤습니다. 그 내용이 지워지지 않도록 저장하지 않았습니다.",
+            ))
+            .child(div().text_xs().child(
+                "쓰던 내용은 편집기에 그대로 있습니다. 최신 내용을 불러오면 쓰던 내용은 지워지므로 필요하면 먼저 복사하십시오.",
+            ))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        Button::new("src-conflict-copy")
+                            .xsmall()
+                            .label("내 내용 복사")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mine = this.editor.read(cx).value().to_string();
+                                cx.write_to_clipboard(ClipboardItem::new_string(mine));
+                                this.notice = Some("쓰던 내용을 복사했습니다.".into());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("src-conflict-latest")
+                            .xsmall()
+                            .primary()
+                            .label("최신 내용 불러오기")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_latest_slice(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("src-conflict-replace")
+                            .xsmall()
+                            .danger()
+                            .label("내 내용으로 바꾸기")
+                            .tooltip("먼저 고쳐진 이 영역을 지금 편집기의 내용으로 바꿉니다. 파일의 다른 부분은 그대로 둡니다")
+                            .disabled(self.saving)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let after = this.pending_discard.clone();
+                                this.save_current_slice(after, true, window, cx);
                             })),
                     ),
             )
@@ -1852,7 +2056,7 @@ impl SourceModalView {
                         .tooltip("이 영역의 수정만 원본 파일에 부분 병합해 저장합니다 (⌘S)")
                         .disabled(!dirty || self.saving || self.current_key.is_none())
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_current_slice(None, window, cx);
+                            this.save_current_slice(None, false, window, cx);
                         })),
                 );
         }
@@ -1895,6 +2099,7 @@ impl Render for SourceModalView {
             .pending_discard
             .as_ref()
             .map(|p| self.render_discard_bar(p, cx));
+        let conflict_bar = (dirty && self.conflict.is_some()).then(|| self.render_conflict_bar(cx));
         let ro_banner = self.read_only_banner().map(|msg| {
             div()
                 .px_3()
@@ -1932,7 +2137,7 @@ impl Render for SourceModalView {
                         Editor::new(&self.editor)
                             .h(relative(1.))
                             .bordered(false)
-                            .readonly(!can_edit),
+                            .readonly(!can_edit || self.saving),
                     ),
                 )
                 .into_any_element()
@@ -1975,6 +2180,7 @@ impl Render for SourceModalView {
             .children(scope_picker)
             .children(graph_bar)
             .children(discard_bar)
+            .children(conflict_bar)
             .children(ro_banner)
             .children(err_box)
             .child(split)
@@ -2028,7 +2234,7 @@ impl Render for SourceModalView {
                 if (m.platform || m.control) && ev.keystroke.key.eq_ignore_ascii_case("s") {
                     cx.stop_propagation();
                     if this.is_dirty(cx) && this.can_edit_current_slice() {
-                        this.save_current_slice(None, window, cx);
+                        this.save_current_slice(None, false, window, cx);
                     }
                 } else if m.alt && !m.platform && !m.control && ev.keystroke.key == "left" {
                     if this.history_pos > 0 {
@@ -2103,7 +2309,7 @@ fn fetch_one_file(
     if use_local && let Some(root) = local_ws {
         return source::read_file(root, "work", logical_path);
     }
-    Ok(api.design_file(slug, version, logical_path)?.content)
+    Ok(api.design_file(slug, version, logical_path)?.file.content)
 }
 
 fn append_as_is_slices(lens: &mut ScopedLens, as_is_root: Option<&Path>) {
@@ -2129,9 +2335,145 @@ fn append_as_is_slices(lens: &mut ScopedLens, as_is_root: Option<&Path>) {
 
 #[cfg(test)]
 mod tests {
-    use feedev_core::design::slice::{CodeSlice, SliceGroup, SliceKind, SlicePatchTarget};
+    use std::{cell::{Cell, RefCell}, collections::BTreeMap, fs};
 
-    use super::{SourceContext, check_error_matches_slice, path_in_check_error};
+    use feedev_core::design::slice::{self, CodeSlice, ScopeAnchor, SliceGroup, SliceKind, SliceMerge, SlicePatchTarget};
+
+    use super::{
+        LatestFile, SAVE_TRIES, SliceSave, SourceContext, check_error_matches_slice, path_in_check_error, read_local_latest,
+        save_onto_latest, write_local_latest,
+    };
+
+    const DOC: &str = "design/docs/01-안내.md";
+    const OPENED: &str = "# 안내\n\n## 목적\n\n처음 목적.\n\n## 원칙\n\n처음 원칙.\n";
+
+    /// `OPENED` 를 열어 '원칙' 절을 '내 원칙.'으로 고친 편집기가 저장할 때 하는 합치기
+    fn my_edit() -> impl Fn(&str) -> Result<SliceMerge, String> {
+        let files = BTreeMap::from([(DOC.to_string(), OPENED.to_string())]);
+        let lens = slice::build_scoped_lens(&ScopeAnchor::Doc { doc_path: DOC.into() }, &files);
+        let sl = lens.slices.iter().find(|s| s.title == "원칙").unwrap().clone();
+        let edited = sl.code.replace("처음 원칙.", "내 원칙.");
+        move |latest| slice::merge_slice_into_latest(&lens, &files, &sl.key, &sl.code, &edited, latest)
+    }
+
+    /// 지문이 맞을 때만 저장하는 서버의 파일 하나. `before_write` 는 저장 요청이 닿기 직전에 일어나는 일이다
+    struct FakeFile<F: Fn(&RefCell<String>, usize)> {
+        now: RefCell<String>,
+        writes: Cell<usize>,
+        before_write: F,
+    }
+
+    impl<F: Fn(&RefCell<String>, usize)> FakeFile<F> {
+        fn new(now: String, before_write: F) -> Self {
+            Self { now: RefCell::new(now), writes: Cell::new(0), before_write }
+        }
+        fn save(&self) -> Result<SliceSave, String> {
+            save_onto_latest(
+                DOC,
+                || Ok(LatestFile { content: self.now.borrow().clone(), revision: Some(self.now.borrow().clone()) }),
+                my_edit(),
+                |latest, content| {
+                    self.writes.set(self.writes.get() + 1);
+                    (self.before_write)(&self.now, self.writes.get());
+                    if latest.revision.as_deref() != Some(self.now.borrow().as_str()) {
+                        return Err("작업본이 바뀌어 저장하지 않았습니다".into());
+                    }
+                    *self.now.borrow_mut() = content.to_string();
+                    Ok(content.to_string())
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn saving_a_slice_reads_the_file_again_and_keeps_others_changes() {
+        // 창을 연 뒤 다른 사람이 '목적'을 고쳤고, 저장 요청이 닿기 직전에 제목도 고쳤다
+        let file = FakeFile::new(OPENED.replace("처음 목적.", "바뀐 목적."), |now, nth| {
+            if nth == 1 {
+                now.replace_with(|text| text.replace("# 안내", "# 새 안내"));
+            }
+        });
+        let want = OPENED.replace("처음 목적.", "바뀐 목적.").replace("# 안내", "# 새 안내").replace("처음 원칙.", "내 원칙.");
+        let saved = file.save().unwrap();
+        assert!(matches!(saved, SliceSave::Saved { ref content, others_changed: true, .. } if *content == want), "{saved:?}");
+        assert_eq!((file.now.borrow().as_str(), file.writes.get()), (want.as_str(), 2));
+
+        // 저장할 때마다 또 바뀌면 덮지 않고 그만둔다
+        let busy = FakeFile::new(OPENED.to_string(), |now, nth| {
+            now.replace_with(|text| format!("{text}\n{nth}번째 덧붙임\n"));
+        });
+        // 덧붙인 글은 '원칙' 절의 끝에 들어가므로 두 번째부터는 같은 영역이 바뀐 것이다
+        assert!(matches!(busy.save(), Ok(SliceSave::Conflict { .. })));
+        let busy = FakeFile::new(OPENED.to_string(), |now, nth| {
+            now.replace_with(|text| text.replacen("# 안내", &format!("# 안내 {nth}"), 1));
+        });
+        assert!(busy.save().is_err_and(|err| err.contains("계속 고치고 있어")));
+        assert_eq!(busy.writes.get(), SAVE_TRIES);
+        assert!(busy.now.borrow().contains("처음 원칙."));
+    }
+
+    #[test]
+    fn a_slice_others_changed_or_removed_is_never_written_over() {
+        let changed = FakeFile::new(OPENED.replace("처음 원칙.", "남의 원칙."), |_, _| {});
+        let got = changed.save().unwrap();
+        assert!(matches!(got, SliceSave::Conflict { ref code, ref file, .. } if code.contains("남의 원칙.") && file.contains("처음 목적.")), "{got:?}");
+        let removed = FakeFile::new(OPENED.split("## 원칙").next().unwrap().to_string(), |_, _| {});
+        assert_eq!(removed.save(), Ok(SliceSave::Missing));
+        assert_eq!((changed.writes.get(), removed.writes.get()), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_write_is_reported_once_and_a_lost_reply_is_not_a_conflict() {
+        // 파일이 그대로인데 실패했으면 다시 쓰지 않고 그 까닭을 보인다
+        let writes = Cell::new(0);
+        let read = || Ok(LatestFile { content: OPENED.to_string(), revision: None });
+        let refused = save_onto_latest(DOC, read, my_edit(), |_, _| {
+            writes.set(writes.get() + 1);
+            Err("설계 작업 권한이 없습니다".into())
+        });
+        assert_eq!((refused, writes.get()), (Err("설계 작업 권한이 없습니다".into()), 1));
+
+        // 저장은 되었는데 답만 받지 못했으면, 내가 쓴 내용을 남의 변경으로 알리지 않는다
+        let now = RefCell::new(OPENED.to_string());
+        let saved = save_onto_latest(
+            DOC,
+            || Ok(LatestFile { content: now.borrow().clone(), revision: None }),
+            my_edit(),
+            |_, content| {
+                *now.borrow_mut() = content.to_string();
+                Err("서버에 붙지 못했습니다".into())
+            },
+        );
+        assert!(matches!(saved, Ok(SliceSave::Saved { .. })), "{saved:?}");
+    }
+
+    #[test]
+    fn saving_into_a_local_folder_keeps_changes_made_on_disk_and_never_recreates_a_file() {
+        let root = std::env::temp_dir().join(format!("feedev-slice-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("design/docs")).unwrap();
+        let on_disk = || fs::read_to_string(root.join(DOC)).unwrap();
+        let save = || {
+            save_onto_latest(DOC, || read_local_latest(&root, DOC), my_edit(), |latest, content| {
+                write_local_latest(&root, DOC, latest, content)
+            })
+        };
+        // 에이전트나 다른 편집기가 폴더의 파일을 고쳤다
+        let theirs = OPENED.replace("처음 목적.", "바뀐 목적.");
+        fs::write(root.join(DOC), &theirs).unwrap();
+        assert!(matches!(save(), Ok(SliceSave::Saved { others_changed: true, .. })));
+        assert_eq!(on_disk(), theirs.replace("처음 원칙.", "내 원칙."));
+
+        // 읽은 뒤 쓰기 전에 바뀐 파일은 덮지 않는다
+        let stale = LatestFile { content: OPENED.into(), revision: None };
+        assert!(write_local_latest(&root, DOC, &stale, "덮어쓰기").is_err());
+        assert_eq!(on_disk(), theirs.replace("처음 원칙.", "내 원칙."));
+
+        fs::remove_file(root.join(DOC)).unwrap();
+        assert!(save().is_err_and(|err| err.starts_with("파일이 없습니다")));
+        assert!(!root.join(DOC).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn builds_scoped_context_from_check_errors_by_design_id_or_path() {

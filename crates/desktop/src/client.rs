@@ -17,10 +17,19 @@ use feedev_core::{
     },
     review::{Comment, CommentInput, Model, NewSession, ReviewState, Session},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 pub type Res<T> = Result<T, String>;
+
+/// 설계 원본 파일과 그 지문. 저장할 때 지문을 돌려보내면 서버가 그 사이 바뀐 파일을 덮지 않는다(예전 서버는 지문을 보내지 않는다)
+#[derive(Debug, Clone, Deserialize)]
+pub struct DesignSourceSnapshot {
+    #[serde(flatten)]
+    pub file: DesignSourceFile,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -263,11 +272,20 @@ impl Api {
     pub fn design_files(&self, slug: &str, version: &str) -> Res<DesignSourceList> {
         self.get(&format!("/api/projects/{slug}/design/files?version={}", encode(version)))
     }
-    pub fn design_file(&self, slug: &str, version: &str, path: &str) -> Res<DesignSourceFile> {
+    pub fn design_file(&self, slug: &str, version: &str, path: &str) -> Res<DesignSourceSnapshot> {
         self.get(&format!("/api/projects/{slug}/design/file?version={}&path={}", encode(version), encode(path)))
     }
-    pub fn write_design_file(&self, slug: &str, body: &WriteDesignSourceFile) -> Res<DesignSourceFile> {
-        self.send("PUT", &format!("/api/projects/{slug}/design/file"), body)
+    /// `revision` 은 이 내용을 만들 때 읽은 파일의 지문이다. 그 사이 파일이 바뀌었으면 서버가 저장하지 않는다
+    pub fn write_design_file(&self, slug: &str, body: &WriteDesignSourceFile, revision: Option<&str>) -> Res<DesignSourceFile> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Guarded<'a> {
+            #[serde(flatten)]
+            file: &'a WriteDesignSourceFile,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expected_revision: Option<&'a str>,
+        }
+        self.send("PUT", &format!("/api/projects/{slug}/design/file"), &Guarded { file: body, expected_revision: revision })
     }
     pub fn submit_work_pr(&self, slug: &str, body: &SubmitWorkPr) -> Res<WorkSubmission> {
         read(self.req("POST", &format!("/api/projects/{slug}/design/submit-pr")).timeout(Duration::from_secs(300)).send_json(body))
@@ -858,6 +876,26 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), rx)
+    }
+
+    /// 읽을 때 받은 지문을 저장할 때 돌려보내야 서버가 그 사이 바뀐 파일을 덮지 않는다. 지문을 모르는 예전 서버와도 그대로 주고받는다
+    #[test]
+    fn a_design_file_is_written_with_the_revision_it_was_read_at() {
+        let (server, rx) = recording_server();
+        let (api, _) = login(&server, "dev@int.example", "pw").unwrap();
+        let body = WriteDesignSourceFile { path: "design/model.json".into(), content: "{}".into() };
+        for (revision, want) in [(Some("abc"), serde_json::json!({ "path": "design/model.json", "content": "{}", "expectedRevision": "abc" })), (None, serde_json::json!({ "path": "design/model.json", "content": "{}" }))] {
+            let _ = api.write_design_file("p", &body, revision);
+            let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(got.starts_with("PUT /api/projects/p/design/file "), "{got}");
+            assert_eq!(serde_json::from_str::<Value>(&got[got.find('{').unwrap()..]).unwrap(), want);
+        }
+        let read = |reply: Value| serde_json::from_value::<DesignSourceSnapshot>(reply).unwrap();
+        let old = serde_json::json!({ "version": "work", "path": "design/model.json", "content": "{}", "writable": true });
+        assert_eq!((read(old.clone()).revision, read(old.clone()).file.content.as_str()), (None, "{}"));
+        let mut new = old;
+        new["revision"] = "abc".into();
+        assert_eq!(read(new).revision.as_deref(), Some("abc"));
     }
 
     /// 앱을 끝낼 때 마치지 않은 실행 기록을 '멈춤'으로 마치고, 그 뒤로는 실행 기록을 보내지 않는다(끝나는 도구가 '실패'로 덮지 않게)

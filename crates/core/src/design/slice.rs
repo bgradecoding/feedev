@@ -2095,6 +2095,105 @@ pub fn apply_slice_patch(
     }
 }
 
+/// 저장 직전에 다시 읽은 파일에 편집한 영역을 합친 결과
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SliceMerge {
+    /// 그대로 저장해도 된다
+    Ready {
+        content: String,
+        /// 지금 파일에서 이 영역을 가리키는 키(앞에 다른 영역이 늘거나 줄면 처음과 다르다)
+        key: String,
+        /// 읽어 둔 뒤 같은 파일의 다른 부분이 바뀌었고, 그 내용을 살려 합쳤다
+        others_changed: bool,
+    },
+    /// 이 영역 자체가 그 사이 바뀌었다. 합치면 그 변경을 지우므로 합치지 않았다(`code` 는 지금 파일의 영역 본문)
+    Changed { key: String, code: String },
+    /// 지금 파일에서 이 영역을 찾지 못했다
+    Missing,
+}
+
+/// 읽어 둔 원본(`files`)이 아니라 지금 파일(`latest`)에 편집한 영역을 합친다.
+///
+/// 읽어 둔 원본에 합쳐 파일 전체를 쓰면 그 사이 다른 사람이 고친 내용이 지워진다.
+/// `base` 는 편집을 시작할 때 본 이 영역의 본문이다. 지금 파일의 영역이 이것과 다르면 합치지 않고 알린다.
+pub fn merge_slice_into_latest(
+    lens: &ScopedLens,
+    files: &BTreeMap<String, String>,
+    key: &str,
+    base: &str,
+    edited: &str,
+    latest: &str,
+) -> Result<SliceMerge, String> {
+    let Some(opened) = lens.find(key) else {
+        return Ok(SliceMerge::Missing);
+    };
+    let others_changed = files.get(&opened.origin_path).map(String::as_str) != Some(latest);
+    let found = if !others_changed {
+        Some(opened.clone())
+    } else if let SlicePatchTarget::ModelNode { id, .. } = &opened.patch {
+        // 다른 항목이 더는 가리키지 않는 항목은 렌즈에서 빠진다. 원본에서 바로 찾는다
+        let model: Value = serde_json::from_str(latest)
+            .map_err(|e| format!("원본 model.json 을 읽지 못했습니다: {e}"))?;
+        build_any_model_slice(&model, id, &locate_model_node_lines(latest), count_lines(latest))
+    } else {
+        let mut now = files.clone();
+        now.insert(opened.origin_path.clone(), latest.to_string());
+        locate_slice(lens, &build_scoped_lens(&lens.anchor, &now), opened, base).cloned()
+    };
+    let Some(target) = found else {
+        return Ok(SliceMerge::Missing);
+    };
+    let content = apply_slice_patch(latest, &target.patch, edited)?;
+    // 같은 내용이 이미 들어가 있으면(앞선 저장의 답만 받지 못했을 때 등) 지울 것이 없다
+    if target.code != base && content != latest {
+        return Ok(SliceMerge::Changed { key: target.key, code: target.code });
+    }
+    Ok(SliceMerge::Ready { content, key: target.key, others_changed })
+}
+
+/// 렌즈를 다시 만든 뒤, 앞선 렌즈의 `key` 가 가리키던 영역의 새 키
+pub fn key_after_rebuild(old: &ScopedLens, now: &ScopedLens, key: &str) -> Option<String> {
+    let before = old.find(key)?;
+    locate_slice(old, now, before, &before.code).map(|s| s.key.clone())
+}
+
+/// `now` 에서 `before`(`old` 의 영역)와 같은 영역을 찾는다. 어느 것인지 확실하지 않으면 찾지 않는다. `base` 는 편집을 시작할 때 본 본문이다
+fn locate_slice<'a>(old: &ScopedLens, now: &'a ScopedLens, before: &CodeSlice, base: &str) -> Option<&'a CodeSlice> {
+    fn peers<'l>(lens: &'l ScopedLens, of: &CodeSlice) -> Vec<&'l CodeSlice> {
+        lens.slices.iter().filter(|s| s.kind == of.kind && s.origin_path == of.origin_path).collect()
+    }
+    let (was, found) = (peers(old, before), peers(now, before));
+    match before.kind {
+        // 이 영역들의 키는 '몇 번째'로 붙어, 앞에 다른 영역이 늘거나 줄면 같은 키가 다른 영역을 가리킨다. 본문으로 먼저 찾는다
+        SliceKind::HtmlScript | SliceKind::CssRule | SliceKind::MarkdownSection => {
+            let mut same = found.iter().filter(|s| s.code == base);
+            if let Some(hit) = same.next() {
+                return same.next().is_none().then_some(*hit);
+            }
+            if before.kind == SliceKind::HtmlScript {
+                // 스크립트는 제목도 번호뿐이다. 개수가 같고 나머지가 그대로일 때만 같은 자리의 것으로 본다
+                let at = was.iter().position(|s| s.key == before.key)?;
+                let rest_same = was.len() == found.len()
+                    && was.iter().zip(&found).enumerate().all(|(ix, (a, b))| ix == at || a.code == b.code);
+                return rest_same.then(|| found[at]);
+            }
+            let titled = |list: &[&CodeSlice]| list.iter().filter(|s| s.title == before.title).count();
+            if titled(&was) != 1 || titled(&found) != 1 {
+                return None;
+            }
+            found.into_iter().find(|s| s.title == before.title)
+        }
+        // 나머지 키에는 상태 · 항목 번호 · 이름이 들어 있다. 같은 번호가 되풀이되는 화면에서는 본문이 그대로인 것을 먼저 고른다
+        _ => {
+            let same_name = |s: &&CodeSlice| s.key == before.key && s.state_id == before.state_id;
+            let was = was.into_iter().filter(same_name).count();
+            let named: Vec<&CodeSlice> = found.into_iter().filter(same_name).collect();
+            let kept = named.iter().copied().find(|s| s.code == base);
+            kept.or_else(|| named.first().copied().filter(|_| named.len() == was))
+        }
+    }
+}
+
 /// 텍스트 파일의 `byte_range` 영역만 기준 들여쓰기를 복원해 교체한다.
 pub fn splice_text_span(
     original: &str,
@@ -4313,5 +4412,179 @@ mod tests {
         assert!(!as_is.is_editable_target());
         assert_eq!(as_is.language, "java");
         assert!(as_is.start_line <= 50 && as_is.end_line >= 50 && as_is.end_line < 100);
+    }
+
+    /// `key` 영역을 고치는 사이에 파일이 `latest` 로 바뀌었을 때의 결과
+    fn merge_onto(
+        anchor: &ScopeAnchor,
+        files: &BTreeMap<String, String>,
+        key: &str,
+        edit: impl Fn(&str) -> String,
+        latest: &str,
+    ) -> SliceMerge {
+        let lens = build_scoped_lens(anchor, files);
+        let code = lens.find(key).unwrap().code.clone();
+        let edited = edit(&code);
+        assert_ne!(edited, code, "{key} 수정이 비어 있음");
+        merge_slice_into_latest(&lens, files, key, &code, &edited, latest).unwrap()
+    }
+
+    fn sample_screen() -> ScopeAnchor {
+        ScopeAnchor::Screen { screen_id: "UI-EX-010".into(), active_state: "normal".into() }
+    }
+
+    #[test]
+    fn saving_a_slice_keeps_what_others_changed_elsewhere_in_the_file() {
+        let files = sample_files();
+        let html = &files["design/screens/ex-010.html"];
+        let edit = |code: &str| code.replace("더 보기", "다음 공지");
+
+        // 다른 사람이 앞뒤의 다른 부분을 고쳐 자리가 밀려도, 내 버튼만 바뀌고 그 내용은 모두 남는다
+        let theirs = html
+            .replace("<h1 class=\"page-title\">공지</h1>", "<h1 class=\"page-title\">공지</h1>\n      <p>새 안내</p>")
+            .replace("잠시 뒤에 다시 시도해 주십시오.", "1분 뒤에 다시 시도해 주십시오.");
+        assert_eq!(
+            merge_onto(&sample_screen(), &files, "html:el:UI-EX-010-02", edit, &theirs),
+            SliceMerge::Ready {
+                content: theirs.replace(">더 보기</button>", ">다음 공지</button>"),
+                key: "html:el:UI-EX-010-02".into(),
+                others_changed: true,
+            }
+        );
+        // 파일이 그대로면 여느 저장과 같다
+        assert_eq!(
+            merge_onto(&sample_screen(), &files, "html:el:UI-EX-010-02", edit, html),
+            SliceMerge::Ready {
+                content: html.replace(">더 보기</button>", ">다음 공지</button>"),
+                key: "html:el:UI-EX-010-02".into(),
+                others_changed: false,
+            }
+        );
+    }
+
+    #[test]
+    fn a_slice_others_changed_is_not_overwritten_until_the_user_has_seen_it() {
+        let files = sample_files();
+        let lens = build_scoped_lens(&sample_screen(), &files);
+        let html = &files["design/screens/ex-010.html"];
+        let key = "html:el:UI-EX-010-02";
+        let edit = |code: &str| code.replace("더 보기", "다음 공지");
+
+        let theirs = html
+            .replace(">더 보기</button>", ">공지 더 보기</button>")
+            .replace("올라온 공지가 없습니다", "공지가 없습니다");
+        let SliceMerge::Changed { key: found, code: seen } = merge_onto(&sample_screen(), &files, key, edit, &theirs) else {
+            panic!("같은 버튼을 먼저 고쳤으므로 알려야 함");
+        };
+        assert!(found == key && seen.contains(">공지 더 보기</button>"));
+        // 상태 전체를 고치는 사이 그 안의 버튼만 바뀌어도 같은 영역이 바뀐 것이다
+        let whole = merge_onto(&sample_screen(), &files, "html:state:normal", |c| c.replace("row end", "row"), &theirs);
+        assert!(matches!(whole, SliceMerge::Changed { .. }));
+
+        // 그 내용을 보고도 바꾸기로 하면 이 영역만 바뀌고 나머지는 남는다. 고르는 사이에 또 바뀌면 다시 알린다
+        let mine = edit(&lens.find(key).unwrap().code);
+        let replace = |latest: &str| merge_slice_into_latest(&lens, &files, key, &seen, &mine, latest).unwrap();
+        let SliceMerge::Ready { content, .. } = replace(&theirs) else { panic!("바꾸기로 골랐으므로 합쳐야 함") };
+        assert_eq!(content, theirs.replace(">공지 더 보기</button>", ">다음 공지</button>"));
+        let again = theirs.replace(">공지 더 보기</button>", ">이어 보기</button>");
+        assert!(matches!(replace(&again), SliceMerge::Changed { code, .. } if code.contains("이어 보기")));
+
+        // 나와 같은 내용으로 고쳐져 있으면 지울 것이 없다. 지워진 영역은 되살리지 않는다
+        let same = html.replace(">더 보기</button>", ">다음 공지</button>");
+        assert!(matches!(merge_onto(&sample_screen(), &files, key, edit, &same), SliceMerge::Ready { content, .. } if content == same));
+        let gone = html.replace("data-rid=\"UI-EX-010-02\"", "");
+        assert_eq!(merge_onto(&sample_screen(), &files, key, edit, &gone), SliceMerge::Missing);
+    }
+
+    #[test]
+    fn slices_keyed_by_position_are_found_again_when_others_add_one_before_them() {
+        let files = sample_files();
+        // 문서: 앞에 절이 하나 늘면 `md:sec:2` 는 새 절이 된다. 내가 고친 절에 넣어야 한다
+        let doc_path = "design/docs/01-설계-개요.md";
+        let doc = ScopeAnchor::Doc { doc_path: doc_path.into() };
+        let edit = |code: &str| code.replace("제한함", "10건으로 제한함");
+        let theirs = files[doc_path].replace("## 2. 동작 원칙", "## 용어\n\n공지는 알림임.\n\n## 2. 동작 원칙");
+        assert_eq!(
+            merge_onto(&doc, &files, "md:sec:2", edit, &theirs),
+            SliceMerge::Ready {
+                content: theirs.replace("제한함", "10건으로 제한함"),
+                key: "md:sec:3".into(),
+                others_changed: true,
+            }
+        );
+        // 내 절의 본문도 바뀌었으면 같은 번호의 절이 아니라 제목이 같은 절을 알린다. 제목까지 바뀌면 찾지 않는다
+        let both = theirs.replace("목록 건수를 제한함", "목록을 나눠 보임");
+        assert!(matches!(
+            merge_onto(&doc, &files, "md:sec:2", edit, &both),
+            SliceMerge::Changed { key, code } if key == "md:sec:3" && code.starts_with("## 2. 동작 원칙") && code.contains("나눠 보임")
+        ));
+        let renamed = both.replace("## 2. 동작 원칙", "## 2. 규칙");
+        assert_eq!(merge_onto(&doc, &files, "md:sec:2", edit, &renamed), SliceMerge::Missing);
+
+        // 스크립트도 마찬가지다. 제목이 번호뿐이라, 앞에 늘면서 본문까지 바뀌면 어느 것인지 확실하지 않아 찾지 않는다
+        let html = &files["design/screens/ex-010.html"];
+        let edit = |code: &str| code.replace("마지막 공지까지 보았습니다", "모두 보았습니다");
+        let added = html.replace("    <script>\n      const list", "    <script>\n      window.ready = true;\n    </script>\n    <script>\n      const list");
+        assert_ne!(&added, html);
+        assert_eq!(
+            merge_onto(&sample_screen(), &files, "html:script", edit, &added),
+            SliceMerge::Ready { content: edit(&added), key: "html:script:2".into(), others_changed: true }
+        );
+        let changed = html.replace("남은 공지", "남은 글");
+        assert!(matches!(merge_onto(&sample_screen(), &files, "html:script", edit, &changed), SliceMerge::Changed { key, .. } if key == "html:script"));
+        let unsure = added.replace("남은 공지", "남은 글");
+        assert_eq!(merge_onto(&sample_screen(), &files, "html:script", edit, &unsure), SliceMerge::Missing);
+
+        // 스타일: 이 화면이 쓰는 규칙이 앞에 하나 늘었다
+        let css = &files["design/assets/base.css"];
+        let lens = build_scoped_lens(&sample_screen(), &files);
+        let btn = lens.slices.iter().find(|s| s.kind == SliceKind::CssRule && s.code.starts_with(".btn {")).unwrap();
+        let theirs = css.replace("\n.btn {", "\n.page { gap: 20px; }\n\n.btn {");
+        let edit = |code: &str| code.replace(".btn:disabled { cursor: not-allowed;", ".btn:disabled { cursor: default;");
+        let SliceMerge::Ready { content, key, .. } = merge_onto(&sample_screen(), &files, &btn.key, edit, &theirs) else {
+            panic!("자리가 밀린 규칙을 찾아야 함");
+        };
+        assert_eq!(content, edit(&theirs));
+        // 창은 다시 나눈 영역에서 같은 영역의 새 키를 따라간다
+        let mut now = files.clone();
+        now.insert("design/assets/base.css".into(), theirs);
+        assert_eq!(key_after_rebuild(&lens, &build_scoped_lens(&sample_screen(), &now), &btn.key), Some(key.clone()));
+        assert_ne!(key, btn.key);
+    }
+
+    #[test]
+    fn saving_a_model_item_keeps_other_items_others_changed() {
+        let files = sample_files();
+        let lens = build_scoped_lens(&sample_screen(), &files);
+        let model = &files["design/model.json"];
+        let edit = |code: &str| code.replace("\"name\": \"공지 목록\"", "\"name\": \"공지 조회\"");
+        let named = |name: &str| format!("{{\"id\":\"IF-EX-01\",\"name\":\"{name}\"");
+
+        // 다른 사람이 화면 제목을 고치고 호출 동작에서 이 API 를 빼, 다시 나누면 이 화면에는 API 가 보이지 않는다
+        let theirs = model
+            .replace("\"title\":\"공지 목록\"", "\"title\":\"공지사항\"")
+            .replace("\"interface\":\"IF-EX-01\",", "");
+        let mut now = files.clone();
+        now.insert("design/model.json".into(), theirs.clone());
+        assert!(build_scoped_lens(&sample_screen(), &now).find("model:IF-EX-01").is_none());
+        assert_eq!(
+            merge_onto(&sample_screen(), &files, "model:IF-EX-01", edit, &theirs),
+            SliceMerge::Ready {
+                content: theirs.replace(&named("공지 목록"), &named("공지 조회")),
+                key: "model:IF-EX-01".into(),
+                others_changed: true,
+            }
+        );
+        // 같은 API 를 먼저 고쳤으면 알리고, 지웠으면 되살리지 않는다
+        let renamed = model.replace(&named("공지 목록"), &named("공지 찾기"));
+        assert!(matches!(
+            merge_onto(&sample_screen(), &files, "model:IF-EX-01", edit, &renamed),
+            SliceMerge::Changed { code, .. } if code.contains("공지 찾기")
+        ));
+        let gone = model.replace("{\"id\":\"IF-EX-01\"", "{\"id\":\"IF-EX-09\"");
+        assert_eq!(merge_onto(&sample_screen(), &files, "model:IF-EX-01", edit, &gone), SliceMerge::Missing);
+        // 다른 사람이 쓰다 만 원본에는 합치지 않는다
+        let code = &lens.find("model:IF-EX-01").unwrap().code;
+        assert!(merge_slice_into_latest(&lens, &files, "model:IF-EX-01", code, &edit(code), "{ \"screens\": [").is_err());
     }
 }
